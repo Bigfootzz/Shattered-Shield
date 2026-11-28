@@ -7902,6 +7902,20 @@ namespace server
                 clients[i]->state.onfire = false;
                 sendf(-1, 1, "ri5", N_SETONFIRE, clients[i]->clientnum, clients[i]->clientnum, WEAP_FLAMEJET, 0);
             }
+            // MMO phase 2 (Nov 27): the disconnecting player's in-flight
+            // projectiles and DoTs die with the session, so the
+            // rpg_projfind liveness check stays defensive rather than
+            // load-bearing. Removed bolts fizzle on clients (same message
+            // as the tick's fizzle path); DoTs need no message. Only the
+            // caster side is swept here: a bolt or DoT aimed AT the
+            // disconnecting player is fizzled/removed by the tick itself
+            // when its target lookup fails.
+            loopvrev(rpg_projectiles) if(rpg_projectiles[i].castercn == n)
+            {
+                sendf(-1, 1, "ri2", N_RPG_PROJFIZZLE, rpg_projectiles[i].id);
+                rpg_projectiles.remove(i);
+            }
+            loopvrev(rpg_dots) if(rpg_dots[i].casterncn == n) rpg_dots.remove(i);
             // v0.1.47 notes fix 6: the last human leaving a battleground
             // (L-leave disconnect, or closing the game mid-match) never
             // ran the queue-end cleanup, so bot rows leaked and the next
