@@ -3613,7 +3613,7 @@ namespace server
                 if(rpg::mapactive(smapname) && target)
                 {
                     int counted[8];
-                    int ncounted = rpg::questonkill(actor->name, target->name, target->clientnum, true, counted, 8);
+                    int ncounted = rpg::questonkill(actor->name, target->name, target->clientnum, true, counted, 8, target->botgeneration);
                     if(ncounted > 0)
                     {
                         loopi(ncounted)
@@ -3638,7 +3638,7 @@ namespace server
                         clientinfo *m = rpg_findclient(pp->members[i]);
                         if(!m) continue; // offline: no live tracker to update
                         int mcounted[8];
-                        int nmcounted = rpg::questonkill(m->name, target->name, target->clientnum, true, mcounted, 8);
+                        int nmcounted = rpg::questonkill(m->name, target->name, target->clientnum, true, mcounted, 8, target->botgeneration);
                         if(nmcounted > 0)
                         {
                             conoutf("rpg: party credit: %s %d quest(s) (killer %s)", m->name, nmcounted, actor->name);
@@ -5779,7 +5779,8 @@ namespace server
         if(ccn >= 0)
         {
             loopv(clients)
-                if(clients[i]->clientnum == ccn && clients[i]->state.state == CS_ALIVE &&
+                if(clients[i]->clientnum == ccn && clients[i]->botgeneration == rpg::championgen() &&
+                   clients[i]->state.state == CS_ALIVE &&
                    clients[i]->state.ai.type == ai::AI_TYPE_MONSTER) return;
             rpg::clearchampioncn();
         }
@@ -5797,7 +5798,7 @@ namespace server
         else mi->state.o = cq->state.o;
         extern void sendspawn(clientinfo *ci);
         sendspawn(mi);
-        rpg::setchampioncn(mi->clientnum);
+        rpg::setchampioncn(mi->clientnum, mi->botgeneration);
         // mob behaviour (Oct 20): anchor the champion where it rose and
         // remember its real full HP from the settled spawn pipeline.
         rpg_sendmobhome(mi, mi->state.o);
@@ -6015,7 +6016,7 @@ namespace server
             rec.foecn = player->clientnum;
             return;
         }
-        if(monster->clientnum == rpg::championcn())
+        if(monster->clientnum == rpg::championcn() && monster->botgeneration == rpg::championgen())
         {
             rpg_champengaged = true;
             rpg_champlfight = totalmillis;
@@ -6081,6 +6082,10 @@ namespace server
         {
             int ccn = rpg::championcn();
             clientinfo *mi = ccn >= 0 ? rpg_findambientcn(ccn) : NULL;
+            // Server stability step 2 (Nov 28): a recycled slot holding a
+            // different monster must not inherit the champion's leash
+            // evaluation — generation mismatch means the champion is gone.
+            if(mi && mi->botgeneration != rpg::championgen()) mi = NULL;
             if(!mi) rpg_champengaged = false;
             else
             {
@@ -6109,6 +6114,10 @@ namespace server
         int targetcn;
         int castersession; // MMO hardening (Nov 27): caster session at
         int targetsession; // release; -1 for AI (bots carry no sessionid).
+        int castergeneration; // Server stability step 2 (Nov 28): bot
+        int targetgeneration; // generation at release. Humans sit at 0;
+        // bots are stamped fresh on every addai, so a recycled bot slot
+        // inside a projectile's flight window can no longer inherit it.
         int ability;   // ability id, selects the client visual style
         int damage;    // computed at release (base + 2*Knowledge, crit rolled)
         int level;     // caster level snapshot (DoT attr scaling at apply time)
@@ -6130,7 +6139,11 @@ namespace server
     // carry no meaningful sessionid (aiman::addai never assigns one),
     // so the session check is human-only; a bot slot is live iff it is
     // still in clients[], and bots are removed from clients[] on delete.
-    static clientinfo *rpg_projfind(int cn, bool monsteronly, int session = -1)
+    // Server stability step 2 (Nov 28): the generation check closes the
+    // bot half of that hole — a bot slot recycled inside a projectile's
+    // flight window or a DoT's duration no longer inherits it, because
+    // the new occupant carries a fresh botgeneration (aiman::addai).
+    static clientinfo *rpg_projfind(int cn, bool monsteronly, int session = -1, int generation = -1)
     {
         loopv(clients)
         {
@@ -6138,6 +6151,7 @@ namespace server
             if(!t || t->clientnum != cn) continue;
             if(t->connectionState != CONNECTION_STATE_CONNECTED) continue;
             if(session >= 0 && t->state.ai.type == ai::AI_TYPE_NONE && t->sessionid != session) return NULL;
+            if(generation >= 0 && t->state.ai.type != ai::AI_TYPE_NONE && t->botgeneration != generation) return NULL;
             if(monsteronly && t->state.ai.type != ai::AI_TYPE_MONSTER) return NULL;
             return t;
         }
@@ -6166,7 +6180,7 @@ namespace server
             // the Nov 27 MMO hardening) returns a usable pointer.
             conoutf("rpg: proj tick: enter, proj %d, targetcn %d, castercn %d", pr.id, pr.targetcn, pr.castercn);
             fflush(stdout);
-            clientinfo *t = rpg_projfind(pr.targetcn, !bg_pvp, pr.targetsession);
+            clientinfo *t = rpg_projfind(pr.targetcn, !bg_pvp, pr.targetsession, pr.targetgeneration);
             if(t) conoutf("rpg: proj tick: lookup done, proj %d, target '%s', state %d, hp %d", pr.id, t->name, t->state.state, t->state.health);
             else conoutf("rpg: proj tick: lookup done, proj %d, target NULL", pr.id);
             fflush(stdout);
@@ -6185,7 +6199,7 @@ namespace server
             float dist = d.magnitude();
             if(dist <= RPG_PROJ_HITDIST)
             {
-                clientinfo *caster = rpg_projfind(pr.castercn, false, pr.castersession);
+                clientinfo *caster = rpg_projfind(pr.castercn, false, pr.castersession, pr.castergeneration);
                 vec push(t->state.o); push.sub(pr.pos); push.z = 0;
                 if(push.squaredlen() > 0.01f) push.normalize();
                 int hpbefore = t->state.health;
@@ -6298,6 +6312,8 @@ namespace server
         int casterncn;  // -1 when the caster is gone; dodamage accepts NULL
         int targetsession; // MMO hardening (Nov 27): sessions at apply
         int castersession; // time; -1 for AI (bots carry no sessionid).
+        int targetgeneration; // Server stability step 2 (Nov 28): bot
+        int castergeneration; // generation at apply (humans sit at 0).
         int ability;    // ability id (logging + refresh matching)
         int tickdmg;    // damage per tick, computed at apply (base + attr)
         int tickms;     // ms between ticks
@@ -6321,6 +6337,13 @@ namespace server
             rpg_dots[i].nexttick = totalmillis + dd->tickms;
             rpg_dots[i].targetsession = target->state.ai.type == ai::AI_TYPE_NONE ? target->sessionid : -1;
             rpg_dots[i].castersession = (caster && caster->state.ai.type == ai::AI_TYPE_NONE) ? caster->sessionid : -1;
+            // Server stability step 2 (Nov 28): refresh the generations
+            // alongside the sessions (unconditional for the target, which
+            // is never NULL here; the caster generation only when the
+            // caster is known — a NULL caster keeps the old snapshot,
+            // like casterncn, instead of inventing generation 0).
+            rpg_dots[i].targetgeneration = target->botgeneration;
+            if(caster) rpg_dots[i].castergeneration = caster->botgeneration;
             return;
         }
         rpg_dot d;
@@ -6331,6 +6354,10 @@ namespace server
         // a random per-connect sessionid; AI carries none.
         d.targetsession = target->state.ai.type == ai::AI_TYPE_NONE ? target->sessionid : -1;
         d.castersession = (caster && caster->state.ai.type == ai::AI_TYPE_NONE) ? caster->sessionid : -1;
+        // Server stability step 2 (Nov 28): snapshot the bot generations
+        // too (unconditional — humans sit at 0).
+        d.targetgeneration = target->botgeneration;
+        d.castergeneration = caster ? caster->botgeneration : 0;
         d.ability = ability;
         d.tickdmg = dd->tickdmg + (dd->attr >= 0 ? (caster ? rpg::effectiveattr(caster->name, level, dd->attr) : rpg::attrscore(level, dd->attr)) : 0);
         d.tickms = dd->tickms;
@@ -6363,16 +6390,18 @@ namespace server
             int casterncn = rpg_dots[idx].casterncn;
             int targetsession = rpg_dots[idx].targetsession;
             int castersession = rpg_dots[idx].castersession;
+            int targetgeneration = rpg_dots[idx].targetgeneration;
+            int castergeneration = rpg_dots[idx].castergeneration;
             int ability = rpg_dots[idx].ability;
             int tickdmg = rpg_dots[idx].tickdmg;
             int tickms = rpg_dots[idx].tickms;
-            clientinfo *t = rpg_projfind(targetcn, !bg_pvp, targetsession);
+            clientinfo *t = rpg_projfind(targetcn, !bg_pvp, targetsession, targetgeneration);
             bool gone = !t || t->state.state != CS_ALIVE || t->state.health <= 0;
             if(gone || rpg_dots[idx].ticksleft <= 0) { rpg_dots.remove(idx); continue; }
             if(totalmillis < rpg_dots[idx].nexttick) continue;
             rpg_dots[idx].nexttick += tickms;
             rpg_dots[idx].ticksleft--;
-            clientinfo *caster = casterncn >= 0 ? rpg_projfind(casterncn, false, castersession) : NULL;
+            clientinfo *caster = casterncn >= 0 ? rpg_projfind(casterncn, false, castersession, castergeneration) : NULL;
             vec nopush(0, 0, 0); // DoT: no knockback
             int hpbefore = t->state.health;
             int ticksleft = rpg_dots[idx].ticksleft;
@@ -6392,7 +6421,8 @@ namespace server
             // Re-validate: dodamage may have removed this dot or
             // reallocated the vector, so only touch it if it is still
             // the same dot at the same index.
-            if(idx >= rpg_dots.length() || rpg_dots[idx].targetcn != targetcn || rpg_dots[idx].ability != ability) continue;
+            if(idx >= rpg_dots.length() || rpg_dots[idx].targetcn != targetcn || rpg_dots[idx].ability != ability ||
+               rpg_dots[idx].targetgeneration != targetgeneration || rpg_dots[idx].castergeneration != castergeneration) continue;
             const rpg::abilitydef &ab = rpg::ability(ability);
             conoutf("rpg: %s ticks '%s' for %d (%d -> %d hp, %d ticks left)",
                     ab.name, t->name, tickdmg, hpbefore, t->state.health, ticksleft);
@@ -6551,6 +6581,10 @@ namespace server
             // Humans carry a random per-connect sessionid; AI carries none.
             pr.castersession = cq->state.ai.type == ai::AI_TYPE_NONE ? cq->sessionid : -1;
             pr.targetsession = target->state.ai.type == ai::AI_TYPE_NONE ? target->sessionid : -1;
+            // Server stability step 2 (Nov 28): snapshot the bot
+            // generations too (unconditional — humans sit at 0).
+            pr.castergeneration = cq->botgeneration;
+            pr.targetgeneration = target->botgeneration;
             pr.ability = ability;
             pr.damage = castdmg;
             pr.level = level;
@@ -9712,6 +9746,24 @@ namespace server
                 if(type>=N_EDITENT && type<=N_EDITVAR)
                 {
                     CHECK_EDITMUTE;
+                }
+                // Server stability step 2 (Nov 28): N_DROPFLAG, N_SCOREFLAG,
+                // N_RETURNFLAG, N_RESETFLAG and N_INVISFLAG are
+                // server-to-client-only flag broadcasts — the server has no
+                // handlers for them (ctf.h client branch). A client sending
+                // one used to get it relayed verbatim to every human, and
+                // receiving clients applied it unchecked (spoofed flag
+                // drops, scores, returns, resets). Drop them here with a
+                // log line. Legitimate clients only ever send
+                // N_TRYDROPFLAG / N_TAKEFLAG / N_INITFLAGS. Drop-only, not
+                // a disconnect: a spoofed display packet is not a
+                // malformed stream.
+                if(type == N_DROPFLAG || type == N_SCOREFLAG || type == N_RETURNFLAG ||
+                   type == N_RESETFLAG || type == N_INVISFLAG)
+                {
+                    if(cq) conoutf("server: dropped spoofed flag packet %d from '%s'", type, cq->name);
+                    else conoutf("server: dropped spoofed flag packet %d from unknown client", type);
+                    break;
                 }
                 if(ci && cq && (ci != cq || ci->state.state!=CS_SPECTATOR)) { QUEUE_AI; QUEUE_MSG; }
                 break;

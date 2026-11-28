@@ -2204,10 +2204,15 @@ namespace rpg
     }
 
     // Champion tracking (server session state).
+    // Server stability step 2 (Nov 28): (clientnum, generation) binding,
+    // same shape as the ambient fix — a recycled bot slot can no longer
+    // inherit the champion's engagement, leash or quest credit.
     static int champion_clientnum = -1;
-    void setchampioncn(int cn) { champion_clientnum = cn; }
+    static int champion_generation = 0;
+    void setchampioncn(int cn, int gen) { champion_clientnum = cn; champion_generation = gen; }
     int championcn() { return champion_clientnum; }
-    void clearchampioncn() { champion_clientnum = -1; }
+    int championgen() { return champion_generation; }
+    void clearchampioncn() { champion_clientnum = -1; champion_generation = 0; }
 
     // --- repeatables: rpg_repeatables(name, quest, item, amount, readyat) ---
     // One row per (character, quest): the rolled fetch item/amount and the
@@ -2314,7 +2319,7 @@ namespace rpg
     // the objective class. Appends counted qids (up to maxcounted) and
     // returns how many quests counted it.
     int questonkill(const char *name, const char *victimclass, int targetclientnum,
-                    bool ismonster, int *counted, int maxcounted)
+                    bool ismonster, int *counted, int maxcounted, int targetgeneration)
     {
         int n = 0;
         if(!name || !name[0] || !ismonster || !counted || maxcounted <= 0) return 0;
@@ -2326,7 +2331,7 @@ namespace rpg
             if(!qs || qs->objtype != QOBJ_KILL) continue;
             bool match = false;
             if(!strcmp(qs->objarg, "any")) match = true;
-            else if(!strcmp(qs->objarg, "champion")) match = (targetclientnum == championcn());
+            else if(!strcmp(qs->objarg, "champion")) match = (targetclientnum == championcn() && (targetgeneration < 0 || targetgeneration == championgen()));
             else if(victimclass && victimclass[0])
                 match = !strncmp(victimclass, qs->objarg, strlen(qs->objarg));
             if(!match) continue;

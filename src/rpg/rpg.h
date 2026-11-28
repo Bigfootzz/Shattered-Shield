@@ -516,8 +516,11 @@ namespace rpg
     // tracked champion clientnum; otherwise the victim's class name). Party
     // credit is preserved: the caller loops party members. Appends counted
     // qids to `counted` (up to maxcounted) and returns how many counted.
+    // Server stability step 2 (Nov 28): targetgeneration binds the
+    // "champion" match to the tracked champion's incarnation (-1 skips
+    // the generation check; callers pass the victim's botgeneration).
     int questonkill(const char *name, const char *victimclass, int targetclientnum,
-                    bool ismonster, int *counted, int maxcounted);
+                    bool ismonster, int *counted, int maxcounted, int targetgeneration = -1);
     // Called from the server battleground paths (NOT questonkill, which is
     // monster-gated and RPG-map-scoped). questonbgkill counts one enemy
     // combatant toward EVERY active BGKILL quest. questonbgwin counts a win
@@ -670,8 +673,12 @@ namespace rpg
     bool chardelete(const char *name, int accountid = -1); // refuses a character owned by another account
     // Champion tracking (server-side session state; the champion is a real
     // monster client spawned by the quest system, not a test spawn).
-    void setchampioncn(int cn);
+    // Server stability step 2 (Nov 28): the champion binds by (clientnum,
+    // generation), same shape as the ambient fix — a recycled bot slot can
+    // no longer inherit the champion's engagement, leash or quest credit.
+    void setchampioncn(int cn, int gen);
     int championcn();          // -1 when none tracked
+    int championgen();         // botgeneration of the tracked champion
     void clearchampioncn();
 
     // --- mouse & targeting v1 (milestone step 6): client presentation state ---
