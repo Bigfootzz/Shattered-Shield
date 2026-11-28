@@ -2037,7 +2037,13 @@ namespace game
     {
         if(!rpg_login_inflight || !rpg_account_name[0]) return;
         if(!isconnected()) return;
-        addmsg(N_RPG_SALTREQ, "rs", rpg_account_name);
+        // Pre-N_CONNECT messages cannot use addmsg: it drops them while
+        // connectionState is NONE (it only becomes CONNECTED at
+        // N_WELCOME, after N_CONNECT). Send directly like sendintro.
+        packetbuf p(MAXTRANS, ENET_PACKET_FLAG_RELIABLE);
+        putint(p, N_RPG_SALTREQ);
+        sendstring(rpg_account_name, p);
+        sendclientpacket(p.finalize(), 1);
         conoutf("rpg: requesting salt for account '%s'", rpg_account_name);
     }
 
@@ -2061,8 +2067,14 @@ namespace game
         if(!hashstring(combined, stored, sizeof(stored))) { rpg_login_inflight = false; return; }
         char answer[128];
         server::hashpassword(player1->clientnum, sessionid, stored, answer, sizeof(answer));
-        if(!exists) addmsg(N_RPG_LOGIN, "rsss", rpg_account_name, answer, stored);
-        else addmsg(N_RPG_LOGIN, "rsss", rpg_account_name, answer, "");
+        // Same direct-send note as rpg_send_saltreq: addmsg drops
+        // pre-N_CONNECT messages, so build the packet by hand.
+        packetbuf p(MAXTRANS, ENET_PACKET_FLAG_RELIABLE);
+        putint(p, N_RPG_LOGIN);
+        sendstring(rpg_account_name, p);
+        sendstring(answer, p);
+        sendstring(exists ? "" : stored, p);
+        sendclientpacket(p.finalize(), 1);
     }
 
     void rpg_on_loginok(int accountid)
