@@ -1428,7 +1428,7 @@ namespace server
         // test-only: read the local player's facing (in-process listen server)
         vecfromyawpitch(game::player1 ? game::player1->yaw : 0, 0, 1, 0, ahead);
         float dx = caster->state.o.x + ahead.x*dist, dy = caster->state.o.y + ahead.y*dist;
-        int idx = rpg::spoilloot(id, dx, dy, caster->state.o.z);
+        int idx = rpg::spoilloot(id, dx, dy, caster->state.o.z, caster->name);
         rpg::setlootborn(idx, totalmillis);
         sendf(-1, 1, "ri6", N_RPG_LOOT, idx, id,
               int(dx*DMF), int(dy*DMF), int(caster->state.o.z*DMF));
@@ -3623,7 +3623,7 @@ namespace server
                     int loot = rpg::rollloot(lootkey);
                     if(loot >= 0)
                     {
-                        int idx = rpg::spoilloot(loot, target->state.o.x, target->state.o.y, target->state.o.z);
+                        int idx = rpg::spoilloot(loot, target->state.o.x, target->state.o.y, target->state.o.z, actor ? actor->name : NULL);
                         rpg::setlootborn(idx, totalmillis);
                         sendf(-1, 1, "ri6", N_RPG_LOOT, idx, loot,
                               int(target->state.o.x*DMF), int(target->state.o.y*DMF), int(target->state.o.z*DMF));
@@ -5097,6 +5097,20 @@ namespace server
             if(rpg_pslot_find(p.members, p.nmembers, name) >= 0) return &p;
         }
         return NULL;
+    }
+    // MMO phase 2 (Nov 27): loot ownership. A drop is owned by the
+    // character name stamped at kill/drop time ("" = unowned, anyone
+    // may take it). The owner or a member of the owner's party may pick
+    // it up; anyone else is silently denied (the drop stays for its
+    // owner until it expires). Names, not clientnums: a reconnect gets
+    // a new clientnum, but the character name is stable.
+    static bool rpg_lootcanpick(clientinfo *cq, const char *owner)
+    {
+        if(!owner || !owner[0]) return true;
+        if(!strcmp(cq->name, owner)) return true;
+        rpg_party *p = rpg_findparty(owner);
+        if(!p) return false;
+        return rpg_pslot_find(p->members, p->nmembers, cq->name) >= 0;
     }
     static clientinfo *rpg_findclient(const char *name)
     {
@@ -6796,7 +6810,7 @@ namespace server
         // strip it from the body first (it moves to the pack), then drop from the pack
         loopi(rpg::SLOT_COUNT) if(rpg::equippeditem(cq->name, i) == id) rpg::unequipslot(cq->name, i);
         if(!rpg::removeitem(cq->name, itemid, 1)) { sendf(cq->clientnum, 1, "ris", N_SERVMSG, "\f2You don't have that."); return; }
-        int idx = rpg::spoilloot(id, cq->state.o.x, cq->state.o.y, cq->state.o.z);
+        int idx = rpg::spoilloot(id, cq->state.o.x, cq->state.o.y, cq->state.o.z, cq->name);
         rpg::setlootborn(idx, totalmillis);
         sendf(-1, 1, "ri6", N_RPG_LOOT, idx, id,
               int(cq->state.o.x*DMF), int(cq->state.o.y*DMF), int(cq->state.o.z*DMF));
@@ -7467,6 +7481,10 @@ namespace server
                     vec delta(drops[j].x - cq->state.o.x, drops[j].y - cq->state.o.y, drops[j].z - cq->state.o.z);
                     if(delta.magnitude() <= rpg::LOOT_PICKUP_DIST)
                     {
+                        // MMO phase 2 (Nov 27): loot ownership — only the
+                        // owner or a party member may pick up; others are
+                        // silently denied and the loop tries the next drop.
+                        if(!rpg_lootcanpick(cq, drops[j].owner)) continue;
                         int id = drops[j].item, idx = drops[j].idx;
                         if(rpg::takeloot(idx) && rpg::additem(cq->name, rpg::item(id).id, 1))
                         {

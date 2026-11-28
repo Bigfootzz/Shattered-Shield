@@ -256,8 +256,13 @@ namespace rpg
     void saveinv(const char *name);                        // write-through persistence of inv+equipment
 
     // --- loot drops v1 (milestone step 4): server-side ---
-    struct lootdrop { int idx; int item; float x, y, z; int born; };
-    int spoilloot(int item, float x, float y, float z);     // returns drop idx, -1 on bad item
+    // MMO phase 2 (Nov 27): loot ownership. owner is the character
+    // name stamped at kill/drop time ("" = unowned, anyone may take
+    // it). A name, not a clientnum: a reconnect gets a new clientnum,
+    // but the character name is stable, and party membership is by
+    // name too (see rpg_lootcanpick in server.cpp).
+    struct lootdrop { int idx; int item; float x, y, z; int born; char owner[64]; };
+    int spoilloot(int item, float x, float y, float z, const char *owner = NULL); // returns drop idx, -1 on bad item
     void setlootborn(int idx, int now);                   // stamp server time at spawn
     bool getlootdrops(lootdrop *out, int maxout, int &n);
     bool takeloot(int idx);                                 // remove (picked up / expired)

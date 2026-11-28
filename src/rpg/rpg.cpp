@@ -1469,7 +1469,7 @@ namespace rpg
     static std::vector<lootdrop> lootdrops;
     static int nextlootidx = 1;
 
-    int spoilloot(int itemid, float x, float y, float z)
+    int spoilloot(int itemid, float x, float y, float z, const char *owner)
     {
         if(itemid < 0 || itemid >= itemcount()) return -1;
         lootdrop d;
@@ -1477,6 +1477,8 @@ namespace rpg
         d.item = itemid;
         d.x = x; d.y = y; d.z = z;
         d.born = 0; // server stamps totalmillis via setlootborn
+        d.owner[0] = '\0';
+        if(owner && owner[0]) copystring(d.owner, owner, sizeof(d.owner));
         lootdrops.push_back(d);
         return d.idx;
     }
