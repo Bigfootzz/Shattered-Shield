@@ -6257,15 +6257,26 @@ namespace server
                         continue;
                     }
                 }
-                conoutf("rpg: proj tick: pre-dodamage, proj %d, target '%s', castercn %d", pr.id, t->name, pr.castercn);
+                // Projectile snapshot (Nov 28, Claude plan item 1): pr is a
+                // reference into rpg_projectiles, and dodamage can run death
+                // handling that mutates the vector — a reallocation would
+                // leave the reference dangling. Same pattern as the DoT
+                // tick (Nov 8): snapshot the fields before dodamage, use
+                // the snapshot afterwards, and only remove the entry if it
+                // is still ours. Snapshot after the attack-table roll, so
+                // the rolled damage is what gets reported and applied.
+                int projid = pr.id, projtargetcn = pr.targetcn, projcastercn = pr.castercn;
+                int projdamage = pr.damage, projability = pr.ability, projlevel = pr.level;
+                vec projpos = pr.pos;
+                conoutf("rpg: proj tick: pre-dodamage, proj %d, target '%s', castercn %d", projid, t->name, projcastercn);
                 fflush(stdout);
-                dodamage(t, caster, pr.damage, WEAP_FIST, push, false);
+                dodamage(t, caster, projdamage, WEAP_FIST, push, false);
                 conoutf("rpg: proj tick: dodamage returned, target '%s' hp %d", t->name, t->state.health);
                 fflush(stdout);
-                conoutf("rpg: proj tick: pre-projhit, proj %d", pr.id);
+                conoutf("rpg: proj tick: pre-projhit, proj %d", projid);
                 fflush(stdout);
-                sendfnear(pr.pos, RPG_NEAR_RADIUS, 1, -1, "ri4", N_RPG_PROJHIT, pr.id, pr.targetcn, pr.damage);
-                conoutf("rpg: proj tick: projhit sent, proj %d", pr.id);
+                sendfnear(projpos, RPG_NEAR_RADIUS, 1, -1, "ri4", N_RPG_PROJHIT, projid, projtargetcn, projdamage);
+                conoutf("rpg: proj tick: projhit sent, proj %d", projid);
                 fflush(stdout);
                 // Battlegrounds (v0.1.40): floating damage number, attacker only.
                 // FIX (v0.1.62): only send to a HUMAN caster. A bot caster has
@@ -6274,24 +6285,29 @@ namespace server
                 // no bounds check, and a stale bot slot crashed the game here
                 // (v0.1.61-test: "pre-floatdmg, castercn 129" then crash).
                 // caster comes from rpg_projfind above (NULL when gone).
-                conoutf("rpg: proj tick: pre-floatdmg, proj %d, castercn %d", pr.id, pr.castercn);
+                conoutf("rpg: proj tick: pre-floatdmg, proj %d, castercn %d", projid, projcastercn);
                 fflush(stdout);
-                if(caster && caster->state.ai.type == ai::AI_TYPE_NONE) sendf(pr.castercn, 1, "ri5", N_RPG_FLOATDMG, pr.damage, int(t->state.o.x*DMF), int(t->state.o.y*DMF), int((t->state.o.z+20)*DMF));
-                conoutf("rpg: proj tick: floatdmg sent, proj %d", pr.id);
+                if(caster && caster->state.ai.type == ai::AI_TYPE_NONE) sendf(projcastercn, 1, "ri5", N_RPG_FLOATDMG, projdamage, int(t->state.o.x*DMF), int(t->state.o.y*DMF), int((t->state.o.z+20)*DMF));
+                conoutf("rpg: proj tick: floatdmg sent, proj %d", projid);
                 fflush(stdout);
-                conoutf("rpg: proj tick: pre-ability, proj %d", pr.id);
+                conoutf("rpg: proj tick: pre-ability, proj %d", projid);
                 fflush(stdout);
-                conoutf("rpg: proj tick: ability ok, proj %d", pr.id);
+                conoutf("rpg: proj tick: ability ok, proj %d", projid);
                 fflush(stdout);
                 conoutf("rpg: projectile %s %s '%s' for %d%s%s (%d -> %d hp)",
-                        ab.name, projcrit ? "CRIT" : "hits", t->name, pr.damage, projoutcome == rpg::ATK_GLANCING ? " GLANCING" : "", projoutcome == rpg::ATK_BLOCK || projblocked ? " BLOCKED" : "", hpbefore, t->state.health);
+                        ab.name, projcrit ? "CRIT" : "hits", t->name, projdamage, projoutcome == rpg::ATK_GLANCING ? " GLANCING" : "", projoutcome == rpg::ATK_BLOCK || projblocked ? " BLOCKED" : "", hpbefore, t->state.health);
                 fflush(stdout);
-                conoutf("rpg: proj tick: pre-applydot, proj %d", pr.id);
+                conoutf("rpg: proj tick: pre-applydot, proj %d", projid);
                 fflush(stdout);
-                rpg_applydot(caster, t, pr.ability, pr.level); // Venom Shot poison
-                conoutf("rpg: proj tick: hit done, proj %d", pr.id);
+                rpg_applydot(caster, t, projability, projlevel); // Venom Shot poison
+                conoutf("rpg: proj tick: hit done, proj %d", projid);
                 fflush(stdout);
-                rpg_projectiles.remove(i);
+                // Only remove the entry if it is still ours at this index:
+                // dodamage may have removed or shifted entries, and a blind
+                // remove(i) would then delete the wrong projectile. The id
+                // search is the fallback for the shifted case.
+                if(i < rpg_projectiles.length() && rpg_projectiles[i].id == projid) rpg_projectiles.remove(i);
+                else for(int j = 0; j < rpg_projectiles.length(); j++) if(rpg_projectiles[j].id == projid) { rpg_projectiles.remove(j); break; }
                 continue;
             }
             d.normalize();

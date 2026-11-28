@@ -168,6 +168,40 @@ namespace rpg
         return true;
     }
 
+    // SQLite hardening (Nov 28, Claude plan item 2a): write statements used
+    // to call sqlite3_step unchecked, so a failed write (disk full, locked,
+    // corrupt) vanished silently. stepdone() checks the return and logs the
+    // failure with the statement's purpose, so persistence failures surface
+    // in the server log instead of losing data quietly. Takes the handle so
+    // the character-delete path (second handle) can use it too.
+    static bool stepdone(sqlite3 *h, sqlite3_stmt *st, const char *what)
+    {
+        int rc = sqlite3_step(st);
+        if(rc != SQLITE_DONE)
+        {
+            conoutf(CON_ERROR, "rpg: sqlite write failed (%s): %s", what, sqlite3_errmsg(h));
+            return false;
+        }
+        return true;
+    }
+
+    // Schema version (Nov 28, Claude plan item 2b): numbered migrations.
+    // Version 1 is the schema as of v0.1.151-test (accounts + recovery,
+    // inventory, quests, clans, buffs, hotbar). A future schema change adds
+    // a block in init() gated on this version (if(v < 2) { ...; set 2; }),
+    // so old databases migrate instead of breaking.
+    static int schemaversion()
+    {
+        sqlite3_stmt *st = NULL;
+        int v = 0;
+        if(sqlite3_prepare_v2(db, "SELECT version FROM schema_version LIMIT 1", -1, &st, NULL) == SQLITE_OK)
+        {
+            if(sqlite3_step(st) == SQLITE_ROW) v = sqlite3_column_int(st, 0);
+            sqlite3_finalize(st);
+        }
+        return v;
+    }
+
     void init()
     {
         if(db) return;
@@ -187,6 +221,56 @@ namespace rpg
         // persistent property of the file; the timeout is per handle.
         sqlite3_busy_timeout(db, 5000);
         execsql("PRAGMA journal_mode=WAL");
+        // Startup integrity check (Nov 28, Claude plan item 2c): refuse to
+        // run on a corrupt database. Same fail-closed shape as the open
+        // failure above: log, close, db stays NULL and persistence is off.
+        {
+            sqlite3_stmt *st = NULL;
+            bool ok = false;
+            if(sqlite3_prepare_v2(db, "PRAGMA quick_check", -1, &st, NULL) == SQLITE_OK)
+            {
+                if(sqlite3_step(st) == SQLITE_ROW)
+                {
+                    const unsigned char *v = sqlite3_column_text(st, 0);
+                    if(v && !strcmp((const char *)v, "ok")) ok = true;
+                }
+                sqlite3_finalize(st);
+            }
+            if(!ok)
+            {
+                conoutf(CON_ERROR, "rpg: character database '%s' failed integrity check, refusing to run", (const char *)dbfile);
+                sqlite3_close(db);
+                db = NULL;
+                return;
+            }
+        }
+        // On-start backup (Nov 28, Claude plan item 2d): one copy,
+        // overwritten each start, so a bad migration or a corrupt write
+        // never destroys the only copy. The backup API copies through
+        // SQLite, so WAL content is included; best-effort, a failed
+        // backup logs and the server still starts.
+        {
+            char bakfile[512];
+            formatstring(bakfile)("%s.bak", (const char *)dbfile);
+            sqlite3 *bdest = NULL;
+            if(sqlite3_open(bakfile, &bdest) == SQLITE_OK)
+            {
+                sqlite3_backup *bk = sqlite3_backup_init(bdest, "main", db, "main");
+                if(bk)
+                {
+                    if(sqlite3_backup_step(bk, -1) != SQLITE_DONE)
+                        conoutf(CON_ERROR, "rpg: database backup failed: %s", sqlite3_errmsg(bdest));
+                    sqlite3_backup_finish(bk);
+                }
+                else conoutf(CON_ERROR, "rpg: database backup failed to start: %s", sqlite3_errmsg(bdest));
+                sqlite3_close(bdest);
+            }
+            else conoutf(CON_ERROR, "rpg: could not open backup database '%s': %s", bakfile, sqlite3_errmsg(bdest));
+        }
+        // Schema version (Nov 28, Claude plan item 2b): seed version 1 on
+        // a fresh or pre-version database; migrations gate on schemaversion().
+        execsql("CREATE TABLE IF NOT EXISTS schema_version(version INTEGER NOT NULL)");
+        if(schemaversion() <= 0) execsql("INSERT INTO schema_version(version) VALUES(1)");
         execsql("CREATE TABLE IF NOT EXISTS characters("
                 "name TEXT PRIMARY KEY,"
                 "level INTEGER NOT NULL DEFAULT 1,"
@@ -378,7 +462,7 @@ namespace rpg
         if(sqlite3_prepare_v2(db, "UPDATE characters SET last_seen=?1 WHERE name=?2", -1, &st, NULL) != SQLITE_OK) return;
         sqlite3_bind_int64(st, 1, (sqlite3_int64)time(NULL));
         sqlite3_bind_text(st, 2, name, -1, SQLITE_TRANSIENT);
-        sqlite3_step(st);
+        stepdone(db, st, "touchseen");
         sqlite3_finalize(st);
     }
 
@@ -435,7 +519,7 @@ namespace rpg
                     sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
                     sqlite3_bind_int64(st, 2, (sqlite3_int64)time(NULL));
                     sqlite3_bind_int(st, 3, accountid);
-                    sqlite3_step(st);
+                    stepdone(db, st, "onconnect");
                     sqlite3_finalize(st);
                 }
             }
@@ -443,7 +527,7 @@ namespace rpg
             {
                 sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
                 sqlite3_bind_int64(st, 2, (sqlite3_int64)time(NULL));
-                sqlite3_step(st);
+                stepdone(db, st, "onconnect");
                 sqlite3_finalize(st);
             }
             conoutf("rpg: created character '%s' (level 1, xp 0)", name);
@@ -639,7 +723,7 @@ namespace rpg
         sqlite3_bind_double(st, 7, yaw);
         sqlite3_bind_int64(st, 8, (sqlite3_int64)time(NULL));
         sqlite3_bind_text(st, 9, name, -1, SQLITE_TRANSIENT);
-        sqlite3_step(st);
+        stepdone(db, st, "savepos");
         sqlite3_finalize(st);
     }
 
@@ -692,7 +776,7 @@ namespace rpg
             sqlite3_bind_int(st, 2, it->second.xp);
             sqlite3_bind_int64(st, 3, (sqlite3_int64)time(NULL));
             sqlite3_bind_text(st, 4, name, -1, SQLITE_TRANSIENT);
-            sqlite3_step(st);
+            stepdone(db, st, "awardxp");
             sqlite3_finalize(st);
         }
         if(leveledup) *leveledup = leveled;
@@ -728,7 +812,7 @@ namespace rpg
         {
             sqlite3_bind_int(st, 1, copper);
             sqlite3_bind_text(st, 2, name, -1, SQLITE_TRANSIENT);
-            sqlite3_step(st);
+            stepdone(db, st, "savecopper");
             sqlite3_finalize(st);
         }
     }
@@ -789,7 +873,7 @@ namespace rpg
         {
             sqlite3_bind_int(st, 1, embers);
             sqlite3_bind_text(st, 2, name, -1, SQLITE_TRANSIENT);
-            sqlite3_step(st);
+            stepdone(db, st, "saveembers");
             sqlite3_finalize(st);
         }
     }
@@ -1304,7 +1388,7 @@ namespace rpg
         sqlite3_bind_int(st, 2, attr);
         sqlite3_bind_int(st, 3, magnitude);
         sqlite3_bind_int(st, 4, expires);
-        sqlite3_step(st);
+        stepdone(db, st, "buffsaverow");
         sqlite3_finalize(st);
     }
 
@@ -1396,7 +1480,7 @@ namespace rpg
                     {
                         sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
                         sqlite3_bind_int(st, 2, jt->first);
-                        sqlite3_step(st);
+                        stepdone(db, st, "buffprune");
                         sqlite3_finalize(st);
                     }
                 }
@@ -1416,7 +1500,7 @@ namespace rpg
             if(sqlite3_prepare_v2(db, "DELETE FROM rpg_buffs WHERE name=?1", -1, &st, NULL) == SQLITE_OK)
             {
                 sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
-                sqlite3_step(st);
+                stepdone(db, st, "clearbuffs");
                 sqlite3_finalize(st);
             }
         }
@@ -2022,7 +2106,7 @@ namespace rpg
             sqlite3_bind_int(st, 2, qid);
             sqlite3_bind_int(st, 3, it->second.state);
             sqlite3_bind_int(st, 4, it->second.kills);
-            sqlite3_step(st);
+            stepdone(db, st, "questsave");
             sqlite3_finalize(st);
         }
     }
@@ -2076,7 +2160,7 @@ namespace rpg
         {
             sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
             sqlite3_bind_text(st, 2, mode, -1, SQLITE_TRANSIENT);
-            sqlite3_step(st);
+            stepdone(db, st, "bgrecordmodewin");
             sqlite3_finalize(st);
         }
     }
@@ -2102,7 +2186,7 @@ namespace rpg
         if(sqlite3_prepare_v2(db, "DELETE FROM rpg_bgmodewins WHERE name=?1", -1, &st, NULL) == SQLITE_OK)
         {
             sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
-            sqlite3_step(st);
+            stepdone(db, st, "bgclearmodewins");
             sqlite3_finalize(st);
         }
     }
@@ -2178,7 +2262,7 @@ namespace rpg
         {
             sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
             sqlite3_bind_text(st, 2, key, -1, SQLITE_TRANSIENT);
-            sqlite3_step(st);
+            stepdone(db, st, "discoverrecipe");
             sqlite3_finalize(st);
         }
     }
@@ -2261,7 +2345,7 @@ namespace rpg
             sqlite3_bind_text(st, 3, it->second.item, -1, SQLITE_TRANSIENT);
             sqlite3_bind_int(st, 4, it->second.amount);
             sqlite3_bind_int(st, 5, it->second.readyat);
-            sqlite3_step(st);
+            stepdone(db, st, "rpsave");
             sqlite3_finalize(st);
         }
     }
@@ -2424,7 +2508,7 @@ namespace rpg
             {
                 sqlite3_bind_text(st, 1, owner, -1, SQLITE_STATIC);
                 sqlite3_bind_text(st, 2, target, -1, SQLITE_STATIC);
-                sqlite3_step(st);
+                stepdone(db, st, "togglerow");
                 sqlite3_finalize(st);
             }
             return false; // now unmuted/unblocked
@@ -2435,7 +2519,7 @@ namespace rpg
         {
             sqlite3_bind_text(st, 1, owner, -1, SQLITE_STATIC);
             sqlite3_bind_text(st, 2, target, -1, SQLITE_STATIC);
-            sqlite3_step(st);
+            stepdone(db, st, "togglerow");
             sqlite3_finalize(st);
         }
         return true; // now muted/blocked
@@ -2519,7 +2603,7 @@ namespace rpg
         if(sqlite3_prepare_v2(db, "DELETE FROM rpg_clan_members WHERE name=?", -1, &st, NULL) == SQLITE_OK)
         {
             sqlite3_bind_text(st, 1, name, -1, SQLITE_STATIC);
-            sqlite3_step(st);
+            stepdone(db, st, "clan_removemember");
             sqlite3_finalize(st);
         }
     }
@@ -2534,7 +2618,7 @@ namespace rpg
         if(sqlite3_prepare_v2(db, "UPDATE rpg_clan_members SET rank=? WHERE name=?", -1, &st, NULL) != SQLITE_OK) return false;
         sqlite3_bind_int(st, 1, rank);
         sqlite3_bind_text(st, 2, name, -1, SQLITE_STATIC);
-        sqlite3_step(st);
+        stepdone(db, st, "clan_setrank");
         sqlite3_finalize(st);
         return sqlite3_changes(db) > 0;
     }
@@ -2629,7 +2713,7 @@ namespace rpg
             sqlite3_bind_int(st, 2, i);
             sqlite3_bind_text(st, 3, names[i], -1, SQLITE_STATIC);
             sqlite3_bind_int(st, 4, clan_priv_default(i));
-            sqlite3_step(st);
+            stepdone(db, st, "clan_ranks_ensure");
             sqlite3_reset(st);
             sqlite3_clear_bindings(st);
         }
@@ -2692,7 +2776,7 @@ namespace rpg
         sqlite3_bind_text(st, 1, clean, -1, SQLITE_STATIC);
         sqlite3_bind_int(st, 2, id);
         sqlite3_bind_int(st, 3, rank);
-        sqlite3_step(st);
+        stepdone(db, st, "clan_setrankname");
         sqlite3_finalize(st);
         return sqlite3_changes(db) > 0;
     }
@@ -2707,7 +2791,7 @@ namespace rpg
         sqlite3_bind_int(st, 1, next);
         sqlite3_bind_int(st, 2, id);
         sqlite3_bind_int(st, 3, rank);
-        sqlite3_step(st);
+        stepdone(db, st, "clan_setrankpriv");
         sqlite3_finalize(st);
         return sqlite3_changes(db) > 0;
     }
@@ -2748,7 +2832,7 @@ namespace rpg
         if(sqlite3_prepare_v2(db, "DELETE FROM rpg_clan_ranks WHERE clan_id=? AND rank=?", -1, &st, NULL) != SQLITE_OK) return false;
         sqlite3_bind_int(st, 1, id);
         sqlite3_bind_int(st, 2, n - 1);
-        sqlite3_step(st);
+        stepdone(db, st, "clan_rankdel");
         sqlite3_finalize(st);
         return sqlite3_changes(db) > 0;
     }
@@ -2761,7 +2845,7 @@ namespace rpg
         if(sqlite3_prepare_v2(db, officer ? "UPDATE rpg_clan_members SET onote=? WHERE name=?" : "UPDATE rpg_clan_members SET note=? WHERE name=?", -1, &st, NULL) != SQLITE_OK) return false;
         sqlite3_bind_text(st, 1, clean, -1, SQLITE_STATIC);
         sqlite3_bind_text(st, 2, name, -1, SQLITE_STATIC);
-        sqlite3_step(st);
+        stepdone(db, st, "clan_setnote");
         sqlite3_finalize(st);
         return sqlite3_changes(db) > 0;
     }
@@ -2790,7 +2874,7 @@ namespace rpg
         if(sqlite3_prepare_v2(db, "UPDATE rpg_clans SET motd=? WHERE id=?", -1, &st, NULL) != SQLITE_OK) return false;
         sqlite3_bind_text(st, 1, clean, -1, SQLITE_STATIC);
         sqlite3_bind_int(st, 2, id);
-        sqlite3_step(st);
+        stepdone(db, st, "clan_setmotd");
         sqlite3_finalize(st);
         return sqlite3_changes(db) > 0;
     }
@@ -2817,7 +2901,7 @@ namespace rpg
         if(sqlite3_prepare_v2(db, "UPDATE rpg_clans SET info=? WHERE id=?", -1, &st, NULL) != SQLITE_OK) return false;
         sqlite3_bind_text(st, 1, clean, -1, SQLITE_STATIC);
         sqlite3_bind_int(st, 2, id);
-        sqlite3_step(st);
+        stepdone(db, st, "clan_setinfo");
         sqlite3_finalize(st);
         return sqlite3_changes(db) > 0;
     }
@@ -2844,7 +2928,7 @@ namespace rpg
         sqlite3_bind_text(st, 3, actor, -1, SQLITE_STATIC);
         sqlite3_bind_text(st, 4, action, -1, SQLITE_STATIC);
         sqlite3_bind_text(st, 5, target ? target : "", -1, SQLITE_STATIC);
-        sqlite3_step(st);
+        stepdone(db, st, "clan_log");
         sqlite3_finalize(st);
     }
     int clan_loglist(int id, char lines[][256], int max)
@@ -2886,7 +2970,7 @@ namespace rpg
         if(sqlite3_prepare_v2(db, "DELETE FROM rpg_friends WHERE owner=? AND friend=?", -1, &st, NULL) != SQLITE_OK) return false;
         sqlite3_bind_text(st, 1, owner, -1, SQLITE_STATIC);
         sqlite3_bind_text(st, 2, target, -1, SQLITE_STATIC);
-        sqlite3_step(st);
+        stepdone(db, st, "friend_remove");
         sqlite3_finalize(st);
         return sqlite3_changes(db) > 0;
     }
@@ -3847,7 +3931,7 @@ namespace rpg
                 sqlite3_bind_text(st, 1, name, -1, SQLITE_STATIC);
                 if(!strcmp(tables[i], "rpg_mutes") || !strcmp(tables[i], "rpg_blocks"))
                     sqlite3_bind_text(st, 2, name, -1, SQLITE_STATIC);
-                sqlite3_step(st);
+                stepdone(cdb, st, "chardelete");
                 sqlite3_finalize(st);
             }
         }
