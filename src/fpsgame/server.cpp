@@ -7954,12 +7954,15 @@ namespace server
             // caster side is swept here: a bolt or DoT aimed AT the
             // disconnecting player is fizzled/removed by the tick itself
             // when its target lookup fails.
+            int sweptproj = 0, sweptdots = 0;
             loopvrev(rpg_projectiles) if(rpg_projectiles[i].castercn == n)
             {
                 sendfnear(rpg_projectiles[i].pos, RPG_NEAR_RADIUS, 1, -1, "ri2", N_RPG_PROJFIZZLE, rpg_projectiles[i].id);
                 rpg_projectiles.remove(i);
+                sweptproj++;
             }
-            loopvrev(rpg_dots) if(rpg_dots[i].casterncn == n) rpg_dots.remove(i);
+            loopvrev(rpg_dots) if(rpg_dots[i].casterncn == n) { rpg_dots.remove(i); sweptdots++; }
+            if(sweptproj || sweptdots) conoutf("rpg: disconnect sweep: client %d, %d projectiles + %d dots removed", n, sweptproj, sweptdots);
             // v0.1.47 notes fix 6: the last human leaving a battleground
             // (L-leave disconnect, or closing the game mid-match) never
             // ran the queue-end cleanup, so bot rows leaked and the next
