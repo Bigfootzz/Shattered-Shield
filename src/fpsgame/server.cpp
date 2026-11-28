@@ -61,6 +61,7 @@ namespace server
     static vector<int> bg_bots;          // clientnums of battleground bots (Slice 3)
     VAR(bg_bot_teamsize, 1, 10, 10);      // players per team a full game targets (10v10 standard, Ed Nov 6)
     static bool bg_match_active = false; // a match is running
+    static std::map<std::string, int> bg_pending; // pending Embers per character name; declared here because changemap() clears it (defined here, used below)
     static void bg_deletebots(); // defined with bg_fillbots below; changemap() calls it
     static void rpg_clearambients(); // defined with the ambient spawner below; changemap() calls it
     static void bg_grantwin(int winnerteam); // Embers win reward, defined above checkintermission
@@ -1566,7 +1567,11 @@ namespace server
     bool duplicatename(clientinfo *ci, char *name)
     {
         if(!name) name = ci->name;
-        loopv(clients) if(clients[i]!=ci && !strcmp(name, clients[i]->name)) return true;
+        // Server stability (Nov 28): only connected clients hold a
+        // display name; a still-connecting client has none in play yet.
+        // clients[] never holds NULL (disconnect removes the entry),
+        // so the null check is defensive only.
+        loopv(clients) if(clients[i] && clients[i]!=ci && clients[i]->connectionState == CONNECTION_STATE_CONNECTED && !strcmp(name, clients[i]->name)) return true;
         return false;
     }
 
@@ -2799,12 +2804,29 @@ namespace server
             bg_match_active = false;
             bg_points_reset(0, s);
             bg_deletebots(); // bots never follow players back to the RPG world
+            // Server stability (Nov 28): pending Embers must not survive
+            // a match that ends outside the intermission bank path
+            // (manual map change mid-match, or the bg_leave last-human
+            // return). Otherwise the stale tallies bank into the next
+            // match's scoreboard. Banking itself is untouched: the
+            // intermission path banks first, so this clear is a no-op
+            // there, and disconnected players' entries are forfeited
+            // either way (banking applies only to connected players).
+            bg_pending.clear();
         }
         // --- RPG: Shattered Shield persistence (milestone steps 1+2, additive; see src/rpg) ---
+        // Server stability (Nov 28): leaving a battleground for the RPG
+        // world must not persist positions under the battleground map
+        // name — the map/pos columns are the character's RPG-world
+        // position, and the client respawns at Abbott on return. The
+        // pre-match RPG position (saved on the way in) stays intact.
+        // This covers both the bg_leave last-human path and the normal
+        // intermission match-end path, which both funnel through here.
+        bool bg_return = bg_isbgmode(gamemode) && rpg::mapactive(smapname) && !(bg_isbgmode(mode) && rpg::mapactive(s));
         loopv(clients)
         {
             clientinfo *ci = clients[i];
-            if(ci->connectionState == CONNECTION_STATE_CONNECTED && ci->state.ai.type == ai::AI_TYPE_NONE)
+            if(!bg_return && ci->connectionState == CONNECTION_STATE_CONNECTED && ci->state.ai.type == ai::AI_TYPE_NONE)
                 rpg::savepos(ci->name, smapname, ci->state.o.x, ci->state.o.y, ci->state.o.z, 0.0f /* yaw: not on gamestate; reserved for later */);
         }
         stopdemo();
@@ -3059,7 +3081,7 @@ namespace server
     // scoreboard (bg_pending_bank, called at match end before
     // bg_grantwin); leaving or disconnecting forfeits them, because
     // banking applies only to connected players at that point.
-    static std::map<std::string, int> bg_pending;
+    // bg_pending is declared with the battleground state above (changemap clears it).
     static void bg_pending_bank()
     {
         loopv(clients)
@@ -4118,7 +4140,9 @@ namespace server
     static void bg_fillbots()
     {
         int humans = 0;
-        loopv(clients) if(clients[i]->state.ai.type == ai::AI_TYPE_NONE && clients[i]->state.state != CS_SPECTATOR) humans++;
+        // Server stability (Nov 28): count only connected humans; a
+        // still-connecting client must not shrink the bot fill.
+        loopv(clients) if(clients[i] && clients[i]->connectionState == CONNECTION_STATE_CONNECTED && clients[i]->state.ai.type == ai::AI_TYPE_NONE && clients[i]->state.state != CS_SPECTATOR) humans++;
         int want = bg_bot_teamsize*2 - humans;
         if(want <= 0) return;
         loopi(want)
@@ -4313,7 +4337,10 @@ namespace server
         // still playing, the leaver disconnects to the menu as before
         // (their pending Embers are forfeited either way).
         int humansleft = 0;
-        loopv(clients) if(clients[i] != cq && clients[i]->state.ai.type == ai::AI_TYPE_NONE && clients[i]->state.state != CS_SPECTATOR) humansleft++;
+        // Server stability (Nov 28): only connected humans keep the
+        // match alive; a still-connecting client must not block the
+        // last-human match-end path.
+        loopv(clients) if(clients[i] && clients[i] != cq && clients[i]->connectionState == CONNECTION_STATE_CONNECTED && clients[i]->state.ai.type == ai::AI_TYPE_NONE && clients[i]->state.state != CS_SPECTATOR) humansleft++;
         bg_pending.erase(cq->name);
         if(humansleft == 0)
         {
@@ -7625,7 +7652,13 @@ namespace server
         rpg_ambienttick();
         rpg_behaviortick(); // RPG mob behaviour: leash/reset evaluation (Oct 20)
         static int rpg_lastautosave = 0;
-        if(totalmillis - rpg_lastautosave >= 60000)
+        // Server stability (Nov 28): same wrong-map save as the
+        // changemap loop above — while on a battleground map the 60s
+        // flush would persist every human's position under the BG map
+        // name. Skipped during matches; level/xp are write-through
+        // (awardxp) so no progress persistence is lost, and the flush
+        // resumes on rpg_01.
+        if(totalmillis - rpg_lastautosave >= 60000 && !(bg_isbgmode(gamemode) && rpg::mapactive(smapname)))
         {
             rpg_lastautosave = totalmillis;
             loopv(clients)
@@ -7641,7 +7674,11 @@ namespace server
             int numLoadedMap = 0, numTotalClients = 0;
             loopv(clients)
             {
-                if(clients[i]->state.ai.type == ai::AI_TYPE_NONE)
+                // Server stability (Nov 28): only connected humans count
+                // toward load completion; a still-connecting client has
+                // not loaded the map and must not hold the wait to the
+                // timeout path.
+                if(clients[i] && clients[i]->connectionState == CONNECTION_STATE_CONNECTED && clients[i]->state.ai.type == ai::AI_TYPE_NONE)
                 {
                     if(clients[i]->maploaded)
                     {
@@ -8010,7 +8047,10 @@ namespace server
             if(bg_bots.length() > 0)
             {
                 bool humansleft = false;
-                loopv(clients) if(clients[i]->state.ai.type == ai::AI_TYPE_NONE && clients[i]->state.state != CS_SPECTATOR) { humansleft = true; break; }
+                // Server stability (Nov 28): only connected humans
+                // count; a still-connecting client must not block the
+                // bot-row cleanup when the last real human leaves.
+                loopv(clients) if(clients[i] && clients[i]->connectionState == CONNECTION_STATE_CONNECTED && clients[i]->state.ai.type == ai::AI_TYPE_NONE && clients[i]->state.state != CS_SPECTATOR) { humansleft = true; break; }
                 if(!humansleft) bg_deletebots();
             }
             if(!numclients(-1, false, true)) noclients(); // bans clear when server empties
