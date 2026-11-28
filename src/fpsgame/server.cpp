@@ -62,6 +62,7 @@ namespace server
     VAR(bg_bot_teamsize, 1, 10, 10);      // players per team a full game targets (10v10 standard, Ed Nov 6)
     static bool bg_match_active = false; // a match is running
     static void bg_deletebots(); // defined with bg_fillbots below; changemap() calls it
+    static void rpg_clearambients(); // defined with the ambient spawner below; changemap() calls it
     static void bg_grantwin(int winnerteam); // Embers win reward, defined above checkintermission
     static void rpg_sendvwep(clientinfo *cq); // defined with the RPG equip handlers below
     static void rpg_sendarmor(clientinfo *cq); // defined with the RPG equip handlers below
@@ -296,6 +297,7 @@ namespace server
     {
         int clientnum, ownernum, connectmillis, sessionid, overflow;
         int accountid; // MMO phase 2 (Nov 27): account id from the login exchange, -1 until logged in; bots never log in (-1)
+        int botgeneration; // MMO ambient fix (Nov 28): bot-slot generation, stamped fresh by aiman::getFreeSlot on every addai; ambient records match on (clientnum, generation) so a recycled slot never binds to a stale record
         string name, team, mapvote;
         int modevote;
         int privilege;
@@ -422,6 +424,7 @@ namespace server
             messages.setsize(0);
             ping = 0;
             aireinit = 0;
+            botgeneration = 0;
             needclipboard = 0;
             DELETEP(clientCertificate);
             cleanclipboard();
@@ -2811,6 +2814,7 @@ namespace server
         waitingForMapLoad = true;
         if(smode) smode->cleanup();
         aiman::resetai();
+        rpg_clearambients(); // ambient tracking must not survive the AI wipe (see rpg_clearambients)
         // Battlegrounds (v0.1.40, Slice 3): resetai() deletes and
         // re-adds bots, so their clientnums change (names are preserved
         // by resetai). Re-point bg_bots at the re-added bots so the
@@ -5773,7 +5777,7 @@ namespace server
     // (same AI slot) so bot slots never leak (MAXBOTS = 32); if a slot was
     // reaped (owner left, map changed) the spawner falls back to a fresh one.
     #define RPG_AMBIENT_RESPAWN_MS 60000
-    struct rpg_ambientrec { int clientnum; int nextrespawn; int lastfight; int foecn; int fullhp; bool engaged; };
+    struct rpg_ambientrec { int clientnum; int generation; int nextrespawn; int lastfight; int foecn; int fullhp; bool engaged; };
     static vector<rpg_ambientrec> rpg_ambients;
     static string rpg_ambientmap;
 
@@ -5798,10 +5802,22 @@ namespace server
         return NULL;
     }
 
+    // MMO ambient fix (Nov 28): a record binds to its monster by (clientnum,
+    // generation), not clientnum alone. Bot slots recycle lowest-first
+    // (aiman::findFreeCn), so after a changemap or a reap the same clientnum
+    // can hold a different monster; the generation is stamped fresh on every
+    // addai and never reused, so a stale record can never match a new occupant.
+    static clientinfo *rpg_ambientmob(rpg_ambientrec &rec)
+    {
+        if(rec.clientnum < 0) return NULL;
+        clientinfo *mi = rpg_findambientcn(rec.clientnum);
+        if(!mi || mi->botgeneration != rec.generation) return NULL;
+        return mi;
+    }
+
     static bool rpg_ambientalive(rpg_ambientrec &rec)
     {
-        if(rec.clientnum < 0) return false;
-        clientinfo *mi = rpg_findambientcn(rec.clientnum);
+        clientinfo *mi = rpg_ambientmob(rec);
         return mi && mi->state.ai.type == ai::AI_TYPE_MONSTER && mi->state.state == CS_ALIVE;
     }
 
@@ -5820,6 +5836,7 @@ namespace server
         extern void sendspawn(clientinfo *ci);
         sendspawn(mi); // spawnstate resets HP to the type default (180 for zombies)
         rpg_ambients[idx].clientnum = mi->clientnum;
+        rpg_ambients[idx].generation = mi->botgeneration;
         rpg_ambients[idx].nextrespawn = 0;
         rpg_sendmobhome(mi, vec(sp->x, sp->y, sp->z));
         rpg_ambients[idx].fullhp = mi->state.maxhealth; // settled by sendspawn (type HP)
@@ -5830,7 +5847,7 @@ namespace server
     static void rpg_respawnsingleambient(int idx)
     {
         const rpg::spawndef *sp = rpg::spawnpoint(idx);
-        clientinfo *mi = rpg_findambientcn(rpg_ambients[idx].clientnum);
+        clientinfo *mi = rpg_ambientmob(rpg_ambients[idx]);
         if(!mi || mi->state.ai.type != ai::AI_TYPE_MONSTER || mi->ownernum < 0)
         {
             // slot was reaped (owner left, map changed): fresh spawn instead
@@ -5851,6 +5868,18 @@ namespace server
         diaglog("rpg: ambient spawn %d (%s): respawned '%s'", idx, sp->area, mi->name);
     }
 
+    // MMO ambient fix (Nov 28): changemap wipes every bot — aiman::resetai
+    // deletes monsters without re-adding them — so drop the tracking too.
+    // The next rpg_ambienttick re-arms and spawns fresh immediately; without
+    // this the records keep dead clientnums (rpg_ambientmap already matches
+    // on a same-map reload, so the tick's re-arm branch never fires) and the
+    // next spawn into a recycled slot inherits a stale record.
+    static void rpg_clearambients()
+    {
+        rpg_ambientmap[0] = '\0';
+        rpg_ambients.shrink(0);
+    }
+
     void rpg_ambienttick()
     {
         // Only the world map gets ambient spawns (krpg is the PvP battleground).
@@ -5865,7 +5894,7 @@ namespace server
             copystring(rpg_ambientmap, smapname);
             rpg_ambients.shrink(0);
             int n = rpg::spawnpointcount();
-            loopi(n) { rpg_ambientrec &r = rpg_ambients.add(); r.clientnum = -1; r.nextrespawn = -1; r.lastfight = 0; r.foecn = -1; r.fullhp = 0; r.engaged = false; }
+            loopi(n) { rpg_ambientrec &r = rpg_ambients.add(); r.clientnum = -1; r.generation = 0; r.nextrespawn = -1; r.lastfight = 0; r.foecn = -1; r.fullhp = 0; r.engaged = false; }
             diaglog("rpg: ambient spawns armed for rpg_01 (%d points)", n);
         }
         // AI slots need an owner: only spawn while a live player is connected
@@ -5941,7 +5970,7 @@ namespace server
     static void rpg_behaviordamage(clientinfo *monster, clientinfo *player)
     {
         if(!monster || !player) return;
-        loopv(rpg_ambients) if(rpg_ambients[i].clientnum == monster->clientnum)
+        loopv(rpg_ambients) if(rpg_ambients[i].clientnum == monster->clientnum && monster->botgeneration == rpg_ambients[i].generation)
         {
             rpg_ambientrec &rec = rpg_ambients[i];
             rec.engaged = true;
@@ -6008,7 +6037,7 @@ namespace server
             if(!rec.engaged) continue;
             const rpg::spawndef *sp = rpg::spawnpoint(i);
             if(!sp) { rec.engaged = false; continue; }
-            rpg_behaveval(rpg_findambientcn(rec.clientnum), vec(sp->x, sp->y, sp->z), rec.fullhp, rec.foecn, rec.lastfight, rec.engaged, sp->area);
+            rpg_behaveval(rpg_ambientmob(rec), vec(sp->x, sp->y, sp->z), rec.fullhp, rec.foecn, rec.lastfight, rec.engaged, sp->area);
             if(!rec.engaged) rec.foecn = -1;
         }
         if(rpg_champengaged)

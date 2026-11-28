@@ -3,6 +3,14 @@ namespace aiman
 {
     bool dorefresh = false;
 
+    // MMO ambient fix (Nov 28): monotonic bot-slot generation. Every addai
+    // stamps the new occupant with a fresh value, so (clientnum, generation)
+    // identifies one bot incarnation; a recycled slot can never match a
+    // record left over from its previous occupant. Also the identity token
+    // the rpg_projfind liveness fix needs (open item from the Nov 27
+    // hardening batch).
+    int nextbotgeneration = 0;
+
     // set by scheduleresetai(), consumed by doresetai() at a safe point in
     // serverupdate() (after event processing): resetai() frees clientinfo
     // objects, so it must never run while flushevents() holds one of them
@@ -106,6 +114,7 @@ namespace aiman
         if(!bots[cn - MAXCLIENTS]) bots[cn - MAXCLIENTS] = new clientinfo;
         clientinfo *ci = bots[cn-MAXCLIENTS];
         ci->clientnum = cn;
+        ci->botgeneration = ++nextbotgeneration; // fresh incarnation, never reused
         return ci;
     }
 
