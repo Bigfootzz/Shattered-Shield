@@ -5727,6 +5727,16 @@ namespace server
         // holds the mob at its spawn point. Additive; stock modes never
         // send this.
         sendfnear(mi->state.o, RPG_NEAR_RADIUS, 1, -1, "ri5", N_RPG_MOBHOME, mi->clientnum, (int)home.x, (int)home.y, (int)home.z);
+        // MOBHOME direct delivery (Nov 28): the radius send above only
+        // reaches clients within 100u of the mob, so a distant owner
+        // never learns the anchor and the mob parks at a player spawn
+        // ~1000u from home, unkillable behind the legitimate leash
+        // reset. Deliver the anchor to the owner directly as well; the
+        // client handler is idempotent, so an owner already in range
+        // harmlessly receives it twice. ownernum is assigned at addai
+        // time (findaiclient), so it is valid at every call site; the
+        // >= 0 guard covers the ownerless case.
+        if(mi->ownernum >= 0) sendf(mi->ownernum, 1, "ri5", N_RPG_MOBHOME, mi->clientnum, (int)home.x, (int)home.y, (int)home.z);
     }
 
     static vec rpg_champhome(0, 0, 0);
