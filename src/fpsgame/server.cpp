@@ -861,6 +861,32 @@ namespace server
         sendservmsg(s);
     }
 
+    // MMO phase 2 (Nov 27): distance-scoped broadcast. Same format
+    // language as sendf, but only connected humans within radius of o
+    // receive it. Spectators are included (their state.o is where they
+    // are watching from); bots never receive (they have no peer to hear
+    // it). exclude works like sendf's 'x' code: that clientnum is
+    // skipped even when in range (the shooter of a SHOTFX renders it
+    // locally). Use for positional/cosmetic events only — anything the
+    // client needs as world state (teams, map, scores, appearance,
+    // disconnects, chat) stays a full broadcast.
+    static const float RPG_NEAR_RADIUS = 100.0f; // loot, bolts, effects, fire, teleports, buys
+    static const float RPG_FAR_RADIUS = 200.0f;  // deaths, damage numbers
+    static void sendfnear(const vec &o, float radius, int chan, int exclude, const char *format, ...)
+    {
+        loopv(clients)
+        {
+            clientinfo *cq = clients[i];
+            if(cq->state.ai.type != ai::AI_TYPE_NONE || cq->connectionState != CONNECTION_STATE_CONNECTED) continue;
+            if(cq->clientnum == exclude) continue;
+            if(cq->state.o.dist(o) > radius) continue;
+            va_list args;
+            va_start(args, format);
+            vsendf(cq->clientnum, chan, format, args);
+            va_end(args);
+        }
+    }
+
 // --- RPG: Shattered Shield persistence (milestone steps 1+2, additive; see src/rpg) ---
     void rpgstats_cmd(tagval *args, int numargs)
     {
@@ -1430,8 +1456,8 @@ namespace server
         float dx = caster->state.o.x + ahead.x*dist, dy = caster->state.o.y + ahead.y*dist;
         int idx = rpg::spoilloot(id, dx, dy, caster->state.o.z, caster->name);
         rpg::setlootborn(idx, totalmillis);
-        sendf(-1, 1, "ri6", N_RPG_LOOT, idx, id,
-              int(dx*DMF), int(dy*DMF), int(caster->state.o.z*DMF));
+        sendfnear(vec(dx, dy, caster->state.o.z), RPG_NEAR_RADIUS, 1, -1, "ri6", N_RPG_LOOT, idx, id,
+                  int(dx*DMF), int(dy*DMF), int(caster->state.o.z*DMF));
         conoutf("rpgforceloot: drop #%d (%s) at '%s' (%.1f ahead)", idx, rpg::itemname(id), caster->name, dist);
     }
     COMMANDN(rpgforceloot, rpgforceloot_cmd, "sfV");
@@ -3505,7 +3531,7 @@ namespace server
         // Diagnostic (v0.1.65): bracket the N_DAMAGE broadcast — prime suspect for the .64b crash (stale bot slot in the all-clients send).
         conoutf("rpg: dodamage: pre-ndamage, target '%s' (cn %d), actor cn %d", target->name, target->clientnum, actor->clientnum);
         fflush(stdout);
-        sendf(-1, 1, "ri7", N_DAMAGE, target->clientnum, actor->clientnum, damage, ts.armour, ts.health, gun);
+        sendfnear(target->state.o, RPG_FAR_RADIUS, 1, -1, "ri7", N_DAMAGE, target->clientnum, actor->clientnum, damage, ts.armour, ts.health, gun);
         conoutf("rpg: dodamage: ndamage sent");
         fflush(stdout);
         if(target==actor) target->setpushed();
@@ -3625,8 +3651,8 @@ namespace server
                     {
                         int idx = rpg::spoilloot(loot, target->state.o.x, target->state.o.y, target->state.o.z, actor ? actor->name : NULL);
                         rpg::setlootborn(idx, totalmillis);
-                        sendf(-1, 1, "ri6", N_RPG_LOOT, idx, loot,
-                              int(target->state.o.x*DMF), int(target->state.o.y*DMF), int(target->state.o.z*DMF));
+                        sendfnear(target->state.o, RPG_NEAR_RADIUS, 1, -1, "ri6", N_RPG_LOOT, idx, loot,
+                                  int(target->state.o.x*DMF), int(target->state.o.y*DMF), int(target->state.o.z*DMF));
                         sendservmsgf("\f2%s \f7dropped from \f2%s\f7!", rpg::itemname(loot), target->name);
                         conoutf("rpg: loot drop #%d (%s) at (%.1f, %.1f, %.1f)", idx, rpg::itemname(loot),
                                 target->state.o.x, target->state.o.y, target->state.o.z);
@@ -3790,7 +3816,7 @@ namespace server
                 actor->state.effectiveness += fragvalue*friends/float(max(enemies, 1));
             }
             if(diag_bgdeath) { conoutf("rpg: death-path: pre-ndied"); fflush(stdout); }
-            sendf(-1, 1, "ri6", N_DIED, target->clientnum, actor->clientnum, actor->state.frags, gun, special);
+            sendfnear(target->state.o, RPG_FAR_RADIUS, 1, -1, "ri6", N_DIED, target->clientnum, actor->clientnum, actor->state.frags, gun, special);
             if(diag_bgdeath) { conoutf("rpg: death-path: ndied sent"); fflush(stdout); }
             target->position.setsize(0);
             bool didrespawn = false;
@@ -5696,7 +5722,7 @@ namespace server
         // anchor so every client - above all the owner - places and
         // holds the mob at its spawn point. Additive; stock modes never
         // send this.
-        sendf(-1, 1, "ri5", N_RPG_MOBHOME, mi->clientnum, (int)home.x, (int)home.y, (int)home.z);
+        sendfnear(mi->state.o, RPG_NEAR_RADIUS, 1, -1, "ri5", N_RPG_MOBHOME, mi->clientnum, (int)home.x, (int)home.y, (int)home.z);
     }
 
     static vec rpg_champhome(0, 0, 0);
@@ -5909,7 +5935,7 @@ namespace server
         if(fullhp <= 0 || mi->state.health == fullhp) return;
         int heal = fullhp - mi->state.health;
         mi->state.health = mi->state.maxhealth = fullhp;
-        sendf(-1, 1, "ri7", N_DAMAGE, mi->clientnum, mi->clientnum, -heal, mi->state.armour, mi->state.health, WEAP_FIST);
+        sendfnear(mi->state.o, RPG_NEAR_RADIUS, 1, -1, "ri7", N_DAMAGE, mi->clientnum, mi->clientnum, -heal, mi->state.armour, mi->state.health, WEAP_FIST);
     }
 
     static void rpg_behaviordamage(clientinfo *monster, clientinfo *player)
@@ -6084,7 +6110,7 @@ namespace server
             {
                 conoutf("rpg: proj tick: fizzle, proj %d", pr.id);
                 fflush(stdout);
-                sendf(-1, 1, "ri2", N_RPG_PROJFIZZLE, pr.id);
+                sendfnear(pr.pos, RPG_NEAR_RADIUS, 1, -1, "ri2", N_RPG_PROJFIZZLE, pr.id);
                 rpg_projectiles.remove(i);
                 continue;
             }
@@ -6139,7 +6165,7 @@ namespace server
                     {
                         conoutf("rpg: projectile %s %s '%s' (fizzle, no damage)", ab.name, rpg::atkoutcomename(projoutcome), t->name);
                         fflush(stdout);
-                        sendf(-1, 1, "ri2", N_RPG_PROJFIZZLE, pr.id);
+                        sendfnear(pr.pos, RPG_NEAR_RADIUS, 1, -1, "ri2", N_RPG_PROJFIZZLE, pr.id);
                         if(caster)
                         {
                             int msgcn = caster->state.ai.type != ai::AI_TYPE_NONE ? caster->ownernum : caster->clientnum;
@@ -6158,7 +6184,7 @@ namespace server
                 fflush(stdout);
                 conoutf("rpg: proj tick: pre-projhit, proj %d", pr.id);
                 fflush(stdout);
-                sendf(-1, 1, "ri4", N_RPG_PROJHIT, pr.id, pr.targetcn, pr.damage);
+                sendfnear(pr.pos, RPG_NEAR_RADIUS, 1, -1, "ri4", N_RPG_PROJHIT, pr.id, pr.targetcn, pr.damage);
                 conoutf("rpg: proj tick: projhit sent, proj %d", pr.id);
                 fflush(stdout);
                 // Battlegrounds (v0.1.40): floating damage number, attacker only.
@@ -6471,8 +6497,8 @@ namespace server
             rpg_projectiles.add(pr);
             conoutf("rpg: cast: proj pre-proj, msgcn %d", msgcn);
             fflush(stdout);
-            sendf(-1, 1, "ri8", N_RPG_PROJ, pr.id, pr.castercn, pr.targetcn, ability,
-                  int(pr.pos.x*DMF), int(pr.pos.y*DMF), int(pr.pos.z*DMF));
+            sendfnear(pr.pos, RPG_NEAR_RADIUS, 1, -1, "ri8", N_RPG_PROJ, pr.id, pr.castercn, pr.targetcn, ability,
+                      int(pr.pos.x*DMF), int(pr.pos.y*DMF), int(pr.pos.z*DMF));
             conoutf("rpg: '%s' casts %s at '%s' (projectile %d, %d dmg)",
                     cq->name, ab.name, target->name, pr.id, castdmg);
             fflush(stdout);
@@ -6812,8 +6838,8 @@ namespace server
         if(!rpg::removeitem(cq->name, itemid, 1)) { sendf(cq->clientnum, 1, "ris", N_SERVMSG, "\f2You don't have that."); return; }
         int idx = rpg::spoilloot(id, cq->state.o.x, cq->state.o.y, cq->state.o.z, cq->name);
         rpg::setlootborn(idx, totalmillis);
-        sendf(-1, 1, "ri6", N_RPG_LOOT, idx, id,
-              int(cq->state.o.x*DMF), int(cq->state.o.y*DMF), int(cq->state.o.z*DMF));
+        sendfnear(cq->state.o, RPG_NEAR_RADIUS, 1, -1, "ri6", N_RPG_LOOT, idx, id,
+                  int(cq->state.o.x*DMF), int(cq->state.o.y*DMF), int(cq->state.o.z*DMF));
         defformatstring(msg)("\f2%s \f7dropped.", rpg::itemname(id));
         sendf(cq->clientnum, 1, "ris", N_SERVMSG, msg);
         conoutf("rpg: '%s' drops %s (drop #%d)", cq->name, rpg::itemname(id), idx);
@@ -7247,7 +7273,7 @@ namespace server
         if(gs.state!=CS_ALIVE) return;
         ci->state.frags += smode ? smode->fragvalue(ci, ci) : -1;
         ci->state.deaths++;
-        sendf(-1, 1, "ri6", N_DIED, ci->clientnum, ci->clientnum, gs.frags, -2-type, 0);
+        sendfnear(ci->state.o, RPG_FAR_RADIUS, 1, -1, "ri6", N_DIED, ci->clientnum, ci->clientnum, gs.frags, -2-type, 0);
         ci->position.setsize(0);
         bool didrespawn = false;
         if(smode) didrespawn = smode->died(ci, NULL);
@@ -7277,7 +7303,7 @@ namespace server
                 if(!gs.grenades.remove(id)) return;
                 break;
         }
-        sendf(-1, 1, "ri4x", N_EXPLODEFX, ci->clientnum, gun, id, ci->ownernum);
+        sendfnear(ci->state.o, RPG_NEAR_RADIUS, 1, ci->ownernum, "ri4x", N_EXPLODEFX, ci->clientnum, gun, id, ci->ownernum);
         loopv(hits)
         {
             hitinfo &h = hits[i];
@@ -7313,7 +7339,7 @@ namespace server
             DEBUG_ERROR("%s, cannot shoot with %i numrays mismatch net: %i ours: %i", colorname(ci), gun, numrays, WEAP(gun,numrays));
             return;
         }
-        sendf(-1, 1, "rii9ivx", N_SHOTFX, ci->clientnum, gun, id,
+        sendfnear(from, RPG_NEAR_RADIUS, 1, ci->ownernum, "rii9ivx", N_SHOTFX, ci->clientnum, gun, id,
                 int(from.x*DMF), int(from.y*DMF), int(from.z*DMF),
                 int(to.x*DMF), int(to.y*DMF), int(to.z*DMF),
                 numrays, numrays*sizeof(ivec)/sizeof(int), &rays,
@@ -7435,7 +7461,7 @@ namespace server
             if(newEffects != clients[i]->state.effects)
             {
                 clients[i]->state.effects = newEffects;
-                sendf(-1, 1, "ri3", N_EFFECT, clients[i]->clientnum, clients[i]->state.effects);
+                sendfnear(clients[i]->state.o, RPG_NEAR_RADIUS, 1, -1, "ri3", N_EFFECT, clients[i]->clientnum, clients[i]->state.effects);
             }
         }
     }
@@ -7488,7 +7514,7 @@ namespace server
                         int id = drops[j].item, idx = drops[j].idx;
                         if(rpg::takeloot(idx) && rpg::additem(cq->name, rpg::item(id).id, 1))
                         {
-                            sendf(-1, 1, "ri2", N_RPG_UNLOOT, idx);
+                            sendfnear(vec(drops[j].x, drops[j].y, drops[j].z), RPG_NEAR_RADIUS, 1, -1, "ri2", N_RPG_UNLOOT, idx);
                             sendservmsgf("\f2%s \f7picks up \f2%s\f7.", cq->name, rpg::itemname(id));
                             conoutf("rpg: '%s' picks up %s (drop #%d)", cq->name, rpg::itemname(id), idx);
                             rpg_syncinv(cq);
@@ -7714,7 +7740,7 @@ namespace server
             {
                 gs.onfire = false;
                 gs.fireattacker = NULL;
-                sendf(-1, 1, "ri5", N_SETONFIRE, clients[i]->clientnum, clients[i]->clientnum, WEAP_FLAMEJET, 0);
+                sendfnear(clients[i]->state.o, RPG_NEAR_RADIUS, 1, -1, "ri5", N_SETONFIRE, clients[i]->clientnum, clients[i]->clientnum, WEAP_FLAMEJET, 0);
                 continue;
             }
             if (gs.state == CS_ALIVE && gamemillis-gs.lastburnpain >= clamp(burnmillis, 200, 1000))
@@ -7728,7 +7754,7 @@ namespace server
             {
                 gs.onfire = false;
                 gs.fireattacker = NULL;
-                sendf(-1, 1, "ri5", N_SETONFIRE, fa->clientnum, clients[i]->clientnum, WEAP_FLAMEJET, 0);
+                sendfnear(clients[i]->state.o, RPG_NEAR_RADIUS, 1, -1, "ri5", N_SETONFIRE, fa->clientnum, clients[i]->clientnum, WEAP_FLAMEJET, 0);
             }
         }
 
@@ -7918,7 +7944,7 @@ namespace server
             {
                 clients[i]->state.fireattacker = NULL;
                 clients[i]->state.onfire = false;
-                sendf(-1, 1, "ri5", N_SETONFIRE, clients[i]->clientnum, clients[i]->clientnum, WEAP_FLAMEJET, 0);
+                sendfnear(clients[i]->state.o, RPG_NEAR_RADIUS, 1, -1, "ri5", N_SETONFIRE, clients[i]->clientnum, clients[i]->clientnum, WEAP_FLAMEJET, 0);
             }
             // MMO phase 2 (Nov 27): the disconnecting player's in-flight
             // projectiles and DoTs die with the session, so the
@@ -7930,7 +7956,7 @@ namespace server
             // when its target lookup fails.
             loopvrev(rpg_projectiles) if(rpg_projectiles[i].castercn == n)
             {
-                sendf(-1, 1, "ri2", N_RPG_PROJFIZZLE, rpg_projectiles[i].id);
+                sendfnear(rpg_projectiles[i].pos, RPG_NEAR_RADIUS, 1, -1, "ri2", N_RPG_PROJFIZZLE, rpg_projectiles[i].id);
                 rpg_projectiles.remove(i);
             }
             loopvrev(rpg_dots) if(rpg_dots[i].casterncn == n) rpg_dots.remove(i);
@@ -8577,7 +8603,7 @@ namespace server
                 if(cp && (!ci->local || demorecord || hasnonlocalclients()) && (cp->state.state==CS_ALIVE || cp->state.state==CS_EDITING))
                 {
                     flushclientposition(*cp);
-                    sendf(-1, 0, "ri4x", N_TELEPORT, pcn, teleport, teledest, cp->ownernum);
+                    sendfnear(cp->state.o, RPG_NEAR_RADIUS, 0, cp->ownernum, "ri4x", N_TELEPORT, pcn, teleport, teledest, cp->ownernum);
                 }
                 break;
             }
@@ -8591,7 +8617,7 @@ namespace server
                 {
                     cp->setpushed();
                     flushclientposition(*cp);
-                    sendf(-1, 0, "ri3x", N_JUMPPAD, pcn, jumppad, cp->ownernum);
+                    sendfnear(cp->state.o, RPG_NEAR_RADIUS, 0, cp->ownernum, "ri3x", N_JUMPPAD, pcn, jumppad, cp->ownernum);
                 }
                 break;
             }
@@ -9391,12 +9417,12 @@ namespace server
                     vi->state.lastburnpain = 0;
                     vi->state.burnmillis = gamemillis;
                     vi->state.fireattacker = ti;
-                    sendf(-1, 1, "ri5", N_SETONFIRE, cattacker, cvictim, gun, 1);
+                    sendfnear(vi->state.o, RPG_NEAR_RADIUS, 1, -1, "ri5", N_SETONFIRE, cattacker, cvictim, gun, 1);
                 }
                 else if (!on && vi && (vi==cq || vi->ownernum==cq->clientnum))
                 {
                     vi->state.onfire = false;
-                    sendf(-1, 1, "ri5", N_SETONFIRE, cvictim, cvictim, gun, 0);
+                    sendfnear(vi->state.o, RPG_NEAR_RADIUS, 1, -1, "ri5", N_SETONFIRE, cvictim, cvictim, gun, 0);
                 }
                 break;
             }
@@ -9508,7 +9534,7 @@ namespace server
                             // by a price-0 N_BUY at the next round start.
                             sendf(ci->ownernum, 1, "ri3", N_GUTS, ci->clientnum, ci->state.guts);
                         }
-                        else sendf(-1, 1, "ri4", N_BUY, ci->clientnum, item, guts);
+                        else sendfnear(ci->state.o, RPG_NEAR_RADIUS, 1, -1, "ri4", N_BUY, ci->clientnum, item, guts);
                     }
                 }
                 break;

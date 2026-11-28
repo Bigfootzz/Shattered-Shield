@@ -185,14 +185,15 @@ void sendpacket(int n, int chan, ENetPacket *packet, int exclude)
     }
 }
 
-ENetPacket *sendf(int cn, int chan, const char *format, ...)
+// MMO phase 2 (Nov 27): va_list form of sendf, so a caller can build
+// the same packet for several recipients (see sendfnear in
+// fpsgame/server.cpp). sendf is now a thin wrapper over it.
+ENetPacket *vsendf(int cn, int chan, const char *format, va_list args)
 {
     int exclude = -1;
     bool reliable = false;
     if(*format=='r') { reliable = true; ++format; }
     packetbuf p(MAXTRANS, reliable ? ENET_PACKET_FLAG_RELIABLE : 0);
-    va_list args;
-    va_start(args, format);
     while(*format) switch(*format++)
     {
         case 'x':
@@ -228,10 +229,18 @@ ENetPacket *sendf(int cn, int chan, const char *format, ...)
             break;
         }
     }
-    va_end(args);
     ENetPacket *packet = p.finalize();
     sendpacket(cn, chan, packet, exclude);
     return packet->referenceCount > 0 ? packet : NULL;
+}
+
+ENetPacket *sendf(int cn, int chan, const char *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    ENetPacket *packet = vsendf(cn, chan, format, args);
+    va_end(args);
+    return packet;
 }
 
 ENetPacket *sendfile(int cn, int chan, stream *file, const char *format, ...)
