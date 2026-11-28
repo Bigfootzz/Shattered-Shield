@@ -2028,6 +2028,10 @@ namespace game
     static string rpg_account_name = "";
     static string rpg_login_password = "";
     static bool rpg_login_inflight = false;
+    // MMO phase 2 recovery code (Nov 28): true while a code is on
+    // screen awaiting confirm; the client never needs the code value
+    // again after showing it, only that one is pending.
+    static bool rpg_recovery_pending = false;
 
     bool rpg_isloggedin() { return rpg_logged_in; }
     int rpg_accountid() { return rpg_account_id; }
@@ -2077,14 +2081,25 @@ namespace game
         sendclientpacket(p.finalize(), 1);
     }
 
-    void rpg_on_loginok(int accountid)
+    void rpg_on_loginok(int accountid, const char *code)
     {
         rpg_logged_in = true;
         rpg_account_id = accountid;
         rpg_login_inflight = false;
         rpg_login_password[0] = '\0';
         conoutf("rpg: logged in to account '%s' (id %d)", rpg_account_name, accountid);
-        execute("rpg_loginsuccess");
+        // MMO phase 2 recovery code (Nov 28): a non-empty code means
+        // this account's code was never confirmed — show the recovery
+        // window instead of character select. Empty code means an
+        // existing, already-confirmed account: straight through.
+        if(code && code[0])
+        {
+            rpg_recovery_pending = true;
+            conoutf("rpg: recovery code: %s", code);
+            defformatstring(cmd)("rpg_recoveryshow \"%s\"", code);
+            execute(cmd);
+        }
+        else execute("rpg_loginsuccess");
     }
 
     void rpg_on_loginfail(const char *reason)
@@ -2101,6 +2116,7 @@ namespace game
         rpg_logged_in = false;
         rpg_account_id = -1;
         rpg_login_inflight = false;
+        rpg_recovery_pending = false;
         rpg_login_password[0] = '\0';
         execute("rpg_loggedout");
     }
@@ -2135,6 +2151,33 @@ namespace game
         rpg_clearlogin();
         if(isconnected()) disconnect();
         conoutf("rpg: logged out");
+    });
+
+    // MMO phase 2 recovery code (Nov 28): the recovery window's
+    // Continue action. Only proceeds when the confirm field reads
+    // "confirm" (case-insensitive); anything else just shows the error
+    // and stays on the window. The ack is a direct packet: N_CONNECT
+    // has not been sent yet, so addmsg would drop it (same note as the
+    // salt/login sends).
+    ICOMMAND(rpg_recoveryconfirm, "s", (char *confirm),
+    {
+        if(!rpg_recovery_pending)
+        {
+            conoutf("rpg: no recovery code pending");
+            return;
+        }
+        if(!confirm || strcasecmp(confirm, "confirm"))
+        {
+            conoutf("rpg: recovery confirm not typed");
+            execute("rpg_recoverybad \"Type confirm to continue.\"");
+            return;
+        }
+        packetbuf p(MAXTRANS, ENET_PACKET_FLAG_RELIABLE);
+        putint(p, N_RPG_RECOVERYACK);
+        sendclientpacket(p.finalize(), 1);
+        conoutf("rpg: recovery confirmed");
+        rpg_recovery_pending = false;
+        execute("rpg_recoverydone");
     });
 
     ICOMMAND(rpg_claimchar, "s", (char *name),

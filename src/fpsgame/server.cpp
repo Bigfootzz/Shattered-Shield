@@ -8354,7 +8354,8 @@ namespace server
                         char stored[128]; stored[0] = '\0';
                         getstring(stored, p);
                         filtertext(account, account, NAMEALLOWSPACES, MAXNAMELEN);
-                        int id = rpg::account_login(account, answer, stored, ci->clientnum, ci->sessionid);
+                        char recoverycode[32]; recoverycode[0] = '\0';
+                        int id = rpg::account_login(account, answer, stored, ci->clientnum, ci->sessionid, recoverycode, sizeof(recoverycode));
                         if(id <= 0)
                         {
                             sendf(sender, 1, "ris", N_RPG_LOGINFAIL, id < 0 ? "Wrong password." : "Login failed. Request a salt first, then try again.");
@@ -8375,7 +8376,20 @@ namespace server
                         }
                         ci->accountid = id;
                         conoutf("rpg: account '%s' (id %d) logged in on client %d", account, id, sender);
-                        sendf(sender, 1, "ri2", N_RPG_LOGINOK, id);
+                        // MMO phase 2 recovery code (Nov 28): the code
+                        // rides in LOGINOK ("" when already confirmed).
+                        // It is plaintext on the wire exactly once per
+                        // unconfirmed login, like the creation-time
+                        // stored hash — no TLS in this engine.
+                        sendf(sender, 1, "ri2s", N_RPG_LOGINOK, id, recoverycode);
+                    }
+                    break;
+
+                    case N_RPG_RECOVERYACK: // MMO phase 2 recovery code (Nov 28): client confirmed seeing the code
+                    {
+                        if(chan != 1) return;
+                        if(ci->accountid > 0 && rpg::account_recoveryack(ci->accountid))
+                            conoutf("rpg: account %d recovery code confirmed", ci->accountid);
                     }
                     break;
 

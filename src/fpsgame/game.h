@@ -793,8 +793,12 @@ enum
     N_RPG_SALTREQ, // c->s: salt request (account name)
     N_RPG_SALT,    // s->c: salt for the account (salt string, exists int: 1 = account exists, 0 = new, salt is pending until first login completes)
     N_RPG_LOGIN,   // c->s: login attempt (account, answer hash, stored hash or "" when the account exists)
-    N_RPG_LOGINOK, // s->c: login accepted (account id)
+    N_RPG_LOGINOK, // s->c: login accepted (account id, recovery code string: "" when already confirmed)
     N_RPG_LOGINFAIL, // s->c: login refused (reason string)
+    // MMO phase 2 recovery code (Nov 28): appended last so no existing
+    // wire value moves. The code is shown once, at account creation or
+    // until confirmed; the ack marks it shown server-side.
+    N_RPG_RECOVERYACK, // c->s: player confirmed seeing the recovery code (no args)
     NUMSV
 };
 
@@ -856,7 +860,7 @@ static const int msgsizes[] =               // size inclusive message token, 0 f
 #define RR_MASTER_PORT 16962
 #define RR_MASTER_HOST "rr.master.theintercooler.com"
 
-#define PROTOCOL_VERSION 271            // bump when protocol changes (271: N_RPG_SALTREQ/N_RPG_SALT/N_RPG_LOGIN/N_RPG_LOGINOK/N_RPG_LOGINFAIL account login, Nov 27 — an old client refuses a login-expecting server at N_SERVINFO)
+#define PROTOCOL_VERSION 272            // bump when protocol changes (272: N_RPG_LOGINOK gains the recovery-code string + N_RPG_RECOVERYACK, Nov 28 — an old client refuses a login-expecting server at N_SERVINFO)
 #define DEMO_VERSION 1                  // bump when demo format changes
 #define DEMO_MAGIC "REVREV_DEMO"
 
@@ -1443,7 +1447,7 @@ namespace game
     extern bool rpg_login_pending();
     extern void rpg_send_saltreq();
     extern void rpg_on_salt(const char *salt, int exists);
-    extern void rpg_on_loginok(int accountid);
+    extern void rpg_on_loginok(int accountid, const char *code);
     extern void rpg_on_loginfail(const char *reason);
     extern void rpg_clearlogin();
     extern bool rpg_introsent();

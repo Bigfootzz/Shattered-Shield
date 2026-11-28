@@ -53,8 +53,15 @@ namespace rpg
     // account_login verifies the challenge answer; >0 = account id,
     // -1 = wrong password, 0 = bad input or no salt was requested first.
     // A new account is created (salt + stored hash) when the answer
-    // verifies against the provided stored hash.
-    int account_login(const char *username, const char *answer, const char *stored, int clientnum, int sessionid);
+    // verifies against the provided stored hash. recoverycode is filled
+    // with the plaintext recovery code whenever the account's code has
+    // never been confirmed (just created, or recovery_shown = 0), and
+    // left "" otherwise; a fresh code is generated and its hash stored
+    // each time, since only the hash is ever persisted.
+    int account_login(const char *username, const char *answer, const char *stored, int clientnum, int sessionid, char *recoverycode, int maxcode);
+    // account_recoveryack marks the account's recovery code shown (the
+    // player confirmed it); true when a row was updated.
+    bool account_recoveryack(int accountid);
     int account_charcount(int accountid); // owned non-bot characters
     // account_canenter: the named character may load under this account
     // (owned by it, unclaimed and under the cap, or not yet created).

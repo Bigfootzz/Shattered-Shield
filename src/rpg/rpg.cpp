@@ -229,7 +229,11 @@ namespace rpg
                 "username TEXT NOT NULL UNIQUE,"
                 "salt TEXT NOT NULL,"
                 "hash TEXT NOT NULL,"
+                "recovery_hash TEXT NOT NULL DEFAULT '',"
+                "recovery_shown INTEGER NOT NULL DEFAULT 0,"
                 "created INTEGER NOT NULL DEFAULT 0)");
+        { char *err = NULL; sqlite3_exec(db, "ALTER TABLE accounts ADD COLUMN recovery_hash TEXT NOT NULL DEFAULT ''", NULL, NULL, &err); sqlite3_free(err); }
+        { char *err = NULL; sqlite3_exec(db, "ALTER TABLE accounts ADD COLUMN recovery_shown INTEGER NOT NULL DEFAULT 0", NULL, NULL, &err); sqlite3_free(err); }
         { char *err = NULL; sqlite3_exec(db, "ALTER TABLE characters ADD COLUMN account INTEGER DEFAULT NULL", NULL, NULL, &err); sqlite3_free(err); }
         // --- inventory & equipment v1 (milestone step 4) ---
         execsql("CREATE TABLE IF NOT EXISTS rpg_inventory("
@@ -3043,6 +3047,23 @@ namespace rpg
         formatstring(buf)("%s %s", salt, password);
         return hashstring(buf, out, max);
     }
+    // Recovery code (MMO phase 2, Nov 28): 16 characters in 4 groups
+    // of 4, hyphen-separated, from a 32-character alphabet with no
+    // ambiguous characters (no 0/O, 1/I/l). Only the hash is ever
+    // stored (same Tiger(salt + " " + code) construction as the
+    // password); the plaintext is returned to the caller exactly once,
+    // at the login that shows it.
+    static void account_makecode(char *out, int max)
+    {
+        static const char charset[] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+        int pos = 0;
+        loopi(16)
+        {
+            if(i > 0 && i % 4 == 0 && pos < max - 1) out[pos++] = '-';
+            if(pos < max - 1) out[pos++] = charset[rnd(32)];
+        }
+        out[pos < max ? pos : max - 1] = '\0';
+    }
     bool account_salt(const char *username, char *salt, int max, bool &exists)
     {
         exists = false;
@@ -3086,7 +3107,7 @@ namespace rpg
         server::hashpassword(clientnum, sessionid, stored, expect, sizeof(expect));
         return !strcmp(answer, expect);
     }
-    int account_login(const char *username, const char *answer, const char *stored, int clientnum, int sessionid)
+    int account_login(const char *username, const char *answer, const char *stored, int clientnum, int sessionid, char *recoverycode, int maxcode)
     {
         if(!username || !username[0] || strlen(username) > 32 || !answer || !answer[0]) return 0;
         sqlite3 *cdb = chardb_open();
@@ -3160,8 +3181,66 @@ namespace rpg
                 }
             }
         }
+        // MMO phase 2 recovery code (Nov 28): on any successful login
+        // whose code was never confirmed, mint a fresh code and store
+        // only its hash. The plaintext cannot be re-derived from the
+        // stored hash, so a player who quits without confirming gets a
+        // NEW code on the next login (the old one is void); the code
+        // shown is always the one that is currently valid.
+        if(result > 0 && recoverycode && maxcode > 0)
+        {
+            recoverycode[0] = '\0';
+            sqlite3_stmt *sh = NULL;
+            int shown = 1;
+            char saltbuf[64]; saltbuf[0] = '\0';
+            if(sqlite3_prepare_v2(cdb, "SELECT salt, recovery_shown FROM accounts WHERE id=?1", -1, &sh, NULL) == SQLITE_OK)
+            {
+                sqlite3_bind_int(sh, 1, result);
+                if(sqlite3_step(sh) == SQLITE_ROW)
+                {
+                    const char *s = (const char *)sqlite3_column_text(sh, 0);
+                    if(s) copystring(saltbuf, s, sizeof(saltbuf));
+                    shown = sqlite3_column_int(sh, 1);
+                }
+                sqlite3_finalize(sh);
+            }
+            if(!shown && saltbuf[0])
+            {
+                char code[32];
+                account_makecode(code, sizeof(code));
+                char rhash[64];
+                if(account_storedhash(saltbuf, code, rhash, sizeof(rhash)))
+                {
+                    sqlite3_stmt *up = NULL;
+                    if(sqlite3_prepare_v2(cdb, "UPDATE accounts SET recovery_hash=?1 WHERE id=?2", -1, &up, NULL) == SQLITE_OK)
+                    {
+                        sqlite3_bind_text(up, 1, rhash, -1, SQLITE_TRANSIENT);
+                        sqlite3_bind_int(up, 2, result);
+                        sqlite3_step(up);
+                        sqlite3_finalize(up);
+                    }
+                    copystring(recoverycode, code, maxcode);
+                }
+            }
+        }
         sqlite3_close(cdb);
         return result;
+    }
+    bool account_recoveryack(int accountid)
+    {
+        if(accountid <= 0) return false;
+        sqlite3 *cdb = chardb_open();
+        if(!cdb) return false;
+        bool ok = false;
+        sqlite3_stmt *st = NULL;
+        if(sqlite3_prepare_v2(cdb, "UPDATE accounts SET recovery_shown=1 WHERE id=?1", -1, &st, NULL) == SQLITE_OK)
+        {
+            sqlite3_bind_int(st, 1, accountid);
+            ok = sqlite3_step(st) == SQLITE_DONE && sqlite3_changes(cdb) > 0;
+            sqlite3_finalize(st);
+        }
+        sqlite3_close(cdb);
+        return ok;
     }
     int account_charcount(int accountid)
     {

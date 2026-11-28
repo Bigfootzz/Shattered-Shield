@@ -4901,10 +4901,12 @@ namespace game
                 break;
             }
 
-            case N_RPG_LOGINOK: // MMO phase 2 (Nov 27): login accepted
+            case N_RPG_LOGINOK: // MMO phase 2 (Nov 27): login accepted; recovery code rides along (Nov 28)
             {
                 int accountid = getint(p);
-                rpg_on_loginok(accountid);
+                string code;
+                getstring(code, p);
+                rpg_on_loginok(accountid, code);
                 break;
             }
 
