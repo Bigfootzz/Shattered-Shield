@@ -28,7 +28,39 @@ namespace rpg
 
     // Character lifecycle. Returns true when the character already existed
     // (row loaded), false when it was created fresh with defaults.
-    bool onconnect(const char *name);
+    // MMO phase 2 (Nov 27): accountid >= 0 binds the load to that
+    // account — an unclaimed row is claimed (cap permitting), a row
+    // owned by another account refuses (false). accountid -1 is the
+    // legacy/bot path (bots are created by onconnect with no account).
+    bool onconnect(const char *name, int accountid = -1);
+    // --- accounts (MMO phase 2, Nov 27): identity moves from the bare
+    // character name to an account (auto-created on first login; see
+    // server.cpp login handlers). accounts(id, username UNIQUE, salt,
+    // hash, created); characters.account is NULL while unclaimed.
+    // Stored hash construction (from the engine's actual helpers):
+    // stored = Tiger(salt + " " + password) via hashstring; the wire
+    // answer is hashpassword(cn, sessionid, stored), the engine's
+    // existing challenge-response shape, so the password never crosses
+    // the wire and is stored only as the salted hash. The stored hash
+    // itself crosses the wire once, at account creation, inside the
+    // login message — a passive observer at creation time learns the
+    // verifier (no TLS in this engine); the cert auth path is the
+    // mitigation, out of scope.
+    // account_salt fills salt_out and sets exists (1 = account exists,
+    // 0 = new; the salt is held pending in memory until the first login
+    // completes, then stored with the account). Returns false on bad input.
+    bool account_salt(const char *username, char *salt, int max, bool &exists);
+    // account_login verifies the challenge answer; >0 = account id,
+    // -1 = wrong password, 0 = bad input or no salt was requested first.
+    // A new account is created (salt + stored hash) when the answer
+    // verifies against the provided stored hash.
+    int account_login(const char *username, const char *answer, const char *stored, int clientnum, int sessionid);
+    int account_charcount(int accountid); // owned non-bot characters
+    // account_canenter: the named character may load under this account
+    // (owned by it, unclaimed and under the cap, or not yet created).
+    bool account_canenter(int accountid, const char *name);
+    bool claimchar(int accountid, const char *name); // bind an unclaimed character (cap enforced)
+    bool characcount(const char *name, int &accountid); // false when no row; accountid -1 when unclaimed
     // Battlegrounds (v0.1.40, Slice 3): set a character's archetype row
     // (bots are created by onconnect with an empty archetype; the class
     // gate in rpg_cast reads this column). No-op when the row is missing.
@@ -607,7 +639,11 @@ namespace rpg
     // --- character select (ITEM 5): client-side direct rpg.db access ---
     // Lists up to max characters (name, level, archetype, model). Returns count.
     // Opens its own SQLite handle; safe to call from the main menu.
-    int charlist(char names[][64], int *levels, char archetypes[][32], char models[][64], int max);
+    int charlist(char names[][64], int *levels, char archetypes[][32], char models[][64], int max, int accountid = -1, int *owned = NULL);
+    // MMO phase 2 (Nov 27): charlist with accountid >= 0 lists only that
+    // account's characters plus unclaimed ones (owned first, then
+    // unclaimed, each by last_seen DESC); owned[i] is 1 for owned rows.
+    // accountid -1 keeps the old behaviour (every non-bot character).
     bool charexists(const char *name); // true if a character row with this name exists
     bool chararchetype(const char *name, char *out, int max); // archetype for one character ("" if unknown)
     bool charmodel(const char *name, char *out, int max); // model dir for one character ("" if unknown)
@@ -618,8 +654,8 @@ namespace rpg
     // swap cleanly and unequip reverts. Writes the new model dir to outmodel
     // and updates the DB; returns false when the character/model is unknown.
     bool applyoutfit(const char *name, const char *suffix, char *outmodel, int maxout);
-    bool charcreate(const char *name, const char *archetype, const char *model); // false if name taken or 3+ chars
-    bool chardelete(const char *name);
+    bool charcreate(const char *name, const char *archetype, const char *model, int accountid = -1); // false if name taken or 3+ chars (per-account when accountid >= 0)
+    bool chardelete(const char *name, int accountid = -1); // refuses a character owned by another account
     // Champion tracking (server-side session state; the champion is a real
     // monster client spawned by the quest system, not a test spawn).
     void setchampioncn(int cn);

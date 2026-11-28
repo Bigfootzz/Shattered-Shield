@@ -786,6 +786,15 @@ enum
     // recipe) — no new packet per list, and no fixed-size arrays.
     N_RPG_SOCREQ, // c->s: social data request (kind int, arg string)
     N_RPG_SOCSYNC, // s->c: social data sync (kind int, payload string)
+    // MMO phase 2 (Nov 27): account login, before character select.
+    // Appended last so no existing wire value moves. The exchange is
+    // salt-request -> salt -> login -> loginok/loginfail; see
+    // server.cpp (N_RPG_SALTREQ/N_RPG_LOGIN handlers) and client.cpp.
+    N_RPG_SALTREQ, // c->s: salt request (account name)
+    N_RPG_SALT,    // s->c: salt for the account (salt string, exists int: 1 = account exists, 0 = new, salt is pending until first login completes)
+    N_RPG_LOGIN,   // c->s: login attempt (account, answer hash, stored hash or "" when the account exists)
+    N_RPG_LOGINOK, // s->c: login accepted (account id)
+    N_RPG_LOGINFAIL, // s->c: login refused (reason string)
     NUMSV
 };
 
@@ -836,6 +845,7 @@ static const int msgsizes[] =               // size inclusive message token, 0 f
     N_RPG_PROJ, 8, N_RPG_PROJHIT, 4, N_RPG_PROJFIZZLE, 2,
     N_RPG_CRAFT, 0, N_RPG_CRAFTL, 1, N_RPG_RECIPES, 0, N_RPG_CRAFTRESULT, 0,
     N_BG_QUEUE, 3, N_BG_START, 2, N_BG_CANCEL, 1, N_BG_LEAVE, 1, N_BG_LEFT, 1, N_RPG_FLOATDMG, 5, N_RPG_EMBERS, 2, N_RPG_NOTICE, 0, N_BG_POINT, 8, N_RPG_WHISPER, 0, N_RPG_CLANSAY, 0, N_RPG_SOCREQ, 0, N_RPG_SOCSYNC, 0,
+    N_RPG_SALTREQ, 0, N_RPG_SALT, 0, N_RPG_LOGIN, 0, N_RPG_LOGINOK, 2, N_RPG_LOGINFAIL, 0,
     -1
 };
 
@@ -846,7 +856,7 @@ static const int msgsizes[] =               // size inclusive message token, 0 f
 #define RR_MASTER_PORT 16962
 #define RR_MASTER_HOST "rr.master.theintercooler.com"
 
-#define PROTOCOL_VERSION 270            // bump when protocol changes (270: N_RPG_SOCREQ + N_RPG_SOCSYNC social window, Nov 25)
+#define PROTOCOL_VERSION 271            // bump when protocol changes (271: N_RPG_SALTREQ/N_RPG_SALT/N_RPG_LOGIN/N_RPG_LOGINOK/N_RPG_LOGINFAIL account login, Nov 27 — an old client refuses a login-expecting server at N_SERVINFO)
 #define DEMO_VERSION 1                  // bump when demo format changes
 #define DEMO_MAGIC "REVREV_DEMO"
 
@@ -1317,6 +1327,7 @@ namespace game
     extern bool intermission;
     extern int maptime, maprealtime, maplimit;
     extern fpsent *player1;
+    extern int sessionid; // MMO phase 2 (Nov 27): defined in client.cpp; fps.cpp needs it for the login challenge answer
     extern vector<fpsent *> players, clients;
     extern int lastspawnattempt;
     extern int lasthit;
@@ -1421,7 +1432,21 @@ namespace game
     extern int parseplayer(const char *arg);
     extern void addmsg(int type, const char *fmt = NULL, ...);
     extern void switchname(const char *name);
+    extern void sendintro(); // N_CONNECT sender (client.cpp); also called from rpg_enterworld after login, when the SERVINFO handler deferred it
     extern void switchteam(const char *name);
+    // MMO phase 2 (Nov 27): client-side account login state (fps.cpp).
+    // The N_SERVINFO handler defers sendintro() until these say logged
+    // in; gamedisconnect clears them. rpg_introsent() reports whether
+    // sendintro() has run on the current connection.
+    extern bool rpg_isloggedin();
+    extern int rpg_accountid();
+    extern bool rpg_login_pending();
+    extern void rpg_send_saltreq();
+    extern void rpg_on_salt(const char *salt, int exists);
+    extern void rpg_on_loginok(int accountid);
+    extern void rpg_on_loginfail(const char *reason);
+    extern void rpg_clearlogin();
+    extern bool rpg_introsent();
     extern void sendmapinfo();
     extern void stopdemo();
     extern void changemap(const char *name, int mode);

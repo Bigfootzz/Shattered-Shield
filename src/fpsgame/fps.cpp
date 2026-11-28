@@ -2007,10 +2007,141 @@ namespace game
         if(player1 && player1->name[0]) rpg::chararchetype(player1->name, arch, sizeof(arch));
         result(arch);
     });
+    // MMO phase 2 (Nov 27): account login state. The login runs BEFORE
+    // N_CONNECT, so it has to live outside the character-select code:
+    //   rpg_login <account> <password>  -> stores the credentials,
+    //     connects if needed; the SERVINFO handler then starts the
+    //     salt exchange once the sessionid is known.
+    //   N_RPG_SALT(salt, exists)        -> stored = Tiger(salt + " " +
+    //     password) via hashstring; answer = hashpassword(cn, sessionid,
+    //     stored); N_RPG_LOGIN(account, answer, stored-or-"").
+    //     The stored hash crosses the wire ONCE, at account creation,
+    //     as the creation value (a passive observer at creation time
+    //     learns the verifier — no TLS in this engine; documented
+    //     residual risk, cert auth is the out-of-scope mitigation).
+    //   N_RPG_LOGINOK(id) / N_RPG_LOGINFAIL(reason) -> set state.
+    // The password field is a plain guifield (no mask mode exists in
+    // the engine — the same limitation as today's console-typed server
+    // password); a masked field needs engine editor changes.
+    static bool rpg_logged_in = false;
+    static int rpg_account_id = -1;
+    static string rpg_account_name = "";
+    static string rpg_login_password = "";
+    static bool rpg_login_inflight = false;
+
+    bool rpg_isloggedin() { return rpg_logged_in; }
+    int rpg_accountid() { return rpg_account_id; }
+    bool rpg_login_pending() { return rpg_login_inflight; }
+
+    void rpg_send_saltreq()
+    {
+        if(!rpg_login_inflight || !rpg_account_name[0]) return;
+        if(!isconnected()) return;
+        addmsg(N_RPG_SALTREQ, "rs", rpg_account_name);
+        conoutf("rpg: requesting salt for account '%s'", rpg_account_name);
+    }
+
+    void rpg_on_salt(const char *salt, int exists)
+    {
+        if(!rpg_login_inflight) return;
+        if(!salt || !salt[0])
+        {
+            rpg_login_inflight = false;
+            conoutf("rpg: login failed (no salt from server)");
+            execute("rpg_loginfailed \"Server did not answer. Try again.\"");
+            return;
+        }
+        // stored = Tiger(salt + " " + password); the server keeps the
+        // same value, so the two sides agree without the password
+        // crossing the wire. answer = hashpassword(cn, sessionid,
+        // stored) — the session-bound challenge response.
+        string combined;
+        formatstring(combined)("%s %s", salt, rpg_login_password);
+        char stored[64];
+        if(!hashstring(combined, stored, sizeof(stored))) { rpg_login_inflight = false; return; }
+        char answer[128];
+        server::hashpassword(player1->clientnum, sessionid, stored, answer, sizeof(answer));
+        if(!exists) addmsg(N_RPG_LOGIN, "rsss", rpg_account_name, answer, stored);
+        else addmsg(N_RPG_LOGIN, "rsss", rpg_account_name, answer, "");
+    }
+
+    void rpg_on_loginok(int accountid)
+    {
+        rpg_logged_in = true;
+        rpg_account_id = accountid;
+        rpg_login_inflight = false;
+        rpg_login_password[0] = '\0';
+        conoutf("rpg: logged in to account '%s' (id %d)", rpg_account_name, accountid);
+        execute("rpg_loginsuccess");
+    }
+
+    void rpg_on_loginfail(const char *reason)
+    {
+        rpg_login_inflight = false;
+        rpg_login_password[0] = '\0';
+        conoutf("rpg: login failed: %s", reason ? reason : "");
+        defformatstring(cmd)("rpg_loginfailed \"%s\"", reason && reason[0] ? reason : "Login failed.");
+        execute(cmd);
+    }
+
+    void rpg_clearlogin()
+    {
+        rpg_logged_in = false;
+        rpg_account_id = -1;
+        rpg_login_inflight = false;
+        rpg_login_password[0] = '\0';
+        execute("rpg_loggedout");
+    }
+
+    ICOMMAND(rpg_login, "ss", (char *account, char *password),
+    {
+        if(!account || !account[0] || !password || !password[0])
+        {
+            conoutf("rpg: usage: rpg_login <account> <password>");
+            return;
+        }
+        if(rpg_logged_in)
+        {
+            conoutf("rpg: already logged in to '%s'", rpg_account_name);
+            return;
+        }
+        // Filter the account name the same way the server does, so the
+        // name the client shows is the name the server looked up.
+        filtertext(account, account, NAMEALLOWSPACES, MAXNAMELEN);
+        if(!account[0]) { conoutf("rpg: account name is empty after filtering"); return; }
+        copystring(rpg_account_name, account, MAXNAMELEN+1);
+        copystring(rpg_login_password, password, MAXSTRLEN-1);
+        rpg_login_inflight = true;
+        if(!isconnected()) localconnect();
+        else if(!rpg_introsent()) rpg_send_saltreq();
+        else conoutf("rpg: already connected without login; disconnect and reconnect to log in");
+    });
+
+    ICOMMAND(rpg_logout, "", (),
+    {
+        if(!rpg_logged_in && !rpg_login_inflight) { conoutf("rpg: not logged in"); return; }
+        rpg_clearlogin();
+        if(isconnected()) disconnect();
+        conoutf("rpg: logged out");
+    });
+
+    ICOMMAND(rpg_claimchar, "s", (char *name),
+    {
+        // Claims an unclaimed character for the logged-in account by
+        // entering the world with it (the server claims on load).
+        if(!name || !name[0]) { conoutf("rpg: usage: rpg_claimchar <name>"); return; }
+        if(!rpg_logged_in) { conoutf("rpg: log in first"); return; }
+        defformatstring(cmd)("rpg_enterworld \"%s\"", name);
+        execute(cmd);
+    });
     ICOMMAND(rpg_charlist, "", (),
     {
-        char names[3][64]; int levels[3]; char archs[3][32]; char models[3][64];
-        int n = rpg::charlist(names, levels, archs, models, 3);
+        char names[3][64]; int levels[3]; char archs[3][32]; char models[3][64]; int owned[3];
+        // MMO phase 2 (Nov 27): the list is scoped to the logged-in
+        // account (owned first, then unclaimed); owned[i] marks owned
+        // rows so the GUI can show the claim state. Unlogged-in the
+        // account is -1 and the list is unscoped (legacy).
+        int n = rpg::charlist(names, levels, archs, models, 3, rpg_accountid(), owned);
         // use execute+alias (setsvar does not persist for GUI lookup)
         defformatstring(cmd)("alias rpg_charn %d", n); execute(cmd);
         loopi(3)
@@ -2020,6 +2151,7 @@ namespace game
             defformatstring(aa)("alias rpg_chararch%d (concatword \"%s\")", i, i < n ? archs[i] : ""); execute(aa);
             defformatstring(am)("alias rpg_charmodel%d (concatword \"%s\")", i, i < n ? models[i] : ""); execute(am);
             defformatstring(mi)("alias rpg_charmodelidx%d %d", i, i < n ? rpg_modelidx(models[i]) : -1); execute(mi);
+            defformatstring(ao)("alias rpg_charowned%d %d", i, i < n ? owned[i] : 0); execute(ao);
         }
     });
     ICOMMAND(rpg_createchar, "ss", (char *name, char *model),
@@ -2038,17 +2170,30 @@ namespace game
             if(!strcmp(archbuf, "wizard") || !strcmp(archbuf, "sorceress")) copystring(archbuf, "magi", sizeof(archbuf));
             if(archbuf[0] >= 'a' && archbuf[0] <= 'z') archbuf[0] -= 32;
         }
-        int ok = rpg::charcreate(name, archbuf, model) ? 1 : 0;
+        int ok = rpg::charcreate(name, archbuf, model, rpg_accountid()) ? 1 : 0;
         defformatstring(cmd)("alias rpg_createok %d", ok); execute(cmd);
     });
     ICOMMAND(rpg_deletechar, "s", (char *name),
     {
-        rpg::chardelete(name);
+        // MMO phase 2 (Nov 27): delete is refused unless the character
+        // is owned by this account (or unclaimed and the caller is not
+        // logged in — the legacy path).
+        rpg::chardelete(name, rpg_accountid());
     });
     // ENTER WORLD: set name to the character, connect (local or server alias), load rpg_01
     ICOMMAND(rpg_enterworld, "s", (char *name),
     {
         if(!name || !name[0]) return;
+        // MMO phase 2 (Nov 27): entering the world sends N_CONNECT,
+        // which the server refuses without a logged-in account. Send
+        // the player to the login window instead of connecting with a
+        // character that cannot load.
+        if(!rpg_isloggedin())
+        {
+            conoutf("rpg: log in first (rpg_login <account> <password>)");
+            execute("showgui login");
+            return;
+        }
         diaglog("rpg_enterworld(%s): entry", name);
         // Presentation-cache reset (Nov 15, Note 113 phantom cape): the
         // vwep/armor/cape maps survive a character switch, so the client
@@ -2093,6 +2238,10 @@ namespace game
         // field was removed from the select screen. For testing it's always
         // local; when it's not, hardcode the server address here.
         if(!isconnected()) localconnect();
+        // MMO phase 2 (Nov 27): the SERVINFO handler deferred
+        // sendintro() until the login completed; send it now that a
+        // character is chosen.
+        if(!rpg_introsent()) sendintro();
         diaglog("rpg_enterworld: connected, calling changemap(rpg_01)");
         // Stronger gate (Oct 26, Ed): ENTER WORLD always loads RPG play.
         // Turn edit off if on, and never enter the world in an edit mode:

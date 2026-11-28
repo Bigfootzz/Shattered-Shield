@@ -3157,6 +3157,14 @@ namespace game
         // loadnpcs (see changemapserv below).
     }
 
+    // MMO phase 2 (Nov 27): whether N_CONNECT has been sent on this
+    // connection. The SERVINFO handler defers sendintro() until the
+    // account login completes; rpg_enterworld sends it then. Cleared
+    // in gamedisconnect. Defined here (before gamedisconnect) because
+    // gamedisconnect clears it.
+    static bool rpg_intro_sent = false;
+    bool rpg_introsent() { return rpg_intro_sent; }
+
     void gamedisconnect(bool cleanup)
     {
         if(remote) stopfollowing();
@@ -3164,6 +3172,8 @@ namespace game
         remote = false;
         player1->clientnum = -1;
         sessionid = 0;
+        rpg_intro_sent = false;
+        rpg_clearlogin(); // MMO phase 2 (Nov 27): the session is gone; a reconnect logs in again with a fresh sessionid
         mastermode = MM_OPEN;
         messages.setsize(0);
         messagereliable = false;
@@ -3474,6 +3484,7 @@ namespace game
 
     void sendintro()
     {
+        rpg_intro_sent = true;
         packetbuf p(MAXTRANS, ENET_PACKET_FLAG_RELIABLE);
         putint(p, N_CONNECT);
         sendstring(player1->name, p);
@@ -3708,7 +3719,18 @@ namespace game
                 }
                 getstring(text, p);
                 copystring(servinfo, text);
-                sendintro();
+                // MMO phase 2 (Nov 27): N_CONNECT (sendintro) is deferred
+                // until the account login completes. A pending login (the
+                // player already typed credentials) drives the salt
+                // exchange now that the sessionid is known; otherwise the
+                // login window opens (remote console-connect case — the
+                // PLAY flow opens it before connecting).
+                if(!rpg_isloggedin())
+                {
+                    if(rpg_login_pending()) rpg_send_saltreq();
+                    else execute("showgui login");
+                }
+                else sendintro();
                 break;
             }
 
@@ -4867,6 +4889,30 @@ namespace game
                 string payload;
                 getstring(payload, p);
                 rpg::rpg_social_sync(kind, payload);
+                break;
+            }
+
+            case N_RPG_SALT: // MMO phase 2 (Nov 27): account salt reply
+            {
+                string salt;
+                getstring(salt, p);
+                int exists = getint(p);
+                rpg_on_salt(salt, exists);
+                break;
+            }
+
+            case N_RPG_LOGINOK: // MMO phase 2 (Nov 27): login accepted
+            {
+                int accountid = getint(p);
+                rpg_on_loginok(accountid);
+                break;
+            }
+
+            case N_RPG_LOGINFAIL: // MMO phase 2 (Nov 27): login refused
+            {
+                string reason;
+                getstring(reason, p);
+                rpg_on_loginfail(reason);
                 break;
             }
 

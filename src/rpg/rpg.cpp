@@ -18,6 +18,11 @@
 // Load-path profiling flag (Oct 22, fix-list item 1); defined in
 // fpsgame/client.cpp as VARP(rpg_loadprofile) inside namespace game.
 namespace game { extern int rpg_loadprofile; }
+// MMO phase 2 (Nov 27): the engine's challenge-response helper lives
+// in ::server (server.cpp, declared in fpsgame/game.h). Declared here
+// so the login check can use the exact same shape; callers pass every
+// argument explicitly (no default maxlen on this declaration).
+namespace server { extern void hashpassword(int cn, int sessionid, const char *pwd, char *result, int maxlen); }
 
 namespace rpg
 {
@@ -214,6 +219,18 @@ namespace rpg
         // column already exists (new DBs) or the DB predates it; reads and
         // writes fail closed until the migration has run (server init).
         { char *err = NULL; sqlite3_exec(db, "ALTER TABLE characters ADD COLUMN hotbar TEXT NOT NULL DEFAULT ''", NULL, NULL, &err); sqlite3_free(err); }
+        // --- accounts (MMO phase 2, Nov 27): identity moves from the bare
+        // character name to an account. Auto-created on first login (Ed's
+        // decision); the stored hash is Tiger(salt + " " + password) and
+        // the wire answer is hashpassword(cn, sessionid, stored) — see
+        // account_login below. characters.account is NULL while unclaimed.
+        execsql("CREATE TABLE IF NOT EXISTS accounts("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                "username TEXT NOT NULL UNIQUE,"
+                "salt TEXT NOT NULL,"
+                "hash TEXT NOT NULL,"
+                "created INTEGER NOT NULL DEFAULT 0)");
+        { char *err = NULL; sqlite3_exec(db, "ALTER TABLE characters ADD COLUMN account INTEGER DEFAULT NULL", NULL, NULL, &err); sqlite3_free(err); }
         // --- inventory & equipment v1 (milestone step 4) ---
         execsql("CREATE TABLE IF NOT EXISTS rpg_inventory("
                 "name TEXT NOT NULL,"
@@ -365,8 +382,14 @@ namespace rpg
     static bool loadcopper(const char *name, int &copper);
     // PvP currency (Oct 31): same forward declaration for loadembers.
     static bool loadembers(const char *name, int &embers);
+    // MMO phase 2 (Nov 27): account helpers defined with the character
+    // select functions below; onconnect uses them for the ownership
+    // check, so they are declared here.
+    bool characcount(const char *name, int &accountid);
+    bool claimchar(int accountid, const char *name);
+    int account_charcount(int accountid);
 
-    bool onconnect(const char *name)
+    bool onconnect(const char *name, int accountid)
     {
         if(!db || !name || !name[0]) return false;
         // Load-path profiling (Oct 22, fix-list item 1): gated, silent by default.
@@ -374,10 +397,45 @@ namespace rpg
         int level = 1, xp = 0;
         char archbuf[32]; archbuf[0] = '\0';
         bool existed = loadrow(name, level, xp, archbuf, sizeof(archbuf));
+        // MMO phase 2 (Nov 27): with an account, the row must belong to
+        // it. An unclaimed row is claimed here (cap permitting); a row
+        // owned by another account refuses the load (false). Callers
+        // pre-check with account_canenter so a refusal never strands a
+        // connected client; this is the backstop. accountid -1 is the
+        // legacy/bot path: rows stay unclaimed.
+        if(accountid >= 0 && existed)
+        {
+            int owner = -1;
+            if(!characcount(name, owner)) return false;
+            if(owner >= 0 && owner != accountid)
+            {
+                conoutf("rpg: character '%s' belongs to account %d, not %d — load refused", name, owner, accountid);
+                return false;
+            }
+            if(owner < 0)
+            {
+                if(!claimchar(accountid, name))
+                {
+                    conoutf("rpg: character '%s' could not be claimed by account %d (cap or race) — load refused", name, accountid);
+                    return false;
+                }
+            }
+        }
         if(!existed)
         {
             sqlite3_stmt *st = NULL;
-            if(sqlite3_prepare_v2(db, "INSERT INTO characters(name, level, xp, created_at, last_seen) VALUES(?1, 1, 0, ?2, ?2)", -1, &st, NULL) == SQLITE_OK)
+            if(accountid >= 0)
+            {
+                if(sqlite3_prepare_v2(db, "INSERT INTO characters(name, level, xp, created_at, last_seen, account) VALUES(?1, 1, 0, ?2, ?2, ?3)", -1, &st, NULL) == SQLITE_OK)
+                {
+                    sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
+                    sqlite3_bind_int64(st, 2, (sqlite3_int64)time(NULL));
+                    sqlite3_bind_int(st, 3, accountid);
+                    sqlite3_step(st);
+                    sqlite3_finalize(st);
+                }
+            }
+            else if(sqlite3_prepare_v2(db, "INSERT INTO characters(name, level, xp, created_at, last_seen) VALUES(?1, 1, 0, ?2, ?2)", -1, &st, NULL) == SQLITE_OK)
             {
                 sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
                 sqlite3_bind_int64(st, 2, (sqlite3_int64)time(NULL));
@@ -2960,6 +3018,215 @@ namespace rpg
         sqlite3_busy_timeout(cdb, 5000);
         return cdb;
     }
+    // --- accounts (MMO phase 2, Nov 27) ---
+    // Pending salts for accounts not yet created: account_salt hands a
+    // fresh salt out and holds it here until the first login completes,
+    // so a repeat salt request for the same new name returns the SAME
+    // salt and the client's answer stays verifiable. Rows are written
+    // only by account_login, on a verified answer.
+    static std::map<std::string, std::string> account_pendingsalts;
+    // Salt: 96 bits of engine PRNG + the server clock, as hex text.
+    // A game account salt, not a banking secret.
+    static void account_makesalt(char *out, int max)
+    {
+        unsigned a = (unsigned)rnd(0x7fffffff), b = (unsigned)rnd(0x7fffffff), c = (unsigned)rnd(0x7fffffff);
+        formatstring(out)("%08x%08x%08x%08x", a, b, c, (unsigned)(time(NULL) & 0xffffffff));
+        out[max-1] = '\0';
+    }
+    // Stored hash: Tiger(salt + " " + password) via the engine's
+    // hashstring (48 hex chars). The password itself is never stored.
+    static bool account_storedhash(const char *salt, const char *password, char *out, int max)
+    {
+        string buf;
+        formatstring(buf)("%s %s", salt, password);
+        return hashstring(buf, out, max);
+    }
+    bool account_salt(const char *username, char *salt, int max, bool &exists)
+    {
+        exists = false;
+        if(!username || !username[0] || strlen(username) > 32 || !salt || max < 33) return false;
+        sqlite3 *cdb = chardb_open();
+        if(!cdb) return false;
+        bool ok = false;
+        sqlite3_stmt *st = NULL;
+        if(sqlite3_prepare_v2(cdb, "SELECT salt FROM accounts WHERE username=?1", -1, &st, NULL) == SQLITE_OK)
+        {
+            sqlite3_bind_text(st, 1, username, -1, SQLITE_TRANSIENT);
+            if(sqlite3_step(st) == SQLITE_ROW)
+            {
+                const char *s = (const char *)sqlite3_column_text(st, 0);
+                if(s) { copystring(salt, s, max); exists = true; ok = true; }
+            }
+            sqlite3_finalize(st);
+        }
+        if(!exists)
+        {
+            std::map<std::string, std::string>::iterator it = account_pendingsalts.find(username);
+            if(it != account_pendingsalts.end()) copystring(salt, it->second.c_str(), max);
+            else
+            {
+                char fresh[64];
+                account_makesalt(fresh, sizeof(fresh));
+                account_pendingsalts[username] = fresh;
+                copystring(salt, fresh, max);
+            }
+            ok = true;
+        }
+        sqlite3_close(cdb);
+        return ok;
+    }
+    // Verify a login answer against one stored hash. answer must be
+    // hashpassword(clientnum, sessionid, stored).
+    static bool account_checkanswer(const char *stored, const char *answer, int clientnum, int sessionid)
+    {
+        if(!stored || !stored[0] || !answer || !answer[0]) return false;
+        string expect;
+        server::hashpassword(clientnum, sessionid, stored, expect, sizeof(expect));
+        return !strcmp(answer, expect);
+    }
+    int account_login(const char *username, const char *answer, const char *stored, int clientnum, int sessionid)
+    {
+        if(!username || !username[0] || strlen(username) > 32 || !answer || !answer[0]) return 0;
+        sqlite3 *cdb = chardb_open();
+        if(!cdb) return 0;
+        int result = 0;
+        sqlite3_stmt *st = NULL;
+        int id = -1;
+        char dbhash[64]; dbhash[0] = '\0';
+        if(sqlite3_prepare_v2(cdb, "SELECT id, hash FROM accounts WHERE username=?1", -1, &st, NULL) == SQLITE_OK)
+        {
+            sqlite3_bind_text(st, 1, username, -1, SQLITE_TRANSIENT);
+            if(sqlite3_step(st) == SQLITE_ROW)
+            {
+                id = sqlite3_column_int(st, 0);
+                const char *h = (const char *)sqlite3_column_text(st, 1);
+                if(h) copystring(dbhash, h, sizeof(dbhash));
+            }
+            sqlite3_finalize(st);
+        }
+        if(id > 0)
+        {
+            result = account_checkanswer(dbhash, answer, clientnum, sessionid) ? id : -1;
+        }
+        else if(stored && stored[0])
+        {
+            // New account: the stored hash crosses the wire once, at
+            // creation, so the server can persist the verifier. The
+            // answer must match it, proving the client computed both
+            // from the same value; the password itself never arrives.
+            std::map<std::string, std::string>::iterator it = account_pendingsalts.find(username);
+            if(it == account_pendingsalts.end()) result = 0; // no salt was requested first
+            else if(!account_checkanswer(stored, answer, clientnum, sessionid)) result = -1;
+            else
+            {
+                sqlite3_stmt *ins = NULL;
+                bool created = false;
+                if(sqlite3_prepare_v2(cdb, "INSERT INTO accounts(username, salt, hash, created) VALUES(?1, ?2, ?3, ?4)", -1, &ins, NULL) == SQLITE_OK)
+                {
+                    sqlite3_bind_text(ins, 1, username, -1, SQLITE_TRANSIENT);
+                    sqlite3_bind_text(ins, 2, it->second.c_str(), -1, SQLITE_TRANSIENT);
+                    sqlite3_bind_text(ins, 3, stored, -1, SQLITE_TRANSIENT);
+                    sqlite3_bind_int64(ins, 4, (sqlite3_int64)time(NULL));
+                    created = sqlite3_step(ins) == SQLITE_DONE;
+                    sqlite3_finalize(ins);
+                }
+                if(created)
+                {
+                    result = (int)sqlite3_last_insert_rowid(cdb);
+                    account_pendingsalts.erase(it);
+                    conoutf("rpg: account '%s' created (id %d)", username, result);
+                }
+                else
+                {
+                    // Lost a creation race: a row for this name now
+                    // exists — verify against the row that won it.
+                    sqlite3_stmt *re = NULL;
+                    int rid = -1;
+                    char rhash[64]; rhash[0] = '\0';
+                    if(sqlite3_prepare_v2(cdb, "SELECT id, hash FROM accounts WHERE username=?1", -1, &re, NULL) == SQLITE_OK)
+                    {
+                        sqlite3_bind_text(re, 1, username, -1, SQLITE_TRANSIENT);
+                        if(sqlite3_step(re) == SQLITE_ROW)
+                        {
+                            rid = sqlite3_column_int(re, 0);
+                            const char *h = (const char *)sqlite3_column_text(re, 1);
+                            if(h) copystring(rhash, h, sizeof(rhash));
+                        }
+                        sqlite3_finalize(re);
+                    }
+                    result = (rid > 0 && account_checkanswer(rhash, answer, clientnum, sessionid)) ? rid : -1;
+                }
+            }
+        }
+        sqlite3_close(cdb);
+        return result;
+    }
+    int account_charcount(int accountid)
+    {
+        if(accountid < 0) return 0;
+        sqlite3 *cdb = chardb_open();
+        if(!cdb) return 0;
+        int count = 0;
+        sqlite3_stmt *st = NULL;
+        // Pre-migration DB (no account column): the prepare fails and
+        // the count stays 0 — no character can be owned yet.
+        if(sqlite3_prepare_v2(cdb, "SELECT COUNT(*) FROM characters WHERE account=?1 AND bot=0", -1, &st, NULL) == SQLITE_OK)
+        {
+            sqlite3_bind_int(st, 1, accountid);
+            if(sqlite3_step(st) == SQLITE_ROW) count = sqlite3_column_int(st, 0);
+            sqlite3_finalize(st);
+        }
+        sqlite3_close(cdb);
+        return count;
+    }
+    bool characcount(const char *name, int &accountid)
+    {
+        accountid = -1;
+        if(!name || !name[0]) return false;
+        sqlite3 *cdb = chardb_open();
+        if(!cdb) return false;
+        bool found = false;
+        sqlite3_stmt *st = NULL;
+        if(sqlite3_prepare_v2(cdb, "SELECT account FROM characters WHERE name=?1", -1, &st, NULL) == SQLITE_OK)
+        {
+            sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
+            if(sqlite3_step(st) == SQLITE_ROW)
+            {
+                found = true;
+                accountid = sqlite3_column_type(st, 0) == SQLITE_NULL ? -1 : sqlite3_column_int(st, 0);
+            }
+            sqlite3_finalize(st);
+        }
+        sqlite3_close(cdb);
+        return found;
+    }
+    bool account_canenter(int accountid, const char *name)
+    {
+        if(accountid < 0 || !name || !name[0]) return false;
+        int owner = -1;
+        if(!characcount(name, owner)) return true; // no row yet: created under this account
+        if(owner < 0) return account_charcount(accountid) < 3; // unclaimed: claimable while under the cap
+        return owner == accountid;
+    }
+    bool claimchar(int accountid, const char *name)
+    {
+        if(accountid < 0 || !name || !name[0]) return false;
+        if(account_charcount(accountid) >= 3) return false;
+        sqlite3 *cdb = chardb_open();
+        if(!cdb) return false;
+        bool ok = false;
+        sqlite3_stmt *st = NULL;
+        if(sqlite3_prepare_v2(cdb, "UPDATE characters SET account=?1 WHERE name=?2 AND account IS NULL AND bot=0", -1, &st, NULL) == SQLITE_OK)
+        {
+            sqlite3_bind_int(st, 1, accountid);
+            sqlite3_bind_text(st, 2, name, -1, SQLITE_TRANSIENT);
+            ok = sqlite3_step(st) == SQLITE_DONE && sqlite3_changes(cdb) > 0;
+            sqlite3_finalize(st);
+        }
+        sqlite3_close(cdb);
+        if(ok) conoutf("rpg: character '%s' claimed by account %d", name, accountid);
+        return ok;
+    }
     // Bot-name pool for the charlist filter (must match server.cpp bg_botnames).
     // The first 12 are the battleground pool; the last 3 are the bots-repo
     // world bots (Wren/Kestrel/Lark, wanderers on rpg_01). The rpg.db file
@@ -3001,7 +3268,7 @@ namespace rpg
         sqlite3_close(cdb);
         return found;
     }
-    int charlist(char names[][64], int *levels, char archetypes[][32], char models[][64], int max)
+    int charlist(char names[][64], int *levels, char archetypes[][32], char models[][64], int max, int accountid, int *owned)
     {
         if(max <= 0) return 0;
         sqlite3 *cdb = chardb_open();
@@ -3026,29 +3293,38 @@ namespace rpg
         // bot-aware query falls back to the plain query when the DB
         // predates the bot-column migration, so a stale DB still lists
         // characters instead of showing an empty select screen.
-        bool hasbot = false;
-        if(sqlite3_prepare_v2(cdb, "SELECT name, level, archetype, appearance, bot FROM characters ORDER BY last_seen DESC", -1, &st, NULL) == SQLITE_OK)
+        // MMO phase 2 (Nov 27): with accountid >= 0 the list is scoped
+        // to that account plus unclaimed rows (owned first, then
+        // unclaimed, each by last_seen DESC); owned[i] marks owned rows
+        // for the GUI. The account-aware query falls back the same way
+        // on a pre-migration DB (all rows read as unclaimed there).
+        bool hasbot = false, hasaccount = false;
+        if(sqlite3_prepare_v2(cdb, "SELECT name, level, archetype, appearance, bot, account FROM characters ORDER BY (account IS NULL), last_seen DESC", -1, &st, NULL) == SQLITE_OK)
+        {
+            hasbot = true; hasaccount = true;
+        }
+        else if(sqlite3_prepare_v2(cdb, "SELECT name, level, archetype, appearance, bot FROM characters ORDER BY last_seen DESC", -1, &st, NULL) == SQLITE_OK)
         {
             hasbot = true;
         }
-        else
+        else if(sqlite3_prepare_v2(cdb, "SELECT name, level, archetype, appearance FROM characters ORDER BY last_seen DESC", -1, &st, NULL) != SQLITE_OK)
         {
-            sqlite3_finalize(st); st = NULL;
-            if(sqlite3_prepare_v2(cdb, "SELECT name, level, archetype, appearance FROM characters ORDER BY last_seen DESC", -1, &st, NULL) != SQLITE_OK)
-            {
-                sqlite3_close(cdb);
-                return 0;
-            }
+            sqlite3_close(cdb);
+            return 0;
         }
         while(n < max && sqlite3_step(st) == SQLITE_ROW)
         {
             const char *nm = (const char *)sqlite3_column_text(st, 0);
             if(hasbot && sqlite3_column_int(st, 4) != 0) continue;
             if(charlist_isbot(nm)) continue;
+            int rowaccount = -1;
+            if(hasaccount) rowaccount = sqlite3_column_type(st, 5) == SQLITE_NULL ? -1 : sqlite3_column_int(st, 5);
+            if(accountid >= 0 && rowaccount >= 0 && rowaccount != accountid) continue;
             copystring(names[n], nm, 64);
             if(levels) levels[n] = sqlite3_column_int(st, 1);
             if(archetypes) copystring(archetypes[n], (const char *)sqlite3_column_text(st, 2), 32);
             if(models) copystring(models[n], (const char *)sqlite3_column_text(st, 3), 64);
+            if(owned) owned[n] = (accountid >= 0 && rowaccount == accountid) ? 1 : 0;
             n++;
         }
         sqlite3_finalize(st);
@@ -3376,7 +3652,7 @@ namespace rpg
         if(outmodel && maxout > 0) copystring(outmodel, nm, maxout);
         return true;
     }
-    bool charcreate(const char *name, const char *archetype, const char *model)
+    bool charcreate(const char *name, const char *archetype, const char *model, int accountid)
     {
         if(!name || !name[0] || strlen(name) > 32) return false;
         sqlite3 *cdb = chardb_open();
@@ -3389,10 +3665,27 @@ namespace rpg
         // Nov 13: also exclude rows flagged bot=1 (the durable filter);
         // the name-pool check stays for legacy/shared rows. Falls back
         // to the plain query on a pre-migration DB.
+        // MMO phase 2 (Nov 27): with accountid >= 0 the cap is per
+        // account (rows with account = ?1, bot rows excluded by the
+        // account filter already, since bots never carry an account).
+        // accountid -1 keeps the old per-server cap.
         sqlite3_stmt *st = NULL;
         int count = 0;
         bool hasbot = false;
-        if(sqlite3_prepare_v2(cdb, "SELECT name, bot FROM characters", -1, &st, NULL) == SQLITE_OK)
+        if(accountid >= 0)
+        {
+            if(sqlite3_prepare_v2(cdb, "SELECT COUNT(*) FROM characters WHERE account=?1 AND bot=0", -1, &st, NULL) == SQLITE_OK)
+            {
+                sqlite3_bind_int(st, 1, accountid);
+                if(sqlite3_step(st) == SQLITE_ROW) count = sqlite3_column_int(st, 0);
+                sqlite3_finalize(st);
+                st = NULL;
+            }
+            // Pre-migration DB (no account column): the count stays 0,
+            // so creation proceeds and the INSERT below falls back to
+            // the account-less form.
+        }
+        else if(sqlite3_prepare_v2(cdb, "SELECT name, bot FROM characters", -1, &st, NULL) == SQLITE_OK)
         {
             hasbot = true;
         }
@@ -3414,7 +3707,17 @@ namespace rpg
         if(count >= 3) { sqlite3_close(cdb); return false; }
         bool ok = false;
         // v0.1.23: new chars start with 50 copper (STARTING_COPPER in rpg.h; literal here because SQL)
-        if(sqlite3_prepare_v2(cdb, "INSERT INTO characters(name, level, xp, copper, archetype, appearance, created_at, last_seen) VALUES(?1, 1, 0, 50, ?2, ?3, ?4, ?4)", -1, &st, NULL) == SQLITE_OK)
+        if(accountid >= 0 && sqlite3_prepare_v2(cdb, "INSERT INTO characters(name, level, xp, copper, archetype, appearance, created_at, last_seen, account) VALUES(?1, 1, 0, 50, ?2, ?3, ?4, ?4, ?5)", -1, &st, NULL) == SQLITE_OK)
+        {
+            sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(st, 2, archetype ? archetype : "", -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(st, 3, model ? model : "", -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int64(st, 4, (sqlite3_int64)time(NULL));
+            sqlite3_bind_int(st, 5, accountid);
+            ok = sqlite3_step(st) == SQLITE_DONE;
+            sqlite3_finalize(st);
+        }
+        else if(sqlite3_prepare_v2(cdb, "INSERT INTO characters(name, level, xp, copper, archetype, appearance, created_at, last_seen) VALUES(?1, 1, 0, 50, ?2, ?3, ?4, ?4)", -1, &st, NULL) == SQLITE_OK)
         {
             sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
             sqlite3_bind_text(st, 2, archetype ? archetype : "", -1, SQLITE_TRANSIENT);
@@ -3426,9 +3729,18 @@ namespace rpg
         sqlite3_close(cdb);
         return ok;
     }
-    bool chardelete(const char *name)
+    bool chardelete(const char *name, int accountid)
     {
         if(!name || !name[0]) return false;
+        // MMO phase 2 (Nov 27): a character owned by another account
+        // cannot be deleted. Unclaimed rows (account NULL) stay
+        // deletable, as before; accountid -1 is the legacy path.
+        if(accountid >= 0)
+        {
+            int owner = -1;
+            if(!characcount(name, owner)) return false;
+            if(owner >= 0 && owner != accountid) return false;
+        }
         sqlite3 *cdb = chardb_open();
         if(!cdb) return false;
         // wipe character and all their rows

@@ -295,6 +295,7 @@ namespace server
     struct clientinfo
     {
         int clientnum, ownernum, connectmillis, sessionid, overflow;
+        int accountid; // MMO phase 2 (Nov 27): account id from the login exchange, -1 until logged in; bots never log in (-1)
         string name, team, mapvote;
         int modevote;
         int privilege;
@@ -415,6 +416,7 @@ namespace server
             name[0] = team[0] = 0;
             privilege = PRIV_NONE;
             connectionState = CONNECTION_STATE_NONE;
+            accountid = -1; // MMO phase 2 (Nov 27): no account until the login exchange completes
             local = false;
             position.setsize(0);
             messages.setsize(0);
@@ -8026,7 +8028,10 @@ namespace server
         if(smode) smode->entergame(ci);
 
         // --- RPG: Shattered Shield persistence (milestone steps 1+2, additive; see src/rpg) ---
-        rpg::onconnect(ci->name);
+        // MMO phase 2 (Nov 27): the load is bound to the logged-in
+        // account (ci->accountid, set by the login exchange and gated
+        // at N_CONNECT). Bots never reach finishConnect.
+        rpg::onconnect(ci->name, ci->accountid);
         // RPG character connect (Nov 15, Note 116/117 Warrior model):
         // the server is the authority on appearance. On a FRESH launch the
         // client is not connected yet when rpg_enterworld calls switchname,
@@ -8238,9 +8243,78 @@ namespace server
                             disconnect_client(sender, disc);
                             return;
                         }
+                        // MMO phase 2 (Nov 27): a login must have completed
+                        // before N_CONNECT, and the named character must
+                        // load under that account (owned, claimable, or
+                        // new). Bots never send N_CONNECT. When the RPG
+                        // database is not open there is no account system
+                        // to enforce, so the legacy path stays open.
+                        if(rpg::connected() && (ci->accountid < 0 || !rpg::account_canenter(ci->accountid, ci->name)))
+                        {
+                            sendservmsgf(sender, "Log in to your account first, or pick a character that belongs to it.");
+                            conoutf("rpg: client %d refused N_CONNECT: account %d cannot enter with '%s'", sender, ci->accountid, ci->name);
+                            disconnect_client(sender, DISC_KICK);
+                            return;
+                        }
 
                         // Only finish connection when we're not waiting for authentication
                         if(ci->connectionState == CONNECTION_STATE_NONE) finishConnect(ci);
+                    }
+                    break;
+
+                    case N_RPG_SALTREQ: // MMO phase 2 (Nov 27): account salt request, before N_CONNECT
+                    {
+                        if(chan != 1) return;
+                        getstring(text, p);
+                        filtertext(text, text, NAMEALLOWSPACES, MAXNAMELEN);
+                        if(!text[0])
+                        {
+                            sendf(sender, 1, "risi", N_RPG_SALT, "", 0);
+                            break;
+                        }
+                        char salt[64]; salt[0] = '\0';
+                        bool exists = false;
+                        if(!rpg::account_salt(text, salt, sizeof(salt), exists))
+                        {
+                            sendf(sender, 1, "risi", N_RPG_SALT, "", 0);
+                            break;
+                        }
+                        sendf(sender, 1, "risi", N_RPG_SALT, salt, exists ? 1 : 0);
+                    }
+                    break;
+
+                    case N_RPG_LOGIN: // MMO phase 2 (Nov 27): account login, before N_CONNECT
+                    {
+                        if(chan != 1) return;
+                        char account[64]; account[0] = '\0';
+                        getstring(account, p);
+                        char answer[128]; answer[0] = '\0';
+                        getstring(answer, p);
+                        char stored[128]; stored[0] = '\0';
+                        getstring(stored, p);
+                        filtertext(account, account, NAMEALLOWSPACES, MAXNAMELEN);
+                        int id = rpg::account_login(account, answer, stored, ci->clientnum, ci->sessionid);
+                        if(id <= 0)
+                        {
+                            sendf(sender, 1, "ris", N_RPG_LOGINFAIL, id < 0 ? "Wrong password." : "Login failed. Request a salt first, then try again.");
+                            break;
+                        }
+                        // One character online per account (MaNGOS rule):
+                        // logging in elsewhere kicks the first session.
+                        // Find the victim first, then disconnect — the
+                        // disconnect removes the client from clients[]
+                        // while parsepacket is running, so never do it
+                        // inside the loop.
+                        int kickcn = -1;
+                        loopv(clients) if(clients[i] != ci && clients[i]->accountid == id) { kickcn = clients[i]->clientnum; break; }
+                        if(kickcn >= 0)
+                        {
+                            conoutf("rpg: account '%s' logged in elsewhere; kicking session %d", account, kickcn);
+                            disconnect_client(kickcn, DISC_KICK);
+                        }
+                        ci->accountid = id;
+                        conoutf("rpg: account '%s' (id %d) logged in on client %d", account, id, sender);
+                        sendf(sender, 1, "ri2", N_RPG_LOGINOK, id);
                     }
                     break;
 
@@ -8853,8 +8927,22 @@ namespace server
                 QUEUE_AI;
                 QUEUE_MSG;
                 getstring(text, p);
-                filtertext(cq->name, text, NAMEALLOWSPACES, MAXNAMELEN);
-                if(!cq->name[0]) copystring(cq->name, "unnamed");
+                filtertext(text, text, NAMEALLOWSPACES, MAXNAMELEN);
+                if(!text[0]) copystring(text, "unnamed");
+                // MMO phase 2 (Nov 27): a switch may only load a
+                // character that belongs to this account (owned,
+                // claimable, or new). The GUI never offers another
+                // account's character, so a refusal here means a
+                // hand-crafted packet or a claim race — disconnect, as
+                // at N_CONNECT. Check before the name is committed.
+                if(rpg::connected() && cq->accountid >= 0 && !rpg::account_canenter(cq->accountid, text))
+                {
+                    sendservmsgf(sender, "That character belongs to another account.");
+                    conoutf("rpg: client %d refused switch to '%s' (account %d)", sender, text, cq->accountid);
+                    disconnect_client(sender, DISC_KICK);
+                    break;
+                }
+                copystring(cq->name, text, MAXNAMELEN+1);
                 QUEUE_STR(cq->name);
                 // RPG character switch (Nov 15, Note 113 phantom cape):
                 // the name IS the character key, so a switch loads the new
@@ -8864,7 +8952,7 @@ namespace server
                 // keep rendering the old character's cape and armor.
                 // Idempotent: a same-name switch just reloads the same
                 // character and re-sends the same state.
-                rpg::onconnect(cq->name);
+                rpg::onconnect(cq->name, cq->accountid);
                 // RPG character switch (Nov 15, Note 116 Warrior model):
                 // the server is the authority on appearance. Re-resolve
                 // the playermodel from the new character's stored model
