@@ -23,6 +23,7 @@ namespace game { extern bool rpg_ownline(int type, const char *line); } // Shatt
 // live only in the box: the stock left-side feed and bottom-left input line
 // are suppressed. The full debug console (behind its key) is untouched.
 namespace game { extern bool chatboxactive(); }
+namespace game { extern bool chattabclick(); } // chat tab hit at the cursor: true = a tab was hit and switched
 // Chat-box input surface: the game renders an input opened with the 'b'
 // inputcommand flag inside its own panel instead of the stock bottom-left
 // line. The typing/commit machinery (consolekey, hline::run) is unchanged.
@@ -694,7 +695,12 @@ void keypress(int code, bool isdown, int cooked)
     if(haskey && haskey->pressed) execbind(*haskey, isdown); // allow pressed keys to release
     else if(!menukey(code, isdown, cooked)) // 3D GUI mouse button intercept
     {
-        if(commandmillis >= 0) consolekey(code, isdown, cooked);
+        // Chat tabs stay clickable while the chat input is open (Nov 29):
+        // a left click on a tab switches it and the input stays open with
+        // its text. Without this, consolekey swallows mouse clicks while
+        // commandmillis >= 0 and tabs only work after ESC.
+        if(code == -1 && isdown && commandmillis >= 0 && (commandflags & CF_CHATBOX) && game::chattabclick()) { }
+        else if(commandmillis >= 0) consolekey(code, isdown, cooked);
         else if(haskey) execbind(*haskey, isdown);
     }
 }

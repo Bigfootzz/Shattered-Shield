@@ -436,6 +436,22 @@ namespace game
     static bool rpg_isdlgo(); // defined below (dialogue-open gate, mirrors the key binds)
     static int rpg_npchover(int npci); // defined below (quest ! / ? hover state, for click-to-talk)
 
+    // Chat tabs stay clickable while the chat input is open (Nov 29): hit-test
+    // the free cursor against the recorded tab rects and switch if it lands
+    // on one. Called from the engine's keypress() while a chatbox input is
+    // open, so the click reaches the game instead of being swallowed by
+    // consolekey. The input stays open and the typed text is kept (unlike
+    // click-to-open, which re-executes rpgchat and clears the buffer).
+    // Returns true when a tab was hit (click consumed).
+    bool chattabclick()
+    {
+        int w = 0; int h = 0; rpg_screenwh(w, h);
+        if(h <= 0) return false;
+        float cx = 0; float cy = 0;
+        rpg::cursorget(cx, cy); rpg::cursorclamp(cx, cy, w, h); rpg::cursorget(cx, cy);
+        return rpg_chattabclick(cx*hudvirtualheight(h)/h, cy*hudvirtualheight(h)/h);
+    }
+
     static void rpg_doclick(int button)
     {
         // TEST-ONLY: rpg_testforce bypasses the mapactive gate (same idiom as
