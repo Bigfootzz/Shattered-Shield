@@ -6160,6 +6160,14 @@ namespace server
         int born;      // totalmillis at spawn (5s safety timeout)
     };
     static vector<rpg_projectile> rpg_projectiles;
+    // Vector caps (Nov 28, Claude plan item 6): live projectiles and DoTs
+    // were bounded only by the 5s flight timeout / ticksleft. Legit load
+    // is far lower — one bolt per cast with ~2s cooldowns, DoTs one per
+    // (target, ability) with refresh-in-place — so 256 each leaves huge
+    // headroom while bounding memory and tick cost. Excess is dropped
+    // with a log line, never a crash.
+    static const int RPG_MAX_PROJECTILES = 256;
+    static const int RPG_MAX_DOTS = 256;
     static int rpg_projnextid = 1;
     static const float RPG_PROJ_SPEED = 130.0f;  // u/s: 40u range in ~0.3s
     static const float RPG_PROJ_HITDIST = 6.0f;  // torso-proximity hit radius
@@ -6414,6 +6422,13 @@ namespace server
         d.tickms = dd->tickms;
         d.ticksleft = ticks;
         d.nexttick = totalmillis + dd->tickms;
+        // Vector cap (Nov 28, Claude plan item 6): the direct damage
+        // already happened; only the over-time part is dropped, with a log.
+        if(rpg_dots.length() >= RPG_MAX_DOTS)
+        {
+            conoutf("rpg: dot cap hit (%d), dropping %s on '%s'", RPG_MAX_DOTS, rpg::ability(ability).name, target->name);
+            return;
+        }
         rpg_dots.add(d);
         const rpg::abilitydef &ab = rpg::ability(ability);
         conoutf("rpg: %s applies to '%s' (%ds)", ab.name, target->name, dd->durationms/1000);
@@ -6645,18 +6660,27 @@ namespace server
             pr.pos = cq->state.o; pr.pos.z += 18; // ~staff/hand height
             vec staffdir(push); staffdir.mul(10); pr.pos.add(staffdir);
             pr.born = totalmillis;
-            rpg_projectiles.add(pr);
-            conoutf("rpg: cast: proj pre-proj, msgcn %d", msgcn);
-            fflush(stdout);
-            sendfnear(pr.pos, RPG_NEAR_RADIUS, 1, -1, "ri8", N_RPG_PROJ, pr.id, pr.castercn, pr.targetcn, ability,
-                      int(pr.pos.x*DMF), int(pr.pos.y*DMF), int(pr.pos.z*DMF));
-            conoutf("rpg: '%s' casts %s at '%s' (projectile %d, %d dmg)",
-                    cq->name, ab.name, target->name, pr.id, castdmg);
-            fflush(stdout);
-            defformatstring(cmsg)("\f2%s \f7flies toward %s.", ab.name, target->name);
-            conoutf("rpg: cast: proj pre-servmsg, msgcn %d", msgcn);
-            fflush(stdout);
-            sendf(msgcn, 1, "ris", N_SERVMSG, cmsg);
+            // Vector cap (Nov 28, Claude plan item 6): a dropped bolt
+            // still spends the cast's mana and cooldown (already deducted
+            // above), but no phantom N_RPG_PROJ goes out and no "casts"
+            // line claims a bolt that does not exist.
+            bool projadded = rpg_projectiles.length() < RPG_MAX_PROJECTILES;
+            if(projadded) rpg_projectiles.add(pr);
+            else { conoutf("rpg: projectile cap hit (%d), dropping bolt from '%s'", RPG_MAX_PROJECTILES, cq->name); fflush(stdout); }
+            if(projadded)
+            {
+                conoutf("rpg: cast: proj pre-proj, msgcn %d", msgcn);
+                fflush(stdout);
+                sendfnear(pr.pos, RPG_NEAR_RADIUS, 1, -1, "ri8", N_RPG_PROJ, pr.id, pr.castercn, pr.targetcn, ability,
+                          int(pr.pos.x*DMF), int(pr.pos.y*DMF), int(pr.pos.z*DMF));
+                conoutf("rpg: '%s' casts %s at '%s' (projectile %d, %d dmg)",
+                        cq->name, ab.name, target->name, pr.id, castdmg);
+                fflush(stdout);
+                defformatstring(cmsg)("\f2%s \f7flies toward %s.", ab.name, target->name);
+                conoutf("rpg: cast: proj pre-servmsg, msgcn %d", msgcn);
+                fflush(stdout);
+                sendf(msgcn, 1, "ris", N_SERVMSG, cmsg);
+            }
             // push fresh mana + cooldown to the caster for the RPG HUD
             conoutf("rpg: cast: proj pre-mana, msgcn %d", msgcn);
             fflush(stdout);

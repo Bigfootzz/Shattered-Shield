@@ -176,6 +176,9 @@ struct ctfclientmode : clientmode, ai::bot::BotGameMode
         f.dropcount = 0;
         f.owner = f.dropper = -1;
         f.invistime = invistime;
+        // CTF diagnostics (Nov 28): score/return were the only flag events
+        // with no server log line (dropflag/died already log).
+        conoutf("ctf: returnflag: flag %d (team %d) returned", i, f.team);
 #else
         loopv(players) players[i]->flagpickup &= ~(1<<f.id);
         f.vistime = vistime;
@@ -414,6 +417,10 @@ struct ctfclientmode : clientmode, ai::bot::BotGameMode
         returnflag(relay >= 0 ? relay : goal, m_protect ? lastmillis : 0);
         ci->state.flags++;
         int team = ctfteamflag(ci->team), score = addscore(team, 1);
+        // CTF diagnostics (Nov 28): score/return were the only flag events
+        // with no server log line (dropflag/died already log).
+        conoutf("ctf: scoreflag: '%s' (cn %d) scores flag %d (flag team %d), team %d now %d",
+                ci->name, ci->clientnum, goal, flags[goal].team, team, score);
         if(m_hold) spawnflag(goal);
         sendf(-1, 1, "rii9", N_SCOREFLAG, ci->clientnum, relay, relay >= 0 ? ++flags[relay].version : -1, goal, ++flags[goal].version, flags[goal].spawnindex, team, score, ci->state.flags);
         // Battlegrounds (v0.1.40): first to 3 captures wins on
