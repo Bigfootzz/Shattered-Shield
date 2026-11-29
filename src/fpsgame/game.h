@@ -799,6 +799,18 @@ enum
     // wire value moves. The code is shown once, at account creation or
     // until confirmed; the ack marks it shown server-side.
     N_RPG_RECOVERYACK, // c->s: player confirmed seeing the recovery code (no args)
+    // Password reset with recovery code (Nov 28): appended last so no
+    // existing wire value moves. The exchange reuses the salt flow:
+    // salt-request -> salt -> resetreq (account, code, new stored
+    // hash) -> resetok (account id, FRESH recovery code) or
+    // resetfail (reason). The fresh code rides the same recovery
+    // window + type-"confirm" gate as the creation code, and the
+    // reset also authenticates the session (server sets accountid),
+    // so the confirm ack lands. A wrong code fails WITHOUT minting
+    // anything, so the good code stays valid.
+    N_RPG_RESETREQ, // c->s: password reset (account, recovery code, new stored hash Tiger(salt + " " + new password))
+    N_RPG_RESETOK, // s->c: reset accepted (account id, fresh recovery code string)
+    N_RPG_RESETFAIL, // s->c: reset refused (reason string)
     NUMSV
 };
 
@@ -850,6 +862,7 @@ static const int msgsizes[] =               // size inclusive message token, 0 f
     N_RPG_CRAFT, 0, N_RPG_CRAFTL, 1, N_RPG_RECIPES, 0, N_RPG_CRAFTRESULT, 0,
     N_BG_QUEUE, 3, N_BG_START, 2, N_BG_CANCEL, 1, N_BG_LEAVE, 1, N_BG_LEFT, 1, N_RPG_FLOATDMG, 5, N_RPG_EMBERS, 2, N_RPG_NOTICE, 0, N_BG_POINT, 8, N_RPG_WHISPER, 0, N_RPG_CLANSAY, 0, N_RPG_SOCREQ, 0, N_RPG_SOCSYNC, 0,
     N_RPG_SALTREQ, 0, N_RPG_SALT, 0, N_RPG_LOGIN, 0, N_RPG_LOGINOK, 2, N_RPG_LOGINFAIL, 0,
+    N_RPG_RECOVERYACK, 1, N_RPG_RESETREQ, 0, N_RPG_RESETOK, 0, N_RPG_RESETFAIL, 0,
     -1
 };
 
@@ -860,7 +873,7 @@ static const int msgsizes[] =               // size inclusive message token, 0 f
 #define RR_MASTER_PORT 16962
 #define RR_MASTER_HOST "rr.master.theintercooler.com"
 
-#define PROTOCOL_VERSION 272            // bump when protocol changes (272: N_RPG_LOGINOK gains the recovery-code string + N_RPG_RECOVERYACK, Nov 28 — an old client refuses a login-expecting server at N_SERVINFO)
+#define PROTOCOL_VERSION 273            // bump when protocol changes (273: N_RPG_RESETREQ/N_RPG_RESETOK/N_RPG_RESETFAIL password reset with recovery code, Nov 28 — an old client refuses a login-expecting server at N_SERVINFO)
 #define DEMO_VERSION 1                  // bump when demo format changes
 #define DEMO_MAGIC "REVREV_DEMO"
 
@@ -1449,6 +1462,9 @@ namespace game
     extern void rpg_on_salt(const char *salt, int exists);
     extern void rpg_on_loginok(int accountid, const char *code);
     extern void rpg_on_loginfail(const char *reason);
+    extern bool rpg_reset_pending();
+    extern void rpg_on_resetok(int accountid, const char *code);
+    extern void rpg_on_resetfail(const char *reason);
     extern void rpg_clearlogin();
     extern bool rpg_introsent();
     extern void sendmapinfo();

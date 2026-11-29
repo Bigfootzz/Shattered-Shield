@@ -2028,6 +2028,15 @@ namespace game
     static string rpg_account_name = "";
     static string rpg_login_password = "";
     static bool rpg_login_inflight = false;
+    // Password reset with recovery code (Nov 28): a second inflight
+    // flow sharing the salt exchange. The new password is held only
+    // until the salt reply arrives, then hashed and cleared; the
+    // recovery code is held the same way (both are cleared on
+    // success, failure, or logout).
+    static bool rpg_reset_inflight = false;
+    static string rpg_reset_account = "";
+    static string rpg_reset_code = "";
+    static string rpg_reset_newpassword = "";
     // MMO phase 2 recovery code (Nov 28): true while a code is on
     // screen awaiting confirm; the client never needs the code value
     // again after showing it, only that one is pending.
@@ -2036,29 +2045,67 @@ namespace game
     bool rpg_isloggedin() { return rpg_logged_in; }
     int rpg_accountid() { return rpg_account_id; }
     bool rpg_login_pending() { return rpg_login_inflight; }
+    bool rpg_reset_pending() { return rpg_reset_inflight; }
+
+    // Present a recovery code through the recovery window (shared by
+    // the creation/login path and the reset path: both show the code
+    // behind the same type-"confirm" gate).
+    void rpg_present_recovery(const char *code)
+    {
+        rpg_recovery_pending = true;
+        conoutf("rpg: recovery code: %s", code);
+        defformatstring(cmd)("rpg_recoveryshow \"%s\"", code);
+        execute(cmd);
+    }
 
     void rpg_send_saltreq()
     {
-        if(!rpg_login_inflight || !rpg_account_name[0]) return;
+        if(!rpg_login_inflight && !rpg_reset_inflight) return;
+        const char *account = rpg_reset_inflight ? rpg_reset_account : rpg_account_name;
+        if(!account || !account[0]) return;
         if(!isconnected()) return;
         // Pre-N_CONNECT messages cannot use addmsg: it drops them while
         // connectionState is NONE (it only becomes CONNECTED at
         // N_WELCOME, after N_CONNECT). Send directly like sendintro.
         packetbuf p(MAXTRANS, ENET_PACKET_FLAG_RELIABLE);
         putint(p, N_RPG_SALTREQ);
-        sendstring(rpg_account_name, p);
+        sendstring(account, p);
         sendclientpacket(p.finalize(), 1);
-        conoutf("rpg: requesting salt for account '%s'", rpg_account_name);
+        conoutf("rpg: requesting salt for account '%s'", account);
     }
 
     void rpg_on_salt(const char *salt, int exists)
     {
-        if(!rpg_login_inflight) return;
+        if(!rpg_login_inflight && !rpg_reset_inflight) return;
         if(!salt || !salt[0])
         {
+            bool wasreset = rpg_reset_inflight;
             rpg_login_inflight = false;
+            rpg_reset_inflight = false;
+            rpg_reset_newpassword[0] = '\0';
             conoutf("rpg: login failed (no salt from server)");
-            execute("rpg_loginfailed \"Server did not answer. Try again.\"");
+            // A reset in flight reports on the reset screen, not login.
+            execute(wasreset ? "rpg_resetfailed \"Server did not answer. Try again.\"" : "rpg_loginfailed \"Server did not answer. Try again.\"");
+            return;
+        }
+        // Password reset (Nov 28): the salt reply answers the reset
+        // flow instead of the login flow. stored = Tiger(salt + " " +
+        // new password), same construction as account creation, so
+        // the new password never crosses the wire; the recovery code
+        // goes with it (the server checks the code before minting).
+        if(rpg_reset_inflight)
+        {
+            string combined;
+            formatstring(combined)("%s %s", salt, rpg_reset_newpassword);
+            char stored[64];
+            if(!hashstring(combined, stored, sizeof(stored))) { rpg_reset_inflight = false; rpg_reset_newpassword[0] = '\0'; return; }
+            rpg_reset_newpassword[0] = '\0';
+            packetbuf p(MAXTRANS, ENET_PACKET_FLAG_RELIABLE);
+            putint(p, N_RPG_RESETREQ);
+            sendstring(rpg_reset_account, p);
+            sendstring(rpg_reset_code, p);
+            sendstring(stored, p);
+            sendclientpacket(p.finalize(), 1);
             return;
         }
         // stored = Tiger(salt + " " + password); the server keeps the
@@ -2092,13 +2139,7 @@ namespace game
         // this account's code was never confirmed — show the recovery
         // window instead of character select. Empty code means an
         // existing, already-confirmed account: straight through.
-        if(code && code[0])
-        {
-            rpg_recovery_pending = true;
-            conoutf("rpg: recovery code: %s", code);
-            defformatstring(cmd)("rpg_recoveryshow \"%s\"", code);
-            execute(cmd);
-        }
+        if(code && code[0]) rpg_present_recovery(code);
         else execute("rpg_loginsuccess");
     }
 
@@ -2111,11 +2152,43 @@ namespace game
         execute(cmd);
     }
 
+    // Password reset with recovery code (Nov 28): RESETOK carries the
+    // account id and the FRESH recovery code. The reset authenticates
+    // the session (the server set accountid), so the fresh code goes
+    // through the same recovery window + type-"confirm" gate as the
+    // creation code; confirming it lands on character select.
+    void rpg_on_resetok(int accountid, const char *code)
+    {
+        rpg_logged_in = true;
+        rpg_account_id = accountid;
+        rpg_reset_inflight = false;
+        rpg_reset_code[0] = '\0';
+        copystring(rpg_account_name, rpg_reset_account, MAXNAMELEN+1);
+        rpg_reset_account[0] = '\0';
+        conoutf("rpg: password reset for account '%s' (id %d)", rpg_account_name, accountid);
+        if(code && code[0]) rpg_present_recovery(code);
+        else execute("rpg_loginsuccess");
+    }
+
+    void rpg_on_resetfail(const char *reason)
+    {
+        rpg_reset_inflight = false;
+        rpg_reset_code[0] = '\0';
+        rpg_reset_newpassword[0] = '\0';
+        conoutf("rpg: password reset failed: %s", reason ? reason : "");
+        defformatstring(cmd)("rpg_resetfailed \"%s\"", reason && reason[0] ? reason : "Reset failed.");
+        execute(cmd);
+    }
+
     void rpg_clearlogin()
     {
         rpg_logged_in = false;
         rpg_account_id = -1;
         rpg_login_inflight = false;
+        rpg_reset_inflight = false;
+        rpg_reset_account[0] = '\0';
+        rpg_reset_code[0] = '\0';
+        rpg_reset_newpassword[0] = '\0';
         rpg_recovery_pending = false;
         rpg_login_password[0] = '\0';
         execute("rpg_loggedout");
@@ -2147,10 +2220,45 @@ namespace game
 
     ICOMMAND(rpg_logout, "", (),
     {
-        if(!rpg_logged_in && !rpg_login_inflight) { conoutf("rpg: not logged in"); return; }
+        if(!rpg_logged_in && !rpg_login_inflight && !rpg_reset_inflight) { conoutf("rpg: not logged in"); return; }
         rpg_clearlogin();
         if(isconnected()) disconnect();
         conoutf("rpg: logged out");
+    });
+
+    // Password reset with recovery code (Nov 28): rpg_reset <account>
+    // <code> <new password> -> salt exchange (same as login), then
+    // N_RPG_RESETREQ. The new password is hashed client-side and
+    // cleared as soon as the salt reply arrives; a wrong code fails
+    // server-side WITHOUT minting, so the good code stays valid.
+    // The reset screen is a pre-character flow only: it is reachable
+    // from the login window, never from inside the world.
+    ICOMMAND(rpg_reset, "sss", (char *account, char *code, char *newpassword),
+    {
+        if(!account || !account[0] || !code || !code[0] || !newpassword || !newpassword[0])
+        {
+            conoutf("rpg: usage: rpg_reset <account> <recovery code> <new password>");
+            return;
+        }
+        if(rpg_logged_in)
+        {
+            conoutf("rpg: already logged in to '%s'; log out first to reset a password", rpg_account_name);
+            return;
+        }
+        if(rpg_login_inflight || rpg_reset_inflight)
+        {
+            conoutf("rpg: a login or reset is already in progress");
+            return;
+        }
+        filtertext(account, account, NAMEALLOWSPACES, MAXNAMELEN);
+        if(!account[0]) { conoutf("rpg: account name is empty after filtering"); return; }
+        copystring(rpg_reset_account, account, MAXNAMELEN+1);
+        copystring(rpg_reset_code, code, MAXSTRLEN-1);
+        copystring(rpg_reset_newpassword, newpassword, MAXSTRLEN-1);
+        rpg_reset_inflight = true;
+        if(!isconnected()) localconnect();
+        else if(!rpg_introsent()) rpg_send_saltreq();
+        else conoutf("rpg: already connected without login; disconnect and reconnect to reset");
     });
 
     // MMO phase 2 recovery code (Nov 28): the recovery window's

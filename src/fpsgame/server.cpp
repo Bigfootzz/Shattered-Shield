@@ -8581,6 +8581,33 @@ namespace server
                     }
                     break;
 
+                    case N_RPG_RESETREQ: // Password reset with recovery code (Nov 28): before N_CONNECT, like login
+                    {
+                        if(chan != 1) return;
+                        char account[64]; account[0] = '\0';
+                        getstring(account, p);
+                        char code[64]; code[0] = '\0';
+                        getstring(code, p);
+                        char stored[128]; stored[0] = '\0';
+                        getstring(stored, p);
+                        filtertext(account, account, NAMEALLOWSPACES, MAXNAMELEN);
+                        char freshcode[32]; freshcode[0] = '\0';
+                        int id = rpg::account_reset(account, code, stored, freshcode, sizeof(freshcode));
+                        if(id <= 0)
+                        {
+                            sendf(sender, 1, "ris", N_RPG_RESETFAIL, id < 0 ? "Wrong recovery code. Check the code and try again." : "Reset failed. Try again.");
+                            break;
+                        }
+                        // A correct code authenticates the session, the
+                        // same as a login: the confirm ack for the fresh
+                        // code needs accountid, and the client proceeds
+                        // to character select after confirming it.
+                        ci->accountid = id;
+                        conoutf("rpg: account '%s' (id %d) password reset on client %d", account, id, sender);
+                        sendf(sender, 1, "ri2s", N_RPG_RESETOK, id, freshcode);
+                    }
+                    break;
+
                     case N_CLIENT_AUTH:
                         if(ci->connectionState != CONNECTION_STATE_SERVER_HELLO) return;
                         if(chan == 1)

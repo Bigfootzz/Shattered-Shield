@@ -62,6 +62,18 @@ namespace rpg
     // account_recoveryack marks the account's recovery code shown (the
     // player confirmed it); true when a row was updated.
     bool account_recoveryack(int accountid);
+    // account_reset (Nov 28): password reset with a recovery code.
+    // Verifies code against the stored Tiger(salt + " " + code) hash
+    // (same construction as creation); on success sets the password
+    // hash to stored (Tiger(salt + " " + new password), computed by
+    // the client from the salt exchange, so the new password never
+    // crosses the wire), mints a FRESH recovery code, stores only its
+    // hash, marks it unshown, and fills freshcode with the plaintext
+    // for the recovery window. Returns the account id on success,
+    // -1 on a wrong code or unknown account, 0 on bad input. On
+    // failure NOTHING is minted or changed, so a wrong code cannot
+    // consume the good one.
+    int account_reset(const char *username, const char *code, const char *stored, char *freshcode, int maxcode);
     int account_charcount(int accountid); // owned non-bot characters
     // account_canenter: the named character may load under this account
     // (owned by it, unclaimed and under the cap, or not yet created).

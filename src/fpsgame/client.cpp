@@ -3730,7 +3730,7 @@ namespace game
                 // PLAY flow opens it before connecting).
                 if(!rpg_isloggedin())
                 {
-                    if(rpg_login_pending()) rpg_send_saltreq();
+                    if(rpg_login_pending() || rpg_reset_pending()) rpg_send_saltreq();
                     else execute("showgui login");
                 }
                 else sendintro();
@@ -4921,6 +4921,23 @@ namespace game
                 string reason;
                 getstring(reason, p);
                 rpg_on_loginfail(reason);
+                break;
+            }
+
+            case N_RPG_RESETOK: // Password reset (Nov 28): fresh code rides along, like LOGINOK
+            {
+                int accountid = getint(p);
+                string code;
+                getstring(code, p);
+                rpg_on_resetok(accountid, code);
+                break;
+            }
+
+            case N_RPG_RESETFAIL: // Password reset (Nov 28): refused, hold on the reset screen
+            {
+                string reason;
+                getstring(reason, p);
+                rpg_on_resetfail(reason);
                 break;
             }
 

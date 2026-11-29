@@ -3430,6 +3430,67 @@ namespace rpg
         sqlite3_close(cdb);
         return ok;
     }
+    // Password reset with a recovery code (Nov 28). The code is
+    // checked against the stored hash BEFORE anything is written: a
+    // wrong code returns -1 with no mint, no password change, so the
+    // good code stays valid for the next attempt. On success the
+    // password hash, the fresh recovery-code hash, and recovery_shown
+    // land in one UPDATE, and the fresh plaintext code is returned
+    // for the recovery window (the same type-"confirm" gate as the
+    // creation code).
+    int account_reset(const char *username, const char *code, const char *stored, char *freshcode, int maxcode)
+    {
+        if(!username || !username[0] || strlen(username) > 32 || !code || !code[0] || !stored || !stored[0] || !freshcode || maxcode < 20) return 0;
+        sqlite3 *cdb = chardb_open();
+        if(!cdb) return 0;
+        int result = -1;
+        sqlite3_stmt *st = NULL;
+        int id = -1;
+        char saltbuf[64]; saltbuf[0] = '\0';
+        char dbcodehash[64]; dbcodehash[0] = '\0';
+        if(sqlite3_prepare_v2(cdb, "SELECT id, salt, recovery_hash FROM accounts WHERE username=?1", -1, &st, NULL) == SQLITE_OK)
+        {
+            sqlite3_bind_text(st, 1, username, -1, SQLITE_TRANSIENT);
+            if(sqlite3_step(st) == SQLITE_ROW)
+            {
+                id = sqlite3_column_int(st, 0);
+                const char *s = (const char *)sqlite3_column_text(st, 1);
+                if(s) copystring(saltbuf, s, sizeof(saltbuf));
+                const char *h = (const char *)sqlite3_column_text(st, 2);
+                if(h) copystring(dbcodehash, h, sizeof(dbcodehash));
+            }
+            sqlite3_finalize(st);
+        }
+        // Unknown account, no code ever stored, or a code that does
+        // not hash to the stored value: reject without minting.
+        if(id <= 0 || !saltbuf[0] || !dbcodehash[0]) { sqlite3_close(cdb); return -1; }
+        char codehash[64];
+        if(!account_storedhash(saltbuf, code, codehash, sizeof(codehash)) || strcmp(codehash, dbcodehash))
+        {
+            sqlite3_close(cdb);
+            return -1;
+        }
+        char newcode[32];
+        account_makecode(newcode, sizeof(newcode));
+        char newcodehash[64];
+        if(!account_storedhash(saltbuf, newcode, newcodehash, sizeof(newcodehash))) { sqlite3_close(cdb); return 0; }
+        sqlite3_stmt *up = NULL;
+        if(sqlite3_prepare_v2(cdb, "UPDATE accounts SET hash=?1, recovery_hash=?2, recovery_shown=0 WHERE id=?3", -1, &up, NULL) == SQLITE_OK)
+        {
+            sqlite3_bind_text(up, 1, stored, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(up, 2, newcodehash, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int(up, 3, id);
+            if(sqlite3_step(up) == SQLITE_DONE && sqlite3_changes(cdb) > 0)
+            {
+                copystring(freshcode, newcode, maxcode);
+                result = id;
+                conoutf("rpg: account '%s' password reset (id %d), fresh recovery code minted", username, id);
+            }
+            sqlite3_finalize(up);
+        }
+        sqlite3_close(cdb);
+        return result;
+    }
     int account_charcount(int accountid)
     {
         if(accountid < 0) return 0;
