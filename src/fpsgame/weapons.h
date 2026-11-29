@@ -85,6 +85,7 @@ enum WeaponEffect_e
     WE_NONE     = 0 << 0,
     WE_SLIMED   = 1 << 0,
     WE_SLOWED   = 1 << 1, // Magi AoE (Nov 29): Blizzard movement slow, ~3% (RPG_SLOW_PCT, game.h); same networked-effects path as WE_SLIMED
+    WE_SLOWED_STRONG = 1 << 2, // Ranger trio (Nov 29): Crippling Shot movement slow, ~5% (RPG_SLOW_STRONG_PCT, game.h); separate bit so the two slows do not stack - updateEffects applies the stronger one only
 };
 typedef int WeaponEffect;
 

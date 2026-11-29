@@ -335,9 +335,10 @@ namespace game
                 fx.pos.add(d);
             }
             // Arrow Shot (ability 5) / Venom Shot (ability 6) / Quick Shot
-            // (ability 8, v0.1.146): render the physical arrow model,
-            // oriented along travel direction. No trail/light (plain arrow).
-            if(fx.ability == 5 || fx.ability == 6 || fx.ability == 8)
+            // (ability 8, v0.1.146) / Heartseeker (ability 15, Ranger trio,
+            // Nov 29): render the physical arrow model, oriented along
+            // travel direction. No trail/light (plain arrow).
+            if(fx.ability == 5 || fx.ability == 6 || fx.ability == 8 || fx.ability == 15)
             {
                 vec dir(fx.pos); dir.sub(fx.prev);
                 float yaw = 0, pitch = 0;
@@ -587,6 +588,8 @@ namespace game
 
     // AoE visual theme per ability (Nov 29): arcane violet, fire orange,
     // ice pale blue. The texture is the circle PNG built for the theme.
+    // Ranger trio (Nov 29): rope tan for the Crippling Shot net, gold
+    // for the Volley ring.
     static void rpg_aoetheme(int ability, vec &col, int &part, const char *&tex)
     {
         switch(ability)
@@ -594,6 +597,8 @@ namespace game
             case 10: col = vec(0.62f, 0.30f, 1.0f); part = 0x9D4DFF; tex = "packages/models/playermodels/aoe_circles/arcane/circle_arcane.png"; break;
             case 11: col = vec(1.0f, 0.45f, 0.10f); part = 0xFF7A1A; tex = "packages/models/playermodels/aoe_circles/fire/circle_fire.png"; break;
             case 12: col = vec(0.62f, 0.85f, 1.0f); part = 0xBFE8FF; tex = "packages/models/playermodels/aoe_circles/ice/circle_ice.png"; break;
+            case 13: col = vec(0.76f, 0.60f, 0.35f); part = 0xC49A58; tex = "packages/models/playermodels/aoe_circles/rope/circle_rope.png"; break;
+            case 14: col = vec(1.0f, 0.84f, 0.30f); part = 0xFFD64D; tex = "packages/models/playermodels/aoe_circles/volley/ring_volley.png"; break;
             default: col = vec(1.0f, 1.0f, 1.0f); part = 0xFFFFFF; tex = "packages/models/playermodels/aoe_circles/arcane/circle_arcane.png"; break;
         }
     }
@@ -698,6 +703,46 @@ namespace game
         glFogfv(GL_FOG_COLOR, oldfogc);
     }
 
+    // Volley falling arrows (Ranger trio, Nov 29): 10 arrows rain into
+    // the ring over the 1s telegraph, then stick until the fx ends.
+    // Landing points are deterministic from (fx id, arrow index) so
+    // every client renders the same rain without extra network traffic.
+    // Each arrow staggers ~90ms after the last, falls 70 units in 350ms
+    // (pointing down), then sticks at ground height. Called from
+    // rpg_drawaoe for Volley fx entries only.
+    static unsigned rpg_volleyhash(int id, int i)
+    {
+        unsigned h = (unsigned)(id * 2654435761u) ^ (unsigned)(i * 40503u) ^ 0x9E3779B9u;
+        h ^= h >> 13; h *= 0x5BD1E995u; h ^= h >> 15;
+        return h;
+    }
+    static void rpg_drawvolleyarrows(const rpg_aoefx &fx)
+    {
+        const rpg::aoedef *ae = rpg::abilityaoe(fx.ability);
+        if(!ae) return;
+        static const int NARROWS = 10;
+        static const int STAGGERMS = 90;
+        static const int FALLMS = 350;
+        static const float DROPHEIGHT = 70.0f;
+        loopi(NARROWS)
+        {
+            int start = fx.created + i * STAGGERMS;
+            if(lastmillis < start) continue; // not falling yet
+            unsigned h = rpg_volleyhash(fx.id, i);
+            float ang = float(h % 360) * PI / 180.0f;
+            float frac = 0.15f + 0.8f * float((h >> 9) % 100) / 100.0f;
+            float x = fx.pos.x + ae->radius * frac * cosf(ang);
+            float y = fx.pos.y + ae->radius * frac * sinf(ang);
+            float gz = rpg_groundz(x, y, fx.pos.z) + 0.5f;
+            float t = min(1.0f, float(lastmillis - start) / float(FALLMS));
+            float z = gz + DROPHEIGHT * (1.0f - t);
+            // Straight down (pitch -90); yaw spins the fletching so the
+            // arrows do not all face the same way.
+            float yaw = float(h % 360);
+            rendermodel(NULL, "playermodels/projectiles/arrow", ANIM_IDLE, vec(x, y, z), yaw, -90.0f, 0, NULL, NULL, 0, 0, 1.0f);
+        }
+    }
+
     // Draw every live AoE disc + the placing ring. Non-static: render.cpp
     // calls it from the RPG block (main pass only). The placing ring is
     // semi-transparent; a delayed telegraph is dimmer than a live zone.
@@ -720,6 +765,7 @@ namespace game
             vec col; int part; const char *tex;
             rpg_aoetheme(fx.ability, col, part, tex);
             rpg_drawaodisc(fx.pos, ae->radius, tex, fx.landed ? 255 : 200);
+            if(fx.ability == 14) rpg_drawvolleyarrows(fx); // Volley: arrows rain into the ring
         }
     }
 
@@ -2562,7 +2608,7 @@ namespace game
     // item placeholder icon_empty.png used by rpgeqicon). The table lives outside
     // the ICOMMAND because the commas in a brace-initializer would split
     // the macro arguments.
-    static const char *rpgabiconfiles[13] = {
+    static const char *rpgabiconfiles[16] = {
         "packages/ui/rpg/hud/icon_powerstrike.png", // 0 Power Strike
         "packages/ui/rpg/hud/icon_sparkbolt.png",   // 1 Spark Bolt
         "",                                          // 2 Basic (right-click)
@@ -2576,6 +2622,9 @@ namespace game
         "packages/ui/rpg/hud/icon_arcanenova.png",  // 10 Arcane Nova (Magi AoE, Nov 29)
         "packages/ui/rpg/hud/icon_flamestrike.png", // 11 Flamestrike (Magi AoE, Nov 29)
         "packages/ui/rpg/hud/icon_blizzard.png",    // 12 Blizzard (Magi AoE, Nov 29)
+        "packages/ui/rpg/hud/icon_cripplingshot.png", // 13 Crippling Shot (Ranger trio, Nov 29)
+        "packages/ui/rpg/hud/icon_volley.png",      // 14 Volley (Ranger trio, Nov 29)
+        "packages/ui/rpg/hud/icon_heartseeker.png", // 15 Heartseeker (Ranger trio, Nov 29)
     };
     ICOMMAND(rpgabicon, "i", (int *i), {
         result(rpg::validability(*i) && *i >= 0 && *i < rpg::ABILITY_COUNT && rpgabiconfiles[*i] && rpgabiconfiles[*i][0] ? rpgabiconfiles[*i] : "packages/ui/rpg/hud/icon_ability_empty.png");
@@ -4942,8 +4991,10 @@ namespace game
                 (void)tcn; (void)dmg;
                 loopvrev(rpg_projfxs) if(rpg_projfxs[i].id == id)
                 {
-                    // Arrow Shot / Quick Shot: no impact splash (plain arrow thunk)
-                    if(rpg_projfxs[i].ability != 5 && rpg_projfxs[i].ability != 8)
+                    // Arrow Shot / Quick Shot / Heartseeker: no impact splash
+                    // (plain arrow thunk). Heartseeker (15, Ranger trio,
+                    // Nov 29) is an arrow like the other two, not a spell.
+                    if(rpg_projfxs[i].ability != 5 && rpg_projfxs[i].ability != 8 && rpg_projfxs[i].ability != 15)
                     {
                         vec col; int part;
                         rpg_projfxstyle(rpg_projfxs[i].ability, col, part);
@@ -4995,6 +5046,9 @@ namespace game
                 {
                     rpg_aoefx &fx = rpg_aoefxs[i];
                     fx.landed = true;
+                    // Volley (14, Ranger trio, Nov 29): no explosion — the
+                    // arrows sticking in the ring ARE the landing visual.
+                    if(fx.ability == 14) break;
                     vec col; int part; const char *tex;
                     rpg_aoetheme(fx.ability, col, part, tex);
                     particle_splash(PART_EXPLOSION_BLUE, 14, 300, fx.pos, part, 2.2f, 120, 2);

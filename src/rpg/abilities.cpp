@@ -93,6 +93,29 @@ namespace rpg
         // Blizzard (id 12): lingering zone, 20/tick for 8s, radius 50.
         // Plus a movement slow (see the server slow debuff), ~3% for 5s.
         { "blizzard",     "Blizzard",     20000,    30,   120.0f, 20,   false, "ice",    DELIVERY_AOE_GROUND, NULL, "Magi", "A freezing storm that lingers." },
+        // RANGER TRIO (Nov 29, Ed): additive — the 3 existing Ranger
+        // shots stay, these 3 bring Ranger to 6 (5 single + 1 true AoE),
+        // matching Magi's 6. Crippling Shot is the Ranger's ONE true AoE
+        // (a zone that slows anyone stepping in, Ed's AoE definition);
+        // Volley is single-target damage with an AoE visual (ring + rain
+        // of arrows, but only one person hit); Heartseeker is the big
+        // single-target finisher (renamed from Aimed Shot, a WoW name).
+        // Mana tiering: 18+22+20 = 60 of an 80 pool at level 1, so all
+        // three back-to-back is impossible — consistent with the Magi
+        // AoE tiering (.149 balance).
+        // Crippling Shot (id 13): rope-net ground zone, 8s, radius 40.
+        // Ticks small damage + a ~5% slow (see the server slow debuff;
+        // stronger than Blizzard's ~3%, same marginal scale).
+        { "cripplingshot", "Crippling Shot", 15000,   18,   120.0f, 10,   false, "pierce", DELIVERY_AOE_GROUND, NULL, "Ranger", "A rope net that snares and slows." },
+        // Volley (id 14): single-target damage with an AoE visual. Ground
+        // placed like the Magi spells (ring cursor; selected target drops
+        // it on them), 1000ms of arrows raining in, then the hit lands on
+        // the ONE nearest target in the ring (maxtargets 1 in abilityaoe).
+        { "volley",       "Volley",       18000,    22,   120.0f, 60,   false, "pierce", DELIVERY_AOE_GROUND, NULL, "Ranger", "Arrows rain down on one target." },
+        // Heartseeker (id 15): big single-target finisher. Projectile
+        // delivery (arrow, like Arrow Shot), 90 base — the hardest
+        // single hit in the Ranger kit, 12s cooldown, 20 mana.
+        { "heartseeker",  "Heartseeker",  12000,    20,   120.0f, 90,   false, "pierce", DELIVERY_PROJECTILE, "arrow", "Ranger", "A perfect shot that finds the heart." },
     };
 
     // DoT definitions for the two v0.1.8 DoT attacks. 1s ticks x 10 = 10s.
@@ -119,9 +142,13 @@ namespace rpg
         static const aoedef nova  = { 60.0f, 40.0f, 0,    0,    0,    8, 0, 0 }; // Arcane Nova: self burst
         static const aoedef strike = { 40.0f, 40.0f, 1200, 0,    0,    8, 0, 0 }; // Flamestrike: delayed ground burst
         static const aoedef blizz = { 50.0f, 40.0f, 0,    8000, 1000, 6, 0, 3 }; // Blizzard: lingering zone + 3% slow
+        static const aoedef snare = { 40.0f, 40.0f, 0,    8000, 1000, 8, 0, 5 }; // Crippling Shot: rope-net zone + 5% slow (Ranger trio, Nov 29)
+        static const aoedef volley = { 40.0f, 40.0f, 1000, 0,    0,    1, 0, 0 }; // Volley: 1s arrow rain, ONE target (maxtargets 1)
         if(id == 10) return &nova;
         if(id == 11) return &strike;
         if(id == 12) return &blizz;
+        if(id == 13) return &snare;
+        if(id == 14) return &volley;
         return NULL;
     }
 
@@ -169,9 +196,12 @@ namespace rpg
         }
         else if(arch && !strcmp(arch, "Ranger"))
         {
-            if(n < max) out[n++] = 8; // Quick Shot (filler, slot 1 / auto-attack, v0.1.146)
-            if(n < max) out[n++] = 5; // Arrow Shot
-            if(n < max) out[n++] = 6; // Venom Shot (poison DoT, v0.1.8 fix 10)
+            if(n < max) out[n++] = 8;  // Quick Shot (filler, slot 1 / auto-attack, v0.1.146)
+            if(n < max) out[n++] = 5;  // Arrow Shot
+            if(n < max) out[n++] = 6;  // Venom Shot (poison DoT, v0.1.8 fix 10)
+            if(n < max) out[n++] = 13; // Crippling Shot (rope-net AoE snare, Ranger trio, Nov 29)
+            if(n < max) out[n++] = 14; // Volley (single-target, AoE visual, Ranger trio, Nov 29)
+            if(n < max) out[n++] = 15; // Heartseeker (finisher, Ranger trio, Nov 29)
         }
         return n;
     }

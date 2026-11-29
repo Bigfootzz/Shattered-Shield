@@ -80,7 +80,7 @@ namespace rpg
     };
     const aoedef *abilityaoe(int id); // NULL when the ability is not an AoE
 
-    const int ABILITY_COUNT = 13; // 0-7 originals + 8 Quick Shot, 9 Quick Slash (v0.1.146 fillers) + 10 Arcane Nova, 11 Flamestrike, 12 Blizzard (Magi AoE, Nov 29)
+    const int ABILITY_COUNT = 16; // 0-7 originals + 8 Quick Shot, 9 Quick Slash (v0.1.146 fillers) + 10 Arcane Nova, 11 Flamestrike, 12 Blizzard (Magi AoE, Nov 29) + 13 Crippling Shot, 14 Volley, 15 Heartseeker (Ranger trio, Nov 29)
 
     // Melee: short range, free, fast cooldown.
     // Spell: long range, costs mana, slower cooldown.

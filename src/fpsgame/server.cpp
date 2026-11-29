@@ -6539,21 +6539,26 @@ namespace server
     // maxspeed is derived in updateEffects() too, so monsters actually
     // slow down server-side. Refresh-on-tick: re-applying while slowed
     // resets the 5s clock (no stacking).
-    static void rpg_applyslow(clientinfo *target, int durationms)
+    // Ranger trio (Nov 29): pct selects the bit — 5% (Crippling Shot)
+    // uses WE_SLOWED_STRONG, anything else the 3% WE_SLOWED (Blizzard).
+    // The aoedef slowpct is the design intent; the enforced value is
+    // the matching constant (RPG_SLOW_PCT / RPG_SLOW_STRONG_PCT).
+    static void rpg_applyslow(clientinfo *target, int durationms, int pct = fpsent::RPG_SLOW_PCT)
     {
         if(!target || durationms <= 0) return;
-        loopv(target->effects) if(target->effects[i].type == WE_SLOWED)
+        WeaponEffect slowbit = pct >= fpsent::RPG_SLOW_STRONG_PCT ? WE_SLOWED_STRONG : WE_SLOWED;
+        loopv(target->effects) if(target->effects[i].type == slowbit)
         {
             target->effects[i].endTime = gamemillis + durationms;
             return;
         }
         AppliedWeaponEffect &e = target->effects.add();
         e.endTime = gamemillis + durationms;
-        e.type = WE_SLOWED;
+        e.type = slowbit;
         // Diagnostic (Nov 29, Magi AoE): the slow is client-enforced via
         // N_EFFECT, so the server log is the only headless proof it was
         // applied. Refreshes (above) stay silent to avoid per-tick spam.
-        conoutf("rpg: slow applied to '%s' for %dms", target->name, durationms);
+        conoutf("rpg: slow applied to '%s' for %dms (%d%%)", target->name, durationms, pct >= fpsent::RPG_SLOW_STRONG_PCT ? fpsent::RPG_SLOW_STRONG_PCT : fpsent::RPG_SLOW_PCT);
         fflush(stdout);
     }
 
@@ -6750,8 +6755,9 @@ namespace server
             // target standing in it, each tick, whether or not the tick's
             // damage roll hits — the cold slows you, the damage is a
             // separate roll. Applied before the damage roll so a dodged
-            // tick still slows.
-            if(zone && ae->slowpct > 0) rpg_applyslow(t, fpsent::RPG_SLOW_DURATIONMS);
+            // tick still slows. The zone's slowpct picks the bit (3%
+            // Blizzard, 5% Crippling Shot — see rpg_applyslow).
+            if(zone && ae->slowpct > 0) rpg_applyslow(t, fpsent::RPG_SLOW_DURATIONMS, ae->slowpct);
             if(rpg_aoehit(caster, t, ability, pos, damage, level)) hits++;
         }
         return hits;

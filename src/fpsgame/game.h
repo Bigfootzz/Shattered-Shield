@@ -1129,6 +1129,10 @@ struct fpsent : dynent, fpsstate
     // tuneable. Shared by the client prediction (updateEffects below) and
     // the server physics (server.cpp updateEffects).
     static const int RPG_SLOW_PCT = 3;
+    // Ranger trio (Nov 29): Crippling Shot movement slow, ~5% (Ed).
+    // Separate bit (WE_SLOWED_STRONG); the two slows do not stack, the
+    // stronger one wins (updateEffects below).
+    static const int RPG_SLOW_STRONG_PCT = 5;
     static const int RPG_SLOW_DURATIONMS = 5000; // refreshed by each Blizzard tick while inside
     int weight;                         // affects the effectiveness of hitpush
     int clientnum, privilege, lastupdate, plag, ping;
@@ -1197,7 +1201,15 @@ struct fpsent : dynent, fpsstate
         }
         // Magi AoE (Nov 29): Blizzard slow, applied after the slime halving
         // so the two stack multiplicatively. 3% is marginal by design.
-        if(effects & WE_SLOWED)
+        // Ranger trio (Nov 29): Crippling Shot slow is stronger (5%,
+        // WE_SLOWED_STRONG) and does NOT stack with the 3% slow — the
+        // stronger one wins, so standing in both a Blizzard and a net
+        // slows 5%, not 8%.
+        if(effects & WE_SLOWED_STRONG)
+        {
+            maxspeed = maxspeed * (100 - RPG_SLOW_STRONG_PCT) / 100;
+        }
+        else if(effects & WE_SLOWED)
         {
             maxspeed = maxspeed * (100 - RPG_SLOW_PCT) / 100;
         }
