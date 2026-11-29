@@ -4701,7 +4701,10 @@ namespace game
                 int hy = getint(p);
                 int hz = getint(p);
                 fpsent *d = getclient(mcn);
-                if(d && d->ai.type == ai::AI_TYPE_MONSTER && d->ai.data)
+                if(!d) conoutf("rpg: N_RPG_MOBHOME dropped: no client %d", mcn);
+                else if(d->ai.type != ai::AI_TYPE_MONSTER) conoutf("rpg: N_RPG_MOBHOME dropped: client %d is not a monster (ai.type %d)", mcn, (int)d->ai.type);
+                else if(!d->ai.data) conoutf("rpg: N_RPG_MOBHOME dropped: monster client %d has no ai.data", mcn);
+                else
                 {
                     ai::monster::MonsterAiInfo *mai = (ai::monster::MonsterAiInfo *)d->ai.data;
                     mai->rpghome = vec((float)hx, (float)hy, (float)hz);

@@ -5815,7 +5815,17 @@ namespace server
     // (same AI slot) so bot slots never leak (MAXBOTS = 32); if a slot was
     // reaped (owner left, map changed) the spawner falls back to a fresh one.
     #define RPG_AMBIENT_RESPAWN_MS 60000
-    struct rpg_ambientrec { int clientnum; int generation; int nextrespawn; int lastfight; int foecn; int fullhp; bool engaged; };
+    // Z safety net (Nov 28, Claude plan item 4): a mob whose z drops well
+    // below its anchor fell through the terrain. Evidence: Oct 21, an imp
+    // fell 68u through terrain (invisible); Nov 18, feet 4-8u embedded also
+    // fell through and the mob died every ~64s. Legit roam stays within a
+    // few units of the anchor (MOB_ROAM_RADIUS is 12u, ground near the
+    // anchors is flat), so 25u below the anchor can only be a fall, with
+    // margin on both sides. Rescue throttled per point so a bad anchor
+    // cannot spam the log.
+    #define RPG_ZSAFETY_DROP 25.0f
+    #define RPG_ZSAFETY_RETRY_MS 5000
+    struct rpg_ambientrec { int clientnum; int generation; int nextrespawn; int lastfight; int foecn; int fullhp; bool engaged; int lastzsafety; };
     static vector<rpg_ambientrec> rpg_ambients;
     static string rpg_ambientmap;
 
@@ -5932,7 +5942,7 @@ namespace server
             copystring(rpg_ambientmap, smapname);
             rpg_ambients.shrink(0);
             int n = rpg::spawnpointcount();
-            loopi(n) { rpg_ambientrec &r = rpg_ambients.add(); r.clientnum = -1; r.generation = 0; r.nextrespawn = -1; r.lastfight = 0; r.foecn = -1; r.fullhp = 0; r.engaged = false; }
+            loopi(n) { rpg_ambientrec &r = rpg_ambients.add(); r.clientnum = -1; r.generation = 0; r.nextrespawn = -1; r.lastfight = 0; r.foecn = -1; r.fullhp = 0; r.engaged = false; r.lastzsafety = 0; }
             diaglog("rpg: ambient spawns armed for rpg_01 (%d points)", n);
         }
         // AI slots need an owner: only spawn while a live player is connected
@@ -5965,6 +5975,26 @@ namespace server
             {
                 if(rpg_ambients[i].clientnum < 0) rpg_spawnsingleambient(i);
                 else rpg_respawnsingleambient(i);
+            }
+        }
+        // Z safety net (Nov 28, Claude plan item 4): runs over LIVE mobs,
+        // not just engaged ones — the fall-through deaths hit idle mobs.
+        // A rescue sets the server position and re-sends the MOBHOME, so
+        // the owning client snaps its copy back too.
+        loopv(rpg_ambients)
+        {
+            rpg_ambientrec &rec = rpg_ambients[i];
+            clientinfo *mi = rpg_ambientmob(rec);
+            if(!mi || mi->state.state != CS_ALIVE) continue;
+            const rpg::spawndef *sp = rpg::spawnpoint(i);
+            if(!sp) continue;
+            if(mi->state.o.z < sp->z - RPG_ZSAFETY_DROP && totalmillis - rec.lastzsafety > RPG_ZSAFETY_RETRY_MS)
+            {
+                rec.lastzsafety = totalmillis;
+                diaglog("rpg: z safety net: '%s' (spawn %d %s) fell to z %.0f, anchor %.0f - back home",
+                        mi->name, i, sp->area, mi->state.o.z, sp->z);
+                mi->state.o = vec(sp->x, sp->y, sp->z + 2.0f);
+                rpg_sendmobhome(mi, vec(sp->x, sp->y, sp->z));
             }
         }
     }
