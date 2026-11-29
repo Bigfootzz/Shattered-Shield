@@ -811,6 +811,14 @@ enum
     N_RPG_RESETREQ, // c->s: password reset (account, recovery code, new stored hash Tiger(salt + " " + new password))
     N_RPG_RESETOK, // s->c: reset accepted (account id, fresh recovery code string)
     N_RPG_RESETFAIL, // s->c: reset refused (reason string)
+    // Magi AoE (Nov 29): appended last so no existing wire value moves.
+    // CASTGROUND: client asks for a ground AoE (ability, x, y, z DMF ints).
+    // AOE: server announces an AoE (aoeid, castercn, ability, x, y, z, delayms).
+    // AOELAND: the delayed burst lands (aoeid). AOEEND: the AoE ends (aoeid).
+    N_RPG_CASTGROUND, // c->s: ground AoE cast request (ability, x, y, z)
+    N_RPG_AOE, // s->c: AoE announced (aoeid, castercn, ability, x, y, z, delayms)
+    N_RPG_AOELAND, // s->c: delayed AoE burst lands (aoeid)
+    N_RPG_AOEEND, // s->c: AoE ends (aoeid)
     NUMSV
 };
 
@@ -863,6 +871,7 @@ static const int msgsizes[] =               // size inclusive message token, 0 f
     N_BG_QUEUE, 3, N_BG_START, 2, N_BG_CANCEL, 1, N_BG_LEAVE, 1, N_BG_LEFT, 1, N_RPG_FLOATDMG, 5, N_RPG_EMBERS, 2, N_RPG_NOTICE, 0, N_BG_POINT, 8, N_RPG_WHISPER, 0, N_RPG_CLANSAY, 0, N_RPG_SOCREQ, 0, N_RPG_SOCSYNC, 0,
     N_RPG_SALTREQ, 0, N_RPG_SALT, 0, N_RPG_LOGIN, 0, N_RPG_LOGINOK, 2, N_RPG_LOGINFAIL, 0,
     N_RPG_RECOVERYACK, 1, N_RPG_RESETREQ, 0, N_RPG_RESETOK, 0, N_RPG_RESETFAIL, 0,
+    N_RPG_CASTGROUND, 5, N_RPG_AOE, 8, N_RPG_AOELAND, 2, N_RPG_AOEEND, 2,
     -1
 };
 
@@ -873,7 +882,7 @@ static const int msgsizes[] =               // size inclusive message token, 0 f
 #define RR_MASTER_PORT 16962
 #define RR_MASTER_HOST "rr.master.theintercooler.com"
 
-#define PROTOCOL_VERSION 273            // bump when protocol changes (273: N_RPG_RESETREQ/N_RPG_RESETOK/N_RPG_RESETFAIL password reset with recovery code, Nov 28 — an old client refuses a login-expecting server at N_SERVINFO)
+#define PROTOCOL_VERSION 274            // bump when protocol changes (274: N_RPG_CASTGROUND/N_RPG_AOE/N_RPG_AOELAND/N_RPG_AOEEND Magi AoE spells, Nov 29 — an old client refuses a login-expecting server at N_SERVINFO)
 #define DEMO_VERSION 1                  // bump when demo format changes
 #define DEMO_MAGIC "REVREV_DEMO"
 
@@ -1115,6 +1124,12 @@ struct fpsstate
 
 struct fpsent : dynent, fpsstate
 {
+    // Magi AoE (Nov 29): Blizzard movement slow, percent of maxspeed lost
+    // while WE_SLOWED is active. Marginal by design (Ed: ~3% for 5s);
+    // tuneable. Shared by the client prediction (updateEffects below) and
+    // the server physics (server.cpp updateEffects).
+    static const int RPG_SLOW_PCT = 3;
+    static const int RPG_SLOW_DURATIONMS = 5000; // refreshed by each Blizzard tick while inside
     int weight;                         // affects the effectiveness of hitpush
     int clientnum, privilege, lastupdate, plag, ping;
     int lifesequence;                   // sequence id for each respawn, used in damage test
@@ -1179,6 +1194,12 @@ struct fpsent : dynent, fpsstate
         else
         {
             maxspeed = initialSpeed;
+        }
+        // Magi AoE (Nov 29): Blizzard slow, applied after the slime halving
+        // so the two stack multiplicatively. 3% is marginal by design.
+        if(effects & WE_SLOWED)
+        {
+            maxspeed = maxspeed * (100 - RPG_SLOW_PCT) / 100;
         }
     }
     void hitpush(int damage, const vec &dir, fpsent *actor, int gun)
@@ -1467,6 +1488,7 @@ namespace game
     extern void rpg_on_resetfail(const char *reason);
     extern void rpg_clearlogin();
     extern bool rpg_introsent();
+    extern void rpg_drawaoe(); // Magi AoE (Nov 29): draw live AoE discs + the placing ring (client.cpp); called from render.cpp's RPG block
     extern void sendmapinfo();
     extern void stopdemo();
     extern void changemap(const char *name, int mode);

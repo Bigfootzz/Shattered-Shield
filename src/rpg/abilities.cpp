@@ -79,6 +79,20 @@ namespace rpg
         // Attack, range 15) so right-click at bow range did nothing.
         { "quickshot",    "Quick Shot",   1200,     3,    120.0f, 12,  false, "quick", DELIVERY_PROJECTILE, "arrow", "Ranger", "A fast arrow shot." },
         { "quickslash",   "Quick Slash",  1200,     2,    15.0f, 10,   true,  "quick", DELIVERY_INSTANT,    NULL, "Warrior", "A fast weapon slash." },
+        // MAGI AoE (Nov 29, Ed): additive — the 3 existing Magi spells stay,
+        // these 3 bring Magi to 6. Arcane Nova is the redesign of the doc's
+        // Frost Nova (same numbers, arcane theme, purple); Flamestrike is
+        // fire; Blizzard is frost. Mana tiering (.149): 20+25+30 = 75 of an
+        // 80 pool at level 1, so all three back-to-back is impossible —
+        // consistent with specials draining the pool.
+        // Arcane Nova (id 10): self burst, radius 60, no aiming (DELIVERY_AOE_SELF).
+        { "arcanenova",   "Arcane Nova",  12000,    20,   0.0f,   40,   false, "arcane", DELIVERY_AOE_SELF,   NULL, "Magi", "An arcane burst around you." },
+        // Flamestrike (id 11): ground delayed burst, 1200ms telegraph, radius 40.
+        // Plus a burn DoT (see abilitydot() below), same system as Rend's bleed.
+        { "flamestrike",  "Flamestrike",  10000,    25,   120.0f, 70,   false, "fire",   DELIVERY_AOE_GROUND, NULL, "Magi", "A fiery blast at a chosen point." },
+        // Blizzard (id 12): lingering zone, 20/tick for 8s, radius 50.
+        // Plus a movement slow (see the server slow debuff), ~3% for 5s.
+        { "blizzard",     "Blizzard",     20000,    30,   120.0f, 20,   false, "ice",    DELIVERY_AOE_GROUND, NULL, "Magi", "A freezing storm that lingers." },
     };
 
     // DoT definitions for the two v0.1.8 DoT attacks. 1s ticks x 10 = 10s.
@@ -91,8 +105,23 @@ namespace rpg
     {
         static const dotdef venom = { 10000, 1000, 5, ATTR_DEXTERITY, "poison" };
         static const dotdef rend  = { 10000, 1000, 5, ATTR_STRENGTH,  "bleed"  };
+        static const dotdef burn  = { 6000,  1000, 5, ATTR_KNOWLEDGE, "burn"   }; // Flamestrike burn (Nov 29, Ed): 6s, 1s ticks, Knowledge-scaled, same system as Rend
         if(id == 6) return &venom; // "poisonshot"
         if(id == 7) return &rend;  // "rend"
+        if(id == 11) return &burn; // "flamestrike"
+        return NULL;
+    }
+
+    // AoE definitions for the three Magi AoE spells (Nov 29). Values are
+    // the design-doc starting numbers, tune in playtest.
+    const aoedef *abilityaoe(int id)
+    {
+        static const aoedef nova  = { 60.0f, 40.0f, 0,    0,    0,    8, 0, 0 }; // Arcane Nova: self burst
+        static const aoedef strike = { 40.0f, 40.0f, 1200, 0,    0,    8, 0, 0 }; // Flamestrike: delayed ground burst
+        static const aoedef blizz = { 50.0f, 40.0f, 0,    8000, 1000, 6, 0, 3 }; // Blizzard: lingering zone + 3% slow
+        if(id == 10) return &nova;
+        if(id == 11) return &strike;
+        if(id == 12) return &blizz;
         return NULL;
     }
 
@@ -131,9 +160,12 @@ namespace rpg
         }
         else if(arch && !strcmp(arch, "Magi"))
         {
-            if(n < max) out[n++] = 1; // Spark Bolt
-            if(n < max) out[n++] = 3; // Arcane Bolt
-            if(n < max) out[n++] = 4; // Ice Bolt
+            if(n < max) out[n++] = 1;  // Spark Bolt
+            if(n < max) out[n++] = 3;  // Arcane Bolt
+            if(n < max) out[n++] = 4;  // Ice Bolt
+            if(n < max) out[n++] = 10; // Arcane Nova (Magi AoE, Nov 29)
+            if(n < max) out[n++] = 11; // Flamestrike (Magi AoE, Nov 29)
+            if(n < max) out[n++] = 12; // Blizzard (Magi AoE, Nov 29)
         }
         else if(arch && !strcmp(arch, "Ranger"))
         {

@@ -35,6 +35,11 @@ namespace rpg
                                        // range + LoS checked at release, then
                                        // tracks and lands; fizzles if target
                                        // dies first. Spark Bolt stays instant.
+    const int DELIVERY_AOE_SELF = 2;   // Magi AoE (Nov 29): burst centred on
+                                       // the caster, no aiming (Arcane Nova).
+    const int DELIVERY_AOE_GROUND = 3; // Magi AoE (Nov 29): burst or zone at
+                                       // a ground point the player places
+                                       // (Flamestrike, Blizzard).
 
     // --- damage-over-time (v0.1.8, Oct 22) ---
     // Applied server-side when a DoT ability's hit lands (instant or
@@ -55,7 +60,27 @@ namespace rpg
     };
     const dotdef *abilitydot(int id); // NULL when the ability has no DoT
 
-    const int ABILITY_COUNT = 10; // 0-7 originals + 8 Quick Shot, 9 Quick Slash (v0.1.146 fillers)
+    // --- area-of-effect (Nov 29, Magi AoE) ---
+    // Side-table like dotdef: the AoE shape/timing for an ability, shared
+    // by server (resolution, caps) and client (ring radius, telegraph).
+    // radius is horizontal, world units; zheight is the vertical tolerance
+    // around the point; delayms 0 = lands at cast; durationms 0 = single
+    // burst, >0 = lingering zone ticking every tickms.
+    struct aoedef
+    {
+        float radius;    // horizontal radius, world units
+        float zheight;   // vertical tolerance around the point (e.g. 40)
+        int   delayms;   // 0 = lands at cast; >0 = telegraph then land
+        int   durationms;// 0 = single burst; >0 = lingering zone
+        int   tickms;    // zone tick interval (ignored when durationms == 0)
+        int   maxtargets;// cap per burst or per tick (nearest kept)
+        int   falloffpct;// 0 = none; else edge damage reduced by this percent
+        int   slowpct;   // 0 = none; else movement slow percent applied to
+                         // targets in the zone each tick (Blizzard 3, Nov 29)
+    };
+    const aoedef *abilityaoe(int id); // NULL when the ability is not an AoE
+
+    const int ABILITY_COUNT = 13; // 0-7 originals + 8 Quick Shot, 9 Quick Slash (v0.1.146 fillers) + 10 Arcane Nova, 11 Flamestrike, 12 Blizzard (Magi AoE, Nov 29)
 
     // Melee: short range, free, fast cooldown.
     // Spell: long range, costs mana, slower cooldown.

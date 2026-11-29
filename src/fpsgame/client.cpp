@@ -77,9 +77,11 @@ namespace game
     // The server validates it (monster, alive, in range) and falls back to the
     // old nearest-target behavior when no selection is set (-1).
     static void rpg_facetarget(int ability); // defined with the targeting helpers below
+    static bool rpg_aoeplace(int ability); // Magi AoE (Nov 29): ground placing / target shortcut; defined with the AoE helpers below
     static void rpg_castability(int ability)
     {
         if(!player1) return;
+        if(rpg_aoeplace(ability)) return; // ground AoE: placing mode or target shortcut
         rpg_facetarget(ability); // face the selected target; yaw is client-advisory
         addmsg(N_RPG_CAST, "ri3", ability, int(player1->yaw), rpg::selectedtarget());
     }
@@ -415,6 +417,338 @@ namespace game
         rpg_facetill = totalmillis + 1000;
     }
 
+    // --- RPG: Magi AoE (Nov 29, additive) ---
+    // Ground targeting + AoE visuals. The server is authoritative for
+    // damage; the client only places the point (ground AoE) and renders
+    // visuals from N_RPG_AOE / AOELAND / AOEEND. Purely cosmetic except
+    // the placing state machine (which point the client sends).
+    static void rpg_screenwh(int &w, int &h); // defined below; the AoE cursor ray needs it before its definition
+
+    // Placing state: -1 = not placing; else the ability id being placed.
+    static int rpg_placing = -1;
+    static vec rpg_placepos;
+    static bool rpg_placevalid = false;
+
+    // Ground point under the cursor (Nov 29, Magi AoE placing): unproject
+    // the cursor pixel through the inverse MVP matrix into a world ray,
+    // then raycubepos for the first world hit. Returns false when the ray
+    // misses the world (sky). Mirrors rpg_pick's ray computation.
+    static bool rpg_groundpoint(vec &out)
+    {
+        int w = 0, h = 0; rpg_screenwh(w, h);
+        if(!camera1 || !player1 || w <= 0 || h <= 0) return false;
+        float cx = 0, cy = 0;
+        rpg::cursorget(cx, cy); rpg::cursorclamp(cx, cy, w, h); rpg::cursorget(cx, cy);
+        vec4 scr;
+        scr.x = 2.0f*cx/w - 1.0f;
+        scr.y = 1.0f - 2.0f*cy/h;
+        scr.z = 0.0f; scr.w = 1.0f;
+        vec wp = invmvpmatrix.perspectivetransform(scr);
+        vec dir = vec(wp).sub(camera1->o);
+        if(dir.magnitude() < 1e-6f) return false;
+        dir.normalize();
+        vec hitpos;
+        float d = raycubepos(camera1->o, dir, hitpos, 0, RAY_CLIPMAT|RAY_SKIPFIRST);
+        if(d < 0) return false;
+        out = hitpos;
+        return true;
+    }
+
+    // Face a ground point (Nov 29, Magi AoE): mirrors rpg_facetarget but
+    // turns toward a point instead of the selected target. Used when a
+    // ground AoE is placed so the cast visibly plays toward the ring.
+    static void rpg_facepoint(const vec &pos)
+    {
+        if(!player1 || !rpg::mapactive(getclientmap())) return;
+        vec delta(pos); delta.sub(player1->o); delta.z = 0;
+        if(delta.magnitude() < 0.01f) return;
+        float yaw, pitch;
+        vectoyawpitch(delta, yaw, pitch);
+        player1->yaw = yaw;
+        rpg_facetill = totalmillis + 1000;
+    }
+
+    // Enter ground placing for a ground AoE, or drop it on the selected
+    // target as a shortcut (Ed, Nov 29). Called from rpg_castability.
+    // Returns true when the ability was handled here (placing entered or
+    // shortcut sent) so the caller skips the normal N_RPG_CAST path.
+    static bool rpg_aoeplace(int ability)
+    {
+        if(!rpg::validability(ability)) return false;
+        const rpg::abilitydef &ab = rpg::ability(ability);
+        if(ab.delivery != rpg::DELIVERY_AOE_GROUND) return false;
+        fpsent *sel = rpg_selmon();
+        if(sel)
+        {
+            vec pos(sel->feetpos());
+            rpg_facepoint(pos);
+            addmsg(N_RPG_CASTGROUND, "ri4", ability, int(pos.x*DMF), int(pos.y*DMF), int(pos.z*DMF));
+            conoutf("rpg: %s on '%s'", ab.name, sel->name);
+            return true;
+        }
+        rpg_placing = ability;
+        rpg_placevalid = false;
+        conoutf("rpg: placing %s — left-click to drop, right-click to cancel", ab.name);
+        return true;
+    }
+
+    // Per-frame placing update (called from updatetargeting next to
+    // updateprojectilefx): refresh the clamped ground point under the
+    // cursor, and cancel placing on death, map change, a GUI opening
+    // (Esc / dialogue / inventory), or the ability going on cooldown.
+    static void rpg_updateplacing()
+    {
+        if(rpg_placing < 0) return;
+        if(!player1 || player1->state != CS_ALIVE || !rpg::mapactive(getclientmap()) || g3d_gui2dopen() || rpg::cooldownleft(rpg_placing, totalmillis) > 0)
+        {
+            // Diagnostic (Nov 29, Magi AoE): placing cancelled by the
+            // per-frame gate (death / map change / GUI / cooldown).
+            conoutf("rpg: placing cancelled (gate: alive=%d map=%d gui=%d cd=%d)", player1 && player1->state == CS_ALIVE, rpg::mapactive(getclientmap()), g3d_gui2dopen(), rpg::cooldownleft(rpg_placing, totalmillis));
+            fflush(stdout);
+            rpg_placing = -1;
+            rpg_placevalid = false;
+            return;
+        }
+        const rpg::abilitydef &ab = rpg::ability(rpg_placing);
+        vec gp;
+        if(!rpg_groundpoint(gp))
+        {
+            // Diagnostic (Nov 29, Magi AoE): the cursor ray missed the
+            // world (sky), so there is no ground point to place on.
+            if(rpg_placevalid) { conoutf("rpg: placing: ground point lost (ray missed)"); fflush(stdout); }
+            rpg_placevalid = false;
+            return;
+        }
+        // Clamp horizontally to the spell's range from the caster (the
+        // server clamps again; this keeps the ring honest on screen).
+        vec delta(gp); delta.sub(player1->o); delta.z = 0;
+        float dist = delta.magnitude();
+        if(dist > ab.range && dist > 0.01f)
+        {
+            delta.mul(ab.range / dist);
+            gp.x = player1->o.x + delta.x;
+            gp.y = player1->o.y + delta.y;
+        }
+        rpg_placepos = gp;
+        rpg_placevalid = true;
+    }
+
+    // Click routing while placing (called from rpg_doclick before the
+    // normal pick logic): left-click drops the ring (sends
+    // N_RPG_CASTGROUND at the clamped point), right-click cancels.
+    // Returns true when the click was consumed by placing.
+    static bool rpg_placingclick(int button)
+    {
+        if(rpg_placing < 0) return false;
+        // Diagnostic (Nov 29, Magi AoE): log the click + validity so a
+        // headless placing test shows whether the drop was attempted.
+        conoutf("rpg: placingclick button=%d valid=%d pos=(%.0f,%.0f,%.0f)", button, rpg_placevalid, rpg_placepos.x, rpg_placepos.y, rpg_placepos.z);
+        fflush(stdout);
+        if(button == 0)
+        {
+            if(rpg_placevalid)
+            {
+                rpg_facepoint(rpg_placepos);
+                addmsg(N_RPG_CASTGROUND, "ri4", rpg_placing, int(rpg_placepos.x*DMF), int(rpg_placepos.y*DMF), int(rpg_placepos.z*DMF));
+                conoutf("rpg: %s placed", rpg::ability(rpg_placing).name);
+            }
+            rpg_placing = -1;
+            rpg_placevalid = false;
+            return true;
+        }
+        if(button == 1)
+        {
+            rpg_placing = -1;
+            rpg_placevalid = false;
+            conoutf("rpg: placing cancelled");
+            return true;
+        }
+        return false;
+    }
+
+    // Live AoE visuals, one entry per N_RPG_AOE not yet ended. The
+    // server broadcasts AOELAND when a delayed burst lands and AOEEND
+    // when a burst/zone is done; endat is a fallback so a lost message
+    // cannot leave a ring on screen forever.
+    struct rpg_aoefx
+    {
+        int id;
+        int castercn;
+        int ability;
+        vec pos;
+        int delayms;
+        int created;
+        bool landed;
+        int landat;
+        int endat;
+        int nextemit; // next zone particle emission (lastmillis)
+    };
+    static vector<rpg_aoefx> rpg_aoefxs;
+
+    // AoE visual theme per ability (Nov 29): arcane violet, fire orange,
+    // ice pale blue. The texture is the circle PNG built for the theme.
+    static void rpg_aoetheme(int ability, vec &col, int &part, const char *&tex)
+    {
+        switch(ability)
+        {
+            case 10: col = vec(0.62f, 0.30f, 1.0f); part = 0x9D4DFF; tex = "packages/models/playermodels/aoe_circles/arcane/circle_arcane.png"; break;
+            case 11: col = vec(1.0f, 0.45f, 0.10f); part = 0xFF7A1A; tex = "packages/models/playermodels/aoe_circles/fire/circle_fire.png"; break;
+            case 12: col = vec(0.62f, 0.85f, 1.0f); part = 0xBFE8FF; tex = "packages/models/playermodels/aoe_circles/ice/circle_ice.png"; break;
+            default: col = vec(1.0f, 1.0f, 1.0f); part = 0xFFFFFF; tex = "packages/models/playermodels/aoe_circles/arcane/circle_arcane.png"; break;
+        }
+    }
+
+    // Terrain-conforming disc (Nov 29): a radial disc (32 segments x 4
+    // rings) whose every vertex is displaced to the ground height at its
+    // (x, y) via a downward raycubepos, so the full circle hugs uneven
+    // terrain instead of clipping through it like the flat target ring
+    // (render.cpp:664, one z). Drawn additive with the theme texture so
+    // the runes glow. Called from render.cpp's RPG block (main pass only).
+    struct rpg_aoevert { vec pos; float u, v; uchar r, g, b, a; };
+    static float rpg_groundz(float x, float y, float refz)
+    {
+        // Downward ray for the ground height under (x, y). Start just
+        // above the reference ground (refz + 12): high enough for gentle
+        // slopes, low enough to stay below a ceiling/roof — a ray from
+        // refz + 32 hits the roof indoors and the disc renders at ceiling
+        // height (the vertical-beam artifact in the Nov 29 headless shot).
+        // Steep ground above refz + 12 falls back to refz (flat).
+        vec from(x, y, refz + 12.0f);
+        vec hit;
+        float d = raycubepos(from, vec(0, 0, -1), hit, 0, RAY_CLIPMAT|RAY_SKIPFIRST);
+        return d >= 0 ? hit.z : refz;
+    }
+    static void rpg_aoeemit(rpg_aoevert *verts, int &n, const vec &pos, float u, float v, uchar alpha)
+    {
+        verts[n].pos = pos; verts[n].u = u; verts[n].v = v;
+        verts[n].r = 255; verts[n].g = 255; verts[n].b = 255; verts[n].a = alpha;
+        n++;
+    }
+    static void rpg_drawaodisc(const vec &center, float radius, const char *texname, uchar alpha)
+    {
+        Texture *tex = textureload(texname, 0, true, false);
+        if(!tex) return;
+        // Ring grid: centre + 4 rings x 32 segments, each vertex at the
+        // ground height under it. Radius fractions 1/4, 1/2, 3/4, 1.
+        static const int SEG = 32, RINGS = 4;
+        vec grid[RINGS + 1][SEG];
+        float uv[RINGS + 1][SEG][2];
+        grid[0][0] = center; grid[0][0].z = rpg_groundz(center.x, center.y, center.z) + 0.5f;
+        uv[0][0][0] = 0.5f; uv[0][0][1] = 0.5f;
+        loopi(RINGS)
+        {
+            float f = float(i + 1) / RINGS;
+            loopj(SEG)
+            {
+                float ang = float(j) / SEG * 2.0f * PI;
+                float cx = cosf(ang), sy = sinf(ang);
+                float x = center.x + radius * f * cx;
+                float y = center.y + radius * f * sy;
+                grid[i + 1][j] = vec(x, y, rpg_groundz(x, y, center.z) + 0.5f);
+                uv[i + 1][j][0] = 0.5f + 0.5f * f * cx;
+                uv[i + 1][j][1] = 0.5f + 0.5f * f * sy;
+            }
+        }
+        // Triangle list: centre fan (32 tris) + 3 quad bands (64 tris each).
+        static rpg_aoevert verts[672];
+        int n = 0;
+        loopj(SEG)
+        {
+            int j2 = (j + 1) % SEG;
+            rpg_aoeemit(verts, n, grid[0][0], uv[0][0][0], uv[0][0][1], alpha);
+            rpg_aoeemit(verts, n, grid[1][j], uv[1][j][0], uv[1][j][1], alpha);
+            rpg_aoeemit(verts, n, grid[1][j2], uv[1][j2][0], uv[1][j2][1], alpha);
+        }
+        for(int i = 1; i < RINGS; i++) loopj(SEG)
+        {
+            int j2 = (j + 1) % SEG;
+            rpg_aoeemit(verts, n, grid[i][j], uv[i][j][0], uv[i][j][1], alpha);
+            rpg_aoeemit(verts, n, grid[i][j2], uv[i][j2][0], uv[i][j2][1], alpha);
+            rpg_aoeemit(verts, n, grid[i + 1][j2], uv[i + 1][j2][0], uv[i + 1][j2][1], alpha);
+            rpg_aoeemit(verts, n, grid[i][j], uv[i][j][0], uv[i][j][1], alpha);
+            rpg_aoeemit(verts, n, grid[i + 1][j2], uv[i + 1][j2][0], uv[i + 1][j2][1], alpha);
+            rpg_aoeemit(verts, n, grid[i + 1][j], uv[i + 1][j][0], uv[i + 1][j][1], alpha);
+        }
+        // Additive glow (like the decal DF_ADD path): fog to black so
+        // distance fog cannot wash the glow out, polygon offset + a 0.5
+        // lift so the disc never z-fights the ground.
+        float oldfogc[4];
+        glGetFloatv(GL_FOG_COLOR, oldfogc);
+        static float zerofog[4] = { 0, 0, 0, 1 };
+        glFogfv(GL_FOG_COLOR, zerofog);
+        enablepolygonoffset(GL_POLYGON_OFFSET_FILL);
+        glDepthMask(GL_FALSE);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+        foggedshader->set();
+        glBindTexture(GL_TEXTURE_2D, tex->id);
+        glEnableClientState(GL_VERTEX_ARRAY);
+        glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+        glEnableClientState(GL_COLOR_ARRAY);
+        glVertexPointer(3, GL_FLOAT, sizeof(rpg_aoevert), &verts[0].pos);
+        glTexCoordPointer(2, GL_FLOAT, sizeof(rpg_aoevert), &verts[0].u);
+        glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(rpg_aoevert), &verts[0].r);
+        glDrawArrays(GL_TRIANGLES, 0, n);
+        glDisableClientState(GL_VERTEX_ARRAY);
+        glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+        glDisableClientState(GL_COLOR_ARRAY);
+        glDepthMask(GL_TRUE);
+        glDisable(GL_BLEND);
+        disablepolygonoffset(GL_POLYGON_OFFSET_FILL);
+        glFogfv(GL_FOG_COLOR, oldfogc);
+    }
+
+    // Draw every live AoE disc + the placing ring. Non-static: render.cpp
+    // calls it from the RPG block (main pass only). The placing ring is
+    // semi-transparent; a delayed telegraph is dimmer than a live zone.
+    void rpg_drawaoe()
+    {
+        if(!rpg::mapactive(getclientmap())) return;
+        if(rpg_placing >= 0 && rpg_placevalid)
+        {
+            const rpg::abilitydef &ab = rpg::ability(rpg_placing);
+            const rpg::aoedef *ae = rpg::abilityaoe(rpg_placing);
+            vec col; int part; const char *tex;
+            rpg_aoetheme(rpg_placing, col, part, tex);
+            rpg_drawaodisc(rpg_placepos, ae ? ae->radius : ab.range, tex, 160);
+        }
+        loopv(rpg_aoefxs)
+        {
+            const rpg_aoefx &fx = rpg_aoefxs[i];
+            const rpg::aoedef *ae = rpg::abilityaoe(fx.ability);
+            if(!ae) continue;
+            vec col; int part; const char *tex;
+            rpg_aoetheme(fx.ability, col, part, tex);
+            rpg_drawaodisc(fx.pos, ae->radius, tex, fx.landed ? 255 : 200);
+        }
+    }
+
+    // Per-frame AoE fx update (called from updatetargeting next to
+    // updateprojectilefx): drop expired entries (fallback timeout), and
+    // emit zone particles + a dynamic light for landed lingering zones.
+    static void updateaoefx()
+    {
+        if(rpg_aoefxs.empty()) return;
+        loopvrev(rpg_aoefxs)
+        {
+            rpg_aoefx &fx = rpg_aoefxs[i];
+            if(lastmillis > fx.endat) { rpg_aoefxs.remove(i); continue; }
+            const rpg::aoedef *ae = rpg::abilityaoe(fx.ability);
+            if(!ae || !fx.landed || ae->durationms <= 0) continue;
+            vec col; int part; const char *tex;
+            rpg_aoetheme(fx.ability, col, part, tex);
+            adddynlight(fx.pos, 120, col);
+            if(lastmillis >= fx.nextemit)
+            {
+                fx.nextemit = lastmillis + 150;
+                float ang = float(rand()%360) * PI / 180.0f;
+                float rr = float(rand()%100) / 100.0f * ae->radius;
+                vec p(fx.pos.x + rr*cosf(ang), fx.pos.y + rr*sinf(ang), fx.pos.z + 2.0f);
+                particle_splash(PART_GLOW, 1, 60, p, part, 1.5f, 20, 0);
+            }
+        }
+    }
+
     static void rpg_screenwh(int &w, int &h)
     {
         w = h = 0;
@@ -459,6 +793,9 @@ namespace game
         // maps; production behavior unchanged (rpg_testforce defaults 0).
         if((!rpg_testforce && !rpg::mapactive(getclientmap()))) return;
         if(!player1 || player1->state != CS_ALIVE) return;
+        // Magi AoE (Nov 29): while placing a ground AoE, clicks drop or
+        // cancel the ring — before the chat/radar/hotbar pick logic.
+        if(rpg_placingclick(button)) return;
         int w = 0; int h = 0; rpg_screenwh(w, h);
         float cx = 0; float cy = 0;
         rpg::cursorget(cx, cy); rpg::cursorclamp(cx, cy, w, h); rpg::cursorget(cx, cy);
@@ -1446,6 +1783,8 @@ namespace game
         }
         else rpg_social_lastbeat = 0;
         updateprojectilefx(); // projectile spell visuals (no-op when none)
+        updateaoefx(); // Magi AoE visuals: zone particles + fallback expiry (no-op when none)
+        rpg_updateplacing(); // Magi AoE placing: refresh the clamped ground point (no-op when not placing)
         int w, h; rpg_screenwh(w, h);
         if(w <= 0 || h <= 0) return;
         float cx, cy; rpg::cursorget(cx, cy); rpg::cursorclamp(cx, cy, w, h); rpg::cursorget(cx, cy);
@@ -2223,7 +2562,7 @@ namespace game
     // item placeholder icon_empty.png used by rpgeqicon). The table lives outside
     // the ICOMMAND because the commas in a brace-initializer would split
     // the macro arguments.
-    static const char *rpgabiconfiles[10] = {
+    static const char *rpgabiconfiles[13] = {
         "packages/ui/rpg/hud/icon_powerstrike.png", // 0 Power Strike
         "packages/ui/rpg/hud/icon_sparkbolt.png",   // 1 Spark Bolt
         "",                                          // 2 Basic (right-click)
@@ -2234,6 +2573,9 @@ namespace game
         "packages/ui/rpg/hud/icon_rend.png",        // 7 Rend
         "packages/ui/rpg/hud/icon_quickshot.png",   // 8 Quick Shot (bow art on the HUD tile, Nov 27)
         "packages/ui/rpg/hud/icon_quickslash.png",  // 9 Quick Slash (sword art on the HUD tile, Nov 27)
+        "packages/ui/rpg/hud/icon_arcanenova.png",  // 10 Arcane Nova (Magi AoE, Nov 29)
+        "packages/ui/rpg/hud/icon_flamestrike.png", // 11 Flamestrike (Magi AoE, Nov 29)
+        "packages/ui/rpg/hud/icon_blizzard.png",    // 12 Blizzard (Magi AoE, Nov 29)
     };
     ICOMMAND(rpgabicon, "i", (int *i), {
         result(rpg::validability(*i) && *i >= 0 && *i < rpg::ABILITY_COUNT && rpgabiconfiles[*i] && rpgabiconfiles[*i][0] ? rpgabiconfiles[*i] : "packages/ui/rpg/hud/icon_ability_empty.png");
@@ -4543,6 +4885,10 @@ namespace game
             {
                 int ability = getint(p), waitms = getint(p);
                 rpg::setcooldown(ability, waitms, totalmillis);
+                // Magi AoE (Nov 29): a cooldown on the placing ability
+                // cancels placing (the cast went through elsewhere, or
+                // the server put it on cooldown).
+                if(rpg_placing == ability) { rpg_placing = -1; rpg_placevalid = false; }
                 // RPG attack animation (Issue 5): this message is only sent
                 // from the server's validated rpg_cast(), so the cast landed.
                 // The RPG cast path never touches lastaction, which is why no
@@ -4613,6 +4959,54 @@ namespace game
             {
                 int id = getint(p);
                 loopvrev(rpg_projfxs) if(rpg_projfxs[i].id == id) { rpg_projfxs.remove(i); break; }
+                break;
+            }
+            // --- RPG: Magi AoE (Nov 29, additive) ---
+            // N_RPG_AOE: server created a delayed burst or lingering zone
+            // (id, castercn, ability, x, y, z as DMF ints, delayms).
+            // N_RPG_AOELAND: the delayed burst lands (burst particles).
+            // N_RPG_AOEEND: the burst/zone is done (drop the visuals).
+            // Purely cosmetic: the server owns damage and timing.
+            case N_RPG_AOE:
+            {
+                rpg_aoefx fx;
+                fx.id = getint(p);
+                fx.castercn = getint(p);
+                fx.ability = getint(p);
+                fx.pos.x = getint(p)/DMF; fx.pos.y = getint(p)/DMF; fx.pos.z = getint(p)/DMF;
+                fx.delayms = getint(p);
+                fx.created = lastmillis;
+                fx.landed = fx.delayms == 0;
+                fx.landat = lastmillis + fx.delayms;
+                const rpg::aoedef *ae = rpg::abilityaoe(fx.ability);
+                int dur = ae ? ae->durationms : 0;
+                fx.endat = fx.landat + dur + 2000; // fallback timeout (delay + duration + 2s)
+                fx.nextemit = lastmillis;
+                // Replace a stale entry with the same id (should not happen;
+                // the server never reuses an id, but a duplicate is harmless).
+                loopvrev(rpg_aoefxs) if(rpg_aoefxs[i].id == fx.id) rpg_aoefxs.remove(i);
+                rpg_aoefxs.add(fx);
+                break;
+            }
+            case N_RPG_AOELAND:
+            {
+                int id = getint(p);
+                loopvrev(rpg_aoefxs) if(rpg_aoefxs[i].id == id)
+                {
+                    rpg_aoefx &fx = rpg_aoefxs[i];
+                    fx.landed = true;
+                    vec col; int part; const char *tex;
+                    rpg_aoetheme(fx.ability, col, part, tex);
+                    particle_splash(PART_EXPLOSION_BLUE, 14, 300, fx.pos, part, 2.2f, 120, 2);
+                    adddynlight(fx.pos, 170, col, 350, 0);
+                    break;
+                }
+                break;
+            }
+            case N_RPG_AOEEND:
+            {
+                int id = getint(p);
+                loopvrev(rpg_aoefxs) if(rpg_aoefxs[i].id == id) { rpg_aoefxs.remove(i); break; }
                 break;
             }
             // Battlegrounds (v0.1.40): queue/start countdowns + floating

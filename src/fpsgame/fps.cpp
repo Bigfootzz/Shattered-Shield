@@ -2618,7 +2618,7 @@ namespace game
         // ability takes its chosen slot, unassigned slots keep the
         // auto-fill, and nothing assigned = the old order exactly.
         Texture *slottex = rpg_loadtex("packages/ui/rpg/slots/slot.png");
-        static const char *abiconfiles[10] = {
+        static const char *abiconfiles[13] = {
             "packages/ui/rpg/hud/icon_powerstrike.png", // 0 Power Strike
             "packages/ui/rpg/hud/icon_sparkbolt.png",   // 1 Spark Bolt
             NULL,                                       // 2 Basic (right-click)
@@ -2629,6 +2629,9 @@ namespace game
             "packages/ui/rpg/hud/icon_rend.png",        // 7 Rend (v0.1.8)
             "packages/ui/rpg/hud/icon_quickshot.png",   // 8 Quick Shot (bow art on the HUD tile, Nov 27)
             "packages/ui/rpg/hud/icon_quickslash.png",  // 9 Quick Slash (sword art on the HUD tile, Nov 27)
+            "packages/ui/rpg/hud/icon_arcanenova.png",  // 10 Arcane Nova (Magi AoE, Nov 29)
+            "packages/ui/rpg/hud/icon_flamestrike.png", // 11 Flamestrike (Magi AoE, Nov 29)
+            "packages/ui/rpg/hud/icon_blizzard.png",    // 12 Blizzard (Magi AoE, Nov 29)
         };
         int hudids[10];
         if(player1 && player1->name[0]) rpg::hotbarmap(player1->name, hudids, 10);
@@ -2763,7 +2766,20 @@ namespace game
                 if(ab.desc && ab.desc[0]) rpg_hudtext(ab.desc, int(tx + tpad), int(ly), tpxh);
                 ly += tpxh + 4*s;
                 // Damage / Range / Type
-                defformatstring(line2)("%d damage  |  Range %.0f  |  %s", ab.damage, ab.range, ab.melee ? "Melee" : "Ranged");
+                // Magi AoE (Nov 29): a self burst shows Self + radius
+                // (range is 0, so "Range 0" would mislead); a ground AoE
+                // shows the placement range + radius. Declared once here:
+                // defformatstring inside a bare if/else branch would scope
+                // the buffer to the branch and the hudtext below could not
+                // see it.
+                const rpg::aoedef *aetip = rpg::abilityaoe(hoverAid);
+                string line2;
+                if(ab.delivery == rpg::DELIVERY_AOE_SELF && aetip)
+                    formatstring(line2)("%d damage  |  Self  |  Radius %.0f  |  %s", ab.damage, aetip->radius, ab.melee ? "Melee" : "Ranged");
+                else if(ab.delivery == rpg::DELIVERY_AOE_GROUND && aetip)
+                    formatstring(line2)("%d damage  |  Range %.0f  |  Radius %.0f  |  %s", ab.damage, ab.range, aetip->radius, ab.melee ? "Melee" : "Ranged");
+                else
+                    formatstring(line2)("%d damage  |  Range %.0f  |  %s", ab.damage, ab.range, ab.melee ? "Melee" : "Ranged");
                 rpg_hudtext(line2, int(tx + tpad), int(ly), tpxh);
                 ly += tpxh + 4*s;
                 // Mana / Cooldown
@@ -2777,8 +2793,9 @@ namespace game
                     rpg_hudtext(line4, int(tx + tpad), int(ly), tpxh);
                     ly += tpxh + 4*s;
                 }
-                // Delivery type
-                defformatstring(line5)("%s  |  %s", ab.delivery == rpg::DELIVERY_PROJECTILE ? "Projectile" : "Instant", ab.damagetype);
+                // Delivery type (Magi AoE, Nov 29: Self burst / Ground AoE)
+                const char *delstr = ab.delivery == rpg::DELIVERY_PROJECTILE ? "Projectile" : ab.delivery == rpg::DELIVERY_AOE_SELF ? "Self burst" : ab.delivery == rpg::DELIVERY_AOE_GROUND ? "Ground AoE" : "Instant";
+                defformatstring(line5)("%s  |  %s", delstr, ab.damagetype);
                 rpg_hudtext(line5, int(tx + tpad), int(ly), tpxh);
             }
         }

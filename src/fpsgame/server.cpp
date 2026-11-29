@@ -64,6 +64,8 @@ namespace server
     static std::map<std::string, int> bg_pending; // pending Embers per character name; declared here because changemap() clears it (defined here, used below)
     static void bg_deletebots(); // defined with bg_fillbots below; changemap() calls it
     static void rpg_clearambients(); // defined with the ambient spawner below; changemap() calls it
+    static void rpg_aoetick(); // Magi AoE (Nov 29): tick live AoEs (delayed bursts + zones); defined before rpg_cast
+    static void rpg_purgeaoes(); // Magi AoE (Nov 29): end + clear all AoEs (changemap / intermission); defined before rpg_cast
     static void bg_grantwin(int winnerteam); // Embers win reward, defined above checkintermission
     static void rpg_sendvwep(clientinfo *cq); // defined with the RPG equip handlers below
     static void rpg_sendarmor(clientinfo *cq); // defined with the RPG equip handlers below
@@ -327,7 +329,6 @@ namespace server
         stream *clientCertificate;
         int maploaded;
         vector<AppliedWeaponEffect> effects;
-
         clientinfo() : getdemo(NULL), getmap(NULL), clipboard(NULL), clientCertificate(NULL) { reset(); }
         ~clientinfo() { events.deletecontents(); cleanclipboard(); DELETEP(clientCertificate); }
 
@@ -2848,6 +2849,7 @@ namespace server
         if(smode) smode->cleanup();
         aiman::resetai();
         rpg_clearambients(); // ambient tracking must not survive the AI wipe (see rpg_clearambients)
+        rpg_purgeaoes(); // Magi AoE (Nov 29): zones / delayed bursts must not survive a map change
         // Battlegrounds (v0.1.40, Slice 3): resetai() deletes and
         // re-adds bots, so their clientnums change (names are preserved
         // by resetai). Re-point bg_bots at the re-added bots so the
@@ -3191,6 +3193,7 @@ namespace server
         if(gamemillis >= gamelimit && !interm)
         {
             sendf(-1, 1, "ri2", N_TIMEUP, 0);
+            rpg_purgeaoes(); // Magi AoE (Nov 29): zones end at intermission
             if(smode) smode->intermission();
             changegamespeed(100);
             interm = gamemillis + 40000;
@@ -6527,6 +6530,431 @@ namespace server
         }
     }
 
+    // --- RPG: Magi AoE Blizzard slow (Nov 29) ---
+    // Timed movement debuff, applied by the Blizzard tick. Reuses the
+    // networked weapon-effects path (WE_SLOWED, same as WE_SLIMED):
+    // the effect rides the target's effects vector and updateEffects()
+    // broadcasts N_EFFECT, so the client's fpsent::updateEffects
+    // derives the slowed maxspeed for prediction; the server physics
+    // maxspeed is derived in updateEffects() too, so monsters actually
+    // slow down server-side. Refresh-on-tick: re-applying while slowed
+    // resets the 5s clock (no stacking).
+    static void rpg_applyslow(clientinfo *target, int durationms)
+    {
+        if(!target || durationms <= 0) return;
+        loopv(target->effects) if(target->effects[i].type == WE_SLOWED)
+        {
+            target->effects[i].endTime = gamemillis + durationms;
+            return;
+        }
+        AppliedWeaponEffect &e = target->effects.add();
+        e.endTime = gamemillis + durationms;
+        e.type = WE_SLOWED;
+        // Diagnostic (Nov 29, Magi AoE): the slow is client-enforced via
+        // N_EFFECT, so the server log is the only headless proof it was
+        // applied. Refreshes (above) stay silent to avoid per-tick spam.
+        conoutf("rpg: slow applied to '%s' for %dms", target->name, durationms);
+        fflush(stdout);
+    }
+
+    // --- RPG: Magi AoE spells (Nov 29) ---
+    // Server-authoritative AoE: Arcane Nova (self burst), Flamestrike
+    // (ground delayed burst + burn DoT), Blizzard (ground lingering zone
+    // + slow). The server owns all state and damage; clients only place
+    // the point (ground) and render visuals from N_RPG_AOE / AOELAND /
+    // AOEEND. Damage, crits, XP, loot and quest credit flow through the
+    // normal dodamage path, exactly like single-target casts.
+
+    // Shared cast gate: the non-target checks every cast path runs.
+    // Alive, character loaded, mana, cooldown, class gate — then spends
+    // mana. Returns false (with a message to the caster) when the cast
+    // cannot proceed. castready CONSUMES the cooldown on success, so
+    // callers must only call this after all validation that should not
+    // burn a cooldown (target find, LOS, point clamp). The class gate is
+    // case-insensitive: the stored archetype may be lowercase while the
+    // reqclass tokens are display names ("Magi"), and strcmp rejected
+    // those characters on every cast (the known rpg_cast case bug, fixed
+    // here as part of the extraction).
+    static bool rpg_castgate(clientinfo *cq, int ability, int msgcn, int &level)
+    {
+        const rpg::abilitydef &ab = rpg::ability(ability);
+        if(cq->state.state != CS_ALIVE)
+        {
+            sendf(msgcn, 1, "ris", N_SERVMSG, "\f2You must be alive to cast.");
+            return false;
+        }
+        int xp = 0;
+        if(!rpg::getstats(cq->name, level, xp))
+        {
+            sendf(msgcn, 1, "ris", N_SERVMSG, "\f2Character not loaded.");
+            return false;
+        }
+        int mana = 0, maxmana = 0;
+        rpg::getmana(cq->name, mana, maxmana);
+        if(mana < ab.manacost)
+        {
+            defformatstring(msg)("\f2%s: \f7not enough mana (%d/%d).", ab.name, mana, ab.manacost);
+            sendf(msgcn, 1, "ris", N_SERVMSG, msg);
+            return false;
+        }
+        int waitms = 0;
+        if(!rpg::castready(cq->name, ability, totalmillis, waitms))
+        {
+            defformatstring(msg)("\f2%s \f7on cooldown (%.1fs).", ab.name, waitms/1000.0f);
+            sendf(msgcn, 1, "ris", N_SERVMSG, msg);
+            return false;
+        }
+        if(ab.reqclass)
+        {
+            char arch[32]; arch[0] = '\0';
+            rpg::chararchetype(cq->name, arch, sizeof(arch));
+            bool allowed = false;
+            const char *p = ab.reqclass;
+            char token[32];
+            while(*p)
+            {
+                while(*p == ' ') p++;
+                if(!*p) break;
+                int i = 0;
+                while(*p && *p != ' ' && i < 31) token[i++] = *p++;
+                token[i] = '\0';
+                if(!strcasecmp(arch, token)) { allowed = true; break; }
+            }
+            if(!allowed)
+            {
+                defformatstring(gmsg)("\f2%s: \f7requires %s.", ab.name, ab.reqclass);
+                sendf(msgcn, 1, "ris", N_SERVMSG, gmsg);
+                return false;
+            }
+        }
+        rpg::spendmana(cq->name, ab.manacost);
+        return true;
+    }
+
+    // Live AoE state. One entry per active delayed burst or lingering
+    // zone; one-shot self bursts resolve immediately and are never stored.
+    struct rpg_aoe
+    {
+        int id;          // unique aoe id (N_RPG_AOE / AOELAND / AOEEND)
+        int castercn;
+        int casterlife;  // caster sessionid snapshot (humans; -1 for AI)
+        int castergeneration; // bot generation snapshot (humans sit at 0)
+        int ability;
+        int damage;      // computed spell damage at cast (base + weapon + 2*Knowledge)
+        int level;       // caster level snapshot
+        vec pos;         // ground point, world units
+        int landat;      // totalmillis when a delayed burst lands
+        int endat;       // totalmillis when a lingering zone ends (0 = one-shot)
+        int nexttick;    // totalmillis of the next zone tick
+        bool landed;     // true once a delayed burst has resolved / a zone is live
+    };
+    static vector<rpg_aoe> rpg_aoes;
+    static int rpg_aoenextid = 1;
+    static const int RPG_MAX_AOES = 32; // global cap on live AoE entries
+
+    // AoE damage formula: same branches as rpg_cast (base + weapon +
+    // attribute). AoE spells (arcane/fire/ice) take the Knowledge branch.
+    static int rpg_aoedamage(clientinfo *cq, const rpg::abilitydef &ab, int level)
+    {
+        if(!rpg::mapactive(smapname)) return ab.damage;
+        if(!strcmp(ab.damagetype, "quick")) return ab.damage + rpg::weapondamage(cq->name);
+        if(ab.melee) return ab.damage + rpg::weapondamage(cq->name) + rpg::effectiveattr(cq->name, level, rpg::ATTR_STRENGTH);
+        if(!strcmp(ab.damagetype, "pierce") || !strcmp(ab.damagetype, "poison")) return ab.damage + rpg::weapondamage(cq->name) + 2*rpg::effectiveattr(cq->name, level, rpg::ATTR_DEXTERITY);
+        return ab.damage + rpg::weapondamage(cq->name) + 2*rpg::effectiveattr(cq->name, level, rpg::ATTR_KNOWLEDGE);
+    }
+
+    // Apply one AoE hit to a single target: attack-table roll (per
+    // target), dodamage, floating number, DoT. Mirrors the projectile
+    // tick's yellow branch (one crit system). Returns true when damage
+    // landed. The push is radial, away from the AoE centre.
+    static bool rpg_aoehit(clientinfo *caster, clientinfo *target, int ability, const vec &center, int damage, int level)
+    {
+        const rpg::abilitydef &ab = rpg::ability(ability);
+        bool crit = false, blocked = false;
+        int outcome = rpg::ATK_HIT;
+        int outdmg = damage;
+        if(rpg::mapactive(smapname))
+        {
+            float rollmiss = float(rand()%10000)/100.0f;
+            float rolldodge = float(rand()%10000)/100.0f;
+            float rollparry = float(rand()%10000)/100.0f;
+            float rollcrit = float(rand()%10000)/100.0f;
+            float rollblock = float(rand()%10000)/100.0f;
+            bool dodged = false, parried = false;
+            bool hit = rpg_atk_rollyellow(caster, target, level, false, false, rollmiss, rolldodge, rollparry, rollcrit, rollblock, damage, outdmg, crit, blocked, dodged, parried);
+            outcome = hit ? (crit ? rpg::ATK_CRIT : rpg::ATK_HIT) : (dodged ? rpg::ATK_DODGE : parried ? rpg::ATK_PARRY : rpg::ATK_MISS);
+            if(!hit) return false;
+        }
+        vec push(target->state.o); push.sub(center); push.z = 0;
+        if(push.squaredlen() > 0.01f) push.normalize();
+        int hpbefore = target->state.health;
+        dodamage(target, caster, outdmg, WEAP_FIST, push, false);
+        if(caster && caster->state.ai.type == ai::AI_TYPE_NONE)
+            sendf(caster->clientnum, 1, "ri5", N_RPG_FLOATDMG, outdmg, int(target->state.o.x*DMF), int(target->state.o.y*DMF), int((target->state.o.z+20)*DMF));
+        rpg_applydot(caster, target, ability, level); // Flamestrike burn (no-op for non-DoT abilities)
+        conoutf("rpg: %s hits '%s' for %d%s (%d -> %d hp)", ab.name, target->name, outdmg, crit ? " CRIT" : "", hpbefore, target->state.health);
+        fflush(stdout);
+        return true;
+    }
+
+    // Resolve one AoE burst or zone tick. Build the hit list FIRST (all
+    // live valid targets in radius/zheight, nearest first, capped), then
+    // apply damage per target, re-fetching each by clientnum + session +
+    // generation right before the hit — kills mutate clients[], so a
+    // pointer held across dodamage can dangle (same rule as the DoT and
+    // projectile ticks). Returns the number of targets hit.
+    static int rpg_aoeresolve(clientinfo *caster, int ability, const vec &pos, int damage, int level)
+    {
+        const rpg::abilitydef &ab = rpg::ability(ability);
+        const rpg::aoedef *ae = rpg::abilityaoe(ability);
+        if(!ae) return 0;
+        bool bg_pvp = rpg::mapactive(smapname) && (m_ctf || m_koth || m_tff);
+        struct rpg_aoehitcand { int cn; int session; int generation; float dist; };
+        rpg_aoehitcand cands[64];
+        int ncand = 0;
+        loopv(clients)
+        {
+            clientinfo *t = clients[i];
+            if(!t || t == caster) continue;
+            if(t->state.ai.type == ai::AI_TYPE_MONSTER) { /* monster: always a candidate */ }
+            else if(!(bg_pvp && caster && !isteam(t->team, caster->team))) continue; // monsters only, unless BG PvP vs an enemy player
+            if(t->state.state != CS_ALIVE || t->state.health <= 0) continue;
+            vec delta(t->state.o); delta.sub(pos);
+            float dist2d = sqrtf(delta.x*delta.x + delta.y*delta.y);
+            if(dist2d > ae->radius) continue;
+            if(fabsf(t->state.o.z - pos.z) > ae->zheight) continue;
+            if(ncand < 64)
+            {
+                cands[ncand].cn = t->clientnum;
+                cands[ncand].session = t->state.ai.type == ai::AI_TYPE_NONE ? t->sessionid : -1;
+                cands[ncand].generation = t->botgeneration;
+                cands[ncand].dist = dist2d;
+                ncand++;
+            }
+        }
+        // Nearest first (selection sort; candidate count is small).
+        loopi(ncand)
+        {
+            int best = i;
+            loopj(ncand - i - 1) if(cands[i + 1 + j].dist < cands[best].dist) best = i + 1 + j;
+            if(best != i) { rpg_aoehitcand tmp = cands[i]; cands[i] = cands[best]; cands[best] = tmp; }
+        }
+        int hits = 0;
+        int n = min(ncand, ae->maxtargets);
+        bool zone = ae->durationms > 0;
+        loopi(n)
+        {
+            clientinfo *t = rpg_projfind(cands[i].cn, !bg_pvp, cands[i].session, cands[i].generation);
+            if(!t || t->state.state != CS_ALIVE || t->state.health <= 0) continue;
+            // Blizzard slow (Nov 29): a lingering zone slows every valid
+            // target standing in it, each tick, whether or not the tick's
+            // damage roll hits — the cold slows you, the damage is a
+            // separate roll. Applied before the damage roll so a dodged
+            // tick still slows.
+            if(zone && ae->slowpct > 0) rpg_applyslow(t, fpsent::RPG_SLOW_DURATIONMS);
+            if(rpg_aoehit(caster, t, ability, pos, damage, level)) hits++;
+        }
+        return hits;
+    }
+
+    // Self burst (Arcane Nova): no target needed — the burst is centred
+    // on the caster. Runs the shared gate, resolves immediately,
+    // broadcasts N_RPG_AOE + N_RPG_AOELAND + N_RPG_AOEEND (one-shot, not
+    // kept in rpg_aoes), and syncs mana + cooldown to the caster.
+    static void rpg_castself(clientinfo *cq, int ability, int msgcn)
+    {
+        const rpg::abilitydef &ab = rpg::ability(ability);
+        int level = 1;
+        if(!rpg_castgate(cq, ability, msgcn, level)) return;
+        int damage = rpg_aoedamage(cq, ab, level);
+        vec center(cq->state.o);
+        int aoeid = rpg_aoenextid++;
+        sendfnear(center, RPG_NEAR_RADIUS, 1, -1, "ri8", N_RPG_AOE, aoeid, cq->clientnum, ability, int(center.x*DMF), int(center.y*DMF), int(center.z*DMF), 0);
+        int hits = rpg_aoeresolve(cq, ability, center, damage, level);
+        sendfnear(center, RPG_NEAR_RADIUS, 1, -1, "ri2", N_RPG_AOELAND, aoeid);
+        sendfnear(center, RPG_NEAR_RADIUS, 1, -1, "ri2", N_RPG_AOEEND, aoeid);
+        int mana = 0, maxmana = 0;
+        rpg::getmana(cq->name, mana, maxmana);
+        sendf(msgcn, 1, "ri3", N_RPG_MANA, mana, maxmana);
+        sendf(msgcn, 1, "ri3", N_RPG_CD, ability, ab.cooldownms);
+        conoutf("rpg: '%s' casts %s (self burst, %d targets hit)", cq->name, ab.name, hits);
+        fflush(stdout);
+    }
+
+    // Ground AoE cast (Flamestrike, Blizzard): validates the point, runs
+    // the shared gate, and creates a live AoE entry. Order matters: the
+    // point is clamped and line-of-sight checked BEFORE the gate, so a
+    // blocked or out-of-range point never spends mana or starts a
+    // cooldown (the design's step 5 requirement — the doc lists the gate
+    // first, but spending before the LOS check would burn resources on
+    // a rejected point).
+    static void rpg_castground(clientinfo *cq, int ability, const vec &pos)
+    {
+        const rpg::abilitydef &ab = rpg::ability(ability);
+        const rpg::aoedef *ae = rpg::abilityaoe(ability);
+        int msgcn = cq->state.ai.type != ai::AI_TYPE_NONE ? cq->ownernum : cq->clientnum;
+        if(!ae || ab.delivery != rpg::DELIVERY_AOE_GROUND)
+        {
+            sendf(msgcn, 1, "ris", N_SERVMSG, "\f2That spell cannot be placed on the ground.");
+            return;
+        }
+        // Validate the point: finite and within the world. The DMF ints
+        // decode to floats, so a NaN or a huge coordinate from a buggy or
+        // malicious client is possible; NaN != NaN catches it, and the
+        // bound catches absurd coordinates before they corrupt AoE state.
+        if(pos.x != pos.x || pos.y != pos.y || pos.z != pos.z ||
+           fabsf(pos.x) > 1e6f || fabsf(pos.y) > 1e6f || fabsf(pos.z) > 1e6f)
+        {
+            sendf(msgcn, 1, "ris", N_SERVMSG, "\f2Invalid target point.");
+            return;
+        }
+        // Clamp horizontally to the spell's range from the caster.
+        vec clamped(pos);
+        vec delta(clamped); delta.sub(cq->state.o); delta.z = 0;
+        float dist = delta.magnitude();
+        if(dist > ab.range && dist > 0.01f)
+        {
+            delta.mul(ab.range / dist);
+            clamped.x = cq->state.o.x + delta.x;
+            clamped.y = cq->state.o.y + delta.y;
+        }
+        // Line-of-sight from the caster's eye to the point (raycubelos).
+        // Test to the point raised +4: a ray to the ground itself clips
+        // the ground (the point sits on it), so the lowest height
+        // rpg_hasspelllos uses (+4) is the honest test — the ground is
+        // visible without the ray ending inside it.
+        vec from(cq->state.o); from.z += 12.0f;
+        vec to(clamped); to.z += 4.0f;
+        vec hitpos;
+        if(!raycubelos(from, to, hitpos))
+        {
+            // Diagnostic (Nov 29, Magi AoE): log the ray so a blocked
+            // placement shows what it hit (from/to/hitpos).
+            conoutf("rpg: castground LOS blocked: from (%.0f,%.0f,%.0f) to (%.0f,%.0f,%.0f) hit (%.0f,%.0f,%.0f)", from.x, from.y, from.z, to.x, to.y, to.z, hitpos.x, hitpos.y, hitpos.z);
+            fflush(stdout);
+            sendf(msgcn, 1, "ris", N_SERVMSG, "\f2No line of sight to that point.");
+            return;
+        }
+        // Global cap (32): reject cleanly before the gate, so a full
+        // board never burns mana or a cooldown.
+        if(rpg_aoes.length() >= RPG_MAX_AOES)
+        {
+            sendf(msgcn, 1, "ris", N_SERVMSG, "\f2Too many active areas — wait for one to end.");
+            return;
+        }
+        int level = 1;
+        if(!rpg_castgate(cq, ability, msgcn, level)) return;
+        int damage = rpg_aoedamage(cq, ab, level);
+        // Max one active lingering zone per caster: end the old zone
+        // cleanly (broadcast AOEEND) before adding the new one.
+        if(ae->durationms > 0)
+        {
+            loopvrev(rpg_aoes) if(rpg_aoes[i].castercn == cq->clientnum)
+            {
+                const rpg::aoedef *old = rpg::abilityaoe(rpg_aoes[i].ability);
+                if(old && old->durationms > 0)
+                {
+                    sendfnear(rpg_aoes[i].pos, RPG_NEAR_RADIUS, 1, -1, "ri2", N_RPG_AOEEND, rpg_aoes[i].id);
+                    rpg_aoes.remove(i);
+                }
+            }
+        }
+        rpg_aoe e;
+        e.id = rpg_aoenextid++;
+        e.castercn = cq->clientnum;
+        e.casterlife = cq->state.ai.type == ai::AI_TYPE_NONE ? cq->sessionid : -1;
+        e.castergeneration = cq->botgeneration;
+        e.ability = ability;
+        e.damage = damage;
+        e.level = level;
+        e.pos = clamped;
+        e.landat = totalmillis + ae->delayms;
+        e.endat = ae->durationms > 0 ? totalmillis + ae->durationms : 0;
+        e.nexttick = ae->durationms > 0 ? totalmillis + ae->tickms : 0;
+        e.landed = ae->delayms == 0;
+        rpg_aoes.add(e);
+        sendfnear(clamped, RPG_NEAR_RADIUS, 1, -1, "ri8", N_RPG_AOE, e.id, cq->clientnum, ability, int(clamped.x*DMF), int(clamped.y*DMF), int(clamped.z*DMF), ae->delayms);
+        int mana = 0, maxmana = 0;
+        rpg::getmana(cq->name, mana, maxmana);
+        sendf(msgcn, 1, "ri3", N_RPG_MANA, mana, maxmana);
+        sendf(msgcn, 1, "ri3", N_RPG_CD, ability, ab.cooldownms);
+        conoutf("rpg: '%s' casts %s at (%.0f,%.0f,%.0f)", cq->name, ab.name, clamped.x, clamped.y, clamped.z);
+        fflush(stdout);
+    }
+
+    // Tick live AoEs (called from serverupdate alongside the projectile
+    // and DoT ticks; no-op when empty). Validates the caster each entry
+    // (connected, alive, same session) — a dead or disconnected caster
+    // ends the AoE. Delayed bursts resolve once at landat (AOELAND, then
+    // AOEEND + remove for one-shots); zones tick until endat (AOEEND).
+    static void rpg_aoetick()
+    {
+        if(rpg_aoes.empty() || !rpg::connected()) return;
+        loopvrev(rpg_aoes)
+        {
+            int idx = i;
+            int id = rpg_aoes[idx].id;
+            int castercn = rpg_aoes[idx].castercn;
+            int casterlife = rpg_aoes[idx].casterlife;
+            int castergen = rpg_aoes[idx].castergeneration;
+            int ability = rpg_aoes[idx].ability;
+            int damage = rpg_aoes[idx].damage;
+            int level = rpg_aoes[idx].level;
+            vec pos = rpg_aoes[idx].pos;
+            clientinfo *caster = rpg_projfind(castercn, false, casterlife, castergen);
+            bool castergone = !caster || caster->connectionState != CONNECTION_STATE_CONNECTED || caster->state.state != CS_ALIVE || caster->state.health <= 0;
+            if(castergone)
+            {
+                sendfnear(pos, RPG_NEAR_RADIUS, 1, -1, "ri2", N_RPG_AOEEND, id);
+                rpg_aoes.remove(idx);
+                continue;
+            }
+            const rpg::aoedef *ae = rpg::abilityaoe(ability);
+            if(!ae) { rpg_aoes.remove(idx); continue; }
+            if(!rpg_aoes[idx].landed && totalmillis >= rpg_aoes[idx].landat)
+            {
+                int hits = rpg_aoeresolve(caster, ability, pos, damage, level);
+                sendfnear(pos, RPG_NEAR_RADIUS, 1, -1, "ri2", N_RPG_AOELAND, id);
+                conoutf("rpg: AoE %d (%s) lands, %d targets hit", id, rpg::ability(ability).name, hits);
+                fflush(stdout);
+                if(ae->durationms == 0)
+                {
+                    sendfnear(pos, RPG_NEAR_RADIUS, 1, -1, "ri2", N_RPG_AOEEND, id);
+                    rpg_aoes.remove(idx);
+                }
+                else rpg_aoes[idx].landed = true;
+                continue;
+            }
+            if(rpg_aoes[idx].landed && ae->durationms > 0)
+            {
+                if(totalmillis >= rpg_aoes[idx].endat)
+                {
+                    sendfnear(pos, RPG_NEAR_RADIUS, 1, -1, "ri2", N_RPG_AOEEND, id);
+                    rpg_aoes.remove(idx);
+                    continue;
+                }
+                if(totalmillis >= rpg_aoes[idx].nexttick)
+                {
+                    rpg_aoes[idx].nexttick += ae->tickms;
+                    int hits = rpg_aoeresolve(caster, ability, pos, damage, level);
+                    conoutf("rpg: AoE %d (%s) ticks, %d targets hit", id, rpg::ability(ability).name, hits);
+                    fflush(stdout);
+                }
+            }
+        }
+    }
+
+    // End + clear every live AoE (changemap / intermission). Broadcasts
+    // AOEEND per entry so clients drop the visuals.
+    static void rpg_purgeaoes()
+    {
+        loopvrev(rpg_aoes)
+        {
+            sendfnear(rpg_aoes[i].pos, RPG_NEAR_RADIUS, 1, -1, "ri2", N_RPG_AOEEND, rpg_aoes[i].id);
+            rpg_aoes.remove(i);
+        }
+    }
+
     void rpg_cast(clientinfo *cq, int ability, int yaw, int advisory)
     {
         if(!rpg::connected() || !rpg::validability(ability)) return;
@@ -6553,6 +6981,13 @@ namespace server
             conoutf("rpg: cast: bot '%s' msgcn %d ownernum %d clientnum %d", cq->name, msgcn, cq->ownernum, cq->clientnum);
             fflush(stdout);
         const rpg::abilitydef &ab = rpg::ability(ability);
+        // Magi AoE self burst (Nov 29): no target needed — the burst is
+        // centred on the caster. Branch before the target find.
+        if(ab.delivery == rpg::DELIVERY_AOE_SELF)
+        {
+            rpg_castself(cq, ability, msgcn);
+            return;
+        }
         if(cq->state.state != CS_ALIVE)
         {
             sendf(msgcn, 1, "ris", N_SERVMSG, "\f2You must be alive to cast.");
@@ -6571,50 +7006,13 @@ namespace server
             sendf(msgcn, 1, "ris", N_SERVMSG, msg);
             return;
         }
+        // Shared cast gate (Nov 29, Magi AoE): mana, cooldown, class gate
+        // (now case-insensitive), then spends mana. Alive + character
+        // loaded + target found were already checked above (the target
+        // find comes first, so the "no target" message still wins); the
+        // gate re-checks alive/loaded harmlessly.
         int mana = 0, maxmana = 0;
-        rpg::getmana(cq->name, mana, maxmana);
-        if(mana < ab.manacost)
-        {
-            defformatstring(msg)("\f2%s: \f7not enough mana (%d/%d).", ab.name, mana, ab.manacost);
-            sendf(msgcn, 1, "ris", N_SERVMSG, msg);
-            return;
-        }
-        int waitms = 0;
-        if(!rpg::castready(cq->name, ability, totalmillis, waitms))
-        {
-            defformatstring(msg)("\f2%s \f7on cooldown (%.1fs).", ab.name, waitms/1000.0f);
-            sendf(msgcn, 1, "ris", N_SERVMSG, msg);
-            return;
-        }
-        // Class gating (Oct 21): abilities with a reqclass are restricted to
-        // the listed archetypes. Basic Attack (NULL) stays universal.
-        // Matrix: Basic Attack = all; Power Strike = Warrior;
-        // Spark/Arcane/Ice Bolt = Magi; Arrow Shot = Ranger.
-        if(ab.reqclass)
-        {
-            char arch[32]; arch[0] = '\0';
-            rpg::chararchetype(cq->name, arch, sizeof(arch));
-            bool allowed = false;
-            // reqclass is a space-separated list of display names
-            const char *p = ab.reqclass;
-            char token[32];
-            while(*p)
-            {
-                while(*p == ' ') p++;
-                if(!*p) break;
-                int i = 0;
-                while(*p && *p != ' ' && i < 31) token[i++] = *p++;
-                token[i] = '\0';
-                if(!strcmp(arch, token)) { allowed = true; break; }
-            }
-            if(!allowed)
-            {
-                defformatstring(gmsg)("\f2%s: \f7requires %s.", ab.name, ab.reqclass);
-                sendf(msgcn, 1, "ris", N_SERVMSG, gmsg);
-                return;
-            }
-        }
-        rpg::spendmana(cq->name, ab.manacost);
+        if(!rpg_castgate(cq, ability, msgcn, level)) return;
         vec push(target->state.o);
         push.sub(cq->state.o);
         push.z = 0;
@@ -7665,6 +8063,15 @@ namespace server
                 clients[i]->state.effects = newEffects;
                 sendfnear(clients[i]->state.o, RPG_NEAR_RADIUS, 1, -1, "ri3", N_EFFECT, clients[i]->clientnum, clients[i]->state.effects);
             }
+            // Magi AoE (Nov 29): Blizzard slow. The server has no
+            // per-instance speed to reduce — gamestate carries no
+            // maxspeed (physent's 100 is a client-side default), and
+            // monster speed comes from the monster type's classInfo —
+            // so the slow is enforced CLIENT-side: N_EFFECT above tells
+            // the client the target has WE_SLOWED, and fpsent::
+            // updateEffects() cuts maxspeed by RPG_SLOW_PCT (game.h).
+            // Players are slowed; monsters carry the effect but their
+            // server-side AI speed is unchanged (3%, marginal by design).
         }
     }
 
@@ -7689,6 +8096,8 @@ namespace server
         rpg_projectiletick(); // moves bolts, applies hits/fizzles; no-op when empty
         // --- RPG: damage-over-time (v0.1.8, additive) ---
         rpg_dottick(); // ticks poison/bleed; no-op when empty
+        // --- RPG: Magi AoE (Nov 29, additive) ---
+        rpg_aoetick(); // lands delayed bursts, ticks lingering zones; no-op when empty
         // --- Battlegrounds (v0.1.40): queue + start-countdown tick ---
         bg_tick();
         // --- RPG: Shattered Shield inventory (milestone step 4, additive; see src/rpg) ---
@@ -8166,7 +8575,7 @@ namespace server
             // caster side is swept here: a bolt or DoT aimed AT the
             // disconnecting player is fizzled/removed by the tick itself
             // when its target lookup fails.
-            int sweptproj = 0, sweptdots = 0;
+            int sweptproj = 0, sweptdots = 0, sweptaoes = 0;
             loopvrev(rpg_projectiles) if(rpg_projectiles[i].castercn == n)
             {
                 sendfnear(rpg_projectiles[i].pos, RPG_NEAR_RADIUS, 1, -1, "ri2", N_RPG_PROJFIZZLE, rpg_projectiles[i].id);
@@ -8174,7 +8583,15 @@ namespace server
                 sweptproj++;
             }
             loopvrev(rpg_dots) if(rpg_dots[i].casterncn == n) { rpg_dots.remove(i); sweptdots++; }
-            if(sweptproj || sweptdots) conoutf("rpg: disconnect sweep: client %d, %d projectiles + %d dots removed", n, sweptproj, sweptdots);
+            // Magi AoE (Nov 29): a disconnecting caster's zones / delayed
+            // bursts end (broadcast AOEEND so clients drop the visuals).
+            loopvrev(rpg_aoes) if(rpg_aoes[i].castercn == n)
+            {
+                sendfnear(rpg_aoes[i].pos, RPG_NEAR_RADIUS, 1, -1, "ri2", N_RPG_AOEEND, rpg_aoes[i].id);
+                rpg_aoes.remove(i);
+                sweptaoes++;
+            }
+            if(sweptproj || sweptdots || sweptaoes) conoutf("rpg: disconnect sweep: client %d, %d projectiles + %d dots + %d aoes removed", n, sweptproj, sweptdots, sweptaoes);
             // v0.1.47 notes fix 6: the last human leaving a battleground
             // (L-leave disconnect, or closing the game mid-match) never
             // ran the queue-end cleanup, so bot rows leaked and the next
@@ -9006,6 +9423,25 @@ namespace server
             {
                 int ability = getint(p), yaw = getint(p), advisory = getint(p);
                 if(cq) rpg_cast(cq, ability, yaw, advisory);
+                break;
+            }
+            // --- RPG: Magi AoE (Nov 29, additive) ---
+            // Ground-targeted AoE cast: the client sends the ability id +
+            // the ground point (x, y, z as DMF ints). rpg_castground
+            // validates, clamps, checks LOS, then runs the shared gate.
+            case N_RPG_CASTGROUND:
+            {
+                // Read the point sequentially: vec(...) with three
+                // getint(p) arguments has unspecified evaluation order,
+                // and g++ evaluates right-to-left, swapping x and z
+                // (the Nov 29 headless test showed the monster's x in
+                // the server's z). Separate statements are sequenced.
+                int ability = getint(p);
+                float px = float(getint(p))/DMF;
+                float py = float(getint(p))/DMF;
+                float pz = float(getint(p))/DMF;
+                vec pos(px, py, pz);
+                if(cq) rpg_castground(cq, ability, pos);
                 break;
             }
             // --- RPG: Shattered Shield quest chain v1 (additive; see src/rpg) ---

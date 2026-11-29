@@ -84,6 +84,7 @@ enum WeaponEffect_e
 {
     WE_NONE     = 0 << 0,
     WE_SLIMED   = 1 << 0,
+    WE_SLOWED   = 1 << 1, // Magi AoE (Nov 29): Blizzard movement slow, ~3% (RPG_SLOW_PCT, game.h); same networked-effects path as WE_SLIMED
 };
 typedef int WeaponEffect;
 

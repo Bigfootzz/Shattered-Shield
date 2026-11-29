@@ -711,6 +711,9 @@ namespace game
                     glEnd();
                     glEnable(GL_TEXTURE_2D);
                 }
+                // Magi AoE (Nov 29): live AoE discs + the placing ring,
+                // terrain-conforming (client.cpp rpg_drawaoe).
+                rpg_drawaoe();
             }
         }
         rendermovables();
