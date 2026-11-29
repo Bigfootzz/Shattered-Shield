@@ -2544,6 +2544,17 @@ namespace server
             rpg_testspawn_cn = -1; rpg_testspawn_hp = 0;
             return;
         }
+        // Rotting Champion (quest 3): designed 400 HP. spawnstate() inside
+        // sendspawn() resets HP to the zombie type base (180), and the
+        // character lookup below fails for a mob name, so the 400 set in
+        // rpg_spawnchampion never survived (Nov 29 playtest: the champion
+        // actually had 180). Re-apply it here, where the spawn pipeline
+        // settles HP; setchampioncn runs before sendspawn so this sees it.
+        if(ci->clientnum == rpg::championcn() && ci->botgeneration == rpg::championgen())
+        {
+            ci->state.maxhealth = ci->state.health = 400;
+            return;
+        }
         int rpg_lvl = 1, rpg_xp = 0;
         if(!rpg::getstats(ci->name, rpg_lvl, rpg_xp)) return;
         gamestate &gs = ci->state;
@@ -5791,19 +5802,29 @@ namespace server
         }
         clientinfo *mi = aiman::addai(50, -1, ai::AI_TYPE_MONSTER);
         if(!mi) { rpg_qmsg(cq, "Elder Maren: ...the champion does not answer. (no AI slot)"); return; }
-        makeInfected(mi, monster::getRandomType(), false);
+        int champtype = monster::getRandomType();
+        makeInfected(mi, champtype, false);
         copystring(mi->name, "Rotting Champion", MAXNAMELEN+1);
         mi->state.state = CS_ALIVE;
         aiman::reinitai(mi);
         // champion tuning: 400 HP (roughly 3x a normal zombie). Damage stays
         // per-type (standard) — per-instance damage would need AI changes.
+        // NOTE: spawnstate() inside sendspawn() resets HP to the zombie type
+        // base (180); rpg_applyspawnhealth() re-applies the 400 below, once
+        // the champion is registered (setchampioncn, before sendspawn).
         mi->state.maxhealth = mi->state.health = 400;
         const rpg::npcdef *nd = rpg::npcat(0);
-        if(nd) mi->state.o = vec(nd->x + 8.0f, nd->y + 8.0f, nd->z);
+        // Nov 29 (playtest): Maren's z is GROUND level, but a mob's origin
+        // sits at ground + eyeheight. Spawning at nd->z buried the champion
+        // ~15u in the floor, so the physics ejected it downward and it fell
+        // through the world and died unseen — the same "feet embedded" bug
+        // the ambient spawn table had on Nov 18. Raise the spawn by the
+        // rolled type's eyeheight (+2u margin, same as the MOBHOME place).
+        if(nd) mi->state.o = vec(nd->x + 8.0f, nd->y + 8.0f, nd->z + monster::getMonsterType(champtype).modelInfo.eyeheight + 2.0f);
         else mi->state.o = cq->state.o;
+        rpg::setchampioncn(mi->clientnum, mi->botgeneration);
         extern void sendspawn(clientinfo *ci);
         sendspawn(mi);
-        rpg::setchampioncn(mi->clientnum, mi->botgeneration);
         // mob behaviour (Oct 20): anchor the champion where it rose and
         // remember its real full HP from the settled spawn pipeline.
         rpg_sendmobhome(mi, mi->state.o);
