@@ -371,14 +371,21 @@ namespace rpg
     // change: put the type key in `type`; the server resolves it to a
     // monster type id ("zombie" = random zombie today; bestiary keys will
     // resolve in the same place when those types land in monster.cpp).
+    // Content lives in data/rpg/spawns_<map>.cfg, loaded by loadspawns()
+    // at map load (same pattern as loadnpcs/loadquests); the hardcoded
+    // FALLBACK_SPAWNS[] in rpg.cpp is used when the file is missing or
+    // unparsable on rpg_01. type/area are fixed arrays (not pointers) so
+    // a cfg-loaded row owns its strings and spawnpoint() stays stable.
+    enum { MAXSPAWNS = 32 };
     struct spawndef
     {
-        const char *type;   // monster set key, e.g. "zombie"
-        float x, y, z;      // feet position on the map (spawner nudges +2)
-        const char *area;   // human label for logs/docs, e.g. "south fields"
+        char type[32];   // monster set key, e.g. "zombie"
+        float x, y, z;   // feet position on the map (spawner nudges +2)
+        char area[64];   // human label for logs/docs, e.g. "south fields"
     };
     int spawnpointcount();
     const spawndef *spawnpoint(int i); // NULL when out of range
+    bool loadspawns(const char *mapname);
 
     // --- quest engine v2 (data-driven): quest + dialogue definitions ---
     // Quests, their staged objectives, and NPC dialogue node graphs are

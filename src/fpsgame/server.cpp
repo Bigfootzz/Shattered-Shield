@@ -2867,6 +2867,11 @@ namespace server
         // Only on a real map load: an empty map has no NPC table to resolve
         // against, and quests are not needed there.
         if(s && s[0]) rpg::loadquests();
+        // --- RPG: spawn table load (Nov 28, Claude plan item 5) ---
+        // Spawn points are content now (data/rpg/spawns_<map>.cfg), loaded
+        // after quests on every map change, same hook as loadnpcs/loadquests.
+        // Falls back to the hardcoded table when the file is missing.
+        if(s && s[0]) rpg::loadspawns(s);
         // --- RPG: quest cache reload (quest-save load-drop fix) ---
         // ENTER WORLD connects before the first map change, so the
         // connect-time questcacheload ran with zero quest definitions and

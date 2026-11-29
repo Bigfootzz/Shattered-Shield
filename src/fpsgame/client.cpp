@@ -2640,6 +2640,9 @@ namespace game
         // Only on a real map load: an empty map has no NPC table to resolve
         // against, and quests are not needed there.
         if(name && name[0]) rpg::loadquests();
+        // --- RPG: spawn table load (Nov 28, Claude plan item 5) ---
+        // Same hook as the server: spawns are content (data/rpg/spawns_<map>.cfg).
+        if(name && name[0]) rpg::loadspawns(name);
         // --- RPG: Shattered Shield (load-time fix, Oct 22) ---
         // Warm the quest-giver NPC models BEFORE load_world() queues and
         // flushes. game::preload() runs before startmap() publishes the new

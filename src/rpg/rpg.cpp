@@ -2025,7 +2025,7 @@ namespace rpg
     // 2900,2900 / 2500,3100) were DELETED — the .137 height fix put them on
     // the mountaintops where players cannot reach them, so they are not
     // needed. 12 points -> 9, 10 imps -> 7.
-    static const spawndef SPAWNS[] =
+    static const spawndef FALLBACK_SPAWNS[] =
     {
         // v0.1.24: the five southern spawns were on high ground (z 2277-2383)
         // that players cannot reach on foot (Ed: "most of the imps are on
@@ -2054,10 +2054,109 @@ namespace rpg
         { "forest giant", 1715.0f, 3765.0f, 2226.0f, "giant clearing 3" },
         { "forest giant", 1719.0f, 3634.0f, 2226.0f, "giant clearing 4" },
     };
-    static const int SPAWN_COUNT = sizeof(SPAWNS)/sizeof(SPAWNS[0]);
+    static const int FALLBACK_SPAWN_COUNT = sizeof(FALLBACK_SPAWNS)/sizeof(FALLBACK_SPAWNS[0]);
 
-    int spawnpointcount() { return SPAWN_COUNT; }
-    const spawndef *spawnpoint(int i) { return (i >= 0 && i < SPAWN_COUNT) ? &SPAWNS[i] : NULL; }
+    // Runtime table: cfg-loaded when a spawns_<map>.cfg parses, else the
+    // fallback above. Before any loadspawns() call the table reads as the
+    // fallback, so early spawnpointcount() calls (model preload) match the
+    // old always-available behaviour exactly.
+    static spawndef loaded_spawns[MAXSPAWNS];
+    static int nloaded_spawns = 0;
+    static char loaded_spawn_map[128] = "";
+    static bool spawns_loaded = false;
+
+    int spawnpointcount() { return spawns_loaded ? nloaded_spawns : FALLBACK_SPAWN_COUNT; }
+    const spawndef *spawnpoint(int i)
+    {
+        if(spawns_loaded) return (i >= 0 && i < nloaded_spawns) ? &loaded_spawns[i] : NULL;
+        return (i >= 0 && i < FALLBACK_SPAWN_COUNT) ? &FALLBACK_SPAWNS[i] : NULL;
+    }
+
+    // ---- spawn content (same pattern as npcs.cpp) ----
+    struct sparse
+    {
+        int errors;
+        sparse() : errors(0) {}
+    };
+    static sparse SP;
+
+    static bool sline(const char *cmd, int argc, const char *argv[], std::string &err)
+    {
+        #define SERR(...) do { \
+            char _b[256]; formatstring(_b)(__VA_ARGS__); \
+            err = _b; SP.errors++; return false; } while(0)
+        if(!strcmp(cmd, "ss_spawn"))
+        {
+            if(argc != 5) SERR("ss_spawn takes 5 args (type x y z area)");
+            if(nloaded_spawns >= MAXSPAWNS) SERR("too many spawns (max %d)", MAXSPAWNS);
+            if(!argv[0][0]) SERR("ss_spawn: empty type");
+            if(!argv[4][0]) SERR("ss_spawn: empty area");
+            spawndef &sd = loaded_spawns[nloaded_spawns];
+            memset(&sd, 0, sizeof(sd));
+            copystring(sd.type, argv[0], sizeof(sd.type));
+            sd.x = (float)atof(argv[1]);
+            sd.y = (float)atof(argv[2]);
+            sd.z = (float)atof(argv[3]);
+            copystring(sd.area, argv[4], sizeof(sd.area));
+            nloaded_spawns++;
+            return true;
+        }
+        SERR("unknown spawn directive '%s'", cmd);
+        #undef SERR
+    }
+
+    bool loadspawns(const char *mapname)
+    {
+        if(!mapname || !mapname[0]) return false;
+        // Already loaded for this map: no-op (a failed parse never restores
+        // the previous map's table).
+        if(spawns_loaded && !strcmp(loaded_spawn_map, mapname)) return nloaded_spawns > 0;
+        bool isrpgworld = !strcmp(mapname, "rpg_01");
+        defformatstring(path)("data/rpg/spawns_%s.cfg", mapname);
+        nloaded_spawns = 0;
+        if(!contentfileexists(path))
+        {
+            if(isrpgworld)
+            {
+                conoutf("rpg: spawns: %s missing - using hardcoded fallback spawns", path);
+                for(int i = 0; i < FALLBACK_SPAWN_COUNT; i++) loaded_spawns[i] = FALLBACK_SPAWNS[i];
+                nloaded_spawns = FALLBACK_SPAWN_COUNT;
+            }
+            else conoutf("rpg: spawns: %s missing - no spawns on this map", path);
+            copystring(loaded_spawn_map, mapname, sizeof(loaded_spawn_map));
+            spawns_loaded = true;
+            return false;
+        }
+        SP = sparse();
+        std::string err;
+        if(!parsecontentfile(path, sline, err))
+        {
+            conoutf("rpg: spawns: %s parse failed (%s) - %s", path, err.c_str(), isrpgworld ? "using fallback spawns" : "no spawns on this map");
+            if(isrpgworld)
+            {
+                for(int i = 0; i < FALLBACK_SPAWN_COUNT; i++) loaded_spawns[i] = FALLBACK_SPAWNS[i];
+                nloaded_spawns = FALLBACK_SPAWN_COUNT;
+            }
+            copystring(loaded_spawn_map, mapname, sizeof(loaded_spawn_map));
+            spawns_loaded = true;
+            return false;
+        }
+        if(isrpgworld && nloaded_spawns == 0)
+        {
+            conoutf("rpg: spawns: %s parsed zero spawns - using fallback spawns", path);
+            for(int i = 0; i < FALLBACK_SPAWN_COUNT; i++) loaded_spawns[i] = FALLBACK_SPAWNS[i];
+            nloaded_spawns = FALLBACK_SPAWN_COUNT;
+            copystring(loaded_spawn_map, mapname, sizeof(loaded_spawn_map));
+            spawns_loaded = true;
+            return false;
+        }
+        copystring(loaded_spawn_map, mapname, sizeof(loaded_spawn_map));
+        spawns_loaded = true;
+        conoutf("rpg: spawns: %d points loaded from %s", nloaded_spawns, path);
+        for(int i = 0; i < nloaded_spawns; i++)
+            conoutf("rpg: spawns: %d: '%s' at (%.0f, %.0f, %.0f) %s", i, loaded_spawns[i].type, loaded_spawns[i].x, loaded_spawns[i].y, loaded_spawns[i].z, loaded_spawns[i].area);
+        return true;
+    }
 
     // Quest engine v2: quest definitions are content now (data/rpg/quests.cfg,
     // parsed by loadquests() in quests.cpp). validquest() is the single range
