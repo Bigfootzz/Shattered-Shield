@@ -4073,7 +4073,13 @@ namespace server
             int have = 0, need = 0;
             rpg::questprogress(cq->name, qd->qid, have, need);
             sendf(cq->clientnum, 1, "ri5", N_RPG_QUEST, qd->qid, st, have, need);
-            char objtext[160];
+            // MAXSTRLEN, not 160: rpg_questobjtext formats via formatstring(),
+            // which assumes a MAXSTRLEN buffer and unconditionally writes the
+            // terminator at [MAXSTRLEN-1] (tools.h vformatstring). A 160-byte
+            // buffer let that NUL land 99 bytes past the end, corrupting the
+            // caller's stack (dodamage's spilled target pointer) and crashing
+            // the loot/N_DIED sendfnear on any quest-credit kill.
+            char objtext[MAXSTRLEN];
             rpg_questobjtext(cq->name, qd->qid, objtext, sizeof(objtext));
             sendf(cq->clientnum, 1, "riis", N_RPG_QTEXT, qd->qid, objtext);
         }
