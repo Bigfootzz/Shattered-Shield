@@ -1718,7 +1718,8 @@ namespace rpg
     // Warrior shield), filled by N_RPG_ARMOR with slot SLOT_OFFHAND.
     // Mirrors capemap; the render code reads it via offhandfor() and only
     // renders the off-hand item when one is actually equipped. The tag is
-    // tag_offhand on the left hand (hand_l) in each player model's iqm.cfg.
+    // tag_offhand — on hand_l for the Magi's orb, but on lowerarm_l (outside
+    // of the forearm, at the wrist) for the Warrior's shield (Ed, Nov 29).
     static std::map<int, std::string> offhandmap; // clientnum -> model path
 
     void setoffhand(int clientnum, const char *path)
