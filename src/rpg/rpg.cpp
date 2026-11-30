@@ -599,6 +599,13 @@ namespace rpg
                 additem(name, "pvp_magi_book", 1);
                 equipitem(name, "pvp_magi_book");
             }
+            // Warrior also starts with the Iron Buckler in the off-hand
+            // (Ed, Nov 29): the shield is part of the Warrior from level 1.
+            if(!strcmp(arch, "Warrior") && finditem("pvp_warrior_shield") >= 0)
+            {
+                additem(name, "pvp_warrior_shield", 1);
+                equipitem(name, "pvp_warrior_shield");
+            }
             additem(name, "health_potion", 2);
         }
         // v0.1.8 fix 9 (migration): rangers created before the bow starter
@@ -658,6 +665,21 @@ namespace rpg
                     additem(name, "pvp_magi_book", 1);
                     if(equipitem(name, "pvp_magi_book"))
                         conoutf("rpg: '%s' (Magi) issued a Liber Umbrarum", name);
+                }
+            }
+            // Iron Buckler migration (mirror of the book migration):
+            // Warriors created before the shield starter kit keep
+            // everything they own; grant + equip an Iron Buckler only
+            // if they don't have one. Nothing is ever removed.
+            if(!strcmp(march, "Warrior") &&
+               finditem("pvp_warrior_shield") >= 0 && itemcount(name, "pvp_warrior_shield") <= 0)
+            {
+                int offhand = equippeditem(name, SLOT_OFFHAND);
+                if(offhand < 0 || strcmp(item(offhand).id, "pvp_warrior_shield"))
+                {
+                    additem(name, "pvp_warrior_shield", 1);
+                    if(equipitem(name, "pvp_warrior_shield"))
+                        conoutf("rpg: '%s' (Warrior) issued an Iron Buckler", name);
                 }
             }
         }
