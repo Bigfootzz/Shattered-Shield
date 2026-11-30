@@ -2618,7 +2618,7 @@ namespace game
         // ability takes its chosen slot, unassigned slots keep the
         // auto-fill, and nothing assigned = the old order exactly.
         Texture *slottex = rpg_loadtex("packages/ui/rpg/slots/slot.png");
-        static const char *abiconfiles[16] = {
+        static const char *abiconfiles[19] = {
             "packages/ui/rpg/hud/icon_powerstrike.png", // 0 Power Strike
             "packages/ui/rpg/hud/icon_sparkbolt.png",   // 1 Spark Bolt
             NULL,                                       // 2 Basic (right-click)
@@ -2635,6 +2635,9 @@ namespace game
             "packages/ui/rpg/hud/icon_cripplingshot.png", // 13 Crippling Shot (Ranger trio, Nov 29)
             "packages/ui/rpg/hud/icon_volley.png",      // 14 Volley (Ranger trio, Nov 29)
             "packages/ui/rpg/hud/icon_heartseeker.png", // 15 Heartseeker (Ranger trio, Nov 29)
+            "packages/ui/rpg/hud/icon_shieldsmash.png", // 16 Shield Smash (Warrior trio, Nov 29)
+            "packages/ui/rpg/hud/icon_concussiveblow.png", // 17 Concussive Blow (Warrior trio, Nov 29)
+            "packages/ui/rpg/hud/icon_sweepingblow.png", // 18 Sweeping Blow (Warrior trio, Nov 29)
         };
         int hudids[10];
         if(player1 && player1->name[0]) rpg::hotbarmap(player1->name, hudids, 10);

@@ -116,6 +116,36 @@ namespace rpg
         // delivery (arrow, like Arrow Shot), 90 base — the hardest
         // single hit in the Ranger kit, 12s cooldown, 20 mana.
         { "heartseeker",  "Heartseeker",  12000,    20,   120.0f, 90,   false, "pierce", DELIVERY_PROJECTILE, "arrow", "Ranger", "A perfect shot that finds the heart." },
+        // WARRIOR TRIO (Nov 29, Ed): additive — the 3 existing Warrior
+        // attacks stay, these 3 bring Warrior to 6 on the hotbar
+        // (Quick Slash, Power Strike, Rend + the trio; Basic Attack is
+        // the right-click default, same as the Ranger), matching Magi's
+        // 6 and Ranger's 6. Mana tiering: 20+22+24 = 66 of an 80 pool
+        // at level 1, so all three back-to-back is impossible —
+        // consistent with the Magi (75) and Ranger (60) trios.
+        // Shield Smash (id 16): a shield bash with the Warrior's new
+        // off-hand shield (Duskthorn Aegis, Iron Buckler). Melee
+        // single-target, 45 base. No distinct shield-bash animation
+        // yet: the Warrior rig is the 66-joint ranger_male rig, not
+        // the Kevin 117-bone rig, so the Melee pack's AttackShield01
+        // needs its own retarget job — it plays the existing sword
+        // swing for now (flagged, not silently replaced).
+        { "shieldsmash",  "Shield Smash", 12000,    20,   15.0f, 45,   true,  "slash", DELIVERY_INSTANT,    NULL, "Warrior", "A heavy bash with your shield." },
+        // Concussive Blow (id 17): a stunning blow that leaves the
+        // target dizzy and walking slow. MECHANIC (Ed): "just the slow
+        // itself because they are dizzy" — NO hard stop, NO freeze;
+        // the slow IS the effect, the dizziness is the flavor. 5%
+        // for 5s (see abilityslow() below), the same strong bit as
+        // Crippling Shot, so it never stacks with Blizzard's 3%.
+        { "concussiveblow", "Concussive Blow", 15000, 22,   15.0f, 40,   true,  "slash", DELIVERY_INSTANT,    NULL, "Warrior", "Leaves foes dizzy and slow." },
+        // Sweeping Blow (id 18): a wide sweeping attack with cone
+        // damage — hits anything in front of the Warrior within range.
+        // DELIVERY_CONE: 60-degree half-angle (120-degree arc, the
+        // same front cone as the melee target pick), range 20,
+        // max 6 targets nearest first (see rpg_castcone, server.cpp).
+        // Same animation flag as Shield Smash: plays the existing
+        // sword swing until the Melee pack clips are retargeted.
+        { "sweepingblow", "Sweeping Blow", 18000,    24,   20.0f, 55,   true,  "slash", DELIVERY_CONE,      NULL, "Warrior", "Hits all foes ahead of you." },
     };
 
     // DoT definitions for the two v0.1.8 DoT attacks. 1s ticks x 10 = 10s.
@@ -132,6 +162,19 @@ namespace rpg
         if(id == 6) return &venom; // "poisonshot"
         if(id == 7) return &rend;  // "rend"
         if(id == 11) return &burn; // "flamestrike"
+        return NULL;
+    }
+
+    // Slow-on-hit definitions (Nov 29, Warrior trio). Same side-table
+    // pattern as the DoTs above: duration + percent, enforced by
+    // rpg_applyslow (server.cpp). Concussive Blow: 5% for 5s — the
+    // strong bit (WE_SLOWED_STRONG, like Crippling Shot), so it never
+    // stacks numerically with Blizzard's 3% (updateEffects applies
+    // the stronger one only). Refresh-on-re-hit, like the DoTs.
+    const slowdef *abilityslow(int id)
+    {
+        static const slowdef concussive = { 5000, 5 }; // Concussive Blow (id 17): dizzy, walks slow
+        if(id == 17) return &concussive;
         return NULL;
     }
 
@@ -181,9 +224,12 @@ namespace rpg
         int n = 0;
         if(arch && !strcmp(arch, "Warrior"))
         {
-            if(n < max) out[n++] = 9; // Quick Slash (filler, slot 1 / auto-attack, v0.1.146)
-            if(n < max) out[n++] = 0; // Power Strike
-            if(n < max) out[n++] = 7; // Rend (bleed DoT, v0.1.8 fix 15)
+            if(n < max) out[n++] = 9;  // Quick Slash (filler, slot 1 / auto-attack, v0.1.146)
+            if(n < max) out[n++] = 0;  // Power Strike
+            if(n < max) out[n++] = 7;  // Rend (bleed DoT, v0.1.8 fix 15)
+            if(n < max) out[n++] = 16; // Shield Smash (Warrior trio, Nov 29)
+            if(n < max) out[n++] = 17; // Concussive Blow (dizzy slow, Warrior trio, Nov 29)
+            if(n < max) out[n++] = 18; // Sweeping Blow (cone, Warrior trio, Nov 29)
         }
         else if(arch && !strcmp(arch, "Magi"))
         {

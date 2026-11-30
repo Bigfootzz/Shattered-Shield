@@ -6672,6 +6672,10 @@ namespace server
     // target), dodamage, floating number, DoT. Mirrors the projectile
     // tick's yellow branch (one crit system). Returns true when damage
     // landed. The push is radial, away from the AoE centre.
+    // Warrior trio (Nov 29): the roll takes ab.melee for isphysical /
+    // ismelee, so a melee AoE (Sweeping Blow cone) can be parried and
+    // blocked like any melee swing. All existing AoEs are spells
+    // (melee=false), so their rolls are unchanged.
     static bool rpg_aoehit(clientinfo *caster, clientinfo *target, int ability, const vec &center, int damage, int level)
     {
         const rpg::abilitydef &ab = rpg::ability(ability);
@@ -6686,7 +6690,7 @@ namespace server
             float rollcrit = float(rand()%10000)/100.0f;
             float rollblock = float(rand()%10000)/100.0f;
             bool dodged = false, parried = false;
-            bool hit = rpg_atk_rollyellow(caster, target, level, false, false, rollmiss, rolldodge, rollparry, rollcrit, rollblock, damage, outdmg, crit, blocked, dodged, parried);
+            bool hit = rpg_atk_rollyellow(caster, target, level, ab.melee, ab.melee, rollmiss, rolldodge, rollparry, rollcrit, rollblock, damage, outdmg, crit, blocked, dodged, parried);
             outcome = hit ? (crit ? rpg::ATK_CRIT : rpg::ATK_HIT) : (dodged ? rpg::ATK_DODGE : parried ? rpg::ATK_PARRY : rpg::ATK_MISS);
             if(!hit) return false;
         }
@@ -6784,6 +6788,77 @@ namespace server
         sendf(msgcn, 1, "ri3", N_RPG_MANA, mana, maxmana);
         sendf(msgcn, 1, "ri3", N_RPG_CD, ability, ab.cooldownms);
         conoutf("rpg: '%s' casts %s (self burst, %d targets hit)", cq->name, ab.name, hits);
+        fflush(stdout);
+    }
+
+    // Sweeping Blow cone (Warrior trio, Nov 29): instant melee cone —
+    // hits every valid target in a 120-degree frontal arc (60-degree
+    // half-angle, the same front cone as the melee target pick in
+    // rpg_findtarget) within the ability's range, nearest first,
+    // capped at 6. No target needed: the cone is centred on the
+    // caster and aimed by the yaw advisory from the cast message
+    // (the client faces the selected target, or keeps its own facing).
+    // Runs the shared gate (mana/CD/class) like rpg_castself, so a
+    // cone with nothing in front still spends mana and cooldown
+    // (WoW-correct: a missed special still costs resources). No
+    // N_RPG_AOE broadcast: a melee swing has no ground disc — the
+    // attack animation is the visual, same as Power Strike.
+    static void rpg_castcone(clientinfo *cq, int ability, int yaw, int msgcn)
+    {
+        const rpg::abilitydef &ab = rpg::ability(ability);
+        int level = 1;
+        if(!rpg_castgate(cq, ability, msgcn, level)) return;
+        int damage = rpg_aoedamage(cq, ab, level);
+        vec center(cq->state.o);
+        vec fwd(-sinf(yaw*RAD), cosf(yaw*RAD), 0); // engine yaw->facing convention, cf. rpg_findtarget
+        bool bg_pvp = rpg::mapactive(smapname) && (m_ctf || m_koth || m_tff);
+        struct rpg_conehitcand { int cn; int session; int generation; float dist; };
+        rpg_conehitcand cands[64];
+        int ncand = 0;
+        loopv(clients)
+        {
+            clientinfo *t = clients[i];
+            if(!t || t == cq) continue;
+            if(t->state.ai.type == ai::AI_TYPE_MONSTER) { /* monster: always a candidate */ }
+            else if(!(bg_pvp && cq && !isteam(t->team, cq->team))) continue; // monsters only, unless BG PvP vs an enemy player
+            if(t->state.state != CS_ALIVE || t->state.health <= 0) continue;
+            vec delta(t->state.o); delta.sub(center);
+            float dist = delta.magnitude();
+            if(dist > ab.range) continue;
+            if(dist > 0.75f) // standing on the caster counts as "in front", cf. rpg_findtarget
+            {
+                vec dir(delta); dir.normalize();
+                if(fwd.dot(dir) < 0.5f) continue; // outside the 60-degree half-angle
+            }
+            if(ncand < 64)
+            {
+                cands[ncand].cn = t->clientnum;
+                cands[ncand].session = t->state.ai.type == ai::AI_TYPE_NONE ? t->sessionid : -1;
+                cands[ncand].generation = t->botgeneration;
+                cands[ncand].dist = dist;
+                ncand++;
+            }
+        }
+        // Nearest first (selection sort; candidate count is small).
+        loopi(ncand)
+        {
+            int best = i;
+            loopj(ncand - i - 1) if(cands[i + 1 + j].dist < cands[best].dist) best = i + 1 + j;
+            if(best != i) { rpg_conehitcand tmp = cands[i]; cands[i] = cands[best]; cands[best] = tmp; }
+        }
+        const int maxhits = 6; // cone cap: nearest 6, like the AoE maxtargets caps (6-8)
+        int hits = 0;
+        loopi(min(ncand, maxhits))
+        {
+            clientinfo *t = rpg_projfind(cands[i].cn, !bg_pvp, cands[i].session, cands[i].generation);
+            if(!t || t->state.state != CS_ALIVE || t->state.health <= 0) continue;
+            if(rpg_aoehit(cq, t, ability, center, damage, level)) hits++;
+        }
+        int mana = 0, maxmana = 0;
+        rpg::getmana(cq->name, mana, maxmana);
+        sendf(msgcn, 1, "ri3", N_RPG_MANA, mana, maxmana);
+        sendf(msgcn, 1, "ri3", N_RPG_CD, ability, ab.cooldownms);
+        conoutf("rpg: '%s' casts %s (cone, %d targets hit)", cq->name, ab.name, hits);
         fflush(stdout);
     }
 
@@ -6994,6 +7069,14 @@ namespace server
             rpg_castself(cq, ability, msgcn);
             return;
         }
+        // Warrior trio (Nov 29): sweeping cone — no target needed, the
+        // cone is centred on the caster and aimed by facing yaw.
+        // Branch before the target find, like the self burst.
+        if(ab.delivery == rpg::DELIVERY_CONE)
+        {
+            rpg_castcone(cq, ability, yaw, msgcn);
+            return;
+        }
         if(cq->state.state != CS_ALIVE)
         {
             sendf(msgcn, 1, "ris", N_SERVMSG, "\f2You must be alive to cast.");
@@ -7189,6 +7272,13 @@ namespace server
         }
         dodamage(target, cq, castdmg, WEAP_FIST, push, false); // real plumbing: kills feed the XP hook
         rpg_applydot(cq, target, ability, level); // Rend bleed (no-op for non-DoT abilities)
+        // Warrior trio (Nov 29): slow on hit — Concussive Blow leaves
+        // the target dizzy and walking slow. Only on a landed hit
+        // (this line is past the avoid early-return, so a dodged /
+        // parried / missed hit slows nothing). No-op for other
+        // abilities; the slowpct picks the bit in rpg_applyslow.
+        const rpg::slowdef *sd = rpg::abilityslow(ability);
+        if(sd) rpg_applyslow(target, sd->durationms, sd->slowpct);
         conoutf("rpg: '%s' casts %s on '%s' for %d%s%s (%d -> %d hp)", cq->name, ab.name, target->name, castdmg, crit ? " CRIT" : "", atkoutcome == rpg::ATK_GLANCING ? " GLANCING" : (atkoutcome == rpg::ATK_BLOCK || atkblocked ? " BLOCKED" : ""), hpbefore, target->state.health);
         fflush(stdout);
         conoutf("rpg: cast: pre-servmsg, msgcn %d", msgcn);

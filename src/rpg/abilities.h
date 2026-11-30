@@ -40,6 +40,14 @@ namespace rpg
     const int DELIVERY_AOE_GROUND = 3; // Magi AoE (Nov 29): burst or zone at
                                        // a ground point the player places
                                        // (Flamestrike, Blizzard).
+    const int DELIVERY_CONE = 4;       // Warrior trio (Nov 29): sweeping
+                                       // cone attack — hits every valid
+                                       // target in a frontal arc around the
+                                       // caster (Sweeping Blow). No target
+                                       // needed; the caster's facing yaw is
+                                       // the cone axis (same 60-degree
+                                       // half-angle as the melee front-cone
+                                       // pick in rpg_findtarget).
 
     // --- damage-over-time (v0.1.8, Oct 22) ---
     // Applied server-side when a DoT ability's hit lands (instant or
@@ -80,7 +88,21 @@ namespace rpg
     };
     const aoedef *abilityaoe(int id); // NULL when the ability is not an AoE
 
-    const int ABILITY_COUNT = 16; // 0-7 originals + 8 Quick Shot, 9 Quick Slash (v0.1.146 fillers) + 10 Arcane Nova, 11 Flamestrike, 12 Blizzard (Magi AoE, Nov 29) + 13 Crippling Shot, 14 Volley, 15 Heartseeker (Ranger trio, Nov 29)
+    // --- movement slow on hit (Nov 29, Warrior trio) ---
+    // Side-table like dotdef: an instant ability that slows its target
+    // when the hit lands (applied in rpg_cast next to rpg_applydot, so
+    // a dodged/parried/missed hit slows nothing). The slowpct picks
+    // the bit in rpg_applyslow (3% WE_SLOWED, 5% WE_SLOWED_STRONG),
+    // so it never stacks numerically with the other slows —
+    // updateEffects applies the stronger one only.
+    struct slowdef
+    {
+        int durationms; // how long the slow lasts (refreshed on re-hit)
+        int slowpct;    // 3 or 5, matching RPG_SLOW_PCT / RPG_SLOW_STRONG_PCT
+    };
+    const slowdef *abilityslow(int id); // NULL when the ability applies no slow
+
+    const int ABILITY_COUNT = 19; // 0-7 originals + 8 Quick Shot, 9 Quick Slash (v0.1.146 fillers) + 10 Arcane Nova, 11 Flamestrike, 12 Blizzard (Magi AoE, Nov 29) + 13 Crippling Shot, 14 Volley, 15 Heartseeker (Ranger trio, Nov 29) + 16 Shield Smash, 17 Concussive Blow, 18 Sweeping Blow (Warrior trio, Nov 29)
 
     // Melee: short range, free, fast cooldown.
     // Spell: long range, costs mana, slower cooldown.

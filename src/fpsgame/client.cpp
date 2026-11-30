@@ -2608,7 +2608,7 @@ namespace game
     // item placeholder icon_empty.png used by rpgeqicon). The table lives outside
     // the ICOMMAND because the commas in a brace-initializer would split
     // the macro arguments.
-    static const char *rpgabiconfiles[16] = {
+    static const char *rpgabiconfiles[19] = {
         "packages/ui/rpg/hud/icon_powerstrike.png", // 0 Power Strike
         "packages/ui/rpg/hud/icon_sparkbolt.png",   // 1 Spark Bolt
         "",                                          // 2 Basic (right-click)
@@ -2625,6 +2625,9 @@ namespace game
         "packages/ui/rpg/hud/icon_cripplingshot.png", // 13 Crippling Shot (Ranger trio, Nov 29)
         "packages/ui/rpg/hud/icon_volley.png",      // 14 Volley (Ranger trio, Nov 29)
         "packages/ui/rpg/hud/icon_heartseeker.png", // 15 Heartseeker (Ranger trio, Nov 29)
+        "packages/ui/rpg/hud/icon_shieldsmash.png", // 16 Shield Smash (Warrior trio, Nov 29)
+        "packages/ui/rpg/hud/icon_concussiveblow.png", // 17 Concussive Blow (Warrior trio, Nov 29)
+        "packages/ui/rpg/hud/icon_sweepingblow.png", // 18 Sweeping Blow (Warrior trio, Nov 29)
     };
     ICOMMAND(rpgabicon, "i", (int *i), {
         result(rpg::validability(*i) && *i >= 0 && *i < rpg::ABILITY_COUNT && rpgabiconfiles[*i] && rpgabiconfiles[*i][0] ? rpgabiconfiles[*i] : "packages/ui/rpg/hud/icon_ability_empty.png");
