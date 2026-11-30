@@ -4243,10 +4243,10 @@ namespace server
                 // so the bot rendered (and, via classfor, equipped) as the
                 // wrong class — Magi holding maces, Rangers holding swords.
                 // Set the model dir and the server-side playermodel index
-                // (game_fps.cfg playermodeldir: 0 ranger_male, 2 warrior_male,
+                // (game_fps.cfg playermodeldir: 0 ranger_male, 2 warrior_male_dwarf,
                 // 4 wizard_male) so the bot looks and equips as its class.
                 // The class weapon equip below then passes the weapon gate.
-                const char *botmodel = "warrior_male";
+                const char *botmodel = "warrior_male_dwarf";
                 int botpm = 2;
                 if(!strcmp(botarch, "Ranger")) { botmodel = "ranger_male"; botpm = 0; }
                 else if(!strcmp(botarch, "Magi")) { botmodel = "wizard_male"; botpm = 4; }

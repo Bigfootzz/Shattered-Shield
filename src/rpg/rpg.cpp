@@ -444,7 +444,7 @@ namespace rpg
                 else if(model && model[0])
                 {
                     copystring(arch, model, archmax);
-                    char *u = strrchr(arch, '_');
+                    char *u = strchr(arch, '_');
                     if(u) *u = '\0';
                     if(!strcmp(arch, "wizard") || !strcmp(arch, "sorceress")) copystring(arch, "magi", archmax);
                     if(arch[0] >= 'a' && arch[0] <= 'z') arch[0] -= 32;
@@ -580,7 +580,7 @@ namespace rpg
             if(charmodel(name, modeldir, sizeof(modeldir)) && modeldir[0])
             {
                 copystring(arch, modeldir, sizeof(arch));
-                char *u = strrchr(arch, '_');
+                char *u = strchr(arch, '_');
                 if(u) *u = '\0';
                 if(!strcmp(arch, "wizard") || !strcmp(arch, "sorceress")) copystring(arch, "magi", sizeof(arch));
                 if(arch[0] >= 'a' && arch[0] <= 'z') arch[0] -= 32;
@@ -620,7 +620,7 @@ namespace rpg
             if(charmodel(name, mmodel, sizeof(mmodel)) && mmodel[0])
             {
                 copystring(march, mmodel, sizeof(march));
-                char *u = strrchr(march, '_');
+                char *u = strchr(march, '_');
                 if(u) *u = '\0';
                 if(!strcmp(march, "wizard") || !strcmp(march, "sorceress")) copystring(march, "magi", sizeof(march));
                 if(march[0] >= 'a' && march[0] <= 'z') march[0] -= 32;

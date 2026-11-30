@@ -77,14 +77,14 @@ namespace game
             "playermodels/ranger_female",  "playermodels/ranger_female",  "playermodels/ranger_female",  NULL,   false,  true,   3.0f,   15.0f,   1.0f
         },
         {
-            "playermodels/warrior_male",  "playermodels/warrior_male",  "playermodels/warrior_male",  "playermodels/advent/hudguns",  "playermodels/vwep/warrior/sword/01",   NULL,
+            "playermodels/warrior_male_dwarf",  "playermodels/warrior_male_dwarf",  "playermodels/warrior_male_dwarf",  "playermodels/advent/hudguns",  "playermodels/vwep/warrior/sword/01",   NULL,
             { NULL, NULL, NULL },
-            "playermodels/warrior_male",  "playermodels/warrior_male",  "playermodels/warrior_male",  NULL,   false,  true,   3.0f,   15.0f,   1.0f
+            "playermodels/warrior_male_dwarf",  "playermodels/warrior_male_dwarf",  "playermodels/warrior_male_dwarf",  NULL,   false,  true,   3.0f,   15.0f,   1.0f
         },
         {
-            "playermodels/warrior_female",  "playermodels/warrior_female",  "playermodels/warrior_female",  "playermodels/advent/hudguns",  "playermodels/vwep/warrior/sword/01",   NULL,
+            "playermodels/warrior_female_dwarf",  "playermodels/warrior_female_dwarf",  "playermodels/warrior_female_dwarf",  "playermodels/advent/hudguns",  "playermodels/vwep/warrior/sword/01",   NULL,
             { NULL, NULL, NULL },
-            "playermodels/warrior_female",  "playermodels/warrior_female",  "playermodels/warrior_female",  NULL,   false,  true,   3.0f,   15.0f,   1.0f
+            "playermodels/warrior_female_dwarf",  "playermodels/warrior_female_dwarf",  "playermodels/warrior_female_dwarf",  NULL,   false,  true,   3.0f,   15.0f,   1.0f
         },
         {
             "playermodels/wizard_male",  "playermodels/wizard_male",  "playermodels/wizard_male",  "playermodels/advent/hudguns",  "playermodels/vwep/warrior/mace/01",   NULL,

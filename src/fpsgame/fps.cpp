@@ -2320,7 +2320,9 @@ namespace game
     ICOMMAND(rpg_createchar, "ss", (char *name, char *model),
     {
         // model like "ranger_male"; archetype = capitalized prefix before the
-        // last '_' - generic, no per-archetype list. Magi class (Ed, Oct 21):
+        // first '_' - generic, no per-archetype list. First, not last:
+        // model dirs carry outfit/race suffixes (warrior_male_dwarf,
+        // warrior_male_ranger) and the class is always the first token. Magi class (Ed, Oct 21):
         // wizard/sorceress are one class, so both model dirs ("wizard_male",
         // "sorceress_female") map to the "Magi" archetype (ability gating and
         // display compare against "Magi").
@@ -2328,7 +2330,7 @@ namespace game
         if(model && model[0])
         {
             copystring(archbuf, model, sizeof(archbuf));
-            char *u = strrchr(archbuf, '_');
+            char *u = strchr(archbuf, '_');
             if(u) *u = '\0';
             if(!strcmp(archbuf, "wizard") || !strcmp(archbuf, "sorceress")) copystring(archbuf, "magi", sizeof(archbuf));
             if(archbuf[0] >= 'a' && archbuf[0] <= 'z') archbuf[0] -= 32;
