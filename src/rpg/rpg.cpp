@@ -3959,6 +3959,37 @@ namespace rpg
         loopi(HOTBAR_SLOTS) if(hotbar_cache_assign[i] == ability) return i+1;
         return 0;
     }
+    // Drag-and-drop step 1 (Dec 1): write one stored hotbar slot. Slot is
+    // 1-based; ability -1 clears the slot. Any other ability must be valid
+    // and owned by this character's class, the same checks hotbarassign
+    // performs. A duplicate ability in two slots is refused by swapping:
+    // the slot that already holds the ability takes this slot's old stored
+    // value (or -1 when this slot was unassigned), so a drag onto an
+    // occupied slot is a swap and a drag onto an auto-filled/empty slot
+    // moves the ability there. Persists via sethotbar (cache reloads).
+    bool hotbarset(const char *name, int slot, int ability)
+    {
+        if(!name || !name[0] || slot < 1 || slot > HOTBAR_SLOTS) return false;
+        if(ability != -1)
+        {
+            if(!validability(ability)) return false;
+            char arch[32]; arch[0] = '\0';
+            if(!classforname(name, arch, sizeof(arch))) return false;
+            int ids[6]; int n = classabilities(arch, ids, 6);
+            bool owned = false;
+            loopi(n) if(ids[i] == ability) owned = true;
+            if(!owned) return false;
+        }
+        hotbar_cache_ensure(name);
+        int slots[HOTBAR_SLOTS];
+        loopi(HOTBAR_SLOTS) slots[i] = hotbar_cache_assign[i];
+        int old = slots[slot-1];
+        if(old == ability) return true; // no-op, already there
+        if(ability >= 0)
+            loopi(HOTBAR_SLOTS) if(slots[i] == ability) { slots[i] = old; break; }
+        slots[slot-1] = ability;
+        return sethotbar(name, slots, HOTBAR_SLOTS);
+    }
     // Model dir for one character (used by rpg_enterworld to set the player
     // model). Direct DB read; infrequent so no session caching.
     bool charmodel(const char *name, char *out, int max)

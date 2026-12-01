@@ -115,6 +115,12 @@ namespace rpg
     // or the ability is not in the character's class list); hotbarunassign
     // removes an assignment (auto-fill returns). hotbarslot returns the
     // 1-based assigned slot for an ability, or 0 when it is not assigned.
+    // hotbarset (Dec 1, drag-and-drop step 1) writes ONE stored slot:
+    // slot 1..10, ability -1 clears it, any other ability must be owned
+    // (same checks as hotbarassign). A duplicate ability in two slots is
+    // refused by swapping: the other slot takes this slot's old stored
+    // value (or -1). Then sethotbar + cache reload, same as the others.
+    bool hotbarset(const char *name, int slot, int ability);
     static const int HOTBAR_SLOTS = 10;
     bool gethotbar(const char *name, int *out, int max);
     bool sethotbar(const char *name, const int *slots, int n);

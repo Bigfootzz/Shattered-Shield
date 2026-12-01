@@ -2694,6 +2694,29 @@ namespace game
         if(rpg::hotbarunassign(player1->name, *i)) conoutf("rpgtesthotbarunassign: %d removed", *i);
         else conoutf("rpgtesthotbarunassign: %d is not assigned", *i);
     });
+    // Drag-and-drop step 1 (Dec 1): set ONE stored slot (slot 1..10,
+    // ability -1 clears it). Hardware gate like rpghotbarassign; the
+    // rpgtest* twin below is the ungated harness variant.
+    ICOMMAND(rpghotbarset, "ii", (int *slot, int *ability), {
+        if(!require_hardware_event("rpghotbarset")) return;
+        if(!player1) return;
+        if(rpg::hotbarset(player1->name, *slot, *ability))
+        {
+            if(*ability < 0) conoutf("hotbar: slot %d cleared", *slot);
+            else conoutf("hotbar: %s set to slot %d", rpg::ability(*ability).name, *slot);
+        }
+        else conoutf("hotbar: could not set slot %d to %d (bad slot, or ability not owned)", *slot, *ability);
+    });
+    ICOMMAND(rpgtesthotbarset, "ii", (int *slot, int *ability), {
+        if(!player1) return;
+        if(rpg::hotbarset(player1->name, *slot, *ability))
+        {
+            if(*ability < 0) conoutf("rpgtesthotbarset: slot %d cleared", *slot);
+            else if(rpg::validability(*ability)) conoutf("rpgtesthotbarset: %s -> slot %d", rpg::ability(*ability).name, *slot);
+            else conoutf("rpgtesthotbarset: %d -> slot %d", *ability, *slot);
+        }
+        else conoutf("rpgtesthotbarset: could not set slot %d to %d", *slot, *ability);
+    });
     // TEST-ONLY (harness): cast hotbar SLOT <n> through rpg_castslot, the
     // same path abilityN takes, without the hardware gate — so headless
     // checks can prove an assigned ability actually fires from its slot.
