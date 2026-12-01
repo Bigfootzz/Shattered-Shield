@@ -9791,6 +9791,22 @@ namespace server
                     disconnect_client(sender, DISC_KICK);
                     break;
                 }
+                // Character switch (Dec 1 .157 playtest: the pause
+                // menu disconnected to log in again; it now stays
+                // connected and this handler saves the OUTGOING
+                // character before the rename below. On a dedicated
+                // server this handler runs first and the save is the
+                // real session position. On a listen server
+                // rpg_enterworld queues N_SWITCHNAME but calls
+                // changemap synchronously, so by the time this runs
+                // the map change has already saved the position under
+                // the old name and then reset it to the -1e10
+                // sentinel (mapchange/reset/respawn); saving the
+                // sentinel would overwrite that good save, so only
+                // save here when the position is real (verified
+                // headless Dec 1: unguarded, SwitchA saved -1e10).
+                if(cq->state.o.x > -1e9f && cq->state.o.y > -1e9f && cq->state.o.z > -1e9f)
+                    rpg::ondisconnect(cq->name, smapname, cq->state.o.x, cq->state.o.y, cq->state.o.z, 0.0f);
                 copystring(cq->name, text, MAXNAMELEN+1);
                 QUEUE_STR(cq->name);
                 // RPG character switch (Nov 15, Note 113 phantom cape):
@@ -9827,6 +9843,13 @@ namespace server
                 }
                 rpg_sendvwep(cq);
                 rpg_sendarmor(cq);
+                // Character switch (Dec 1 .157 playtest): push the new
+                // character's HP cap + inventory to the client now, the
+                // same as connect, instead of waiting for the map-load
+                // path to catch the sheet up.
+                rpg_applyspawnhealth(cq);
+                if(rpg::mapactive(smapname)) sendf(cq->clientnum, 1, "ri2", N_RPG_HPMAX, cq->state.maxhealth);
+                rpg_syncinv(cq);
                 break;
             }
 
