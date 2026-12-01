@@ -2295,6 +2295,11 @@ namespace game
     // crafted buffs otherwise). Console-only, like the rest of the
     // rpgtest* family.
     ICOMMAND(rpgtestuse, "s", (char *s), { addmsg(N_RPG_USE, "rs", s); conoutf("rpgtestuse: sent '%s'", s); });
+    // Drag-and-drop step 6: move one inventory display position
+    // (from, to, 0-based). One message per completed drag, no streaming.
+    ICOMMAND(rpginvmove, "ii", (int *from, int *to), { if(!require_hardware_event("rpginvmove")) return; addmsg(N_RPG_INVMOVE, "rii", *from, *to); });
+    // TEST-ONLY (harness): same path as rpginvmove, no hardware gate.
+    ICOMMAND(rpgtestinvmove, "ii", (int *from, int *to), { addmsg(N_RPG_INVMOVE, "rii", *from, *to); conoutf("rpgtestinvmove: sent %d -> %d", *from, *to); });
     ICOMMAND(rpgdrop, "s", (char *s), { if(!require_hardware_event("rpgdrop")) return; addmsg(N_RPG_DROP, "rs", s); });
     // client cache queries for the GUIs (never authoritative)
     static int rpg_cln = 0;

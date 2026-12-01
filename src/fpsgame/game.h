@@ -819,6 +819,7 @@ enum
     N_RPG_AOE, // s->c: AoE announced (aoeid, castercn, ability, x, y, z, delayms)
     N_RPG_AOELAND, // s->c: delayed AoE burst lands (aoeid)
     N_RPG_AOEEND, // s->c: AoE ends (aoeid)
+    N_RPG_INVMOVE, // c->s: move one inventory position (from, to display positions; drag-and-drop step 6)
     NUMSV
 };
 
@@ -871,7 +872,7 @@ static const int msgsizes[] =               // size inclusive message token, 0 f
     N_BG_QUEUE, 3, N_BG_START, 2, N_BG_CANCEL, 1, N_BG_LEAVE, 1, N_BG_LEFT, 1, N_RPG_FLOATDMG, 5, N_RPG_EMBERS, 2, N_RPG_NOTICE, 0, N_BG_POINT, 8, N_RPG_WHISPER, 0, N_RPG_CLANSAY, 0, N_RPG_SOCREQ, 0, N_RPG_SOCSYNC, 0,
     N_RPG_SALTREQ, 0, N_RPG_SALT, 0, N_RPG_LOGIN, 0, N_RPG_LOGINOK, 2, N_RPG_LOGINFAIL, 0,
     N_RPG_RECOVERYACK, 1, N_RPG_RESETREQ, 0, N_RPG_RESETOK, 0, N_RPG_RESETFAIL, 0,
-    N_RPG_CASTGROUND, 5, N_RPG_AOE, 8, N_RPG_AOELAND, 2, N_RPG_AOEEND, 2,
+    N_RPG_CASTGROUND, 5, N_RPG_AOE, 8, N_RPG_AOELAND, 2, N_RPG_AOEEND, 2, N_RPG_INVMOVE, 3,
     -1
 };
 
@@ -882,7 +883,7 @@ static const int msgsizes[] =               // size inclusive message token, 0 f
 #define RR_MASTER_PORT 16962
 #define RR_MASTER_HOST "rr.master.theintercooler.com"
 
-#define PROTOCOL_VERSION 274            // bump when protocol changes (274: N_RPG_CASTGROUND/N_RPG_AOE/N_RPG_AOELAND/N_RPG_AOEEND Magi AoE spells, Nov 29 — an old client refuses a login-expecting server at N_SERVINFO)
+#define PROTOCOL_VERSION 275            // bump when protocol changes (275: N_RPG_INVMOVE inventory drag-and-drop move, Dec 1 — an old client refuses a login-expecting server at N_SERVINFO)
 #define DEMO_VERSION 1                  // bump when demo format changes
 #define DEMO_MAGIC "REVREV_DEMO"
 

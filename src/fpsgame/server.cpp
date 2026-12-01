@@ -7441,6 +7441,22 @@ namespace server
         return true;
     }
 
+    // Drag-and-drop step 6: move one inventory display position.
+    // Positions only — the server resolves them against its own cache
+    // (rpg::moveinv) and never trusts an item id from the client.
+    // Invalid moves are silently ignored (no error, no state change);
+    // the client re-syncs and the bag visibly does not move. A valid
+    // move persists via saveinv inside moveinv, then only this client
+    // gets the authoritative order back in N_RPG_INV. No rate limit:
+    // a move only reorders items the player already owns.
+    static void rpg_invmove(clientinfo *cq, int from, int to)
+    {
+        if(!rpg_checkinv(cq)) return;
+        if(!rpg::moveinv(cq->name, from, to)) return;
+        conoutf("rpg: '%s' moves inventory %d -> %d", cq->name, from, to);
+        rpg_syncinv(cq);
+    }
+
     void rpg_equip(clientinfo *cq, const char *itemid)
     {
         if(!rpg_checkinv(cq)) return;
@@ -9630,6 +9646,13 @@ namespace server
             case N_RPG_INVL:
             {
                 if(cq) rpg_syncinv(cq);
+                break;
+            }
+            // Drag-and-drop step 6: move one inventory position (from, to).
+            case N_RPG_INVMOVE:
+            {
+                int from = getint(p), to = getint(p);
+                if(cq) rpg_invmove(cq, from, to);
                 break;
             }
             // v0.1.23 VENDOR: buy/sell (server-authoritative, gold + inventory).

@@ -1226,6 +1226,32 @@ namespace rpg
         return true;
     }
 
+    // Drag-and-drop step 6: move one display position to another.
+    // Positions only (0-based) — the server resolves them against its
+    // own cache and never trusts an item id from the client. Splices
+    // invorder (erase at from, insert at to) and persists via saveinv.
+    // False (no state change) when: no cached character, from names no
+    // owned position, to is outside the 48-cell grid, or from == to.
+    // A to past the last item (an empty tail cell) clamps to the end:
+    // the design's §2.3 requires a drop on an empty cell to move the
+    // item there, and a strict to < n would reject every such drop.
+    bool moveinv(const char *name, int from, int to)
+    {
+        cachedchar *cc = findcached(name);
+        if(!cc) return false;
+        int n = (int)cc->invorder.size();
+        if(from < 0 || from >= n) return false;
+        if(to < 0 || to > 47) return false;
+        if(from == to) return false;
+        int id = cc->invorder[from];
+        if(cc->inv.find(id) == cc->inv.end()) return false; // must own the item at from
+        if(to >= n) to = n - 1; // empty cell: move to the end
+        cc->invorder.erase(cc->invorder.begin() + from);
+        cc->invorder.insert(cc->invorder.begin() + to, id);
+        saveinv(name);
+        return true;
+    }
+
     // Reason for the last equipitem class refusal ("" otherwise); read by
     // the server's equip handler so the player sees the specific refusal
     // instead of a generic "cannot equip". Single-threaded game logic, so

@@ -243,6 +243,7 @@ namespace rpg
     bool removeitem(const char *name, const char *itemid, int count);// false: not enough
     int itemcount(const char *name, const char *itemid);
     bool getinventory(const char *name, itemstack *out, int maxout, int &n); // session cache
+    bool moveinv(const char *name, int from, int to); // drag-and-drop step 6: move one display position (splice invorder + saveinv); false when invalid
     bool equipitem(const char *name, const char *itemid);  // validates slot; swaps occupied slot back to inv
     const char *equipdeny(); // reason for the last equipitem refusal ("" when it did not refuse on class grounds)
     bool unequipslot(const char *name, int slot);
