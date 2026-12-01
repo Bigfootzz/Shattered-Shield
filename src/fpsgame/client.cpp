@@ -4976,6 +4976,12 @@ namespace game
                     else if(ability == 16) player1->lastattackgun = 6; // Shield Smash: attack 7 (AttackShield01)
                     else if(ability == 17) player1->lastattackgun = 4; // Concussive Blow: attack 5 (Attack1H01_L)
                     else if(ability == 18) player1->lastattackgun = 1; // Sweeping Blow: attack 2 (Attack1H02_R)
+                    // Dec 1 .157 playtest: every dwarf attack read as a
+                    // shield attack. Basic (2) / Power Strike (0) / Rend
+                    // (7) are sword swings: attack 1 (Attack1H01_R).
+                    // Shield stays only on 16 (Shield Smash) and 17
+                    // (Concussive Blow) above.
+                    else if(ability == 0 || ability == 2 || ability == 7) player1->lastattackgun = 0;
                     else player1->lastattackgun = player1->gunselect;
                 }
                 break;
