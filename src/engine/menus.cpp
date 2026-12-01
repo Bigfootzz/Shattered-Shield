@@ -487,6 +487,44 @@ void guiimage(char *path, char *action, float *scale, int *overlaid, char *alt, 
         alias("guirolloveranyaction", action);
     }
 }
+// PROTOTYPE (drag-and-drop step 7, Dec 1): drag-aware image. Same
+// signature and missing-art behaviour as guiimage, but the widget
+// runs through gui::dragimage() (src/engine/3dgui.cpp), which owns
+// the Shift+drag state machine: Shift+press arms, 12 px of movement
+// makes the drag live, release drops (from/to via guidrag*), and a
+// live drag never fires the click action. Rollover aliases are set
+// exactly as in guiimage, so the hover tracker keeps working.
+void guidragimage(char *path, char *action, float *scale, int *overlaid, char *alt, int *colour)
+{
+    if(!cgui) return;
+    Texture *t = textureload(path, 0, true, false);
+    if(t==notexture)
+    {
+        if(alt[0]) t = textureload(alt, 0, true, false);
+        if(t==notexture)
+        {
+            float s = *scale; if(s==0) s = 1;
+            int size = int(s*2*FONTH)-4; // SHADOW, as in gui::image()
+            cgui->layoutbox(size+4, size+4);
+            return;
+        }
+    }
+    int ret = cgui->dragimage(t, *scale, *overlaid!=0, *colour, action, path);
+    if(ret&G3D_UP)
+    {
+        if(*action)
+        {
+            updatelater.add().schedule(action);
+            if(shouldclearmenu) clearlater = true;
+        }
+    }
+    else if(ret&G3D_ROLLOVER)
+    {
+        alias("guirolloverimgpath", path);
+        alias("guirolloverimgaction", action);
+        alias("guirolloveranyaction", action);
+    }
+}
 // v0.1.36 (WoW-style tight windows, Ed Oct 28): textured background for
 // content-fitted windows. Draws the texture stretched over the current
 // list's box; contributes no layout size (see gui::backgroundtex). A
@@ -858,6 +896,7 @@ COMMAND(guistrut,"fi");
 COMMAND(guispring, "i");
 COMMAND(guicolumn, "i");
 COMMAND(guiimage,"ssfisi");
+COMMAND(guidragimage,"ssfisi");
 COMMAND(guibackgroundtex,"s");
 COMMAND(guislider,"sbbs");
 COMMAND(guilistslider, "sss");

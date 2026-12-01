@@ -628,6 +628,13 @@ struct g3d_gui
     virtual bool shouldtab() { return false; }
     virtual void tab(const char *name = NULL, int color = 0) = 0;
     virtual int image(Texture *t, float scale, bool overlaid = false, int colour = 0xFFFFFF) = 0;
+    // PROTOTYPE (drag-and-drop step 7, Dec 1): drag-aware image.
+    // Default falls back to the plain image so any other g3d_gui
+    // implementer keeps working unchanged; the real gui class in
+    // 3dgui.cpp overrides it with the Shift+drag state machine.
+    // action/path identify the cell (the pressed and hovered actions
+    // are what guidragfrom/guidragto report to the menu).
+    virtual int dragimage(Texture *t, float scale, bool overlaid, int colour, const char *action, const char *path) { return image(t, scale, overlaid, colour); }
     // v0.1.27 (item 8): horizontally-centered variants. title() already
     // centers, but image/text/button left-align at the box edge, which
     // left the death window's logo and countdown lines sitting right of
