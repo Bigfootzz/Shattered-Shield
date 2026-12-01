@@ -99,55 +99,62 @@ namespace rpg
         int lastregen;               // millis of last regen tick (<0 = not started)
         int lastcombatms = -1;       // server millis of last damage dealt/taken (<0 = never)
         std::map<int, int> inv;      // item index -> count (session view of rpg_inventory)
-        std::vector<int> invorder;   // item indices in display order (parallel to inv; drag-and-drop step 4)
+        int invslot[BAG_SLOTS];      // fixed bag slots 0..47: item index, or -1 = empty (Dec 1, Ed's word — gaps persist; drag places / swaps by slot)
         int equipped[SLOT_COUNT];    // item index per slot, -1 = empty (session view of rpg_equipment)
     };
 
     static void initinv(cachedchar &cc)
     {
         cc.inv.clear();
-        cc.invorder.clear();
+        loopi(BAG_SLOTS) cc.invslot[i] = -1;
         loopi(SLOT_COUNT) cc.equipped[i] = -1;
     }
-    // Drag-and-drop step 4: keep invorder consistent with inv. Append
-    // only when absent (a stack that already has a display position
-    // keeps it when its count grows); erase drops the position.
-    static void invorderappend(cachedchar &cc, int id)
+    // Fixed bag slots (Dec 1, Ed's word): every item occupies a slot
+    // 0..47; empty slots are real gaps that persist until something is
+    // placed there. One cell per item id (inv is one entry per id, so a
+    // second stack of the same item cannot exist — additem folds counts
+    // into the single entry). These helpers are the only places that
+    // touch invslot, so a mutation site that forgot the array can never
+    // lose an item from the database; the live getinventory path
+    // deliberately does NOT repair, so the headless tests catch a missed
+    // site instead of masking it.
+    static int invslotfind(const cachedchar &cc, int id)
     {
-        for(size_t i = 0; i < cc.invorder.size(); i++) if(cc.invorder[i] == id) return;
-        cc.invorder.push_back(id);
+        loopi(BAG_SLOTS) if(cc.invslot[i] == id) return i;
+        return -1;
     }
-    static void invordererase(cachedchar &cc, int id)
+    static int invslotfirstfree(const cachedchar &cc)
     {
-        for(size_t i = 0; i < cc.invorder.size(); i++)
-            if(cc.invorder[i] == id) { cc.invorder.erase(cc.invorder.begin() + i); return; }
+        loopi(BAG_SLOTS) if(cc.invslot[i] < 0) return i;
+        return -1;
     }
-    // Repair the display order against the map: drop entries for items
-    // no longer owned (or duplicated), then append owned items missing
-    // from the order at the end. Bags are small, so this is cheap. It
-    // runs on load and before the DB write, so a mutation site that
-    // forgot the vector can never lose an item from the database; the
-    // live getinventory path deliberately does NOT repair, so the
-    // headless tests catch a missed site instead of masking it.
-    static void invorderfix(cachedchar &cc)
+    // Repair the slot array against the map: drop entries for items no
+    // longer owned (or duplicated), then place owned items missing from
+    // the array into the first free slots. Runs on load and before the
+    // DB write. A bag holding more than 48 distinct items cannot place
+    // the excess (additem refuses a 49th distinct item, so this only
+    // fires on a corrupt or hand-edited database) — those stay owned in
+    // the map and saveinv parks them (ord 1000+) rather than dropping
+    // them, so a save never destroys an item.
+    static void invslotfix(cachedchar &cc)
     {
-        std::vector<int> fixed;
-        fixed.reserve(cc.invorder.size());
-        for(size_t i = 0; i < cc.invorder.size(); i++)
+        loopi(BAG_SLOTS)
         {
-            int id = cc.invorder[i];
-            if(cc.inv.find(id) == cc.inv.end()) continue;
+            int id = cc.invslot[i];
+            if(id < 0) continue;
+            if(cc.inv.find(id) == cc.inv.end()) { cc.invslot[i] = -1; continue; }
             bool dup = false;
-            for(size_t j = 0; j < fixed.size(); j++) if(fixed[j] == id) { dup = true; break; }
-            if(!dup) fixed.push_back(id);
+            for(int j = 0; j < i; j++) if(cc.invslot[j] == id) { dup = true; break; }
+            if(dup) cc.invslot[i] = -1;
         }
         for(std::map<int, int>::iterator it = cc.inv.begin(); it != cc.inv.end(); ++it)
         {
-            bool found = false;
-            for(size_t j = 0; j < fixed.size(); j++) if(fixed[j] == it->first) { found = true; break; }
-            if(!found) fixed.push_back(it->first);
+            if(invslotfind(cc, it->first) < 0)
+            {
+                int s = invslotfirstfree(cc);
+                if(s >= 0) cc.invslot[s] = it->first;
+            }
         }
-        cc.invorder.swap(fixed);
     }
     static std::map<std::string, cachedchar> cache;
     // quest chain v1: session view of rpg_quests (defined/loaded below)
@@ -242,6 +249,58 @@ namespace rpg
             sqlite3_finalize(st);
         }
         return v;
+    }
+
+    // Fixed bag slots (Dec 1, schema version 2): one-time migration
+    // from the compact 1-based ord (step 4) to 0-based slot indices.
+    // Per character, rows in old display order (ord, rowid) take slots
+    // 0..n-1. A bag with more than 48 items keeps its first 48 in
+    // slots and leaves the rest parked (ord untouched, >= 48):
+    // loadinv skips them and saveinv never deletes them, so nothing is
+    // lost — they are simply unreachable in the 48-slot bag until a
+    // bag-expansion change surfaces them. Runs once, gated on
+    // schemaversion() >= 2; the on-start backup (Nov 28) already copied
+    // the database before this runs.
+    static void migrateinvslots()
+    {
+        if(!db || schemaversion() >= 2) return;
+        sqlite3_stmt *st = NULL;
+        if(sqlite3_prepare_v2(db, "SELECT DISTINCT name FROM rpg_inventory", -1, &st, NULL) != SQLITE_OK) return;
+        std::vector<std::string> names;
+        while(sqlite3_step(st) == SQLITE_ROW)
+        {
+            const unsigned char *n = sqlite3_column_text(st, 0);
+            if(n) names.push_back((const char *)n);
+        }
+        sqlite3_finalize(st);
+        int parked = 0;
+        for(size_t c = 0; c < names.size(); c++)
+        {
+            sqlite3_stmt *rs = NULL;
+            if(sqlite3_prepare_v2(db, "SELECT rowid FROM rpg_inventory WHERE name=?1 ORDER BY ord, rowid", -1, &rs, NULL) != SQLITE_OK) continue;
+            sqlite3_bind_text(rs, 1, names[c].c_str(), -1, SQLITE_TRANSIENT);
+            int slot = 0;
+            while(sqlite3_step(rs) == SQLITE_ROW)
+            {
+                sqlite3_int64 rowid = sqlite3_column_int64(rs, 0);
+                if(slot < BAG_SLOTS)
+                {
+                    sqlite3_stmt *up = NULL;
+                    if(sqlite3_prepare_v2(db, "UPDATE rpg_inventory SET ord=?1 WHERE rowid=?2", -1, &up, NULL) == SQLITE_OK)
+                    {
+                        sqlite3_bind_int(up, 1, slot);
+                        sqlite3_bind_int64(up, 2, rowid);
+                        sqlite3_step(up);
+                        sqlite3_finalize(up);
+                    }
+                    slot++;
+                }
+                else parked++;
+            }
+            sqlite3_finalize(rs);
+        }
+        if(parked > 0) conoutf("rpg: inventory slot migration: %d item rows parked (>48 items in a bag)", parked);
+        execsql("UPDATE schema_version SET version=2");
     }
 
     void init()
@@ -368,15 +427,13 @@ namespace rpg
                 "count INTEGER NOT NULL DEFAULT 1,"
                 "ord INTEGER NOT NULL DEFAULT 0,"
                 "PRIMARY KEY(name, item))");
-        // Drag-and-drop step 4 (Dec 1): display order of the bag. ord is
-        // 1-based (ord = 0 means "no order yet"), so the one-time backfill
-        // below can tell un-ordered rows from ordered ones. Same migration
-        // pattern as characters.hotbar: ALTER fails harmlessly when the
-        // column already exists (new DBs), and the backfill is a no-op
-        // once every row has an order (or for rows written by an old
-        // binary, which get their current row order).
+        // Fixed bag slots (Dec 1, schema version 2): ord IS the slot
+        // index 0..47 (ord = 0 is slot 0, a real position — the old
+        // backfill below must never run again, it would rewrite slot 0).
+        // Same migration pattern as characters.hotbar: ALTER fails
+        // harmlessly when the column already exists (new DBs).
         { char *err = NULL; sqlite3_exec(db, "ALTER TABLE rpg_inventory ADD COLUMN ord INTEGER NOT NULL DEFAULT 0", NULL, NULL, &err); sqlite3_free(err); }
-        execsql("UPDATE rpg_inventory SET ord = rowid WHERE ord = 0");
+        migrateinvslots();
         execsql("CREATE TABLE IF NOT EXISTS rpg_equipment("
                 "name TEXT NOT NULL,"
                 "slot INTEGER NOT NULL,"
@@ -616,9 +673,12 @@ namespace rpg
         // pack and nothing equipped). v0.1.8 fix 9: rangers get the wooden
         // bow, everyone else the puglin stick. Archetype comes from the
         // loadrow above (same DB handle, no fragile re-query).
-        itemstack invcheck[1]; int ninv = 0;
-        getinventory(name, invcheck, 1, ninv);
-        bool hasitems = ninv > 0 || equippeditem(name, SLOT_MAINHAND) >= 0;
+        // Fixed slots: getinventory emits all 48 slots (empty = -1),
+        // so count OCCUPIED slots — an empty bag still emits 48 entries.
+        itemstack invcheck[BAG_SLOTS]; int ninv = 0, owned = 0;
+        getinventory(name, invcheck, BAG_SLOTS, ninv);
+        loopi(ninv) if(invcheck[i].item >= 0) owned++;
+        bool hasitems = owned > 0 || equippeditem(name, SLOT_MAINHAND) >= 0;
         if(!existed || !hasitems)
         {
             // starter kit: a class weapon in hand and two potions in the pack
@@ -754,12 +814,22 @@ namespace rpg
             {
                 const char *itemid = (const char *)sqlite3_column_text(st, 0);
                 int count = sqlite3_column_int(st, 1);
+                int slot = sqlite3_column_int(st, 2);
                 int id = finditem(itemid);
-                if(id >= 0 && count > 0) { cc->inv[id] = count; cc->invorder.push_back(id); }
+                // Slot 0..47 only. Rows with ord outside that range are
+                // parked overflow from a pre-slot bag (>48 items): they
+                // stay in the database untouched (saveinv never deletes
+                // them) but are not loaded — the 48-slot bag cannot show
+                // them. See migrateinvslots() in init().
+                if(id >= 0 && count > 0 && slot >= 0 && slot < BAG_SLOTS && cc->invslot[slot] < 0)
+                {
+                    cc->inv[id] = count;
+                    cc->invslot[slot] = id;
+                }
             }
             sqlite3_finalize(st);
         }
-        invorderfix(*cc);
+        invslotfix(*cc);
         if(sqlite3_prepare_v2(db, "SELECT slot, item FROM rpg_equipment WHERE name=?1", -1, &st, NULL) == SQLITE_OK)
         {
             sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
@@ -1115,7 +1185,11 @@ namespace rpg
         if(!cc || !db || !name || !name[0]) return true;
         bool ok = true;
         sqlite3_stmt *st = NULL;
-        if(sqlite3_prepare_v2(db, "DELETE FROM rpg_inventory WHERE name=?1", -1, &st, NULL) == SQLITE_OK)
+        // Fixed slots: delete only slotted rows (ord 0..47). Parked
+        // overflow rows (ord >= 48, from a pre-slot bag with >48 items)
+        // stay in the database untouched, so a save never destroys an
+        // item the 48-slot bag cannot show.
+        if(sqlite3_prepare_v2(db, "DELETE FROM rpg_inventory WHERE name=?1 AND ord < 48", -1, &st, NULL) == SQLITE_OK)
         {
             sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
             if(sqlite3_step(st) != SQLITE_DONE) ok = false;
@@ -1129,10 +1203,11 @@ namespace rpg
             sqlite3_finalize(st);
         }
         else ok = false;
-        invorderfix(*cc); // never write a ghost or drop an owned item
-        for(size_t k = 0; k < cc->invorder.size(); k++)
+        invslotfix(*cc); // never write a ghost or drop an owned item
+        loopi(BAG_SLOTS)
         {
-            int id = cc->invorder[k];
+            int id = cc->invslot[i];
+            if(id < 0) continue; // empty slot: a real gap, nothing to write
             std::map<int, int>::iterator it = cc->inv.find(id);
             if(it == cc->inv.end() || it->second <= 0) continue;
             if(sqlite3_prepare_v2(db, "INSERT INTO rpg_inventory(name, item, count, ord) VALUES(?1, ?2, ?3, ?4)", -1, &st, NULL) == SQLITE_OK)
@@ -1140,7 +1215,30 @@ namespace rpg
                 sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
                 sqlite3_bind_text(st, 2, item(id).id, -1, SQLITE_TRANSIENT);
                 sqlite3_bind_int(st, 3, it->second);
-                sqlite3_bind_int(st, 4, (int)k + 1); // 1-based display position; 0 stays "no order yet"
+                sqlite3_bind_int(st, 4, i); // ord IS the slot index 0..47
+                if(sqlite3_step(st) != SQLITE_DONE) ok = false;
+                sqlite3_finalize(st);
+            }
+            else ok = false;
+        }
+        // Parked overflow: owned items with no display slot (only
+        // reachable if the bag somehow holds >48 distinct items) are
+        // preserved with ord 1000+ rather than dropped, so a save never
+        // destroys an item. INSERT OR REPLACE: a parked row for the same
+        // item survives from the previous save (the DELETE above only
+        // removes slotted rows, ord < 48), so a plain INSERT would fail
+        // the PRIMARY KEY every save after the first. loadinv skips them
+        // on the next load.
+        for(std::map<int, int>::iterator it = cc->inv.begin(); it != cc->inv.end(); ++it)
+        {
+            if(it->second <= 0 || invslotfind(*cc, it->first) >= 0) continue;
+            conoutf("rpg: WARNING: parking unslotted owned item %s (bag over 48 distinct items)", item(it->first).id);
+            if(sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO rpg_inventory(name, item, count, ord) VALUES(?1, ?2, ?3, ?4)", -1, &st, NULL) == SQLITE_OK)
+            {
+                sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(st, 2, item(it->first).id, -1, SQLITE_TRANSIENT);
+                sqlite3_bind_int(st, 3, it->second);
+                sqlite3_bind_int(st, 4, 1000);
                 if(sqlite3_step(st) != SQLITE_DONE) ok = false;
                 sqlite3_finalize(st);
             }
@@ -1180,8 +1278,18 @@ namespace rpg
         int id = finditem(itemid);
         if(!cc || id < 0 || count <= 0) return false;
         bool existed = cc->inv.find(id) != cc->inv.end();
+        if(!existed)
+        {
+            // New stack goes to the FIRST FREE slot (Dec 1, Ed's word):
+            // a gap left by a used / dropped / sold item fills before
+            // the end. A full 48-slot bag refuses the item (false) —
+            // buyers get a refund and crafters their ingredients back
+            // at the call sites; quest grants fail the action.
+            int slot = invslotfirstfree(*cc);
+            if(slot < 0) return false;
+            cc->invslot[slot] = id;
+        }
         cc->inv[id] += count;
-        if(!existed) invorderappend(*cc, id); // new stack goes at the end
         saveinv(name);
         return true;
     }
@@ -1194,7 +1302,12 @@ namespace rpg
         std::map<int, int>::iterator it = cc->inv.find(id);
         if(it == cc->inv.end() || it->second < count) return false;
         it->second -= count;
-        if(it->second <= 0) { cc->inv.erase(it); invordererase(*cc, id); }
+        if(it->second <= 0)
+        {
+            cc->inv.erase(it);
+            int slot = invslotfind(*cc, id);
+            if(slot >= 0) cc->invslot[slot] = -1; // the slot stays empty — a gap, ranks never close
+        }
         saveinv(name);
         return true;
     }
@@ -1213,12 +1326,15 @@ namespace rpg
         n = 0;
         cachedchar *cc = findcached(name);
         if(!cc || !out || maxout <= 0) return false;
-        // Display order (invorder), not map order: the bag shows the
-        // player's order, and N_RPG_INV serialises this sequence.
-        for(size_t i = 0; i < cc->invorder.size() && n < maxout; i++)
+        // Fixed 48 slots in slot order: position IS the slot, so the
+        // GUI indexes 0..47 directly. Empty slots emit item -1 / count
+        // 0, and N_RPG_INV serialises all 48 entries (":0;" = empty).
+        for(int i = 0; i < BAG_SLOTS && n < maxout; i++)
         {
-            std::map<int, int>::iterator it = cc->inv.find(cc->invorder[i]);
-            if(it == cc->inv.end() || it->second <= 0) continue;
+            int id = cc->invslot[i];
+            if(id < 0) { out[n].item = -1; out[n].count = 0; n++; continue; }
+            std::map<int, int>::iterator it = cc->inv.find(id);
+            if(it == cc->inv.end() || it->second <= 0) { out[n].item = -1; out[n].count = 0; n++; continue; }
             out[n].item = it->first;
             out[n].count = it->second;
             n++;
@@ -1226,60 +1342,52 @@ namespace rpg
         return true;
     }
 
-    // Drag-and-drop step 6, revised Dec 1 (Ed's word): place / swap /
-    // stack semantics for one inventory drag. Positions only (0-based) —
-    // the server resolves them against its own cache and never trusts
-    // an item id from the client. False (no state change) when: no
-    // cached character, from names no owned position, to is outside the
-    // 48-cell grid, or from == to. Otherwise:
-    //  - to past the last item (an empty tail cell) clamps to the end:
-    //    the order is a compact list (one cell per item id), so the
-    //    first empty cell is the end; the dragged item lands there and
-    //    stays. True fixed-slot placement with gaps would need a sparse
-    //    model + wire change (not this build), and moving an item to the
-    //    end shifts the items after its old slot left by one — inherent
-    //    to the compact list.
+    // Fixed slots (Dec 1, Ed's word): place / swap / stack by SLOT.
+    // from/to are slot indices 0..47 — the server resolves them against
+    // its own cache and never trusts an item id from the client. False
+    // (no state change) when: no cached character, from names an empty
+    // slot, to is outside the 48-cell grid, or from == to. Otherwise:
+    //  - to empty (any empty cell, including far past the last item):
+    //    the item moves there and STAYS there; nothing else moves.
+    //    Gaps persist — no clamping, no rank-closing.
     //  - to on a cell holding the SAME item: merge the stacks. This
-    //    cannot happen in the current model — inv is one entry per item
-    //    id, invorderfix / invorderappend enforce one cell per id, and
-    //    additem folds counts into the single entry — so the branch is
-    //    defensive only; the count already lives totalled in the map.
-    //    There is no stack cap anywhere in the game code (additem adds
-    //    counts unbounded), so a merge is always full.
-    //  - to on a cell holding a DIFFERENT item: swap the two positions;
+    //    cannot happen — inv is one entry per item id and invslotfix
+    //    enforces one cell per id, and additem folds counts into the
+    //    single entry — so the branch is defensive only; the count
+    //    already lives totalled in the map. There is no stack cap
+    //    anywhere in the game code (additem adds counts unbounded), so
+    //    a merge is always full.
+    //  - to on a cell holding a DIFFERENT item: swap the two slots;
     //    nothing else moves. The dragged item stays where it was dropped.
     bool moveinv(const char *name, int from, int to)
     {
         cachedchar *cc = findcached(name);
         if(!cc) return false;
-        int n = (int)cc->invorder.size();
-        if(from < 0 || from >= n) return false;
-        if(to < 0 || to > 47) return false;
+        if(from < 0 || from >= BAG_SLOTS) return false;
+        if(to < 0 || to >= BAG_SLOTS) return false;
         if(from == to) return false;
-        int id = cc->invorder[from];
+        int id = cc->invslot[from];
+        if(id < 0) return false; // empty source: nothing to move
         std::map<int, int>::iterator it = cc->inv.find(id);
         if(it == cc->inv.end()) return false; // must own the item at from
-        if(to >= n)
+        int other = cc->invslot[to];
+        if(other < 0)
         {
-            // Empty cell past the last item: move to the end.
-            to = n - 1;
-            if(from == to) return false; // already the last item: no-op
-            cc->invorder.erase(cc->invorder.begin() + from);
-            cc->invorder.push_back(id);
+            // Empty cell: place and stay; the old slot becomes a gap.
+            cc->invslot[to] = id;
+            cc->invslot[from] = -1;
         }
-        else if(cc->invorder[to] == id)
+        else if(other == id)
         {
-            // Same item in both cells: merge the stacks. Unreachable in
-            // the current model (one cell per item id; the count already
-            // lives totalled in the single map entry), so just drop the
-            // duplicate display position.
-            cc->invorder.erase(cc->invorder.begin() + from);
+            // Same item in both cells: merge (defensive only — one cell
+            // per id by construction, so just drop the duplicate slot).
+            cc->invslot[from] = -1;
         }
         else
         {
-            // Different item: swap the two positions; nothing else moves.
-            cc->invorder[from] = cc->invorder[to];
-            cc->invorder[to] = id;
+            // Different item: swap the two slots; nothing else moves.
+            cc->invslot[from] = other;
+            cc->invslot[to] = id;
         }
         saveinv(name);
         return true;
@@ -1451,13 +1559,26 @@ namespace rpg
         }
         // take one from the pack...
         it->second--;
-        if(it->second <= 0) { cc->inv.erase(it); invordererase(*cc, id); }
+        if(it->second <= 0)
+        {
+            cc->inv.erase(it);
+            int slot = invslotfind(*cc, id);
+            if(slot >= 0) cc->invslot[slot] = -1; // the slot stays empty — a gap
+        }
         // ...and put the previously worn piece back (swap, never delete)
         if(old >= 0)
         {
             bool had = cc->inv.find(old) != cc->inv.end();
             cc->inv[old]++;
-            if(!had) invorderappend(*cc, old); // returned gear goes at the end
+            if(!had)
+            {
+                int slot = invslotfirstfree(*cc);
+                if(slot >= 0) cc->invslot[slot] = old; // returned gear takes the first free slot
+                // No free slot: the gear stays owned in the map with no
+                // display slot; saveinv parks it (ord 1000+) rather than
+                // dropping it. Unreachable in normal play — additem
+                // refuses a 49th distinct item.
+            }
         }
         cc->equipped[def.slot] = id;
         saveinv(name);
@@ -1473,7 +1594,13 @@ namespace rpg
         if(old < 0) return false;
         bool had = cc->inv.find(old) != cc->inv.end();
         cc->inv[old]++;
-        if(!had) invorderappend(*cc, old); // unequipped gear goes at the end
+        if(!had)
+        {
+            int slot = invslotfirstfree(*cc);
+            if(slot >= 0) cc->invslot[slot] = old; // unequipped gear takes the first free slot
+            // No free slot: stays owned in the map; saveinv parks it
+            // (ord 1000+) rather than dropping it. See equipitem.
+        }
         cc->equipped[slot] = -1;
         saveinv(name);
         conoutf("rpg: '%s' unequips %s", name, item(old).name);
@@ -1765,7 +1892,7 @@ namespace rpg
     static int climana = -1, climaxmana = -1;
     static int cllastcd[ABILITY_COUNT];
     static std::map<int, int> clinv;           // item index -> count (player1)
-    static std::vector<int> clinvorder;        // item indices in wire (display) order, parallel to clinv (drag-and-drop step 5)
+    static std::vector<int> clinvorder;        // item indices in slot order (position == slot, -1 = empty), parallel to clinv (fixed slots, Dec 1)
     static int clequip[SLOT_COUNT];            // item index per slot, -1 = empty
     static std::vector<lootdrop> clloot;       // drops the client knows about
 
@@ -2032,19 +2159,18 @@ namespace rpg
                 while(*p >= '0' && *p <= '9') { count = count*10 + (*p - '0'); p++; }
                 if(*p == ';') p++;
                 int idx = finditem(id);
-                // Wire order IS display order: the server serialises
-                // getinventory (invorder) sequence, so record it here.
-                // The duplicate guard is defensive only (the server
-                // never emits an item twice); a repeated id keeps its
-                // first position and the map keeps the latest count.
-                if(idx >= 0 && count > 0)
-                {
-                    clinv[idx] = count;
-                    bool seen = false;
-                    for(size_t i = 0; i < clinvorder.size(); i++) if(clinvorder[i] == idx) { seen = true; break; }
-                    if(!seen) clinvorder.push_back(idx);
-                }
+                // Fixed 48-slot wire (Dec 1): the server emits exactly
+                // 48 tokens in slot order (":0;" = empty), so the token
+                // POSITION is the slot. Record one entry per token — the
+                // item id, or -1 for an empty slot — and only put real
+                // items in the map. A repeated id keeps its first slot
+                // (defensive; the server never emits an item twice).
+                if(idx >= 0 && count > 0) clinv[idx] = count;
+                clinvorder.push_back(idx >= 0 && count > 0 ? idx : -1);
             }
+            // A short wire (an old server, or a truncated sync) pads
+            // out with empty slots so position == slot always holds.
+            while(clinvorder.size() < BAG_SLOTS) clinvorder.push_back(-1);
         }
         if(equipstr && equipstr[0])
         {
@@ -2069,13 +2195,15 @@ namespace rpg
         initclient();
         n = 0;
         if(!out || maxout <= 0) return false;
-        // Wire (display) order, not map order: the GUI indexes
-        // (rpginvcount / rpgcell / rpginvid ...) address display
-        // positions, which is what the inventory drag needs.
+        // Fixed slots: one entry per slot, position IS the slot; empty
+        // slots emit item -1 / count 0, so the GUI indexes 0..47
+        // directly and a gap renders as an empty cell.
         for(size_t i = 0; i < clinvorder.size() && n < maxout; i++)
         {
-            std::map<int, int>::iterator it = clinv.find(clinvorder[i]);
-            if(it == clinv.end() || it->second <= 0) continue;
+            int id = clinvorder[i];
+            if(id < 0) { out[n].item = -1; out[n].count = 0; n++; continue; }
+            std::map<int, int>::iterator it = clinv.find(id);
+            if(it == clinv.end() || it->second <= 0) { out[n].item = -1; out[n].count = 0; n++; continue; }
             out[n].item = it->first;
             out[n].count = it->second;
             n++;

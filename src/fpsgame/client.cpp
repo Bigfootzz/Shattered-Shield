@@ -603,12 +603,16 @@ namespace game
         }
     }
 
-    // Terrain-conforming disc (Nov 29): a radial disc (32 segments x 4
+    // Terrain-conforming disc (Nov 29): a radial disc (32 segments x 5
     // rings) whose every vertex is displaced to the ground height at its
     // (x, y) via a downward raycubepos, so the full circle hugs uneven
     // terrain instead of clipping through it like the flat target ring
-    // (render.cpp:664, one z). Drawn additive with the theme texture so
-    // the runes glow. Called from render.cpp's RPG block (main pass only).
+    // (render.cpp:664, one z). Drawn in three passes (Dec 1, Option 2):
+    // a flat translucent fill + a bold rim in the theme colour (normal
+    // blending, so the area reads on bright grass), with the additive
+    // rune texture on top so the runes still glow. The fill and rim
+    // pulse (~2 Hz landed, ~3 Hz placing). Called from render.cpp's
+    // RPG block (main pass only).
     struct rpg_aoevert { vec pos; float u, v; uchar r, g, b, a; };
     static float rpg_groundz(float x, float y, float refz)
     {
@@ -623,29 +627,72 @@ namespace game
         float d = raycubepos(from, vec(0, 0, -1), hit, 0, RAY_CLIPMAT|RAY_SKIPFIRST);
         return d >= 0 ? hit.z : refz;
     }
-    static void rpg_aoeemit(rpg_aoevert *verts, int &n, const vec &pos, float u, float v, uchar alpha)
+    // AoE disc grid: centre + 5 rings x 32 segments. Ring fractions
+    // 1/4, 1/2, 3/4, 0.95, 1 — the 0.95 ring exists so the bold rim is a
+    // true triangle band at r 0.95-1.0, exactly the effect radius, never
+    // a line-width approximation.
+    static const int RPG_AOE_SEG = 32, RPG_AOE_RINGS = 5;
+    static const float RPG_AOE_RINGF[RPG_AOE_RINGS] = { 0.25f, 0.5f, 0.75f, 0.95f, 1.0f };
+    static void rpg_aoeemit(rpg_aoevert *verts, int &n, const vec &pos, float u, float v, uchar r, uchar g, uchar b, uchar a)
     {
         verts[n].pos = pos; verts[n].u = u; verts[n].v = v;
-        verts[n].r = 255; verts[n].g = 255; verts[n].b = 255; verts[n].a = alpha;
+        verts[n].r = r; verts[n].g = g; verts[n].b = b; verts[n].a = a;
         n++;
     }
-    static void rpg_drawaodisc(const vec &center, float radius, const char *texname, uchar alpha)
+    // Emit the centre fan + bands [bandlo..bandhi] (1-based; band 1 is
+    // the centre fan, band RINGS is the outer 0.95-1.0 ring) of the disc
+    // grid with one flat colour. Full disc = 1..RPG_AOE_RINGS.
+    static void rpg_aoeemitgrid(rpg_aoevert *verts, int &n, vec grid[RPG_AOE_RINGS + 1][RPG_AOE_SEG], float uv[RPG_AOE_RINGS + 1][RPG_AOE_SEG][2], uchar r, uchar g, uchar b, uchar a, int bandlo, int bandhi)
+    {
+        if(bandlo <= 1 && bandhi >= 1)
+        {
+            loopj(RPG_AOE_SEG)
+            {
+                int j2 = (j + 1) % RPG_AOE_SEG;
+                rpg_aoeemit(verts, n, grid[0][0], uv[0][0][0], uv[0][0][1], r, g, b, a);
+                rpg_aoeemit(verts, n, grid[1][j], uv[1][j][0], uv[1][j][1], r, g, b, a);
+                rpg_aoeemit(verts, n, grid[1][j2], uv[1][j2][0], uv[1][j2][1], r, g, b, a);
+            }
+        }
+        for(int i = 2; i <= bandhi; i++)
+        {
+            if(i < bandlo) continue;
+            loopj(RPG_AOE_SEG)
+            {
+                int j2 = (j + 1) % RPG_AOE_SEG;
+                rpg_aoeemit(verts, n, grid[i - 1][j], uv[i - 1][j][0], uv[i - 1][j][1], r, g, b, a);
+                rpg_aoeemit(verts, n, grid[i - 1][j2], uv[i - 1][j2][0], uv[i - 1][j2][1], r, g, b, a);
+                rpg_aoeemit(verts, n, grid[i][j2], uv[i][j2][0], uv[i][j2][1], r, g, b, a);
+                rpg_aoeemit(verts, n, grid[i - 1][j], uv[i - 1][j][0], uv[i - 1][j][1], r, g, b, a);
+                rpg_aoeemit(verts, n, grid[i][j2], uv[i][j2][0], uv[i][j2][1], r, g, b, a);
+                rpg_aoeemit(verts, n, grid[i][j], uv[i][j][0], uv[i][j][1], r, g, b, a);
+            }
+        }
+    }
+    // Pulse factor for the AoE fill/rim (Option 2, Dec 1): sine at hz,
+    // swinging 0.70-1.00 so the disc breathes without ever dropping out.
+    // Tuned modest on purpose: it must read in a screenshot without
+    // annoying over a long fight. Fill alpha ~56-80, rim alpha ~178-255.
+    static float rpg_aoepulse(float hz)
+    {
+        return 0.85f + 0.15f * sinf(lastmillis * hz * 2.0f * PI / 1000.0f);
+    }
+    static void rpg_drawaodisc(const vec &center, float radius, const vec &col, const char *texname, uchar alpha, float pulsehz)
     {
         Texture *tex = textureload(texname, 0, true, false);
         if(!tex) return;
-        // Ring grid: centre + 4 rings x 32 segments, each vertex at the
-        // ground height under it. Radius fractions 1/4, 1/2, 3/4, 1.
-        static const int SEG = 32, RINGS = 4;
-        vec grid[RINGS + 1][SEG];
-        float uv[RINGS + 1][SEG][2];
+        // Ring grid: centre + 5 rings x 32 segments, each vertex at the
+        // ground height under it. Radius fractions 1/4, 1/2, 3/4, 0.95, 1.
+        vec grid[RPG_AOE_RINGS + 1][RPG_AOE_SEG];
+        float uv[RPG_AOE_RINGS + 1][RPG_AOE_SEG][2];
         grid[0][0] = center; grid[0][0].z = rpg_groundz(center.x, center.y, center.z) + 0.5f;
         uv[0][0][0] = 0.5f; uv[0][0][1] = 0.5f;
-        loopi(RINGS)
+        loopi(RPG_AOE_RINGS)
         {
-            float f = float(i + 1) / RINGS;
-            loopj(SEG)
+            float f = RPG_AOE_RINGF[i];
+            loopj(RPG_AOE_SEG)
             {
-                float ang = float(j) / SEG * 2.0f * PI;
+                float ang = float(j) / RPG_AOE_SEG * 2.0f * PI;
                 float cx = cosf(ang), sy = sinf(ang);
                 float x = center.x + radius * f * cx;
                 float y = center.y + radius * f * sy;
@@ -654,36 +701,48 @@ namespace game
                 uv[i + 1][j][1] = 0.5f + 0.5f * f * sy;
             }
         }
-        // Triangle list: centre fan (32 tris) + 3 quad bands (64 tris each).
-        static rpg_aoevert verts[672];
+        // Flat theme colour, 0-255 (theme vecs are all in [0,1]).
+        uchar cr = (uchar)(col.x * 255.0f);
+        uchar cg = (uchar)(col.y * 255.0f);
+        uchar cb = (uchar)(col.z * 255.0f);
+        float pulse = rpg_aoepulse(pulsehz);
+        uchar fillalpha = (uchar)(80.0f * pulse);
+        uchar rimalpha = (uchar)(255.0f * pulse);
+        // Triangle list: centre fan (32 tris) + 4 quad bands (64 tris each).
+        static rpg_aoevert verts[1024];
         int n = 0;
-        loopj(SEG)
-        {
-            int j2 = (j + 1) % SEG;
-            rpg_aoeemit(verts, n, grid[0][0], uv[0][0][0], uv[0][0][1], alpha);
-            rpg_aoeemit(verts, n, grid[1][j], uv[1][j][0], uv[1][j][1], alpha);
-            rpg_aoeemit(verts, n, grid[1][j2], uv[1][j2][0], uv[1][j2][1], alpha);
-        }
-        for(int i = 1; i < RINGS; i++) loopj(SEG)
-        {
-            int j2 = (j + 1) % SEG;
-            rpg_aoeemit(verts, n, grid[i][j], uv[i][j][0], uv[i][j][1], alpha);
-            rpg_aoeemit(verts, n, grid[i][j2], uv[i][j2][0], uv[i][j2][1], alpha);
-            rpg_aoeemit(verts, n, grid[i + 1][j2], uv[i + 1][j2][0], uv[i + 1][j2][1], alpha);
-            rpg_aoeemit(verts, n, grid[i][j], uv[i][j][0], uv[i][j][1], alpha);
-            rpg_aoeemit(verts, n, grid[i + 1][j2], uv[i + 1][j2][0], uv[i + 1][j2][1], alpha);
-            rpg_aoeemit(verts, n, grid[i + 1][j], uv[i + 1][j][0], uv[i + 1][j][1], alpha);
-        }
-        // Additive glow (like the decal DF_ADD path): fog to black so
-        // distance fog cannot wash the glow out, polygon offset + a 0.5
-        // lift so the disc never z-fights the ground.
+        // Shared state for all three passes: polygon offset + a 0.5 lift
+        // so the disc never z-fights the ground, depth write off.
         float oldfogc[4];
         glGetFloatv(GL_FOG_COLOR, oldfogc);
-        static float zerofog[4] = { 0, 0, 0, 1 };
-        glFogfv(GL_FOG_COLOR, zerofog);
         enablepolygonoffset(GL_POLYGON_OFFSET_FILL);
         glDepthMask(GL_FALSE);
         glEnable(GL_BLEND);
+        glEnableClientState(GL_VERTEX_ARRAY);
+        glEnableClientState(GL_COLOR_ARRAY);
+        glVertexPointer(3, GL_FLOAT, sizeof(rpg_aoevert), &verts[0].pos);
+        glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(rpg_aoevert), &verts[0].r);
+        // (a) Flat translucent fill, theme colour, NORMAL blending (it
+        // can darken as well as lighten, so it reads on bright grass
+        // where the additive rune pass alone is invisible). Fog stays
+        // normal here so the fill shades like the ground under it.
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        foggednotextureshader->set();
+        n = 0;
+        rpg_aoeemitgrid(verts, n, grid, uv, cr, cg, cb, fillalpha, 1, RPG_AOE_RINGS);
+        glDrawArrays(GL_TRIANGLES, 0, n);
+        // (b) Bold rim at exactly radius 1.0 (band 0.95-1.0), theme
+        // colour, full alpha: the edge the player reads the radius from.
+        n = 0;
+        rpg_aoeemitgrid(verts, n, grid, uv, cr, cg, cb, rimalpha, RPG_AOE_RINGS, RPG_AOE_RINGS);
+        glDrawArrays(GL_TRIANGLES, 0, n);
+        glDisableClientState(GL_VERTEX_ARRAY);
+        glDisableClientState(GL_COLOR_ARRAY);
+        // (c) Additive rune texture on top, unchanged from before: the
+        // runes still glow. Fog to black so distance fog cannot wash the
+        // glow out (like the decal DF_ADD path).
+        static float zerofog[4] = { 0, 0, 0, 1 };
+        glFogfv(GL_FOG_COLOR, zerofog);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE);
         foggedshader->set();
         glBindTexture(GL_TEXTURE_2D, tex->id);
@@ -693,6 +752,8 @@ namespace game
         glVertexPointer(3, GL_FLOAT, sizeof(rpg_aoevert), &verts[0].pos);
         glTexCoordPointer(2, GL_FLOAT, sizeof(rpg_aoevert), &verts[0].u);
         glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(rpg_aoevert), &verts[0].r);
+        n = 0;
+        rpg_aoeemitgrid(verts, n, grid, uv, 255, 255, 255, alpha, 1, RPG_AOE_RINGS);
         glDrawArrays(GL_TRIANGLES, 0, n);
         glDisableClientState(GL_VERTEX_ARRAY);
         glDisableClientState(GL_TEXTURE_COORD_ARRAY);
@@ -745,7 +806,9 @@ namespace game
 
     // Draw every live AoE disc + the placing ring. Non-static: render.cpp
     // calls it from the RPG block (main pass only). The placing ring is
-    // semi-transparent; a delayed telegraph is dimmer than a live zone.
+    // near-opaque (220, pulsing ~3 Hz) so the telegraph reads almost as
+    // clearly as a landed disc; a delayed telegraph is dimmer than a
+    // live zone. Fill/rim pulse ~2 Hz on landed discs and telegraphs.
     void rpg_drawaoe()
     {
         if(!rpg::mapactive(getclientmap())) return;
@@ -755,7 +818,7 @@ namespace game
             const rpg::aoedef *ae = rpg::abilityaoe(rpg_placing);
             vec col; int part; const char *tex;
             rpg_aoetheme(rpg_placing, col, part, tex);
-            rpg_drawaodisc(rpg_placepos, ae ? ae->radius : ab.range, tex, 160);
+            rpg_drawaodisc(rpg_placepos, ae ? ae->radius : ab.range, col, tex, 220, 3.0f);
         }
         loopv(rpg_aoefxs)
         {
@@ -764,7 +827,7 @@ namespace game
             if(!ae) continue;
             vec col; int part; const char *tex;
             rpg_aoetheme(fx.ability, col, part, tex);
-            rpg_drawaodisc(fx.pos, ae->radius, tex, fx.landed ? 255 : 200);
+            rpg_drawaodisc(fx.pos, ae->radius, col, tex, fx.landed ? 255 : 200, 2.0f);
             if(fx.ability == 14) rpg_drawvolleyarrows(fx); // Volley: arrows rain into the ring
         }
     }
@@ -772,6 +835,10 @@ namespace game
     // Per-frame AoE fx update (called from updatetargeting next to
     // updateprojectilefx): drop expired entries (fallback timeout), and
     // emit zone particles + a dynamic light for landed lingering zones.
+    // Zone dressing (Option 2, Dec 1): 3 glow motes per 100ms from the
+    // RIM edge rising upward (gravity -20, the established rising
+    // pattern from weapon.cpp flames), size 2.5, so the zone edge reads
+    // in 3D, not just as paint on the ground; zone light radius 160.
     static void updateaoefx()
     {
         if(rpg_aoefxs.empty()) return;
@@ -783,14 +850,15 @@ namespace game
             if(!ae || !fx.landed || ae->durationms <= 0) continue;
             vec col; int part; const char *tex;
             rpg_aoetheme(fx.ability, col, part, tex);
-            adddynlight(fx.pos, 120, col);
+            adddynlight(fx.pos, 160, col);
             if(lastmillis >= fx.nextemit)
             {
-                fx.nextemit = lastmillis + 150;
+                fx.nextemit = lastmillis + 100;
                 float ang = float(rand()%360) * PI / 180.0f;
-                float rr = float(rand()%100) / 100.0f * ae->radius;
-                vec p(fx.pos.x + rr*cosf(ang), fx.pos.y + rr*sinf(ang), fx.pos.z + 2.0f);
-                particle_splash(PART_GLOW, 1, 60, p, part, 1.5f, 20, 0);
+                float rx = fx.pos.x + ae->radius*cosf(ang);
+                float ry = fx.pos.y + ae->radius*sinf(ang);
+                vec p(rx, ry, rpg_groundz(rx, ry, fx.pos.z) + 2.0f);
+                particle_splash(PART_GLOW, 3, 60, p, part, 2.5f, 4, -20);
             }
         }
     }
@@ -2329,7 +2397,7 @@ namespace game
     ICOMMAND(rpginvname, "i", (int *i), { rpg_refreshcl(); result(*i >= 0 && *i < rpg_cln ? rpg::itemname(rpg_clinv[*i].item) : ""); });
     ICOMMAND(rpginvicon, "i", (int *i), { rpg_refreshcl(); result(*i >= 0 && *i < rpg_cln ? rpg::item(rpg_clinv[*i].item).icon : ""); });
     ICOMMAND(rpginvnum, "i", (int *i), { rpg_refreshcl(); intret(*i >= 0 && *i < rpg_cln ? rpg_clinv[*i].count : 0); });
-    ICOMMAND(rpginvtype, "i", (int *i), { rpg_refreshcl(); intret(*i >= 0 && *i < rpg_cln ? rpg::item(rpg_clinv[*i].item).type : -1); });
+    ICOMMAND(rpginvtype, "i", (int *i), { rpg_refreshcl(); intret(*i >= 0 && *i < rpg_cln && rpg_clinv[*i].item >= 0 ? rpg::item(rpg_clinv[*i].item).type : -1); }); // fixed slots: an empty slot is type -1, not CONSUMABLE (item(-1) is the invalid def)
     ICOMMAND(rpgeqid, "s", (char *s), { rpg_refreshcl(); int id = rpg::slotid(s); result(id >= 0 && rpg_cleq[id] >= 0 ? rpg::item(rpg_cleq[id]).id : ""); });
     ICOMMAND(rpgeqname, "s", (char *s), { rpg_refreshcl(); int id = rpg::slotid(s); result(id >= 0 && rpg_cleq[id] >= 0 ? rpg::itemname(rpg_cleq[id]) : "(empty)"); });
     ICOMMAND(rpgeqicon, "s", (char *s), { rpg_refreshcl(); int id = rpg::slotid(s); result(id >= 0 && rpg_cleq[id] >= 0 ? rpg::item(rpg_cleq[id]).icon : "packages/ui/rpg/icons/icon_empty.png"); });
@@ -5001,7 +5069,13 @@ namespace game
             case N_RPG_INV:
             {
                 int level = getint(p), xp = getint(p);
-                string invs, eqs;
+                // Fixed 48-slot wire (Dec 1, protocol 276): the inventory
+                // string is a fixed 48-entry serialisation (~1 KB worst
+                // case), so it needs a 2048-char buffer, not a Cube
+                // `string` (260) — getstring() stops early on overflow
+                // WITHOUT consuming the rest of the packet, which would
+                // desync the equipment string that follows.
+                char invs[2048]; string eqs;
                 getstring(invs, p);
                 getstring(eqs, p);
                 rpg::setinv(invs, eqs, level, xp);

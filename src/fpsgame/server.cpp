@@ -1442,17 +1442,25 @@ namespace server
         else conoutf("rpggive: failed (unknown item or character)");
     }
     COMMANDN(rpggive, rpggive_cmd, "ssiV");
-    // TEST-ONLY (drag-and-drop step 4 harness): print the server-side
-    // inventory order for a character, exactly as getinventory emits it
-    // (display order, not item-id order). No gameplay effect.
+    // TEST-ONLY (fixed slots, Dec 1): print the server-side inventory
+    // slots for a character, exactly as getinventory emits them (slot
+    // order, occupied slots only). No gameplay effect.
     void rpgtestinvdump_cmd(tagval *args, int numargs)
     {
         if(numargs < 1 || !rpg::connected()) { conoutf("usage: rpgtestinvdump <name>"); return; }
         const char *name = args[0].getstr();
-        rpg::itemstack inv[64]; int n = 0;
-        if(!rpg::getinventory(name, inv, 64, n)) { conoutf("rpgtestinvdump: no inventory for '%s'", name); return; }
-        defformatstring(line)("rpgtestinvdump: %s [%d]", name, n);
-        loopi(n) { defformatstring(e)(" %s x%d", rpg::item(inv[i].item).id, inv[i].count); concatstring(line, e); }
+        rpg::itemstack inv[rpg::BAG_SLOTS]; int n = 0;
+        if(!rpg::getinventory(name, inv, rpg::BAG_SLOTS, n)) { conoutf("rpgtestinvdump: no inventory for '%s'", name); return; }
+        int occupied = 0;
+        loopi(n) if(inv[i].item >= 0) occupied++;
+        char line[2048];
+        formatstring(line)("rpgtestinvdump: %s [%d/48]", name, occupied);
+        loopi(n)
+        {
+            if(inv[i].item < 0) continue; // empty slot: a gap, nothing to print
+            defformatstring(e)(" %d:%s x%d", i, rpg::item(inv[i].item).id, inv[i].count);
+            concatstring(line, e, 2048);
+        }
         conoutf("%s", line);
     }
     COMMANDN(rpgtestinvdump, rpgtestinvdump_cmd, "sV");
@@ -7340,16 +7348,30 @@ namespace server
     static void rpg_syncinv(clientinfo *cq) // push inventory+equipment state to one client
     {
         if(!rpg::connected()) return;
-        rpg::itemstack inv[64];
+        // Fixed 48-slot wire (Dec 1, protocol 276): getinventory emits
+        // all 48 slots in slot order, so the serialisation is a fixed
+        // 48-entry "id:count;..." string with ":0;" for an empty slot —
+        // token POSITION is the slot, no slot prefixes needed. The
+        // buffer must be bigger than a Cube `string` (260): 48 entries
+        // run ~1 KB worst case (long item ids), and MAXTRANS is 5000,
+        // so 2048 is safe on both ends. The client reads into the same
+        // size — getstring() stops early on overflow WITHOUT consuming
+        // the rest of the packet, so a 260-char read would desync the
+        // following equipment string.
+        rpg::itemstack inv[rpg::BAG_SLOTS];
         int n = 0, level = 1, xp = 0;
-        if(!rpg::getinventory(cq->name, inv, 64, n)) return;
+        if(!rpg::getinventory(cq->name, inv, rpg::BAG_SLOTS, n)) return;
         rpg::getstats(cq->name, level, xp);
-        string invs, eqs;
+        char invs[2048]; string eqs;
         invs[0] = eqs[0] = '\0';
         loopi(n)
         {
-            defformatstring(e)("%s:%d;", rpg::item(inv[i].item).id, inv[i].count);
-            concatstring(invs, e);
+            if(inv[i].item < 0) concatstring(invs, ":0;", 2048); // empty slot
+            else
+            {
+                defformatstring(e)("%s:%d;", rpg::item(inv[i].item).id, inv[i].count);
+                concatstring(invs, e, 2048);
+            }
         }
         loopi(rpg::SLOT_COUNT)
         {
@@ -7441,13 +7463,13 @@ namespace server
         return true;
     }
 
-    // Drag-and-drop step 6: move one inventory display position.
-    // Positions only — the server resolves them against its own cache
+    // Fixed slots (Dec 1): move one inventory SLOT (from, to are slot
+    // indices 0..47 — the server resolves them against its own cache
     // (rpg::moveinv) and never trusts an item id from the client.
     // Invalid moves are silently ignored (no error, no state change);
     // the client re-syncs and the bag visibly does not move. A valid
     // move persists via saveinv inside moveinv, then only this client
-    // gets the authoritative order back in N_RPG_INV. No rate limit:
+    // gets the authoritative slots back in N_RPG_INV. No rate limit:
     // a move only reorders items the player already owns.
     static void rpg_invmove(clientinfo *cq, int from, int to)
     {
@@ -9648,7 +9670,7 @@ namespace server
                 if(cq) rpg_syncinv(cq);
                 break;
             }
-            // Drag-and-drop step 6: move one inventory position (from, to).
+            // Fixed slots (Dec 1): move one inventory slot (from, to slot indices).
             case N_RPG_INVMOVE:
             {
                 int from = getint(p), to = getint(p);

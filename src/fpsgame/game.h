@@ -819,7 +819,7 @@ enum
     N_RPG_AOE, // s->c: AoE announced (aoeid, castercn, ability, x, y, z, delayms)
     N_RPG_AOELAND, // s->c: delayed AoE burst lands (aoeid)
     N_RPG_AOEEND, // s->c: AoE ends (aoeid)
-    N_RPG_INVMOVE, // c->s: move one inventory position (from, to display positions; drag-and-drop step 6)
+    N_RPG_INVMOVE, // c->s: move one inventory slot (from, to slot indices 0..47; fixed slots, Dec 1)
     NUMSV
 };
 
@@ -883,7 +883,7 @@ static const int msgsizes[] =               // size inclusive message token, 0 f
 #define RR_MASTER_PORT 16962
 #define RR_MASTER_HOST "rr.master.theintercooler.com"
 
-#define PROTOCOL_VERSION 275            // bump when protocol changes (275: N_RPG_INVMOVE inventory drag-and-drop move, Dec 1 — an old client refuses a login-expecting server at N_SERVINFO)
+#define PROTOCOL_VERSION 276            // bump when protocol changes (276: N_RPG_INV fixed 48-slot serialisation — 48 entries in slot order, ":0;" = empty — Dec 1; an old client refuses a login-expecting server at N_SERVINFO)
 #define DEMO_VERSION 1                  // bump when demo format changes
 #define DEMO_MAGIC "REVREV_DEMO"
 

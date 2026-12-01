@@ -238,12 +238,14 @@ namespace rpg
 
     struct itemstack { int item; int count; }; // item = index into the items table
 
+    static const int BAG_SLOTS = 48; // fixed bag slots 0..47 (Dec 1, Ed's word): gaps persist, drag places / swaps by slot
+
     // All server-side and server-validated. Mutations persist write-through.
-    bool additem(const char *name, const char *itemid, int count);    // false: unknown item/char
+    bool additem(const char *name, const char *itemid, int count);    // false: unknown item/char, or bag full (no free slot)
     bool removeitem(const char *name, const char *itemid, int count);// false: not enough
     int itemcount(const char *name, const char *itemid);
-    bool getinventory(const char *name, itemstack *out, int maxout, int &n); // session cache
-    bool moveinv(const char *name, int from, int to); // drag-and-drop step 6, revised Dec 1 (Ed's word): place / swap / stack one display position; false when invalid
+    bool getinventory(const char *name, itemstack *out, int maxout, int &n); // session cache; emits exactly BAG_SLOTS entries in slot order, item -1 = empty slot
+    bool moveinv(const char *name, int from, int to); // fixed slots (Dec 1, Ed's word): place on an empty slot, swap on a different item, stack-merge on the same item; false when invalid
     bool equipitem(const char *name, const char *itemid);  // validates slot; swaps occupied slot back to inv
     const char *equipdeny(); // reason for the last equipitem refusal ("" when it did not refuse on class grounds)
     bool unequipslot(const char *name, int slot);
@@ -316,7 +318,7 @@ namespace rpg
     bool getclientmana(int &mana, int &maxmana);
     void setcooldown(int ability, int waitms, int now);
     int cooldownleft(int ability, int now);           // ms remaining, 0 when ready
-    void setinv(const char *invstr, const char *equipstr, int level, int xp); // "id:count;..." / "slot:id;..."
+    void setinv(const char *invstr, const char *equipstr, int level, int xp); // fixed 48-slot wire: "id:count;..." x48 in slot order, ":0;" = empty slot / "slot:id;..."
     bool getclientinv(itemstack *out, int maxout, int &n, int equipped[SLOT_COUNT]);
     bool getclientstats(int &level, int &xp); // level/xp from the last N_RPG_INV
     // Client copper cache (from N_RPG_GOLD, never authoritative).
