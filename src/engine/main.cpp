@@ -445,6 +445,62 @@ void renderprogress(float bar, const char *text, GLuint tex, bool background)   
         glPopMatrix();
         glDisable(GL_TEXTURE_2D);
     }
+    // (drag-and-drop step 8): load-screen tip, drawn above the caption.
+    // The design said "under the progress bar", but the status line
+    // already sits 0.012*min below the bar bottom and its text runs
+    // to ~1 px from the screen edge at 540p, so a second line below
+    // it would draw off-screen. Above the bar there is open space,
+    // but the renderbackground caption ("loading...") sits directly
+    // above the bar (top edge ~452 at 540p) -- the first version
+    // drew the tip at the bar-top gap and it ran straight through
+    // the caption (seen headless Dec 1: LOADING over the middle of
+    // the tip). So the tip anchors to the caption's top edge
+    // instead, in the open band between the Battlegrounds text (ends
+    // near 0.55*h) and the caption. Same centered, light-gray,
+    // 0.028f status-line pattern, with a "Tip: " prefix like
+    // getmapinfo's. The tip is
+    // picked once per map load and cached, keyed on the loading map
+    // name: a fresh random pick on every progress step would flicker
+    // between tips mid-load. Only while loading (!renderedframe):
+    // in-game progress calls (lightmaps, shaders) keep the plain
+    // bar. If the longest tip is wider than 90% of the screen the
+    // scale drops just enough to fit, the same fit idea as
+    // guitextfit.
+    if(!renderedframe)
+    {
+        static char loadtip[512] = "";
+        static char loadtipmap[256] = "";
+        if(!loadtip[0] || strcmp(loadtipmap, backgroundmapname) != 0)
+        {
+            const char *tip = game::getloadtip();
+            if(tip && tip[0])
+            {
+                copystring(loadtip, tip, sizeof(loadtip));
+                copystring(loadtipmap, backgroundmapname, sizeof(loadtipmap));
+            }
+            else loadtip[0] = '\0';
+        }
+        if(loadtip[0])
+        {
+            defformatstring(tipline)("Tip: %s", loadtip);
+            glEnable(GL_TEXTURE_2D);
+            float ttsz = 0.028f*min(w, h)/FONTH;
+            int ttw = text_width(tipline);
+            if(ttw*ttsz > 0.9f*w) ttsz *= 0.9f*w/float(ttw*ttsz);
+            float ttx = 0.5f*(w - ttw*ttsz);
+            // Caption top edge, same formula as renderbackground:
+            // ty = h - 0.075*1.5*min - 1.25*FONTH*captsz.
+            float captsz = 0.04f*min(w, h)/FONTH;
+            float capty = h - 0.075f*1.5f*min(w, h) - 1.25f*FONTH*captsz;
+            float tty = capty - 0.012f*min(w, h) - 0.028f*min(w, h);
+            glPushMatrix();
+            glTranslatef(ttx, tty, 0);
+            glScalef(ttsz, ttsz, 1);
+            draw_text(tipline, 0, 0, 200, 200, 200, 255);
+            glPopMatrix();
+            glDisable(GL_TEXTURE_2D);
+        }
+    }
     // Nov 18 (.142, Note 233): Ed sees NO loading bar. The gold fill
     // above only drew when bar > 0, but most load steps are indeterminate
     // (renderprogress(0, ...): 'computing normals...', 'clearing

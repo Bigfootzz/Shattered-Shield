@@ -64,6 +64,7 @@ namespace game
     extern void dynentcollide(physent *d, physent *o, const vec &dir);
     extern const char *getclientmap();
     extern const char *getmapinfo();
+    extern const char *getloadtip(); // load-screen tip (step 8): random tip or NULL when none loaded
     extern void resetgamestate();
     // RR -> Different suicide types
     enum

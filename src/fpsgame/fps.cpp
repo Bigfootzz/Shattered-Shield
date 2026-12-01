@@ -1318,6 +1318,15 @@ namespace game
         result(sptips[rnd(sptips.length())]);
     });
 
+    // (drag-and-drop step 8): C++ accessor for the load-screen tip draw
+    // in renderprogress (src/engine/main.cpp). Same random pick as
+    // gettip/getmapinfo, NULL when no tips are loaded yet (tips.cfg runs
+    // at language load; early startup progress calls happen before it).
+    const char *getloadtip()
+    {
+        return sptips.empty() ? NULL : sptips[rnd(sptips.length())];
+    }
+
     const char *getmapinfo()
     {
         static char sinfo[1000];
