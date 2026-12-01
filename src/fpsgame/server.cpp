@@ -1442,6 +1442,20 @@ namespace server
         else conoutf("rpggive: failed (unknown item or character)");
     }
     COMMANDN(rpggive, rpggive_cmd, "ssiV");
+    // TEST-ONLY (drag-and-drop step 4 harness): print the server-side
+    // inventory order for a character, exactly as getinventory emits it
+    // (display order, not item-id order). No gameplay effect.
+    void rpgtestinvdump_cmd(tagval *args, int numargs)
+    {
+        if(numargs < 1 || !rpg::connected()) { conoutf("usage: rpgtestinvdump <name>"); return; }
+        const char *name = args[0].getstr();
+        rpg::itemstack inv[64]; int n = 0;
+        if(!rpg::getinventory(name, inv, 64, n)) { conoutf("rpgtestinvdump: no inventory for '%s'", name); return; }
+        defformatstring(line)("rpgtestinvdump: %s [%d]", name, n);
+        loopi(n) { defformatstring(e)(" %s x%d", rpg::item(inv[i].item).id, inv[i].count); concatstring(line, e); }
+        conoutf("%s", line);
+    }
+    COMMANDN(rpgtestinvdump, rpgtestinvdump_cmd, "sV");
     void rpgforceloot_cmd(tagval *args, int numargs)
     {
         if(numargs < 1 || !rpg::connected()) { conoutf("usage: rpgforceloot <itemid> [dist_ahead]"); return; }

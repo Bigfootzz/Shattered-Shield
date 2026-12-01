@@ -99,13 +99,55 @@ namespace rpg
         int lastregen;               // millis of last regen tick (<0 = not started)
         int lastcombatms = -1;       // server millis of last damage dealt/taken (<0 = never)
         std::map<int, int> inv;      // item index -> count (session view of rpg_inventory)
+        std::vector<int> invorder;   // item indices in display order (parallel to inv; drag-and-drop step 4)
         int equipped[SLOT_COUNT];    // item index per slot, -1 = empty (session view of rpg_equipment)
     };
 
     static void initinv(cachedchar &cc)
     {
         cc.inv.clear();
+        cc.invorder.clear();
         loopi(SLOT_COUNT) cc.equipped[i] = -1;
+    }
+    // Drag-and-drop step 4: keep invorder consistent with inv. Append
+    // only when absent (a stack that already has a display position
+    // keeps it when its count grows); erase drops the position.
+    static void invorderappend(cachedchar &cc, int id)
+    {
+        for(size_t i = 0; i < cc.invorder.size(); i++) if(cc.invorder[i] == id) return;
+        cc.invorder.push_back(id);
+    }
+    static void invordererase(cachedchar &cc, int id)
+    {
+        for(size_t i = 0; i < cc.invorder.size(); i++)
+            if(cc.invorder[i] == id) { cc.invorder.erase(cc.invorder.begin() + i); return; }
+    }
+    // Repair the display order against the map: drop entries for items
+    // no longer owned (or duplicated), then append owned items missing
+    // from the order at the end. Bags are small, so this is cheap. It
+    // runs on load and before the DB write, so a mutation site that
+    // forgot the vector can never lose an item from the database; the
+    // live getinventory path deliberately does NOT repair, so the
+    // headless tests catch a missed site instead of masking it.
+    static void invorderfix(cachedchar &cc)
+    {
+        std::vector<int> fixed;
+        fixed.reserve(cc.invorder.size());
+        for(size_t i = 0; i < cc.invorder.size(); i++)
+        {
+            int id = cc.invorder[i];
+            if(cc.inv.find(id) == cc.inv.end()) continue;
+            bool dup = false;
+            for(size_t j = 0; j < fixed.size(); j++) if(fixed[j] == id) { dup = true; break; }
+            if(!dup) fixed.push_back(id);
+        }
+        for(std::map<int, int>::iterator it = cc.inv.begin(); it != cc.inv.end(); ++it)
+        {
+            bool found = false;
+            for(size_t j = 0; j < fixed.size(); j++) if(fixed[j] == it->first) { found = true; break; }
+            if(!found) fixed.push_back(it->first);
+        }
+        cc.invorder.swap(fixed);
     }
     static std::map<std::string, cachedchar> cache;
     // quest chain v1: session view of rpg_quests (defined/loaded below)
@@ -324,7 +366,17 @@ namespace rpg
                 "name TEXT NOT NULL,"
                 "item TEXT NOT NULL,"
                 "count INTEGER NOT NULL DEFAULT 1,"
+                "ord INTEGER NOT NULL DEFAULT 0,"
                 "PRIMARY KEY(name, item))");
+        // Drag-and-drop step 4 (Dec 1): display order of the bag. ord is
+        // 1-based (ord = 0 means "no order yet"), so the one-time backfill
+        // below can tell un-ordered rows from ordered ones. Same migration
+        // pattern as characters.hotbar: ALTER fails harmlessly when the
+        // column already exists (new DBs), and the backfill is a no-op
+        // once every row has an order (or for rows written by an old
+        // binary, which get their current row order).
+        { char *err = NULL; sqlite3_exec(db, "ALTER TABLE rpg_inventory ADD COLUMN ord INTEGER NOT NULL DEFAULT 0", NULL, NULL, &err); sqlite3_free(err); }
+        execsql("UPDATE rpg_inventory SET ord = rowid WHERE ord = 0");
         execsql("CREATE TABLE IF NOT EXISTS rpg_equipment("
                 "name TEXT NOT NULL,"
                 "slot INTEGER NOT NULL,"
@@ -695,7 +747,7 @@ namespace rpg
         if(!cc || !db) return;
         initinv(*cc);
         sqlite3_stmt *st = NULL;
-        if(sqlite3_prepare_v2(db, "SELECT item, count FROM rpg_inventory WHERE name=?1", -1, &st, NULL) == SQLITE_OK)
+        if(sqlite3_prepare_v2(db, "SELECT item, count, ord FROM rpg_inventory WHERE name=?1 ORDER BY ord, rowid", -1, &st, NULL) == SQLITE_OK)
         {
             sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
             while(sqlite3_step(st) == SQLITE_ROW)
@@ -703,10 +755,11 @@ namespace rpg
                 const char *itemid = (const char *)sqlite3_column_text(st, 0);
                 int count = sqlite3_column_int(st, 1);
                 int id = finditem(itemid);
-                if(id >= 0 && count > 0) cc->inv[id] = count;
+                if(id >= 0 && count > 0) { cc->inv[id] = count; cc->invorder.push_back(id); }
             }
             sqlite3_finalize(st);
         }
+        invorderfix(*cc);
         if(sqlite3_prepare_v2(db, "SELECT slot, item FROM rpg_equipment WHERE name=?1", -1, &st, NULL) == SQLITE_OK)
         {
             sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
@@ -1076,14 +1129,18 @@ namespace rpg
             sqlite3_finalize(st);
         }
         else ok = false;
-        for(std::map<int, int>::iterator it = cc->inv.begin(); it != cc->inv.end(); ++it)
+        invorderfix(*cc); // never write a ghost or drop an owned item
+        for(size_t k = 0; k < cc->invorder.size(); k++)
         {
-            if(it->second <= 0) continue;
-            if(sqlite3_prepare_v2(db, "INSERT INTO rpg_inventory(name, item, count) VALUES(?1, ?2, ?3)", -1, &st, NULL) == SQLITE_OK)
+            int id = cc->invorder[k];
+            std::map<int, int>::iterator it = cc->inv.find(id);
+            if(it == cc->inv.end() || it->second <= 0) continue;
+            if(sqlite3_prepare_v2(db, "INSERT INTO rpg_inventory(name, item, count, ord) VALUES(?1, ?2, ?3, ?4)", -1, &st, NULL) == SQLITE_OK)
             {
                 sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
-                sqlite3_bind_text(st, 2, item(it->first).id, -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(st, 2, item(id).id, -1, SQLITE_TRANSIENT);
                 sqlite3_bind_int(st, 3, it->second);
+                sqlite3_bind_int(st, 4, (int)k + 1); // 1-based display position; 0 stays "no order yet"
                 if(sqlite3_step(st) != SQLITE_DONE) ok = false;
                 sqlite3_finalize(st);
             }
@@ -1122,7 +1179,9 @@ namespace rpg
         cachedchar *cc = findcached(name);
         int id = finditem(itemid);
         if(!cc || id < 0 || count <= 0) return false;
+        bool existed = cc->inv.find(id) != cc->inv.end();
         cc->inv[id] += count;
+        if(!existed) invorderappend(*cc, id); // new stack goes at the end
         saveinv(name);
         return true;
     }
@@ -1135,7 +1194,7 @@ namespace rpg
         std::map<int, int>::iterator it = cc->inv.find(id);
         if(it == cc->inv.end() || it->second < count) return false;
         it->second -= count;
-        if(it->second <= 0) cc->inv.erase(it);
+        if(it->second <= 0) { cc->inv.erase(it); invordererase(*cc, id); }
         saveinv(name);
         return true;
     }
@@ -1154,9 +1213,12 @@ namespace rpg
         n = 0;
         cachedchar *cc = findcached(name);
         if(!cc || !out || maxout <= 0) return false;
-        for(std::map<int, int>::iterator it = cc->inv.begin(); it != cc->inv.end() && n < maxout; ++it)
+        // Display order (invorder), not map order: the bag shows the
+        // player's order, and N_RPG_INV serialises this sequence.
+        for(size_t i = 0; i < cc->invorder.size() && n < maxout; i++)
         {
-            if(it->second <= 0) continue;
+            std::map<int, int>::iterator it = cc->inv.find(cc->invorder[i]);
+            if(it == cc->inv.end() || it->second <= 0) continue;
             out[n].item = it->first;
             out[n].count = it->second;
             n++;
@@ -1330,9 +1392,14 @@ namespace rpg
         }
         // take one from the pack...
         it->second--;
-        if(it->second <= 0) cc->inv.erase(it);
+        if(it->second <= 0) { cc->inv.erase(it); invordererase(*cc, id); }
         // ...and put the previously worn piece back (swap, never delete)
-        if(old >= 0) cc->inv[old]++;
+        if(old >= 0)
+        {
+            bool had = cc->inv.find(old) != cc->inv.end();
+            cc->inv[old]++;
+            if(!had) invorderappend(*cc, old); // returned gear goes at the end
+        }
         cc->equipped[def.slot] = id;
         saveinv(name);
         conoutf("rpg: '%s' equips %s (%s)", name, def.name, slotname(def.slot));
@@ -1345,7 +1412,9 @@ namespace rpg
         if(!cc || slot < 0 || slot >= SLOT_COUNT) return false;
         int old = cc->equipped[slot];
         if(old < 0) return false;
+        bool had = cc->inv.find(old) != cc->inv.end();
         cc->inv[old]++;
+        if(!had) invorderappend(*cc, old); // unequipped gear goes at the end
         cc->equipped[slot] = -1;
         saveinv(name);
         conoutf("rpg: '%s' unequips %s", name, item(old).name);
