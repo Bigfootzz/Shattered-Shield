@@ -4970,6 +4970,12 @@ namespace game
                     if(ability == 5 || ability == 6) { player1->lastattackgun = 6; rpg_facetill = totalmillis + 2000; }
                     else if(ability == 8 || ability == 9) player1->lastattackgun = 0; // Quick Shot / Quick Slash: attack 1 (Release clip / Sword_Regular_A, v0.1.146)
                     else if(ability == 4) player1->lastattackgun = 1;
+                    // Warrior trio (Nov 30, fix 3): wire each ability to its
+                    // anims.cfg slot (0-based) so the cast plays its own clip
+                    // instead of the generic gunselect 1H swing.
+                    else if(ability == 16) player1->lastattackgun = 6; // Shield Smash: attack 7 (AttackShield01)
+                    else if(ability == 17) player1->lastattackgun = 4; // Concussive Blow: attack 5 (Attack1H01_L)
+                    else if(ability == 18) player1->lastattackgun = 1; // Sweeping Blow: attack 2 (Attack1H02_R)
                     else player1->lastattackgun = player1->gunselect;
                 }
                 break;
