@@ -2469,6 +2469,63 @@ namespace game
         rpg_hudtext(str, int(cx - wpx/2), int(cy - pxh/2), pxh);
     }
 
+    // Tooltip fit (Dec 1, drag-and-drop step 3): draw text at pxh, but
+    // shrink it just enough to fit maxw when it would overflow the box
+    // (Spells panel guitextfit precedent). Line height is unchanged, so
+    // the box layout never reflows; only the over-long line gets smaller.
+    // Call only with the tooltip font ("digital") current.
+    static void rpg_hudtextfit(const char *str, int left, int top, float pxh, float maxw)
+    {
+        float save = gtextscale;
+        float baseh = (curfont && curfont->scale > 0) ? float(curfont->scale) : 59.0f;
+        settextscale(pxh/baseh);
+        float wpx = text_widthf(str);
+        if(wpx > maxw && wpx > 0) settextscale(pxh/baseh * maxw/wpx);
+        draw_text(str, left, top);
+        settextscale(save);
+    }
+
+    // Hotbar tooltip lines (Dec 1, step 3): the draw block and the
+    // rpgtesttipfit harness share this builder, so the measured lines can
+    // never drift from the drawn ones. Lines: name (1.15x), description,
+    // damage/range/type, mana/cooldown, DoT when applicable, delivery.
+    // Ground/self AoE damage wraps onto TWO lines (Dec 1 measurement:
+    // the single-line AoE form ran up to 1.58x the 420-wide box, e.g.
+    // Blizzard 1664 vs 1056 budget units, so it wraps instead of
+    // shrinking to ~15*s; the split halves measure 619-818 units).
+    static const int RPG_TIP_MAXLINES = 7;
+    struct rpg_tipline { string text; float scale; };
+    static int rpg_tiplines(int aid, rpg_tipline *lines, int maxlines)
+    {
+        if(aid < 0 || aid >= rpg::ABILITY_COUNT || !rpg::validability(aid) || !lines || maxlines <= 0) return 0;
+        const rpg::abilitydef &ab = rpg::ability(aid);
+        const rpg::dotdef *dot = rpg::abilitydot(aid);
+        const rpg::aoedef *aetip = rpg::abilityaoe(aid);
+        int n = 0;
+        if(n < maxlines) { copystring(lines[n].text, ab.name); lines[n].scale = 1.15f; n++; }
+        if(n < maxlines) { copystring(lines[n].text, ab.desc ? ab.desc : ""); lines[n].scale = 1.0f; n++; }
+        if(ab.delivery == rpg::DELIVERY_AOE_SELF && aetip)
+        {
+            if(n < maxlines) { formatstring(lines[n].text)("%d damage  |  Self", ab.damage); lines[n].scale = 1.0f; n++; }
+            if(n < maxlines) { formatstring(lines[n].text)("Radius %.0f  |  %s", aetip->radius, ab.melee ? "Melee" : "Ranged"); lines[n].scale = 1.0f; n++; }
+        }
+        else if(ab.delivery == rpg::DELIVERY_AOE_GROUND && aetip)
+        {
+            if(n < maxlines) { formatstring(lines[n].text)("%d damage  |  Range %.0f", ab.damage, ab.range); lines[n].scale = 1.0f; n++; }
+            if(n < maxlines) { formatstring(lines[n].text)("Radius %.0f  |  %s", aetip->radius, ab.melee ? "Melee" : "Ranged"); lines[n].scale = 1.0f; n++; }
+        }
+        else if(n < maxlines) { formatstring(lines[n].text)("%d damage  |  Range %.0f  |  %s", ab.damage, ab.range, ab.melee ? "Melee" : "Ranged"); lines[n].scale = 1.0f; n++; }
+        if(n < maxlines) { formatstring(lines[n].text)("Mana: %d  |  Cooldown: %.1f sec", ab.manacost, ab.cooldownms/1000.0f); lines[n].scale = 1.0f; n++; }
+        if(dot && n < maxlines) { formatstring(lines[n].text)("%s: %d damage per sec for %d sec", dot->resist, dot->tickdmg, dot->durationms/1000); lines[n].scale = 1.0f; n++; }
+        if(n < maxlines)
+        {
+            const char *delstr = ab.delivery == rpg::DELIVERY_PROJECTILE ? "Projectile" : ab.delivery == rpg::DELIVERY_AOE_SELF ? "Self burst" : ab.delivery == rpg::DELIVERY_AOE_GROUND ? "Ground AoE" : "Instant";
+            formatstring(lines[n].text)("%s  |  %s", delstr, ab.damagetype);
+            lines[n].scale = 1.0f; n++;
+        }
+        return n;
+    }
+
     // v0.1.42-test-fixes (Nov 3, Ed: the hud-cleanup plates look terrible
     // as boxes on round globes and over the sky): same centered text,
     // but contrast comes from the engine's own TEXT_SHADOW (black copy
@@ -2501,6 +2558,13 @@ namespace game
     // because drawrpgradar follows it, but drawrpghud precedes this file's
     // radar section.
     static float rpg_hotbar_rect[10][4] = {{-1,-1,-1,-1},{-1,-1,-1,-1},{-1,-1,-1,-1},{-1,-1,-1,-1},{-1,-1,-1,-1},{-1,-1,-1,-1},{-1,-1,-1,-1},{-1,-1,-1,-1},{-1,-1,-1,-1},{-1,-1,-1,-1}};
+    // Tooltip hover delay (Dec 1, drag-and-drop step 3, decision D3):
+    // the inventory and character-sheet tooltips wait ~500 ms of
+    // continuous hover on the same cell (rpg.cfg hover_since pattern);
+    // the HUD tooltip popped instantly. Same rule here, in C++: the slot
+    // and the totalmillis it was first hovered. Reset while dragging.
+    static int rpg_tip_hover_slot = -1;
+    static int rpg_tip_hover_since = 0;
     // Drag-and-drop step 2 (Dec 1): drag state lives in client.cpp; the
     // HUD reads it through these (same extern pattern as rpg_rmbsteering).
     extern bool rpg_hotbardraglive();
@@ -2794,26 +2858,21 @@ namespace game
             // the hint line were invisible in v0.1.23.
             pushfont();
             setfont("digital");
-            // Drag-and-drop step 2 (Dec 1): no tooltip while a drag is
-            // live — the ghost + highlight are the feedback then.
-            if(!rpg_hotbardraglive() && hoverSlot >= 0 && hoverAid >= 0 && hoverAid < rpg::ABILITY_COUNT && rpg::validability(hoverAid))
+            // Hover delay (Dec 1, step 3, D3): 0.5 s of continuous hover
+            // on the same slot before the tooltip shows (the inventory /
+            // sheet pattern, rpg.cfg hover_since). A live drag resets the
+            // timer, so no tooltip pops the moment a drag ends over a slot.
+            if(rpg_hotbardraglive()) { rpg_tip_hover_slot = -1; rpg_tip_hover_since = 0; }
+            else if(hoverSlot != rpg_tip_hover_slot) { rpg_tip_hover_slot = hoverSlot; rpg_tip_hover_since = totalmillis; }
+            bool tip_ready = hoverSlot >= 0 && (totalmillis - rpg_tip_hover_since) >= 500;
+            if(tip_ready && hoverAid >= 0 && hoverAid < rpg::ABILITY_COUNT && rpg::validability(hoverAid))
             {
-                const rpg::abilitydef &ab = rpg::ability(hoverAid);
-                const rpg::dotdef *dot = rpg::abilitydot(hoverAid);
-                // Tooltip dimensions: width based on longest line, height by line count
                 float tpxh = 24*s;  // tooltip text height (v0.1.25: was 28*s)
                 float tpad = 12*s;  // padding
-                // Build tooltip lines
-                // Line 1: Name
-                // Line 2: Description (one line, Nov 13)
-                // Line 3: Damage / Range / Type
-                // Line 4: Mana / Cooldown
-                // Line 5: DoT if applicable
-                // Line 6: Delivery type
-                int nlines = 4; // name + description + damage/range/type + mana/cooldown
-                if(dot) nlines++;
-                // Delivery line always shown for clarity (Instant vs Projectile)
-                nlines++;
+                // Lines come from rpg_tiplines (shared with rpgtesttipfit);
+                // AoE damage already wraps onto two lines there.
+                rpg_tipline tlines[RPG_TIP_MAXLINES];
+                int nlines = rpg_tiplines(hoverAid, tlines, RPG_TIP_MAXLINES);
                 float tw = 420*s;  // tooltip width
                 float th = nlines * (tpxh + 4*s) + tpad*2;
                 // Position: centered on slot, above it, clamped to screen
@@ -2823,53 +2882,24 @@ namespace game
                 if(tx + tw > X - 10) tx = X - 10 - tw;
                 float ty = sloty - th - 12*s;
                 if(ty < 10) ty = sloty + slotn + 12*s;  // below if no room above
-                // Background: dark with border
-                rpg_fillrect(tx, ty, tw, th, 0.05f, 0.05f, 0.08f, 0.92f);
+                // Background: dark with border. NOTE (Dec 1): this used
+                // rpg_fillrect, whose bare glDisable + glBegin quads
+                // never rendered a visible box here (the same failure the
+                // BG-cluster CANCEL button hit Nov 3); rpg_solidquad
+                // (blank.png texture + drawquad) is the path that draws.
+                rpg_solidquad(tx, ty, tw, th, 0.05f, 0.05f, 0.08f, 0.92f);
                 // Border (top edge highlight)
-                rpg_fillrect(tx, ty, tw, 2*s, 0.4f, 0.4f, 0.5f, 1.0f);
-                rpg_fillrect(tx, ty + th - 2*s, tw, 2*s, 0.4f, 0.4f, 0.5f, 1.0f);
-                rpg_fillrect(tx, ty, 2*s, th, 0.4f, 0.4f, 0.5f, 1.0f);
-                rpg_fillrect(tx + tw - 2*s, ty, 2*s, th, 0.4f, 0.4f, 0.5f, 1.0f);
-                // Text lines
+                rpg_solidquad(tx, ty, tw, 2*s, 0.4f, 0.4f, 0.5f, 1.0f);
+                rpg_solidquad(tx, ty + th - 2*s, tw, 2*s, 0.4f, 0.4f, 0.5f, 1.0f);
+                rpg_solidquad(tx, ty, 2*s, th, 0.4f, 0.4f, 0.5f, 1.0f);
+                rpg_solidquad(tx + tw - 2*s, ty, 2*s, th, 0.4f, 0.4f, 0.5f, 1.0f);
+                // Text lines, fit-scaled to the box when over-long.
                 float ly = ty + tpad;
-                // Name (larger, white)
-                rpg_hudtext(ab.name, int(tx + tpad), int(ly), tpxh*1.15f);
-                ly += tpxh*1.15f + 4*s;
-                // Description (one line, Nov 13)
-                if(ab.desc && ab.desc[0]) rpg_hudtext(ab.desc, int(tx + tpad), int(ly), tpxh);
-                ly += tpxh + 4*s;
-                // Damage / Range / Type
-                // Magi AoE (Nov 29): a self burst shows Self + radius
-                // (range is 0, so "Range 0" would mislead); a ground AoE
-                // shows the placement range + radius. Declared once here:
-                // defformatstring inside a bare if/else branch would scope
-                // the buffer to the branch and the hudtext below could not
-                // see it.
-                const rpg::aoedef *aetip = rpg::abilityaoe(hoverAid);
-                string line2;
-                if(ab.delivery == rpg::DELIVERY_AOE_SELF && aetip)
-                    formatstring(line2)("%d damage  |  Self  |  Radius %.0f  |  %s", ab.damage, aetip->radius, ab.melee ? "Melee" : "Ranged");
-                else if(ab.delivery == rpg::DELIVERY_AOE_GROUND && aetip)
-                    formatstring(line2)("%d damage  |  Range %.0f  |  Radius %.0f  |  %s", ab.damage, ab.range, aetip->radius, ab.melee ? "Melee" : "Ranged");
-                else
-                    formatstring(line2)("%d damage  |  Range %.0f  |  %s", ab.damage, ab.range, ab.melee ? "Melee" : "Ranged");
-                rpg_hudtext(line2, int(tx + tpad), int(ly), tpxh);
-                ly += tpxh + 4*s;
-                // Mana / Cooldown
-                defformatstring(line3)("Mana: %d  |  Cooldown: %.1f sec", ab.manacost, ab.cooldownms/1000.0f);
-                rpg_hudtext(line3, int(tx + tpad), int(ly), tpxh);
-                ly += tpxh + 4*s;
-                // DoT if applicable
-                if(dot)
+                loopi(nlines)
                 {
-                    defformatstring(line4)("%s: %d damage per sec for %d sec", dot->resist, dot->tickdmg, dot->durationms/1000);
-                    rpg_hudtext(line4, int(tx + tpad), int(ly), tpxh);
-                    ly += tpxh + 4*s;
+                    rpg_hudtextfit(tlines[i].text, int(tx + tpad), int(ly), tpxh*tlines[i].scale, tw - 2*tpad);
+                    ly += tpxh*tlines[i].scale + 4*s;
                 }
-                // Delivery type (Magi AoE, Nov 29: Self burst / Ground AoE)
-                const char *delstr = ab.delivery == rpg::DELIVERY_PROJECTILE ? "Projectile" : ab.delivery == rpg::DELIVERY_AOE_SELF ? "Self burst" : ab.delivery == rpg::DELIVERY_AOE_GROUND ? "Ground AoE" : "Instant";
-                defformatstring(line5)("%s  |  %s", delstr, ab.damagetype);
-                rpg_hudtext(line5, int(tx + tpad), int(ly), tpxh);
             }
         }
 
@@ -2878,6 +2908,47 @@ namespace game
         popfont(); // end digital (tooltip), restores digit_white context
         popfont();
     }
+
+    // TEST-ONLY (harness, Dec 1 step 3): engine-measured tooltip line
+    // widths for every ability, in digital-font units against the
+    // 1056-unit body budget (396*s of text at 24*s) and the 918-unit
+    // name budget, plus the fit-scale factor the draw path applies
+    // (1.000 = fits as-is). Measures rpg_tiplines, so the measured
+    // lines are the drawn lines. s cancels (ratios only).
+    ICOMMAND(rpgtesttipfit, "", (),
+    {
+        float save = gtextscale;
+        pushfont(); setfont("digital");
+        float baseh = (curfont && curfont->scale > 0) ? float(curfont->scale) : 59.0f;
+        loopi(rpg::ABILITY_COUNT)
+        {
+            rpg_tipline tlines[RPG_TIP_MAXLINES];
+            int n = rpg_tiplines(i, tlines, RPG_TIP_MAXLINES);
+            loopj(n)
+            {
+                float pxh = 24.0f * tlines[j].scale;
+                settextscale(pxh/baseh);
+                float w = text_widthf(tlines[j].text);
+                // Budget is the text area in the same (s=1) units as w:
+                // tw - 2*tpad = 396; w already carries the pxh scale, so
+                // the budget does NOT divide by pxh (a 1056 here would be
+                // the unscaled advance sum, 2.667x too generous).
+                float budget = 420.0f - 24.0f;
+                float fit = w > budget ? budget/w : 1.0f;
+                conoutf("rpgtesttipfit: id=%d line=%d w=%.0f budget=%.0f fit=%.3f %s", i, j, w, budget, fit, tlines[j].text);
+            }
+        }
+        settextscale(save);
+        popfont();
+    });
+    // TEST-ONLY (harness, Dec 1 step 3): hover-delay state for the
+    // tooltip (slot, ms since hover started, ready = 500 ms elapsed).
+    ICOMMAND(rpgtesttipstate, "", (),
+    {
+        int elapsed = rpg_tip_hover_slot >= 0 ? totalmillis - rpg_tip_hover_since : -1;
+        int ready = (rpg_tip_hover_slot >= 0 && elapsed >= 500 && !rpg_hotbardraglive()) ? 1 : 0;
+        conoutf("rpgtesttipstate: hoverSlot=%d elapsed=%d ready=%d drag=%d", rpg_tip_hover_slot, elapsed, ready, rpg_hotbardraglive() ? 1 : 0);
+    });
 
     // RPG chat box v1 (user design, Oct 19): tabbed World | Clan | System panel,
     // bottom-right of the screen on RPG maps only. Console lines are tapped via
