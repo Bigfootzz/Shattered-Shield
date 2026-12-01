@@ -1207,7 +1207,11 @@ struct gui : g3d_gui
 
             if(framed)
             {
-                // Frame: fill + 1-unit steel border, 1-unit inset top/bottom
+                // Frame: fill + 2-unit steel border, 1-unit inset top/bottom
+                // (Dec 1 .157 playtest: the 1-unit border rasterized
+                // unreliably at ~0.5 screen px and read as a white edge;
+                // 2 units draws solid, inset inside the existing box,
+                // so no layout changes.)
                 // so stacked rows keep a hairline gap. Hover brightens the fill.
                 // Untextured quads MUST run under notextureshader: with the
                 // default shader active the quads sample the stale bound
@@ -1230,13 +1234,13 @@ struct gui : g3d_gui
                     else glColor4f(fr, fg, fb, 0.92f);
                 }
                 else if(hit && clickable) glColor4f(0.14f, 0.14f, 0.19f, 0.95f);
-                else glColor4f(0.05f, 0.05f, 0.08f, 0.92f);
+                else glColor4f(0.10f, 0.10f, 0.14f, 0.92f);
                 rect_(fx, fy, fw, fh);
-                glColor4f(0.45f, 0.47f, 0.52f, 0.95f);
-                rect_(fx, fy, fw, 1);
-                rect_(fx, fy + fh - 1, fw, 1);
-                rect_(fx, fy, 1, fh);
-                rect_(fx + fw - 1, fy, 1, fh);
+                glColor4f(0.38f, 0.40f, 0.45f, 0.95f);
+                rect_(fx, fy, fw, 2);
+                rect_(fx, fy + fh - 2, fw, 2);
+                rect_(fx, fy, 2, fh);
+                rect_(fx + fw - 2, fy, 2, fh);
                 glEnable(GL_TEXTURE_2D);
                 defaultshader->set();
             }
