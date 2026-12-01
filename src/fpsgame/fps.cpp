@@ -2501,20 +2501,34 @@ namespace game
     // because drawrpgradar follows it, but drawrpghud precedes this file's
     // radar section.
     static float rpg_hotbar_rect[10][4] = {{-1,-1,-1,-1},{-1,-1,-1,-1},{-1,-1,-1,-1},{-1,-1,-1,-1},{-1,-1,-1,-1},{-1,-1,-1,-1},{-1,-1,-1,-1},{-1,-1,-1,-1},{-1,-1,-1,-1},{-1,-1,-1,-1}};
-    bool rpg_hotbarclick(float vx, float vy)
+    // Drag-and-drop step 2 (Dec 1): drag state lives in client.cpp; the
+    // HUD reads it through these (same extern pattern as rpg_rmbsteering).
+    extern bool rpg_hotbardraglive();
+    extern int rpg_hotbardragsrc();
+    extern int rpg_hotbardragability();
+    extern void rpg_hotbardragupdate();
+    // Hotbar slot at virtual coords, 0-based, or -1 (shared by the click
+    // path and the drag drop-target pick, so both agree on the geometry).
+    int rpg_hotbarslotat(float vx, float vy)
     {
-        if(!rpg::mapactive(getclientmap())) return false;
+        if(!rpg::mapactive(getclientmap())) return -1;
         loopi(10)
         {
             if(rpg_hotbar_rect[i][0] >= 0 && vx >= rpg_hotbar_rect[i][0] && vx < rpg_hotbar_rect[i][2] &&
-               vy >= rpg_hotbar_rect[i][1] && vy < rpg_hotbar_rect[i][3])
-            {
-                // Every slot has an abilityN command (Nov 27, assign-to-bar:
-                // ability6-10 exist so assigned abilities on slots 6-10 have
-                // a key/click path like slots 1-5). An empty slot falls
-                // through to the world pick rather than casting nothing.
-                defformatstring(cmd)("ability%d", i+1); execute(cmd); return true;
-            }
+               vy >= rpg_hotbar_rect[i][1] && vy < rpg_hotbar_rect[i][3]) return i;
+        }
+        return -1;
+    }
+    bool rpg_hotbarclick(float vx, float vy)
+    {
+        int i = rpg_hotbarslotat(vx, vy);
+        if(i >= 0)
+        {
+            // Every slot has an abilityN command (Nov 27, assign-to-bar:
+            // ability6-10 exist so assigned abilities on slots 6-10 have
+            // a key/click path like slots 1-5). An empty slot falls
+            // through to the world pick rather than casting nothing.
+            defformatstring(cmd)("ability%d", i+1); execute(cmd); return true;
         }
         return false;
     }
@@ -2525,6 +2539,11 @@ namespace game
         // return, so a dead/spectator/off-map frame never leaves stale
         // rects behind to eat clicks. The slot loop below rewrites them.
         loopi(10) loopj(4) rpg_hotbar_rect[i][j] = -1;
+        // Drag-and-drop step 2 (Dec 1): per-frame drag update here as well
+        // as in cursormove, so cursor moves made via cursorset (harness)
+        // trip the 12 px threshold and a GUI/death cancels the drag even
+        // between mouse events.
+        rpg_hotbardragupdate();
         if(!rpg::mapactive(getclientmap())) return;
         if(d->state == CS_DEAD || d->state == CS_SPECTATOR)
         {
@@ -2665,25 +2684,32 @@ namespace game
                 // geometry as the drawn slot frame and the hover tooltip).
                 rpg_hotbar_rect[i][0] = qx; rpg_hotbar_rect[i][1] = sloty;
                 rpg_hotbar_rect[i][2] = qx + slotn; rpg_hotbar_rect[i][3] = sloty + slotn;
-                int aid = hudids[i];
-                if(aid >= 0 && aid < rpg::ABILITY_COUNT && abiconfiles[aid])
+                // Drag-and-drop step 2 (Dec 1): the drag source slot shows
+                // an empty frame while the drag is live (the icon rides
+                // with the cursor as the ghost, drawn below); the hit
+                // rect stays, so dropping back on the source is a no-op.
+                if(rpg_hotbardragsrc() != i)
                 {
-                    Texture *abtex = rpg_loadtex(abiconfiles[aid]);
-                    glBindTexture(GL_TEXTURE_2D, abtex->id);
-                    // v0.1.30: icon drops below the top strip reserved
-                    // for the key number inside the box, so number and
-                    // icon never overlap.
-                    rpg_drawtexuv(qx + 9*s, sloty + 18*s, slotn - 18*s, slotn - 18*s, 0, 0, 1, 1);
-                }
-                int cd = rpg::cooldownleft(aid, totalmillis);
-                if(cd > 0)
-                {
-                    rpg_fillrect(qx, sloty, slotn, slotn, 0.0f, 0.0f, 0.0f, 0.65f);
-                    defformatstring(cds)("%d", (cd+999)/1000); // v0.1.24: whole seconds - digit_white has no "." glyph (it rendered as "0", so 2.5 showed as 205)
-                    // cooldown numeral contained in the slot (v0.1.27: 26% of
-                    // slot size, down from v0.1.25's 32% - same "still too big"
-                    // call as the globe numerals, above)
-                    rpg_hudtextc(cds, qx + slotn/2, sloty + slotn/2, slotn*0.26f);
+                    int aid = hudids[i];
+                    if(aid >= 0 && aid < rpg::ABILITY_COUNT && abiconfiles[aid])
+                    {
+                        Texture *abtex = rpg_loadtex(abiconfiles[aid]);
+                        glBindTexture(GL_TEXTURE_2D, abtex->id);
+                        // v0.1.30: icon drops below the top strip reserved
+                        // for the key number inside the box, so number and
+                        // icon never overlap.
+                        rpg_drawtexuv(qx + 9*s, sloty + 18*s, slotn - 18*s, slotn - 18*s, 0, 0, 1, 1);
+                    }
+                    int cd = rpg::cooldownleft(aid, totalmillis);
+                    if(cd > 0)
+                    {
+                        rpg_fillrect(qx, sloty, slotn, slotn, 0.0f, 0.0f, 0.0f, 0.65f);
+                        defformatstring(cds)("%d", (cd+999)/1000); // v0.1.24: whole seconds - digit_white has no "." glyph (it rendered as "0", so 2.5 showed as 205)
+                        // cooldown numeral contained in the slot (v0.1.27: 26% of
+                        // slot size, down from v0.1.25's 32% - same "still too big"
+                        // call as the globe numerals, above)
+                        rpg_hudtextc(cds, qx + slotn/2, sloty + slotn/2, slotn*0.26f);
+                    }
                 }
             }
             defformatstring(knum)("%d", (i+1)%10);
@@ -2691,6 +2717,43 @@ namespace game
             // centered, in the top strip above the icon. Agreed design
             // Oct 26: numbers inside, boxes larger, all inside the frame.
             rpg_hudtextc(knum, qx + slotn/2, sloty + 9*s, 14*s);
+        }
+
+        // Drag-and-drop step 2 (Dec 1): while a Shift+drag is live, the
+        // dragged ability's icon follows the cursor (same tile as the
+        // slot, 75% opacity so the world shows through) and the slot
+        // under the cursor gets a gold highlight frame. The source slot
+        // itself was left an empty frame by the loop above.
+        if(rpg_hotbardraglive())
+        {
+            float cx = 0, cy = 0;
+            rpg::cursorget(cx, cy);
+            rpg::cursorclamp(cx, cy, w, h);
+            rpg::cursorget(cx, cy);
+            float vx = cx * hudvirtualheight(h) / h;
+            float vy = cy * hudvirtualheight(h) / h;
+            int hoverSlot = rpg_hotbarslotat(vx, vy);
+            if(hoverSlot >= 0)
+            {
+                float hx = sx + (160 + hoverSlot*70)*s;
+                float hb = 3*s; // gold frame, 3 virtual px thick
+                rpg_fillrect(hx - hb, sloty - hb, slotn + 2*hb, hb, 1.0f, 0.8f, 0.2f, 1.0f);
+                rpg_fillrect(hx - hb, sloty + slotn, slotn + 2*hb, hb, 1.0f, 0.8f, 0.2f, 1.0f);
+                rpg_fillrect(hx - hb, sloty, hb, slotn, 1.0f, 0.8f, 0.2f, 1.0f);
+                rpg_fillrect(hx + slotn, sloty, hb, slotn, 1.0f, 0.8f, 0.2f, 1.0f);
+            }
+            int daid = rpg_hotbardragability();
+            if(daid >= 0 && daid < rpg::ABILITY_COUNT && abiconfiles[daid])
+            {
+                Texture *abtex = rpg_loadtex(abiconfiles[daid]);
+                glBindTexture(GL_TEXTURE_2D, abtex->id);
+                // rpg_drawtexuv resets the colour to opaque, so the
+                // translucent ghost draws via drawquad directly.
+                glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                glColor4f(1, 1, 1, 0.75f);
+                drawquad(vx - slotn/2, vy - slotn/2, slotn, slotn, 0, 0, 1, 1, false, false);
+                glColor4f(1, 1, 1, 1);
+            }
         }
 
         // HUD ability tooltip (Ed, Oct 24): hover over an action bar slot to see
@@ -2731,7 +2794,9 @@ namespace game
             // the hint line were invisible in v0.1.23.
             pushfont();
             setfont("digital");
-            if(hoverSlot >= 0 && hoverAid >= 0 && hoverAid < rpg::ABILITY_COUNT && rpg::validability(hoverAid))
+            // Drag-and-drop step 2 (Dec 1): no tooltip while a drag is
+            // live — the ghost + highlight are the feedback then.
+            if(!rpg_hotbardraglive() && hoverSlot >= 0 && hoverAid >= 0 && hoverAid < rpg::ABILITY_COUNT && rpg::validability(hoverAid))
             {
                 const rpg::abilitydef &ab = rpg::ability(hoverAid);
                 const rpg::dotdef *dot = rpg::abilitydot(hoverAid);

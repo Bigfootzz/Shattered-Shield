@@ -814,6 +814,7 @@ namespace game
     bool rpg_hotbarclick(float vx, float vy); // fps.cpp: v0.1.42 action bar slots
     bool rpg_questcollapseclick(float vx, float vy); // fps.cpp: quest tracker collapse button (ported from .43)
     static bool rpg_isdlgo(); // defined below (dialogue-open gate, mirrors the key binds)
+    int rpg_hotbarslotat(float vx, float vy); // fps.cpp: hotbar slot at virtual coords, or -1
     static int rpg_npchover(int npci); // defined below (quest ! / ? hover state, for click-to-talk)
 
     // Chat tabs stay clickable while the chat input is open (Nov 29): hit-test
@@ -1072,6 +1073,116 @@ namespace game
         if(!rpg::mapactive(getclientmap()) || !player1 || player1->state != CS_ALIVE || g3d_gui2dopen()) return;
         rpg_doclick(button); // classic right-click: select + auto-attack
     }
+    // --- Hotbar Shift+drag (Dec 1, drag-and-drop step 2) ---
+    // Locked rule (Ed): HOLD SHIFT + DRAG to move a slot; plain drag moves
+    // nothing. State machine follows the RMB-steering pattern above:
+    // press arms, movement past RPG_RMB_DRAGPX (12 px) makes the drag live,
+    // release drops. A Shift+press that never moves is a plain click and
+    // still casts (via rpg_castslot, the same path abilityN takes, so the
+    // harness can prove it without the hardware gate). A live drag never
+    // casts on release. Drop on a slot swaps STORED assignments through
+    // rpg::hotbarset (one call: its duplicate-swap turns a move onto an
+    // occupied slot into a swap, and onto an auto-filled/empty slot into
+    // a move with the source re-filling); drop off the bar UNASSIGNS
+    // (decision D1, WoW-like, auto-fill returns it); drop on the same
+    // slot is a no-op. Shift is read at PRESS time only (SDL_GetModState
+    // & KMOD_SHIFT); releasing Shift mid-drag does not kill it (D4).
+    // Blocked while dead/spectator, dialogue open (rpg_isdlgo), or
+    // placing a ground AoE (rpg_placingclick runs first); cancelled if a
+    // GUI opens mid-drag. Number keys keep working off the resolved map.
+    static bool rpg_dragheld = false, rpg_draglive = false;
+    static float rpg_dragpx = 0, rpg_dragpy = 0; // press point, screen px
+    static int rpg_dragsrc = -1;                 // source slot, 0-based
+    static int rpg_dragability = -1;
+    static int rpg_testshift = 0; // harness Shift override (see rpgtestshift)
+    bool rpg_hotbardraglive() { return rpg_draglive; } // fps.cpp: ghost + highlight
+    int rpg_hotbardragsrc() { return rpg_draglive ? rpg_dragsrc : -1; }
+    int rpg_hotbardragability() { return rpg_draglive ? rpg_dragability : -1; }
+    void rpg_hotbardragupdate()
+    {
+        if(!rpg_dragheld) return;
+        // Cancelled if a GUI opens mid-drag, the player dies, or the map
+        // stops being an RPG map (same gates as the RMB press path).
+        if(!player1 || player1->state != CS_ALIVE || g3d_gui2dopen() || rpg_isdlgo() ||
+           (!rpg_testforce && !rpg::mapactive(getclientmap())))
+        {
+            if(rpg_draglive) conoutf("rpg: hotbar drag cancelled");
+            rpg_dragheld = rpg_draglive = false; rpg_dragsrc = -1; rpg_dragability = -1;
+            return;
+        }
+        if(!rpg_draglive)
+        {
+            float cx = 0, cy = 0; rpg::cursorget(cx, cy);
+            if(fabsf(cx - rpg_dragpx) > RPG_RMB_DRAGPX || fabsf(cy - rpg_dragpy) > RPG_RMB_DRAGPX)
+            {
+                rpg_draglive = true;
+                conoutf("rpg: dragging %s from slot %d", rpg::ability(rpg_dragability).name, rpg_dragsrc+1);
+            }
+        }
+    }
+    static void rpg_lmbpress()
+    {
+        // Ground AoE placing runs first, exactly as in rpg_doclick: a
+        // click while placing drops/cancels the ring, never arms a drag.
+        if(rpg_placing >= 0) { rpg_doclick(0); return; }
+        if(!rpg_isdlgo() && player1 && player1->state == CS_ALIVE &&
+           (rpg_testforce || rpg::mapactive(getclientmap())) && !g3d_gui2dopen())
+        {
+            int w = 0, h = 0; rpg_screenwh(w, h);
+            float cx = 0, cy = 0;
+            rpg::cursorget(cx, cy); rpg::cursorclamp(cx, cy, w, h); rpg::cursorget(cx, cy);
+            int slot = rpg_hotbarslotat(cx*hudvirtualheight(h)/h, cy*hudvirtualheight(h)/h);
+            if(slot >= 0)
+            {
+                int aid = rpg::hotbarability(player1->name, slot+1);
+                bool shift = (SDL_GetModState() & KMOD_SHIFT) != 0 || rpg_testshift != 0;
+                if(aid >= 0 && shift)
+                {
+                    rpg_dragheld = true; rpg_draglive = false;
+                    rpg_dragpx = cx; rpg_dragpy = cy;
+                    rpg_dragsrc = slot; rpg_dragability = aid;
+                    conoutf("rpg: hotbar drag armed: %s slot %d (Shift held)", rpg::ability(aid).name, slot+1);
+                    return;
+                }
+            }
+        }
+        rpg_doclick(0);
+    }
+    static void rpg_lmbrelease()
+    {
+        if(!rpg_dragheld) return; // plain release: the press already did everything
+        int src = rpg_dragsrc, aid = rpg_dragability;
+        bool live = rpg_draglive;
+        rpg_dragheld = rpg_draglive = false; rpg_dragsrc = -1; rpg_dragability = -1;
+        if(!player1 || player1->state != CS_ALIVE || g3d_gui2dopen() || rpg_isdlgo())
+        {
+            conoutf("rpg: hotbar drag cancelled");
+            return;
+        }
+        if(!live)
+        {
+            // Shift+click that never moved: a plain click, casts the slot.
+            conoutf("rpg: hotbar drag: no move, casting slot %d (%s)", src+1, rpg::ability(aid).name);
+            rpg_castslot(src+1);
+            return;
+        }
+        int w = 0, h = 0; rpg_screenwh(w, h);
+        float cx = 0, cy = 0;
+        rpg::cursorget(cx, cy); rpg::cursorclamp(cx, cy, w, h); rpg::cursorget(cx, cy);
+        int target = rpg_hotbarslotat(cx*hudvirtualheight(h)/h, cy*hudvirtualheight(h)/h);
+        if(target < 0)
+        {
+            // D1: drop off the bar unassigns (WoW-like); auto-fill returns it.
+            if(rpg::hotbarunassign(player1->name, aid))
+                conoutf("rpg: %s dragged off the bar and unassigned", rpg::ability(aid).name);
+            else
+                conoutf("rpg: %s dragged off the bar (was auto-filled, nothing stored)", rpg::ability(aid).name);
+        }
+        else if(target == src) conoutf("rpg: hotbar drag: same slot, no change");
+        else if(rpg::hotbarset(player1->name, target+1, aid))
+            conoutf("rpg: %s moved slot %d -> slot %d", rpg::ability(aid).name, src+1, target+1);
+        else conoutf("rpg: hotbar drag: could not move %s to slot %d", rpg::ability(aid).name, target+1);
+    }
     // v0.1.9 playtest fix (chat tabs never switched - ROOT CAUSE): the "Di"
     // params were swapped. The engine appends the D down-state AFTER the
     // script args (CODE_COMD in command.cpp appends it at args[numargs]) -
@@ -1086,7 +1197,22 @@ namespace game
     ICOMMAND(rpgclick, "Di", (int *button, int *down),
     {
         if(*button == 1) { if(*down) rpg_rmbpress(); else rpg_rmbrelease(*button); }
-        else if(*down) rpg_doclick(*button); // left click unchanged: fires on press
+        else if(*down) rpg_lmbpress(); // left press: Shift+drag arm or plain click
+        else rpg_lmbrelease();         // left release: drop a live drag, or no-op
+    });
+    // TEST-ONLY: drive the left-button state machine without an OS pointer.
+    ICOMMAND(rpgtestlmbpress, "", (), rpg_lmbpress());
+    ICOMMAND(rpgtestlmbrelease, "", (), rpg_lmbrelease());
+    // TEST-ONLY: Shift override for the drag harness. Under Xvfb no real
+    // Shift key is ever down, so the harness sets this to 1 before a
+    // drag press and 0 after; production always reads the real SDL state.
+    ICOMMAND(rpgtestshift, "i", (int *v), { rpg_testshift = *v != 0; conoutf("rpgtestshift: %d", rpg_testshift ? 1 : 0); });
+    // TEST-ONLY: dump the drag state machine for log assertions.
+    ICOMMAND(rpgtestdragstate, "", (),
+    {
+        float cx = 0; float cy = 0; rpg::cursorget(cx, cy);
+        conoutf("rpgtestdragstate: held=%d live=%d src=%d ability=%d cursor=%.0f,%.0f",
+            rpg_dragheld ? 1 : 0, rpg_draglive ? 1 : 0, rpg_dragsrc, rpg_dragability, cx, cy);
     });
     // TEST-ONLY: drive the right-button state machine without an OS pointer.
     ICOMMAND(rpgtestrmbpress, "", (), rpg_rmbpress());
@@ -3478,6 +3604,7 @@ namespace game
     void cursormove(int dx, int dy)
     {
         if(rpg_testforce || rpg::mapactive(getclientmap())) rpg::cursoraccum(dx, dy);
+        rpg_hotbardragupdate(); // Shift+drag: movement past 12 px makes the drag live
     }
 
     void changegamespeed(int val)
