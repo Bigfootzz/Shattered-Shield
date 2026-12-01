@@ -1706,6 +1706,7 @@ namespace rpg
     static int climana = -1, climaxmana = -1;
     static int cllastcd[ABILITY_COUNT];
     static std::map<int, int> clinv;           // item index -> count (player1)
+    static std::vector<int> clinvorder;        // item indices in wire (display) order, parallel to clinv (drag-and-drop step 5)
     static int clequip[SLOT_COUNT];            // item index per slot, -1 = empty
     static std::vector<lootdrop> clloot;       // drops the client knows about
 
@@ -1956,6 +1957,7 @@ namespace rpg
     {
         initclient();
         clinv.clear();
+        clinvorder.clear();
         loopi(SLOT_COUNT) clequip[i] = -1;
         cllevel = level; clxp = xp;
         if(invstr && invstr[0])
@@ -1971,7 +1973,18 @@ namespace rpg
                 while(*p >= '0' && *p <= '9') { count = count*10 + (*p - '0'); p++; }
                 if(*p == ';') p++;
                 int idx = finditem(id);
-                if(idx >= 0 && count > 0) clinv[idx] = count;
+                // Wire order IS display order: the server serialises
+                // getinventory (invorder) sequence, so record it here.
+                // The duplicate guard is defensive only (the server
+                // never emits an item twice); a repeated id keeps its
+                // first position and the map keeps the latest count.
+                if(idx >= 0 && count > 0)
+                {
+                    clinv[idx] = count;
+                    bool seen = false;
+                    for(size_t i = 0; i < clinvorder.size(); i++) if(clinvorder[i] == idx) { seen = true; break; }
+                    if(!seen) clinvorder.push_back(idx);
+                }
             }
         }
         if(equipstr && equipstr[0])
@@ -1997,8 +2010,13 @@ namespace rpg
         initclient();
         n = 0;
         if(!out || maxout <= 0) return false;
-        for(std::map<int, int>::iterator it = clinv.begin(); it != clinv.end() && n < maxout; ++it)
+        // Wire (display) order, not map order: the GUI indexes
+        // (rpginvcount / rpgcell / rpginvid ...) address display
+        // positions, which is what the inventory drag needs.
+        for(size_t i = 0; i < clinvorder.size() && n < maxout; i++)
         {
+            std::map<int, int>::iterator it = clinv.find(clinvorder[i]);
+            if(it == clinv.end() || it->second <= 0) continue;
             out[n].item = it->first;
             out[n].count = it->second;
             n++;
