@@ -608,11 +608,11 @@ namespace game
     // (x, y) via a downward raycubepos, so the full circle hugs uneven
     // terrain instead of clipping through it like the flat target ring
     // (render.cpp:664, one z). Drawn in three passes (Dec 1, Option 2):
-    // a flat translucent fill + a bold rim in the theme colour (normal
-    // blending, so the area reads on bright grass), with the additive
-    // rune texture on top so the runes still glow. The fill and rim
-    // pulse (~2 Hz landed, ~3 Hz placing). Called from render.cpp's
-    // RPG block (main pass only).
+    // a flat translucent fill + a bold rim line loop at exactly radius
+    // 1.0, both in the theme colour (normal blending, so the area reads
+    // on bright grass), with the additive rune texture on top so the
+    // runes still glow. The fill and rim pulse (~2 Hz landed, ~3 Hz
+    // placing). Called from render.cpp's RPG block (main pass only).
     struct rpg_aoevert { vec pos; float u, v; uchar r, g, b, a; };
     static float rpg_groundz(float x, float y, float refz)
     {
@@ -628,9 +628,11 @@ namespace game
         return d >= 0 ? hit.z : refz;
     }
     // AoE disc grid: centre + 5 rings x 32 segments. Ring fractions
-    // 1/4, 1/2, 3/4, 0.95, 1 — the 0.95 ring exists so the bold rim is a
-    // true triangle band at r 0.95-1.0, exactly the effect radius, never
-    // a line-width approximation.
+    // 1/4, 1/2, 3/4, 0.95, 1 — the 0.95 ring subdivides the fill's outer
+    // part, and the 1.0 ring is the rim line loop (exactly the effect
+    // radius). The rim is a line loop, not a triangle band: the r
+    // 0.95-1.0 band never rasterizes (see the rim comment in
+    // rpg_drawaodisc).
     static const int RPG_AOE_SEG = 32, RPG_AOE_RINGS = 5;
     static const float RPG_AOE_RINGF[RPG_AOE_RINGS] = { 0.25f, 0.5f, 0.75f, 0.95f, 1.0f };
     static void rpg_aoeemit(rpg_aoevert *verts, int &n, const vec &pos, float u, float v, uchar r, uchar g, uchar b, uchar a)
@@ -731,13 +733,22 @@ namespace game
         n = 0;
         rpg_aoeemitgrid(verts, n, grid, uv, cr, cg, cb, fillalpha, 1, RPG_AOE_RINGS);
         glDrawArrays(GL_TRIANGLES, 0, n);
-        // (b) Bold rim at exactly radius 1.0 (band 0.95-1.0), theme
-        // colour, full alpha: the edge the player reads the radius from.
-        n = 0;
-        rpg_aoeemitgrid(verts, n, grid, uv, cr, cg, cb, rimalpha, RPG_AOE_RINGS, RPG_AOE_RINGS);
-        glDrawArrays(GL_TRIANGLES, 0, n);
+        // (b) Bold rim at exactly radius 1.0, theme colour, full alpha:
+        // the edge the player reads the radius from. Drawn as a thick
+        // LINE LOOP on the outer ring (grid[RINGS]) instead of a triangle
+        // band: the r 0.95-1.0 band never rasterizes in this engine (its
+        // verts are verified correct, the draw executes with no GL error,
+        // yet it produces no fragments alone, merged into the fill draw,
+        // or with the depth test off — while a line loop and points on the
+        // same verts render). The loop pulses with rimalpha.
         glDisableClientState(GL_VERTEX_ARRAY);
         glDisableClientState(GL_COLOR_ARRAY);
+        glLineWidth(3.0f);
+        glColor4ub(cr, cg, cb, rimalpha);
+        glBegin(GL_LINE_LOOP);
+        loopj(RPG_AOE_SEG) glVertex3f(grid[RPG_AOE_RINGS][j].x, grid[RPG_AOE_RINGS][j].y, grid[RPG_AOE_RINGS][j].z);
+        glEnd();
+        glLineWidth(1.0f);
         // (c) Additive rune texture on top, unchanged from before: the
         // runes still glow. Fog to black so distance fog cannot wash the
         // glow out (like the decal DF_ADD path).
