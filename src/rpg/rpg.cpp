@@ -1226,15 +1226,28 @@ namespace rpg
         return true;
     }
 
-    // Drag-and-drop step 6: move one display position to another.
-    // Positions only (0-based) — the server resolves them against its
-    // own cache and never trusts an item id from the client. Splices
-    // invorder (erase at from, insert at to) and persists via saveinv.
-    // False (no state change) when: no cached character, from names no
-    // owned position, to is outside the 48-cell grid, or from == to.
-    // A to past the last item (an empty tail cell) clamps to the end:
-    // the design's §2.3 requires a drop on an empty cell to move the
-    // item there, and a strict to < n would reject every such drop.
+    // Drag-and-drop step 6, revised Dec 1 (Ed's word): place / swap /
+    // stack semantics for one inventory drag. Positions only (0-based) —
+    // the server resolves them against its own cache and never trusts
+    // an item id from the client. False (no state change) when: no
+    // cached character, from names no owned position, to is outside the
+    // 48-cell grid, or from == to. Otherwise:
+    //  - to past the last item (an empty tail cell) clamps to the end:
+    //    the order is a compact list (one cell per item id), so the
+    //    first empty cell is the end; the dragged item lands there and
+    //    stays. True fixed-slot placement with gaps would need a sparse
+    //    model + wire change (not this build), and moving an item to the
+    //    end shifts the items after its old slot left by one — inherent
+    //    to the compact list.
+    //  - to on a cell holding the SAME item: merge the stacks. This
+    //    cannot happen in the current model — inv is one entry per item
+    //    id, invorderfix / invorderappend enforce one cell per id, and
+    //    additem folds counts into the single entry — so the branch is
+    //    defensive only; the count already lives totalled in the map.
+    //    There is no stack cap anywhere in the game code (additem adds
+    //    counts unbounded), so a merge is always full.
+    //  - to on a cell holding a DIFFERENT item: swap the two positions;
+    //    nothing else moves. The dragged item stays where it was dropped.
     bool moveinv(const char *name, int from, int to)
     {
         cachedchar *cc = findcached(name);
@@ -1244,10 +1257,30 @@ namespace rpg
         if(to < 0 || to > 47) return false;
         if(from == to) return false;
         int id = cc->invorder[from];
-        if(cc->inv.find(id) == cc->inv.end()) return false; // must own the item at from
-        if(to >= n) to = n - 1; // empty cell: move to the end
-        cc->invorder.erase(cc->invorder.begin() + from);
-        cc->invorder.insert(cc->invorder.begin() + to, id);
+        std::map<int, int>::iterator it = cc->inv.find(id);
+        if(it == cc->inv.end()) return false; // must own the item at from
+        if(to >= n)
+        {
+            // Empty cell past the last item: move to the end.
+            to = n - 1;
+            if(from == to) return false; // already the last item: no-op
+            cc->invorder.erase(cc->invorder.begin() + from);
+            cc->invorder.push_back(id);
+        }
+        else if(cc->invorder[to] == id)
+        {
+            // Same item in both cells: merge the stacks. Unreachable in
+            // the current model (one cell per item id; the count already
+            // lives totalled in the single map entry), so just drop the
+            // duplicate display position.
+            cc->invorder.erase(cc->invorder.begin() + from);
+        }
+        else
+        {
+            // Different item: swap the two positions; nothing else moves.
+            cc->invorder[from] = cc->invorder[to];
+            cc->invorder[to] = id;
+        }
         saveinv(name);
         return true;
     }
