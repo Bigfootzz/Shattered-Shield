@@ -487,7 +487,7 @@ void guiimage(char *path, char *action, float *scale, int *overlaid, char *alt, 
         alias("guirolloveranyaction", action);
     }
 }
-// PROTOTYPE (drag-and-drop step 7, Dec 1): drag-aware image. Same
+// (drag-and-drop step 7, Dec 1): drag-aware image. Same
 // signature and missing-art behaviour as guiimage, but the widget
 // runs through gui::dragimage() (src/engine/3dgui.cpp), which owns
 // the Shift+drag state machine: Shift+press arms, 12 px of movement
@@ -524,6 +524,18 @@ void guidragimage(char *path, char *action, float *scale, int *overlaid, char *a
         alias("guirolloverimgaction", action);
         alias("guirolloveranyaction", action);
     }
+}
+// (drag-and-drop step 7, full): defer a script action to the next
+// menuprocess() run. Menu script that runs during the draw pass (the
+// inventory drop handler) executes at hardware-event depth 0, so a
+// gameplay command called directly from it hits the add-on sandbox
+// gate (require_hardware_event) and does nothing. Deferred actions
+// run inside menuprocess()'s ScopedHardwareEvent -- the same path
+// every GUI button click takes (updatelater) -- so the drop handler
+// schedules its rpginvmove here instead of calling it directly.
+void guidefer(char *action)
+{
+    if(action && action[0]) updatelater.add().schedule(action);
 }
 // v0.1.36 (WoW-style tight windows, Ed Oct 28): textured background for
 // content-fitted windows. Draws the texture stretched over the current
@@ -897,6 +909,7 @@ COMMAND(guispring, "i");
 COMMAND(guicolumn, "i");
 COMMAND(guiimage,"ssfisi");
 COMMAND(guidragimage,"ssfisi");
+COMMAND(guidefer, "s");
 COMMAND(guibackgroundtex,"s");
 COMMAND(guislider,"sbbs");
 COMMAND(guilistslider, "sss");

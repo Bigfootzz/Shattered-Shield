@@ -105,7 +105,7 @@ static scrollstate *dragscroll = NULL;
 static int draggraboff = 0;
 static bool scrollwasdown = false;
 
-// PROTOTYPE (drag-and-drop step 7, Dec 1): Shift+drag state for
+// (drag-and-drop step 7, Dec 1): Shift+drag state for
 // drag-aware GUI images (guidragimage, see menus.cpp). Follows the
 // scrollbar-drag pattern above: all state lives in C++, the script
 // layer only queries it through guidrag* ICOMMANDs. A guiimage action
@@ -628,7 +628,7 @@ struct gui : g3d_gui
         if(visible()) icon_(t, overlaid, curx, cury, size, ishit(size+SHADOW, size+SHADOW), colour);
         return layout(size+SHADOW, size+SHADOW);
     }
-    // PROTOTYPE (drag-and-drop step 7): drag-aware image. Draws and lays
+    // (drag-and-drop step 7): drag-aware image. Draws and lays
     // out exactly like image(), but owns the Shift+drag state machine
     // (see the guidrag* statics above). Draw-pass only: the layout pass
     // must not observe button state, or a press would arm twice.
@@ -1960,7 +1960,7 @@ void g3d_render()
     windowhit = NULL;
     if(actionon) mousebuttons |= G3D_PRESSED;
 
-    // PROTOTYPE (step 7): fresh drag hover each frame, cleared here (not
+    // (step 7): fresh drag hover each frame, cleared here (not
     // inside the 2D draw block) so a release in a frame with no 2D gui
     // open (menu closed mid-drag) still finalizes with to = "" instead
     // of a stale hovered cell. The draw pass repopulates it below.
@@ -2021,7 +2021,7 @@ void g3d_render()
         glPushMatrix();
         glLoadIdentity();
 
-        // PROTOTYPE (step 7): the live transition. Runs here, before the
+        // (step 7): the live transition. Runs here, before the
         // widgets draw, so it fires even when the cursor is over no
         // widget, and so a drag that goes live this frame already masks
         // G3D_UP in the widgets drawn below. Distance is in real screen
@@ -2036,7 +2036,7 @@ void g3d_render()
 
         loopvrev(guis2d) guis2d[i].draw();
 
-        // PROTOTYPE (step 7): engine-drawn drag ghost. The menu script
+        // (step 7): engine-drawn drag ghost. The menu script
         // cannot draw outside its own layout, so the engine draws the
         // dragged cell's texture as a translucent quad centred on the
         // cursor, in normalized screen space (the ortho above is
@@ -2078,7 +2078,7 @@ void g3d_render()
         keyrepeat(fieldmode!=FIELDSHOW || editmode);
     }
 
-    // PROTOTYPE (step 7): drop finalization. Runs after the draw pass,
+    // (step 7): drop finalization. Runs after the draw pass,
     // so the release frame's hover (guidraghover, set by the widgets
     // drawn above) is final, and so a live drag's G3D_UP masking has
     // already kept the release from firing a click. The button is up
@@ -2087,8 +2087,10 @@ void g3d_render()
     //   - Live drag: record from = pressed action, to = hovered
     //     dragimage action ("" = released outside the grid: the drag
     //     cancels, nothing changes). State 3 until the script reads it
-    //     and calls guidragclear. The actual inventory move is NOT
-    //     done here: there is no protocol for it yet.
+    //     and calls guidragclear. The engine itself moves nothing: the
+    //     menu's drop handler sends the move (rpginvmove, deferred
+    //     through guidefer so it runs inside a hardware event — the
+    //     draw pass runs at hardware depth 0, see menus.cpp).
     //   - Armed but never live (Shift+click, no move): a plain click.
     //     The widget's own G3D_UP action already fired; nothing to
     //     record, back to idle.
@@ -2152,7 +2154,7 @@ ICOMMAND(rpgtestguistate, "s", (char *f),
     fclose(fp);
 });
 
-// PROTOTYPE (drag-and-drop step 7): the drag state API for menus.
+// (drag-and-drop step 7): the drag state API for menus.
 // guidragstate: 0 idle, 1 armed (Shift+press, under threshold),
 // 2 live (past 12 px), 3 dropped (drop recorded, read it via
 // guidragfrom/guidragto, then guidragclear). guidragto is "" when the
@@ -2166,6 +2168,11 @@ ICOMMAND(rpgtestguistate, "s", (char *f),
 ICOMMAND(guidragstate, "", (), intret(guidragstate));
 ICOMMAND(guidragfrom, "", (), result(guidragdropfrom));
 ICOMMAND(guidragto, "", (), result(guidragdropto));
+// (drag-and-drop step 7, full): the pressed action while a drag is
+// armed/live ("" when idle). The menu reads it to draw the source cell
+// as an empty frame during the drag; guidragfrom only reports the drop
+// source after the release (state 3).
+ICOMMAND(guidragpress, "", (), result(guidragpressaction));
 ICOMMAND(guidraghover, "", (), result(guidraghover));
 ICOMMAND(guidragclear, "", (), { guidragstate = 0; guidragdropfrom[0] = guidragdropto[0] = '\0'; });
 ICOMMAND(guitestshift, "i", (int *v), { guidragtestshift = *v != 0; conoutf("guitestshift: %d", guidragtestshift ? 1 : 0); });
