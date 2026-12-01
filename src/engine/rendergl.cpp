@@ -2684,6 +2684,10 @@ ICOMMAND(getcrosshair, "i", (int *i),
 void drawcrosshair(int w, int h)
 {
     bool windowhit = g3d_windowhit(true, false);
+    // Dec 1 .157 playtest: the FPS center dot rendered in third-person
+    // (over the character's head). Hide it there; the GUI cursor path
+    // (windowhit) and first-person are untouched.
+    if(!windowhit && isthirdperson()) return;
     if(!windowhit && (hidehud || mainmenu || cameracap || game::isinfected())) return; //(hidehud || player->state==CS_SPECTATOR || player->state==CS_DEAD)) return;
 
     float r = 1, g = 1, b = 1, f = 1, cx = 0.5f, cy = 0.5f, chsize;
