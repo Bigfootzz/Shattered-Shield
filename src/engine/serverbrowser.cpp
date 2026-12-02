@@ -452,7 +452,10 @@ namespace serverbrowser
             defformatstring(port)("%i", masterport);
             defformatstring(name)("%s", mastername);
 
-            conoutf(CON_INFO, "connecting to master at %s:%s", name, port);
+            // The master address must never be printed: it is fine in
+            // the code/config, but the console is on screen for every
+            // player, so only a generic message goes out here.
+            conoutf(CON_INFO, "connecting to master");
             
             uv_getaddrinfo_t *req = new uv_getaddrinfo_t();
             
@@ -745,7 +748,10 @@ namespace serverbrowser
             defformatstring(port)("%i", masterport);
             defformatstring(name)("%s", mastername);
             
-            conoutf(CON_INFO, "connecting to master at %s:%s", name, port);
+            // The master address must never be printed: it is fine in
+            // the code/config, but the console is on screen for every
+            // player, so only a generic message goes out here.
+            conoutf(CON_INFO, "connecting to master");
             
             uv_getaddrinfo_t *req = new uv_getaddrinfo_t();
             
