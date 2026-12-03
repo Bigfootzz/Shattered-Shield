@@ -146,7 +146,7 @@ namespace lua
 
     void close()
     {
-        lua_close(L);
+        if(L) lua_close(L);
         L = NULL;
     }
 
