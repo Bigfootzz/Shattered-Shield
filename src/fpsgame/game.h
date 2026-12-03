@@ -880,8 +880,13 @@ static const int msgsizes[] =               // size inclusive message token, 0 f
 #define RR_SERVER_PORT 16960
 #define RR_SERVINFO_PORT 16961
 
-#define RR_MASTER_PORT 16962
-#define RR_MASTER_HOST "rr.master.theintercooler.com"
+#define RR_MASTER_PORT 16963
+// SS dedicated-server master (Dec 3): the default master is the PC master
+// on Ed's game PC (Tailscale 100.99.77.23), the only master our server
+// registers with. The old public Revelade master never lists it, so a
+// fresh install could never find the server via auto-connect. These are
+// defaults only: mastername / masterport remain user-overridable.
+#define RR_MASTER_HOST "100.99.77.23"
 
 #define PROTOCOL_VERSION 276            // bump when protocol changes (276: N_RPG_INV fixed 48-slot serialisation — 48 entries in slot order, ":0;" = empty — Dec 1; an old client refuses a login-expecting server at N_SERVINFO)
 #define DEMO_VERSION 1                  // bump when demo format changes
