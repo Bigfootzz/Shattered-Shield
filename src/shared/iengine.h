@@ -143,6 +143,19 @@ extern int execute(const char *p);
 extern bool executebool(const uint *code);
 extern bool executebool(const char *p);
 extern bool execfile(const char *cfgfile, bool msg = true);
+
+// Add-on sandbox (Nov 14): a recursion counter for genuine hardware-event
+// execution. Gameplay commands require hardware_event_depth > 0, so they
+// only run from a button click, key binding, or console input -- never at
+// load time or from a timer. ScopedHardwareEvent is an RAII guard that
+// increments the counter for the scope it lives in.
+extern int hardware_event_depth;
+struct ScopedHardwareEvent
+{
+    ScopedHardwareEvent() { hardware_event_depth++; }
+    ~ScopedHardwareEvent() { hardware_event_depth--; }
+};
+extern bool require_hardware_event(const char *cmdname);
 extern void alias(const char *name, const char *action);
 extern void alias(const char *name, tagval &v);
 extern const char *getalias(const char *name);
@@ -189,6 +202,10 @@ extern vec menuinfrontofplayer();
 extern void newgui(char *name, char *contents, char *header = NULL, char *init = NULL);
 extern void showgui(const char *name);
 extern bool guimenuskindisabled(); // true while the rendering menu suppressed its engine skin
+extern float guimenuyoff(); // v0.1.25: vertical lift (fraction of screen height) for the rendering 2D menu, 0 when unset
+extern float guimenuxoff(); // v0.1.103: horizontal shift (fraction of screen width) for the rendering 2D menu, 0 when unset
+extern float guimenudockw(); // Nov 13, Phase 2: dock target width in FONTW for the rendering 2D menu, 0 = no dock
+extern float guimenudockgap(); // Nov 13, Phase 2: dock gap in FONTW for the rendering 2D menu
 extern int cleargui(int n = 0);
 extern void settextscale(float scale);
 
@@ -505,6 +522,7 @@ enum { DISC_NONE = 0, DISC_EOP, DISC_LOCAL, DISC_KICK, DISC_MSGERR, DISC_IPBAN, 
 extern void *getclientinfo(int i);
 extern ENetPeer *getclientpeer(int i);
 extern ENetPacket *sendf(int cn, int chan, const char *format, ...);
+extern ENetPacket *vsendf(int cn, int chan, const char *format, va_list args); // MMO phase 2 (Nov 27): va_list form of sendf
 extern ENetPacket *sendfile(int cn, int chan, stream *file, const char *format = "", ...);
 extern void sendpacket(int cn, int chan, ENetPacket *packet, int exclude = -1);
 extern void flushserver(bool force);
@@ -557,12 +575,16 @@ struct g3d_gui
     virtual void end() = 0;
 
     virtual int text(const char *text, int color, const char *icon = NULL, int minwidth = 0) = 0;
+    // Fit-to-width text (Nov 27, Ed: text must scale with the UI and stay
+    // inside its box at any resolution -- never a fixed shrink, never clip):
+    // draws at the given scale, reduced just enough to fit maxw FONTW.
+    virtual int textfit(const char *text, int color, float maxw, float scale) = 0;
     int textf(const char *fmt, int color, const char *icon = NULL, ...) PRINTFARGS(2, 5)
     {
         defvformatstring(str, icon, fmt);
         return text(str, color, icon);
     }
-    virtual int button(const char *text, int color, const char *icon = NULL, int minwidth = 0) = 0;
+    virtual int button(const char *text, int color, const char *icon = NULL, int minwidth = 0, bool framed = false, int fillcolor = 0) = 0;
     int buttonf(const char *fmt, int color, const char *icon = NULL, ...) PRINTFARGS(2, 5)
     {
         defvformatstring(str, icon, fmt);
@@ -575,14 +597,58 @@ struct g3d_gui
         return title(str, color, icon);
     }
     virtual void background(int color, int parentw = 0, int parenth = 0) = 0;
+    // v0.1.36 (WoW-style tight windows): textured background stretched
+    // over the current list's box; contributes no layout size.
+    virtual void backgroundtex(Texture *t) = 0;
 
     virtual void pushlist() {}
     virtual void poplist() {}
+
+    // Scrollable list (Nov 13, spells panel): a fixed-height viewport
+    // whose content scrolls on the mouse wheel. Default no-ops so any
+    // other g3d_gui implementer keeps working unchanged; the real gui
+    // class in 3dgui.cpp overrides both. maxh is in FONTH units.
+    // Fixed-width frame (Nov 13, guiframe): maxw is an optional width
+    // cap in FONTW units (0 = no cap); the region is then a fixed-size
+    // frame, content wider than maxw clipped.
+    virtual void scrollbegin(const char *name, float maxh, float maxw = 0) {}
+    virtual void scrollend() {}
+
+    // Minimum-size box (Nov 13, Gemini-verified UI fix): enforces a
+    // minimum content size with NO scissor clipping and NO scroll.
+    // The parent reserves max(content, minimum), so a window holds
+    // one size across tabs (all tabs render at the minimum) and grows
+    // gracefully if content ever exceeds it, instead of clipping the
+    // footer. minw in FONTW, minh in FONTH. Default no-ops so any
+    // other g3d_gui implementer keeps working unchanged.
+    virtual void minboxbegin(float minw, float minh) {}
+    virtual void minboxend(float minw, float minh) {}
 
     virtual bool allowautotab(bool on) = 0;
     virtual bool shouldtab() { return false; }
     virtual void tab(const char *name = NULL, int color = 0) = 0;
     virtual int image(Texture *t, float scale, bool overlaid = false, int colour = 0xFFFFFF) = 0;
+    // PROTOTYPE (drag-and-drop step 7, Dec 1): drag-aware image.
+    // Default falls back to the plain image so any other g3d_gui
+    // implementer keeps working unchanged; the real gui class in
+    // 3dgui.cpp overrides it with the Shift+drag state machine.
+    // action/path identify the cell (the pressed and hovered actions
+    // are what guidragfrom/guidragto report to the menu).
+    virtual int dragimage(Texture *t, float scale, bool overlaid, int colour, const char *action, const char *path) { return image(t, scale, overlaid, colour); }
+    // v0.1.27 (item 8): horizontally-centered variants. title() already
+    // centers, but image/text/button left-align at the box edge, which
+    // left the death window's logo and countdown lines sitting right of
+    // center. Defaults fall back to the left-aligned versions so any
+    // other g3d_gui implementer keeps working unchanged; the real gui
+    // class in 3dgui.cpp overrides all three with true centering.
+    virtual int imagecenter(Texture *t, float scale, bool overlaid = false, int colour = 0xFFFFFF) { return image(t, scale, overlaid, colour); }
+    virtual int textcenter(const char *str, int color, const char *icon = NULL, int minwidth = 0) { return text(str, color, icon, minwidth); }
+    int textfcenter(const char *fmt, int color, const char *icon = NULL, ...) PRINTFARGS(2, 5)
+    {
+        defvformatstring(str, icon, fmt);
+        return textcenter(str, color, icon);
+    }
+    virtual int buttoncenter(const char *text, int color, const char *icon = NULL, int minwidth = 0) { return button(text, color, icon, minwidth); }
     virtual int texture(VSlot &vslot, float scale, bool overlaid = true) = 0;
     virtual int playerpreview(int model, int team, int weap, float scale, bool overlaid = false) { return 0; }
     virtual int modelpreview(const char *name, int anim, float scale, bool overlaid = false) { return 0; }

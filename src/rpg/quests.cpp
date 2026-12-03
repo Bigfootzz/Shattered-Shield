@@ -3,12 +3,17 @@
 // data/rpg/quests.cfg holds the quest definitions, staged objectives and NPC
 // dialogue node graphs in the flat ss_* setter syntax (same parser as the
 // item content files: quoted strings, // comments, strict, never executed).
-// Parsed once at init on BOTH client and server; the tables are read-only
-// afterwards. Dialogue itself is server-authoritative (see the talk engine in
-// the game module); this file only loads, validates and answers queries.
+// Parsed after NPCs load at map change on BOTH client and server, retried
+// on each map change until success, then read-only afterwards. Dialogue
+// itself is server-authoritative (see the talk engine in the game module);
+// this file only loads, validates and answers queries. (Quest load fix,
+// Oct 26, 2026: parsing at init always failed because the NPC table is
+// empty until map load, and the old done guard then blocked every retry.)
 #include "rpg.h"
 #include "items.h"
+#include "crafting.h"
 #include "cube.h"
+#include "diaglog.h"
 #include <vector>
 #include <string>
 
@@ -84,6 +89,12 @@ namespace rpg
         }
         if(!strcmp(v, "questdone") && e - t == 2)   { c.verb = CND_QUESTDONE; c.qid = atoi(a[t+1]); return 2; }
         if(!strcmp(v, "objready") && e - t == 2)    { c.verb = CND_OBJREADY;  c.qid = atoi(a[t+1]); return 2; }
+        if(!strcmp(v, "recipes") && e - t == 3)
+        {
+            c.verb = CND_RECIPES; c.op = opfromname(a[t+1]); c.n = atoi(a[t+2]);
+            if(c.op != CMP_GE && c.op != CMP_LT) { err = "recipes takes >= or <"; return -1; }
+            return 3;
+        }
         if(!strcmp(v, "cooldownready") && e - t == 2){ c.verb = CND_COOLDOWNREADY; c.qid = atoi(a[t+1]); return 2; }
         err = "unknown condition";
         return -1;
@@ -102,6 +113,8 @@ namespace rpg
         if(!strcmp(v, "giveitem") && e - t == 3)      { ac.verb = ACT_GIVEITEM; copystring(ac.item, a[t+1], sizeof(ac.item)); ac.count = atoi(a[t+2]); return 3; }
         if(!strcmp(v, "takeitem") && e - t == 3)      { ac.verb = ACT_TAKEITEM; copystring(ac.item, a[t+1], sizeof(ac.item)); ac.count = atoi(a[t+2]); return 3; }
         if(!strcmp(v, "givexp") && e - t == 2)       { ac.verb = ACT_GIVEXP; ac.n = atoi(a[t+1]); return 2; }
+        if(!strcmp(v, "givemoney") && e - t == 2)    { ac.verb = ACT_GIVEMONEY; ac.n = atoi(a[t+1]); return 2; }
+        if(!strcmp(v, "bgqueue") && e - t == 2)     { ac.verb = ACT_BGQUEUE; copystring(ac.item, a[t+1], sizeof(ac.item)); return 2; }
         if(!strcmp(v, "givefetchxp") && e - t == 2)   { ac.verb = ACT_GIVEFETCHXP; ac.qid = atoi(a[t+1]); return 2; }
         if(!strcmp(v, "spawnchampion") && e - t == 1) { ac.verb = ACT_SPAWNCHAMPION; return 1; }
         if(!strcmp(v, "rollfetch") && e - t == 2)     { ac.verb = ACT_ROLLFETCH; ac.qid = atoi(a[t+1]); return 2; }
@@ -178,6 +191,30 @@ namespace rpg
             {
                 if(npcindexbyid(argv[1]) < 0) QERR("unknown npc id '%s'", argv[1]);
                 st.objtype = QOBJ_TALK; copystring(st.objarg, argv[1], sizeof(st.objarg));
+                return true;
+            }
+            // Call to Arms battleground objectives (Nov 1):
+            //   bgkill <count>    - fell <count> enemy combatants in battlegrounds
+            //   bgwin <mode>      - win a battleground ("any" = any mode, else "ctf"/"koth"/"tff")
+            //   bgwinmodes <count>- win <count> DISTINCT modes (tracked in rpg_bgmodewins)
+            if(!strcmp(argv[0], "bgkill") && argc == 2)
+            {
+                st.objtype = QOBJ_BGKILL;
+                st.objcount = atoi(argv[1]);
+                if(st.objcount < 1) QERR("bgkill count must be >= 1");
+                return true;
+            }
+            if(!strcmp(argv[0], "bgwin") && argc == 2)
+            {
+                st.objtype = QOBJ_BGWIN; copystring(st.objarg, argv[1], sizeof(st.objarg));
+                st.objcount = 1;
+                return true;
+            }
+            if(!strcmp(argv[0], "bgwinmodes") && argc == 2)
+            {
+                st.objtype = QOBJ_BGWINALL;
+                st.objcount = atoi(argv[1]);
+                if(st.objcount < 1) QERR("bgwinmodes count must be >= 1");
                 return true;
             }
             if(!strcmp(argv[0], "none") && argc == 1) { st.objtype = QOBJ_NONE; return true; }
@@ -456,15 +493,19 @@ namespace rpg
 
     bool loadquests()
     {
-        static bool done = false;
-        if(done) return nqdefs > 0;
-        done = true;
+        // Already loaded: do not re-parse (giver indices must keep matching
+        // the NPC table quests were resolved against; later non-quest maps
+        // must not zero the tables). Not yet loaded: start clean and parse,
+        // so a failed attempt retries on the next map change instead of
+        // disabling quests for the whole session.
+        if(nqdefs > 0 && nqgraphs > 0) return true;
         if(!contentfileexists("data/rpg/quests.cfg"))
         {
             conoutf("rpg: quests: data/rpg/quests.cfg missing - quest content disabled");
             return false;
         }
         std::string err;
+        nqdefs = 0; nqgraphs = 0;
         QP = qparse();
         if(!parsecontentfile("data/rpg/quests.cfg", qline, err))
         {
@@ -540,6 +581,7 @@ namespace rpg
                 return cmpapply(c.op, level, c.n);
             }
             case CND_QUESTDONE:  return questiscomplete(name, c.qid);
+            case CND_RECIPES:    return cmpapply(c.op, craftrecipecount(), c.n);
             case CND_OBJREADY:
             {
                 int have = 0, need = 0;
@@ -548,7 +590,8 @@ namespace rpg
                 int st = queststate(name, c.qid);
                 const queststage *qs = queststageof(qd, st);
                 if(!qs || st <= 0 || st == qd->finalstage) return false;
-                if(qs->objtype == QOBJ_KILL)
+                if(qs->objtype == QOBJ_KILL || qs->objtype == QOBJ_BGKILL ||
+                   qs->objtype == QOBJ_BGWIN || qs->objtype == QOBJ_BGWINALL)
                 {
                     questprogress(name, c.qid, have, need);
                     return have >= need && need > 0;
@@ -585,14 +628,18 @@ namespace rpg
                 {
                     formatstring(amount)("%d", ra);
                     int iid = finditem(ri);
+                    // DIAGNOSTIC ONLY (v0.1.128, Maren crash): log the fetch substitution.
+                    diaglog("rpg: dlgdiag: questtextsubst qid %d rolled '%s' x%d itemid %d", qid, ri, ra, iid);
                     copystring(item, iid >= 0 ? itemname(iid) : ri, sizeof(item));
                     have = itemcount(name, ri);
                     if(have > ra) have = ra;
                     formatstring(progress)("%d", have);
                     formatstring(target)("%d", ra);
                 }
+                else diaglog("rpg: dlgdiag: questtextsubst qid %d NO ROLL (repeatableget false)", qid);
             }
-            else if(qs && qs->objtype == QOBJ_KILL)
+            else if(qs && (qs->objtype == QOBJ_KILL || qs->objtype == QOBJ_BGKILL ||
+                            qs->objtype == QOBJ_BGWIN || qs->objtype == QOBJ_BGWINALL))
             {
                 questprogress(name, qid, have, need);
                 formatstring(progress)("%d", have);

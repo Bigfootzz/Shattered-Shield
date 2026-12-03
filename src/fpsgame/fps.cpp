@@ -1,5 +1,7 @@
 #include "game.h"
+#include "diaglog.h"
 #include "rpg/rpg.h"
+#include "rpg/stats.h"
 #include "rpg/abilities.h"
 #include "rpg/items.h"
 #include "engine.h"
@@ -11,6 +13,21 @@ namespace game
 {
     bool intermission = false;
     int maptime = 0, maprealtime = 0, maplimit = -1;
+    // Battlegrounds (v0.1.40): queue/start countdown ends (lastmillis;
+    // 0 = inactive), queue mode, prev map/mode for the Abbott return spawn.
+    int bgqueue_until = 0, bgqueue_mode = 0, bgstart_until = 0, bgprevmode = 0;
+    // Battlegrounds (v0.1.41): Cancel button state. cancel_sent blocks
+    // double-sends for the current queue (re-armed by N_BG_QUEUE);
+    // cursorfreed tracks that this client freed the cursor for the
+    // button, so queue end restores the grab exactly once.
+    bool bgqueue_cancel_sent = false;
+    static bool bgqueue_cursorfreed = false;
+    // FIX (queue mouse, Nov 14): true while a battleground queue is
+    // active. The engine uses it to stop re-grabbing the mouse (and
+    // re-enabling relative mode, which warps the cursor to center) on
+    // window focus gain while the queue overlay has freed the cursor.
+    bool freezecursor() { return bgqueue_until > lastmillis; }
+    string bgprevmap;
     int respawnent = -1;
     int lasthit = 0, lastspawnattempt = 0;
 
@@ -306,6 +323,18 @@ namespace game
     }
 
     ICOMMAND(iszombiegame, "", (), intret(m_sp||m_survival));
+    ICOMMAND(isbattleground, "", (), intret(m_ctf||m_koth||m_tff));
+    // Town zone (Nov 18): the village / quest-givers area of rpg_01.
+    // Bounds cover the spawn, the board, and every quest-giver NPC
+    // (Abbott, Blasque, Maren, Tomas, Corvin, Glimmer). The giants
+    // clearing (Y 3400+) is well outside it. Only true on an RPG map,
+    // so battlegrounds never count as town.
+    ICOMMAND(isintown, "", (), intret(rpg::mapactive(getclientmap()) && player1 && player1->o.x >= 1000.0f && player1->o.x <= 2400.0f && player1->o.y >= 1800.0f && player1->o.y <= 2800.0f));
+    // Forest zone (Nov 18): the woods south of town, the cave path,
+    // and the giants clearing (Y 3400+). Same X span as town, Y from
+    // the town boundary (2800) to the map edge. Only true on an RPG
+    // map, so battlegrounds never count as forest.
+    ICOMMAND(isforest, "", (), intret(rpg::mapactive(getclientmap()) && player1 && player1->o.x >= 1000.0f && player1->o.x <= 2400.0f && player1->o.y > 2800.0f && player1->o.y <= 4096.0f));
 
     VAR(dbgisinfected, 0, 0, 1);
     bool isinfected()
@@ -603,6 +632,7 @@ namespace game
         {
             if(isMapstart || player1->respawned!=player1->lifesequence)
             {
+                diaglog("client: N_TRYSPAWN sending playerclass=%d playermodel=%d (global) player1->playermodel=%d", playerclass, playermodel, player1->playermodel);
                 addmsg(N_TRYSPAWN, "rcii", player1, playerclass, playermodel);
                 player1->respawned = player1->lifesequence;
             }
@@ -769,8 +799,51 @@ namespace game
 
     int lastinterm = 0;
     bool shownvotes = false;
+
+    // Auto-connect (Dec 3): entering the RPG world connects to the
+    // dedicated server found in the master list, so the friends list and
+    // chat work without opening the server browser and without a
+    // hardcoded address. The world itself stays solo; only the social
+    // layer connects. If the master list has no dedicated server (master
+    // unreachable, or the list has not arrived yet), the client waits a
+    // few seconds for it and then falls back to the local server, so the
+    // player can still play the RPG world offline.
+    static bool rpg_autoconnect_pending = false;
+    static int rpg_autoconnect_start = 0;
+    static const int rpg_autoconnect_timeout = 5000; // ms to wait for the master list
+
+    // Try the dedicated server from the master list now. Returns true
+    // when a connect is already in progress or was just started.
+    static bool rpg_tryautoconnect()
+    {
+        // Already connected, or a connect is already in progress: do not
+        // start a second one (connectserv aborts the in-flight attempt).
+        // This also leaves a manual connect (server browser) alone.
+        if(isconnected(true)) return true;
+        char ip[64]; ip[0] = '\0';
+        int port = 0;
+        if(!serverbrowser::finddedicatedserver(ip, sizeof(ip), port)) return false;
+        if(!ip[0] || port <= 0) return false;
+        connectserv(ip, port, "");
+        return true;
+    }
+
     void updateworld()        // main game update loop
     {
+        // Auto-connect: a login/reset is waiting for the master list to
+        // name the dedicated server. Retry each frame; fall back to the
+        // local server on timeout so the player is never stuck.
+        if(rpg_autoconnect_pending)
+        {
+            if(isconnected()) rpg_autoconnect_pending = false;
+            else if(rpg_tryautoconnect()) rpg_autoconnect_pending = false;
+            else if(totalmillis - rpg_autoconnect_start > rpg_autoconnect_timeout)
+            {
+                rpg_autoconnect_pending = false;
+                conoutf("rpg: no dedicated server found, playing solo");
+                localconnect();
+            }
+        }
         extern int connectionState;
         if(connectionState != CONNECTION_STATE_CONNECTED) { gets2c(); return; }
         if(!maptime) { maptime = lastmillis; maprealtime = totalmillis; return; }
@@ -867,6 +940,12 @@ namespace game
                 return false;
             }
             if(lastmillis < player1->lastpain + spawnwait) return false;
+            // v0.1.24: RPG death window timer - on RPG maps respawn is only
+            // allowed 10s after death, matching the death window countdown.
+            // Fire/jump respawn respects the same timer as the Respawn button,
+            // so the countdown cannot be skipped. Respawn location logic is
+            // untouched (respawnself/findplayerspawn below).
+            if(rpg::mapactive(getclientmap()) && lastmillis < player1->lastpain + 10000) return false;
             resetfade();
             respawnself();
             if(m_classicsp)
@@ -975,7 +1054,9 @@ namespace game
         if(!restore) gibeffect(max(-d->health, 0), d->vel, d);
         if(d==player1)
         {
-            if(deathscore) showscores(true);
+            // v0.1.24: on RPG maps death shows the death window, not the
+            // scoreboard (the Tab scoreboard still works separately).
+            if(deathscore && !rpg::mapactive(getclientmap())) showscores(true);
             disablezoom();
             if(!restore) loopi(NUMWEAPS) savedammo[i] = player1->ammo[i];
             d->attacking = false;
@@ -1050,6 +1131,14 @@ namespace game
 
         deathstate(d);
         ai::killed(d, actor);
+        // Real-kill crash diagnostic (Nov 8, .55 follow-up): log when the
+        // client finishes death processing on a battleground map, so the
+        // next crash log shows whether it got past ai::killed.
+        // v0.1.137: routed through diaglog() so it lands in stdout.txt +
+        // diaglog.txt but no longer spams the in-game System tab (Note 167).
+        if(rpg::mapactive(getclientmap()))
+            diaglog("rpg: client killed() done: victim '%s' (cn %d), killer '%s' (cn %d)",
+                    d->name, d->clientnum, actor ? actor->name : "<none>", actor ? actor->clientnum : -1);
         if(d == player1) d->follow = actor->clientnum;
     }
 
@@ -1155,10 +1244,13 @@ namespace game
         loopv(clients) if(clients[i]) clientdisconnected(i, notify);
     }
 
+    void rpg_chatload(); // defined with the chat box below: replay saved history
     void initclient()
     {
         player1 = spawnstate(new fpsent);
         players.add(player1);
+        // WoW chat Phase 2 (Nov 23): replay last session's chat history
+        rpg_chatload();
     }
 
     VARP(showmodeinfo, 0, 1, 1);
@@ -1234,6 +1326,16 @@ namespace game
         entities::resetspawns();
         copystring(clientmap, name ? name : "");
 
+        // FIX (Note 97, Nov 14): bots are created during the battleground
+        // queue (before the map change), so ai::init() loads the OLD
+        // map's waypoints and nothing reloads them for the new map until
+        // map_changed runs. Load the new map's waypoints deterministically
+        // here, in C++, right after the map name is published, so they
+        // are present before any bot thinks on the new map. The
+        // map_changed loadwaypoints stays as a backup. (The load itself
+        // was also silently failing on a bad path — see getwaypointfile.)
+        ai::loadwaypoints();
+
         // World maps: the engine generates the minimap texture inside
         // drawtextures(), which runs BEFORE startmap (clientmap still holds
         // the previous map name), so needminimap() is false there and the
@@ -1258,6 +1360,15 @@ namespace game
     ICOMMAND(gettip, "", (), {
         result(sptips[rnd(sptips.length())]);
     });
+
+    // (drag-and-drop step 8): C++ accessor for the load-screen tip draw
+    // in renderprogress (src/engine/main.cpp). Same random pick as
+    // gettip/getmapinfo, NULL when no tips are loaded yet (tips.cfg runs
+    // at language load; early startup progress calls happen before it).
+    const char *getloadtip()
+    {
+        return sptips.empty() ? NULL : sptips[rnd(sptips.length())];
+    }
 
     const char *getmapinfo()
     {
@@ -1363,7 +1474,12 @@ namespace game
     const char *colorname(fpsent *d, const char *name, const char *prefix, const char *suffix, const char *alt)
     {
         if(!name) name = alt && d == player1 ? alt : d->name; 
-        bool dup = !name[0] || duplicatename(d, name, alt) || d->ai.type != ai::AI_TYPE_NONE;
+        // No bot marker (Ed, Nov 10): bots used to always get a [clientnum]
+        // suffix here because ai.type != AI_TYPE_NONE forced dup=true, so
+        // every bot showed as "Cedric [130]". Bots have unique pool names,
+        // so they display as plain names like human players; a suffix is
+        // only added when the name is actually duplicated (or empty).
+        bool dup = !name[0] || duplicatename(d, name, alt);
         if(dup || prefix[0] || suffix[0])
         {
             cidx = (cidx+1)%3;
@@ -1463,6 +1579,24 @@ namespace game
         else glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     }
 
+    // HUD scale (WoW-style UI Scale, user call Nov 3): one factor for the
+    // whole HUD pass. The HUD is drawn in a virtual space hudV units tall
+    // (matrix glScalef(h/hudV) in gameplayhud); 1800 is today's virtual
+    // height, i.e. factor 1.0. hudscale is the player's percent (Video
+    // tab slider); hudscale_custom records whether they ever moved it.
+    // Untouched, the factor follows the pixel-perfect formula
+    // 768/screenHeight, clamped to [0.50, 1.0]: at 1080p that is 0.711
+    // (~29% smaller linearly than today). The 0.50 floor keeps HUD text
+    // readable (1440p pixel-perfect 0.533 is reachable; 4K's 0.356 is
+    // not, by design: at 0.356 the ~12px slot keys would render ~4px).
+    VARP(hudscale, 50, 100, 150);
+    VARP(hudscale_custom, 0, 0, 1);
+    static float hudscaleformula(int h) { return h > 0 ? clamp(768.0f/float(h), 0.50f, 1.0f) : 1.0f; }
+    float hudscalefactor(int h) { return hudscale_custom ? hudscale/100.0f : hudscaleformula(h); }
+    float hudvirtualheight(int h) { return 1800.0f/hudscalefactor(h); }
+    ICOMMAND(resethudscale, "", (), { hudscale = int(hudscaleformula(scr_h)*100.0f + 0.5f); hudscale_custom = 0; });
+    ICOMMAND(synchudscale, "", (), { if(!hudscale_custom) hudscale = int(hudscaleformula(scr_h)*100.0f + 0.5f); });
+
     float abovegameplayhud(int w, int h)
     {
         switch(hudplayer()->state)
@@ -1542,7 +1676,7 @@ namespace game
             hudevents.shrink(0);
             return;
         }
-        float rw = ((float)w / ((float)h/1800.f)) /*, rh = 1800*/;
+        float rw = ((float)w / ((float)h/hudvirtualheight(h))) /*, rh = hudV*/;
         float iw = rw+512.f, ix = 256;
 
         loopi(hudevents.length())
@@ -1665,7 +1799,7 @@ namespace game
     int lastslot = -1, flip[10] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
     void drawammohud(fpsent *d, int w, int h)
     {
-        float rw = ((float)w / ((float)h/1800.f)), rh = 1800, sz = HICON_SIZE;
+        float rw = ((float)w / ((float)h/hudvirtualheight(h))), rh = hudvirtualheight(h), sz = HICON_SIZE;
         glColor4f(1.f, 1.f, 1.f, 1.f);
 
         // draw ammo bar
@@ -1789,7 +1923,7 @@ namespace game
         if (!gunwaitft) gunwaitft = textureload("data/hud/gunwait_filled.png", 0, true, false);
         int size = 128*gunwaitft_scale;
 
-        float rw = ((float)w / ((float)h/1800.f)), rh = 1800;
+        float rw = ((float)w / ((float)h/hudvirtualheight(h))), rh = hudvirtualheight(h);
         float scale = a_scale * 1.6;
         float x = (rw/scale)/2.f+100, y = (rh-size*2.f)/(scale*2.f);
 
@@ -1830,7 +1964,7 @@ namespace game
         settextscale(0.6);
 
         int numplayers = min(sg->players.length(), 9);
-        int x = 1800*w/h - 500, y = 540;
+        int x = int(hudvirtualheight(h)*w/h) - 500, y = 540;
         
         string bufs[numplayers];
 
@@ -1897,9 +2031,18 @@ namespace game
 
     // --- character select (ITEM 5): CubeScript bindings for the menu ---
     // rpg_charlist populates aliases: rpg_charn (count), rpg_charname0..2, rpg_charlevel0..2, rpg_chararch0..2, rpg_charmodel0..2 (dir name) and rpg_charmodelidx0..2 (playermodel INDEX; resolved data-driven from data/game_fps.cfg playermodeldir<i> aliases, so new archetypes only need playermodeldir entries to resolve)
+    // Separate-model rule (Ed, Nov 15): each class loads ONLY its own
+    // model from its own folder. A model dir that is not registered in
+    // game_fps.cfg playermodeldir must NEVER silently fall back to
+    // index 0 (ranger_male) — that is the "one model for both" bug
+    // (Note 112): a Warrior whose dir fails to resolve renders as a
+    // Ranger, and its Warrior armor then mismatches the Ranger body
+    // (sameskeleton FALSE -> LINK_TAG, broken body). Return -1 on
+    // failure, mirroring the server-side rpg_modelidx, so callers
+    // must handle the miss explicitly instead of loading Ranger.
     static int rpg_modelidx(const char *modeldir)
     {
-        if(!modeldir || !modeldir[0]) return 0;
+        if(!modeldir || !modeldir[0]) return -1;
         for(int i = 0; i < 16; i++)
         {
             defformatstring(an)("playermodeldir%d", i);
@@ -1907,7 +2050,7 @@ namespace game
             if(!d || !d[0]) break;
             if(!strcmp(modeldir, d)) return i;
         }
-        return 0;
+        return -1;
     }
     // v0.1.8: current character's archetype (for class-aware HUD)
     ICOMMAND(rpg_myarch, "", (),
@@ -1916,10 +2059,362 @@ namespace game
         if(player1 && player1->name[0]) rpg::chararchetype(player1->name, arch, sizeof(arch));
         result(arch);
     });
+    // MMO phase 2 (Nov 27): account login state. The login runs BEFORE
+    // N_CONNECT, so it has to live outside the character-select code:
+    //   rpg_login <account> <password>  -> stores the credentials,
+    //     connects if needed; the SERVINFO handler then starts the
+    //     salt exchange once the sessionid is known.
+    //   N_RPG_SALT(salt, exists)        -> stored = Tiger(salt + " " +
+    //     password) via hashstring; answer = hashpassword(cn, sessionid,
+    //     stored); N_RPG_LOGIN(account, answer, stored-or-"").
+    //     The stored hash crosses the wire ONCE, at account creation,
+    //     as the creation value (a passive observer at creation time
+    //     learns the verifier — no TLS in this engine; documented
+    //     residual risk, cert auth is the out-of-scope mitigation).
+    //   N_RPG_LOGINOK(id) / N_RPG_LOGINFAIL(reason) -> set state.
+    // The password field is a plain guifield (no mask mode exists in
+    // the engine — the same limitation as today's console-typed server
+    // password); a masked field needs engine editor changes.
+    static bool rpg_logged_in = false;
+    static int rpg_account_id = -1;
+    static string rpg_account_name = "";
+    static string rpg_login_password = "";
+    static bool rpg_login_inflight = false;
+    // Login trap (Dec 3): a player who connected first (main screen /
+    // server browser) has already sent N_CONNECT, so the salt exchange
+    // cannot run on this connection. Set when rpg_login / rpg_reset
+    // asks to disconnect and reconnect; the credentials are preserved
+    // across the disconnect so the reconnect logs in automatically
+    // via the SERVINFO handler.
+    static bool rpg_relogin_pending = false;
+    // Password reset with recovery code (Nov 28): a second inflight
+    // flow sharing the salt exchange. The new password is held only
+    // until the salt reply arrives, then hashed and cleared; the
+    // recovery code is held the same way (both are cleared on
+    // success, failure, or logout).
+    static bool rpg_reset_inflight = false;
+    static string rpg_reset_account = "";
+    static string rpg_reset_code = "";
+    static string rpg_reset_newpassword = "";
+    // MMO phase 2 recovery code (Nov 28): true while a code is on
+    // screen awaiting confirm; the client never needs the code value
+    // again after showing it, only that one is pending.
+    static bool rpg_recovery_pending = false;
+
+    bool rpg_isloggedin() { return rpg_logged_in; }
+    int rpg_accountid() { return rpg_account_id; }
+    bool rpg_login_pending() { return rpg_login_inflight; }
+    bool rpg_reset_pending() { return rpg_reset_inflight; }
+
+    // Present a recovery code through the recovery window (shared by
+    // the creation/login path and the reset path: both show the code
+    // behind the same type-"confirm" gate).
+    void rpg_present_recovery(const char *code)
+    {
+        rpg_recovery_pending = true;
+        conoutf("rpg: recovery code: %s", code);
+        defformatstring(cmd)("rpg_recoveryshow \"%s\"", code);
+        execute(cmd);
+    }
+
+    void rpg_send_saltreq()
+    {
+        if(!rpg_login_inflight && !rpg_reset_inflight) return;
+        const char *account = rpg_reset_inflight ? rpg_reset_account : rpg_account_name;
+        if(!account || !account[0]) return;
+        if(!isconnected()) return;
+        // Pre-N_CONNECT messages cannot use addmsg: it drops them while
+        // connectionState is NONE (it only becomes CONNECTED at
+        // N_WELCOME, after N_CONNECT). Send directly like sendintro.
+        packetbuf p(MAXTRANS, ENET_PACKET_FLAG_RELIABLE);
+        putint(p, N_RPG_SALTREQ);
+        sendstring(account, p);
+        sendclientpacket(p.finalize(), 1);
+        conoutf("rpg: requesting salt for account '%s'", account);
+    }
+
+    void rpg_on_salt(const char *salt, int exists)
+    {
+        if(!rpg_login_inflight && !rpg_reset_inflight) return;
+        if(!salt || !salt[0])
+        {
+            bool wasreset = rpg_reset_inflight;
+            rpg_login_inflight = false;
+            rpg_reset_inflight = false;
+            rpg_reset_newpassword[0] = '\0';
+            conoutf("rpg: login failed (no salt from server)");
+            // A reset in flight reports on the reset screen, not login.
+            execute(wasreset ? "rpg_resetfailed \"Server did not answer. Try again.\"" : "rpg_loginfailed \"Server did not answer. Try again.\"");
+            return;
+        }
+        // Password reset (Nov 28): the salt reply answers the reset
+        // flow instead of the login flow. stored = Tiger(salt + " " +
+        // new password), same construction as account creation, so
+        // the new password never crosses the wire; the recovery code
+        // goes with it (the server checks the code before minting).
+        if(rpg_reset_inflight)
+        {
+            string combined;
+            formatstring(combined)("%s %s", salt, rpg_reset_newpassword);
+            char stored[64];
+            if(!hashstring(combined, stored, sizeof(stored))) { rpg_reset_inflight = false; rpg_reset_newpassword[0] = '\0'; return; }
+            rpg_reset_newpassword[0] = '\0';
+            packetbuf p(MAXTRANS, ENET_PACKET_FLAG_RELIABLE);
+            putint(p, N_RPG_RESETREQ);
+            sendstring(rpg_reset_account, p);
+            sendstring(rpg_reset_code, p);
+            sendstring(stored, p);
+            sendclientpacket(p.finalize(), 1);
+            return;
+        }
+        // stored = Tiger(salt + " " + password); the server keeps the
+        // same value, so the two sides agree without the password
+        // crossing the wire. answer = hashpassword(cn, sessionid,
+        // stored) — the session-bound challenge response.
+        string combined;
+        formatstring(combined)("%s %s", salt, rpg_login_password);
+        char stored[64];
+        if(!hashstring(combined, stored, sizeof(stored))) { rpg_login_inflight = false; return; }
+        char answer[128];
+        server::hashpassword(player1->clientnum, sessionid, stored, answer, sizeof(answer));
+        // Same direct-send note as rpg_send_saltreq: addmsg drops
+        // pre-N_CONNECT messages, so build the packet by hand.
+        packetbuf p(MAXTRANS, ENET_PACKET_FLAG_RELIABLE);
+        putint(p, N_RPG_LOGIN);
+        sendstring(rpg_account_name, p);
+        sendstring(answer, p);
+        sendstring(exists ? "" : stored, p);
+        sendclientpacket(p.finalize(), 1);
+    }
+
+    void rpg_on_loginok(int accountid, const char *code)
+    {
+        rpg_logged_in = true;
+        rpg_account_id = accountid;
+        rpg_login_inflight = false;
+        rpg_relogin_pending = false;
+        rpg_login_password[0] = '\0';
+        conoutf("rpg: logged in to account '%s' (id %d)", rpg_account_name, accountid);
+        // MMO phase 2 recovery code (Nov 28): a non-empty code means
+        // this account's code was never confirmed — show the recovery
+        // window instead of character select. Empty code means an
+        // existing, already-confirmed account: straight through.
+        if(code && code[0]) rpg_present_recovery(code);
+        else execute("rpg_loginsuccess");
+    }
+
+    void rpg_on_loginfail(const char *reason)
+    {
+        rpg_login_inflight = false;
+        rpg_relogin_pending = false;
+        rpg_login_password[0] = '\0';
+        conoutf("rpg: login failed: %s", reason ? reason : "");
+        defformatstring(cmd)("rpg_loginfailed \"%s\"", reason && reason[0] ? reason : "Login failed.");
+        execute(cmd);
+    }
+
+    // Password reset with recovery code (Nov 28): RESETOK carries the
+    // account id and the FRESH recovery code. The reset authenticates
+    // the session (the server set accountid), so the fresh code goes
+    // through the same recovery window + type-"confirm" gate as the
+    // creation code; confirming it lands on character select.
+    void rpg_on_resetok(int accountid, const char *code)
+    {
+        rpg_logged_in = true;
+        rpg_account_id = accountid;
+        rpg_reset_inflight = false;
+        rpg_relogin_pending = false;
+        rpg_reset_code[0] = '\0';
+        copystring(rpg_account_name, rpg_reset_account, MAXNAMELEN+1);
+        rpg_reset_account[0] = '\0';
+        conoutf("rpg: password reset for account '%s' (id %d)", rpg_account_name, accountid);
+        if(code && code[0]) rpg_present_recovery(code);
+        else execute("rpg_loginsuccess");
+    }
+
+    void rpg_on_resetfail(const char *reason)
+    {
+        rpg_reset_inflight = false;
+        rpg_relogin_pending = false;
+        rpg_reset_code[0] = '\0';
+        rpg_reset_newpassword[0] = '\0';
+        conoutf("rpg: password reset failed: %s", reason ? reason : "");
+        defformatstring(cmd)("rpg_resetfailed \"%s\"", reason && reason[0] ? reason : "Reset failed.");
+        execute(cmd);
+    }
+
+    void rpg_clearlogin()
+    {
+        rpg_logged_in = false;
+        rpg_account_id = -1;
+        if(!rpg_relogin_pending)
+        {
+            rpg_login_inflight = false;
+            rpg_reset_inflight = false;
+            rpg_reset_account[0] = '\0';
+            rpg_reset_code[0] = '\0';
+            rpg_reset_newpassword[0] = '\0';
+            rpg_login_password[0] = '\0';
+        }
+        rpg_recovery_pending = false;
+        execute("rpg_loggedout");
+    }
+
+    ICOMMAND(rpg_login, "ss", (char *account, char *password),
+    {
+        if(!account || !account[0] || !password || !password[0])
+        {
+            conoutf("rpg: usage: rpg_login <account> <password>");
+            return;
+        }
+        if(rpg_logged_in)
+        {
+            conoutf("rpg: already logged in to '%s'", rpg_account_name);
+            return;
+        }
+        // Filter the account name the same way the server does, so the
+        // name the client shows is the name the server looked up.
+        filtertext(account, account, NAMEALLOWSPACES, MAXNAMELEN);
+        if(!account[0]) { conoutf("rpg: account name is empty after filtering"); return; }
+        copystring(rpg_account_name, account, MAXNAMELEN+1);
+        copystring(rpg_login_password, password, MAXSTRLEN-1);
+        rpg_login_inflight = true;
+        if(!isconnected())
+        {
+            if(!rpg_tryautoconnect())
+            {
+                // No dedicated server in the master list yet: fetch the
+                // list and wait for it (updateworld retries each frame,
+                // then falls back to the local server on timeout).
+                execute("updatefrommaster");
+                rpg_autoconnect_pending = true;
+                rpg_autoconnect_start = totalmillis;
+            }
+        }
+        else if(!rpg_introsent()) rpg_send_saltreq();
+        else
+        {
+            // Already connected with N_CONNECT sent: the salt exchange
+            // must run before N_CONNECT, so disconnect and reconnect to
+            // the same server (reconnect uses the stored connectname /
+            // connectport, so a manual direct connect is preserved).
+            // rpg_relogin_pending keeps the credentials across the
+            // disconnect; the SERVINFO handler sends the salt request
+            // because rpg_login_inflight is still set.
+            conoutf("rpg: already connected without login; reconnecting to log in");
+            rpg_relogin_pending = true;
+            disconnect();
+            execute("reconnect \"\"");
+        }
+    });
+
+    ICOMMAND(rpg_logout, "", (),
+    {
+        if(!rpg_logged_in && !rpg_login_inflight && !rpg_reset_inflight) { conoutf("rpg: not logged in"); return; }
+        rpg_relogin_pending = false;
+        rpg_clearlogin();
+        if(isconnected()) disconnect();
+        conoutf("rpg: logged out");
+    });
+
+    // Password reset with recovery code (Nov 28): rpg_reset <account>
+    // <code> <new password> -> salt exchange (same as login), then
+    // N_RPG_RESETREQ. The new password is hashed client-side and
+    // cleared as soon as the salt reply arrives; a wrong code fails
+    // server-side WITHOUT minting, so the good code stays valid.
+    // The reset screen is a pre-character flow only: it is reachable
+    // from the login window, never from inside the world.
+    ICOMMAND(rpg_reset, "sss", (char *account, char *code, char *newpassword),
+    {
+        if(!account || !account[0] || !code || !code[0] || !newpassword || !newpassword[0])
+        {
+            conoutf("rpg: usage: rpg_reset <account> <recovery code> <new password>");
+            return;
+        }
+        if(rpg_logged_in)
+        {
+            conoutf("rpg: already logged in to '%s'; log out first to reset a password", rpg_account_name);
+            return;
+        }
+        if(rpg_login_inflight || rpg_reset_inflight)
+        {
+            conoutf("rpg: a login or reset is already in progress");
+            return;
+        }
+        filtertext(account, account, NAMEALLOWSPACES, MAXNAMELEN);
+        if(!account[0]) { conoutf("rpg: account name is empty after filtering"); return; }
+        copystring(rpg_reset_account, account, MAXNAMELEN+1);
+        copystring(rpg_reset_code, code, MAXSTRLEN-1);
+        copystring(rpg_reset_newpassword, newpassword, MAXSTRLEN-1);
+        rpg_reset_inflight = true;
+        if(!isconnected())
+        {
+            if(!rpg_tryautoconnect())
+            {
+                // No dedicated server in the master list yet: fetch the
+                // list and wait for it (updateworld retries each frame,
+                // then falls back to the local server on timeout).
+                execute("updatefrommaster");
+                rpg_autoconnect_pending = true;
+                rpg_autoconnect_start = totalmillis;
+            }
+        }
+        else if(!rpg_introsent()) rpg_send_saltreq();
+        else
+        {
+            // Same login-trap fix as rpg_login: disconnect and
+            // reconnect so the salt exchange runs before N_CONNECT.
+            conoutf("rpg: already connected without login; reconnecting to reset");
+            rpg_relogin_pending = true;
+            disconnect();
+            execute("reconnect \"\"");
+        }
+    });
+
+    // MMO phase 2 recovery code (Nov 28): the recovery window's
+    // Continue action. Only proceeds when the confirm field reads
+    // "confirm" (case-insensitive); anything else just shows the error
+    // and stays on the window. The ack is a direct packet: N_CONNECT
+    // has not been sent yet, so addmsg would drop it (same note as the
+    // salt/login sends).
+    ICOMMAND(rpg_recoveryconfirm, "s", (char *confirm),
+    {
+        if(!rpg_recovery_pending)
+        {
+            conoutf("rpg: no recovery code pending");
+            return;
+        }
+        if(!confirm || strcasecmp(confirm, "confirm"))
+        {
+            conoutf("rpg: recovery confirm not typed");
+            execute("rpg_recoverybad \"Type confirm to continue.\"");
+            return;
+        }
+        packetbuf p(MAXTRANS, ENET_PACKET_FLAG_RELIABLE);
+        putint(p, N_RPG_RECOVERYACK);
+        sendclientpacket(p.finalize(), 1);
+        conoutf("rpg: recovery confirmed");
+        rpg_recovery_pending = false;
+        execute("rpg_recoverydone");
+    });
+
+    ICOMMAND(rpg_claimchar, "s", (char *name),
+    {
+        // Claims an unclaimed character for the logged-in account by
+        // entering the world with it (the server claims on load).
+        if(!name || !name[0]) { conoutf("rpg: usage: rpg_claimchar <name>"); return; }
+        if(!rpg_logged_in) { conoutf("rpg: log in first"); return; }
+        defformatstring(cmd)("rpg_enterworld \"%s\"", name);
+        execute(cmd);
+    });
     ICOMMAND(rpg_charlist, "", (),
     {
-        char names[3][64]; int levels[3]; char archs[3][32]; char models[3][64];
-        int n = rpg::charlist(names, levels, archs, models, 3);
+        char names[3][64]; int levels[3]; char archs[3][32]; char models[3][64]; int owned[3];
+        // MMO phase 2 (Nov 27): the list is scoped to the logged-in
+        // account (owned first, then unclaimed); owned[i] marks owned
+        // rows so the GUI can show the claim state. Unlogged-in the
+        // account is -1 and the list is unscoped (legacy).
+        int n = rpg::charlist(names, levels, archs, models, 3, rpg_accountid(), owned);
         // use execute+alias (setsvar does not persist for GUI lookup)
         defformatstring(cmd)("alias rpg_charn %d", n); execute(cmd);
         loopi(3)
@@ -1928,13 +2423,16 @@ namespace game
             defformatstring(al)("alias rpg_charlevel%d %d", i, i < n ? levels[i] : 0); execute(al);
             defformatstring(aa)("alias rpg_chararch%d (concatword \"%s\")", i, i < n ? archs[i] : ""); execute(aa);
             defformatstring(am)("alias rpg_charmodel%d (concatword \"%s\")", i, i < n ? models[i] : ""); execute(am);
-            defformatstring(mi)("alias rpg_charmodelidx%d %d", i, i < n ? rpg_modelidx(models[i]) : 0); execute(mi);
+            defformatstring(mi)("alias rpg_charmodelidx%d %d", i, i < n ? rpg_modelidx(models[i]) : -1); execute(mi);
+            defformatstring(ao)("alias rpg_charowned%d %d", i, i < n ? owned[i] : 0); execute(ao);
         }
     });
     ICOMMAND(rpg_createchar, "ss", (char *name, char *model),
     {
         // model like "ranger_male"; archetype = capitalized prefix before the
-        // last '_' - generic, no per-archetype list. Magi class (Ed, Oct 21):
+        // first '_' - generic, no per-archetype list. First, not last:
+        // model dirs carry outfit/race suffixes (warrior_male_dwarf,
+        // warrior_male_ranger) and the class is always the first token. Magi class (Ed, Oct 21):
         // wizard/sorceress are one class, so both model dirs ("wizard_male",
         // "sorceress_female") map to the "Magi" archetype (ability gating and
         // display compare against "Magi").
@@ -1942,22 +2440,43 @@ namespace game
         if(model && model[0])
         {
             copystring(archbuf, model, sizeof(archbuf));
-            char *u = strrchr(archbuf, '_');
+            char *u = strchr(archbuf, '_');
             if(u) *u = '\0';
             if(!strcmp(archbuf, "wizard") || !strcmp(archbuf, "sorceress")) copystring(archbuf, "magi", sizeof(archbuf));
             if(archbuf[0] >= 'a' && archbuf[0] <= 'z') archbuf[0] -= 32;
         }
-        int ok = rpg::charcreate(name, archbuf, model) ? 1 : 0;
+        int ok = rpg::charcreate(name, archbuf, model, rpg_accountid()) ? 1 : 0;
         defformatstring(cmd)("alias rpg_createok %d", ok); execute(cmd);
     });
     ICOMMAND(rpg_deletechar, "s", (char *name),
     {
-        rpg::chardelete(name);
+        // MMO phase 2 (Nov 27): delete is refused unless the character
+        // is owned by this account (or unclaimed and the caller is not
+        // logged in — the legacy path).
+        rpg::chardelete(name, rpg_accountid());
     });
     // ENTER WORLD: set name to the character, connect (local or server alias), load rpg_01
     ICOMMAND(rpg_enterworld, "s", (char *name),
     {
         if(!name || !name[0]) return;
+        // MMO phase 2 (Nov 27): entering the world sends N_CONNECT,
+        // which the server refuses without a logged-in account. Send
+        // the player to the login window instead of connecting with a
+        // character that cannot load.
+        if(!rpg_isloggedin())
+        {
+            conoutf("rpg: log in first (rpg_login <account> <password>)");
+            execute("showgui login");
+            return;
+        }
+        diaglog("rpg_enterworld(%s): entry", name);
+        // Presentation-cache reset (Nov 15, Note 113 phantom cape): the
+        // vwep/armor/cape maps survive a character switch, so the client
+        // keeps rendering the previous character's gear. Clear them here,
+        // BEFORE switchname sends the new name to the server, so the
+        // server's fresh weapon + armor state (sent on the name change)
+        // refills the caches and the render can never show stale gear.
+        rpg::clearpresentation();
         // Load-path profiling (Oct 22, fix-list item 1): gated, silent by
         // default. The heavy work lands in changemapserv/load_world (client)
         // and rpg::onconnect (server); those log their own stages.
@@ -1979,15 +2498,37 @@ namespace game
             if(rpg::charmodel(cname, modeldir, sizeof(modeldir)) && modeldir[0])
             {
                 int idx = rpg_modelidx(modeldir);
-                // rpg_modelidx returns 0 if not found; only set if valid
-                playermodel = idx;
+                // Separate-model rule (Ed, Nov 15): only set playermodel
+                // when the dir resolves to a registered index. A failed
+                // lookup returns -1 and must NOT set playermodel to 0
+                // (ranger_male) — that silent fallback is the "one model
+                // for both" bug (Note 112). Leave playermodel unchanged
+                // and log the bad dir so the problem is visible.
+                if(idx >= 0) playermodel = idx;
+                else conoutf("rpg: WARNING: character '%s' has unregistered model dir '%s', keeping playermodel %d", cname, modeldir, playermodel);
             }
+            diaglog("rpg_enterworld: charmodel modeldir='%s' playermodel=%d", modeldir, playermodel);
         }
-        // Server hardcoded to local (Oct 21, Ed's call): the Server text
-        // field was removed from the select screen. For testing it's always
-        // local; when it's not, hardcode the server address here.
-        if(!isconnected()) localconnect();
-        changemap("rpg_01");
+        // Auto-connect (Dec 3): the dedicated server is found in the
+        // master list, not hardcoded. Falls back to local (solo) when the
+        // list has no dedicated server, so entering the world never fails
+        // for want of a server. (Oct 21, Ed's call: the Server text field
+        // was removed from the select screen; this replaces the local-only
+        // connect that stood in its place.)
+        if(!isconnected() && !rpg_tryautoconnect()) localconnect();
+        // MMO phase 2 (Nov 27): the SERVINFO handler deferred
+        // sendintro() until the login completed; send it now that a
+        // character is chosen.
+        if(!rpg_introsent()) sendintro();
+        diaglog("rpg_enterworld: connected, calling changemap(rpg_01)");
+        // Stronger gate (Oct 26, Ed): ENTER WORLD always loads RPG play.
+        // Turn edit off if on, and never enter the world in an edit mode:
+        // fall back to the existing default (DEFAULT_MODE) if the requested mode has M_EDIT.
+        if(editmode) toggleedit();
+        int m = m_valid(nextmode) ? nextmode : localmode;
+        if(m_check(m, M_EDIT)) m = DEFAULT_MODE;
+        changemap("rpg_01", m);
+        diaglog("rpg_enterworld: changemap returned");
         cleargui();
     });
 
@@ -2028,21 +2569,177 @@ namespace game
     }
     static void rpg_hudtextc(const char *str, float cx, float cy, float pxh)
     {
-        // v0.1.12 fix 12: center using the measured text width at draw scale,
-        // not the 0.5*FONTH estimate (the HUD font's actual metrics differ,
-        // which left the globe numerals off-center).
+        // v0.1.30: true centering by measured width. The old strlen*0.5
+        // estimate assumes a fixed-width font, but digit_white/digital
+        // are proportional, so "120/120" sat off center and clipped at
+        // the orb rims in Ed's Oct 27 photo. text_widthf at the same
+        // scale rpg_hudtext draws with gives the true extent.
         float save = gtextscale;
         float baseh = (curfont && curfont->scale > 0) ? float(curfont->scale) : 59.0f;
         settextscale(pxh/baseh);
-        int w = text_width(str);
-        draw_text(str, int(cx - w/2), int(cy - pxh/2));
+        float wpx = text_widthf(str);
         settextscale(save);
+        rpg_hudtext(str, int(cx - wpx/2), int(cy - pxh/2), pxh);
+    }
+
+    // Tooltip fit (Dec 1, drag-and-drop step 3): draw text at pxh, but
+    // shrink it just enough to fit maxw when it would overflow the box
+    // (Spells panel guitextfit precedent). Line height is unchanged, so
+    // the box layout never reflows; only the over-long line gets smaller.
+    // Call only with the tooltip font ("digital") current.
+    static void rpg_hudtextfit(const char *str, int left, int top, float pxh, float maxw)
+    {
+        float save = gtextscale;
+        float baseh = (curfont && curfont->scale > 0) ? float(curfont->scale) : 59.0f;
+        settextscale(pxh/baseh);
+        float wpx = text_widthf(str);
+        if(wpx > maxw && wpx > 0) settextscale(pxh/baseh * maxw/wpx);
+        draw_text(str, left, top);
+        settextscale(save);
+    }
+
+    // Hotbar tooltip lines (Dec 1, step 3): the draw block and the
+    // rpgtesttipfit harness share this builder, so the measured lines can
+    // never drift from the drawn ones. Lines: name (1.15x), description,
+    // damage/range/type, mana/cooldown, DoT when applicable, delivery.
+    // Ground/self AoE damage wraps onto TWO lines (Dec 1 measurement:
+    // the single-line AoE form ran up to 1.58x the 420-wide box, e.g.
+    // Blizzard 1664 vs 1056 budget units, so it wraps instead of
+    // shrinking to ~15*s; the split halves measure 619-818 units).
+    static const int RPG_TIP_MAXLINES = 7;
+    struct rpg_tipline { string text; float scale; };
+    static int rpg_tiplines(int aid, rpg_tipline *lines, int maxlines)
+    {
+        if(aid < 0 || aid >= rpg::ABILITY_COUNT || !rpg::validability(aid) || !lines || maxlines <= 0) return 0;
+        const rpg::abilitydef &ab = rpg::ability(aid);
+        const rpg::dotdef *dot = rpg::abilitydot(aid);
+        const rpg::aoedef *aetip = rpg::abilityaoe(aid);
+        int n = 0;
+        if(n < maxlines) { copystring(lines[n].text, ab.name); lines[n].scale = 1.15f; n++; }
+        if(n < maxlines) { copystring(lines[n].text, ab.desc ? ab.desc : ""); lines[n].scale = 1.0f; n++; }
+        if(ab.delivery == rpg::DELIVERY_AOE_SELF && aetip)
+        {
+            if(n < maxlines) { formatstring(lines[n].text)("%d damage  |  Self", ab.damage); lines[n].scale = 1.0f; n++; }
+            if(n < maxlines) { formatstring(lines[n].text)("Radius %.0f  |  %s", aetip->radius, ab.melee ? "Melee" : "Ranged"); lines[n].scale = 1.0f; n++; }
+        }
+        else if(ab.delivery == rpg::DELIVERY_AOE_GROUND && aetip)
+        {
+            if(n < maxlines) { formatstring(lines[n].text)("%d damage  |  Range %.0f", ab.damage, ab.range); lines[n].scale = 1.0f; n++; }
+            if(n < maxlines) { formatstring(lines[n].text)("Radius %.0f  |  %s", aetip->radius, ab.melee ? "Melee" : "Ranged"); lines[n].scale = 1.0f; n++; }
+        }
+        else if(n < maxlines) { formatstring(lines[n].text)("%d damage  |  Range %.0f  |  %s", ab.damage, ab.range, ab.melee ? "Melee" : "Ranged"); lines[n].scale = 1.0f; n++; }
+        if(n < maxlines) { formatstring(lines[n].text)("Mana: %d  |  Cooldown: %.1f sec", ab.manacost, ab.cooldownms/1000.0f); lines[n].scale = 1.0f; n++; }
+        if(dot && n < maxlines) { formatstring(lines[n].text)("%s: %d damage per sec for %d sec", dot->resist, dot->tickdmg, dot->durationms/1000); lines[n].scale = 1.0f; n++; }
+        if(n < maxlines)
+        {
+            const char *delstr = ab.delivery == rpg::DELIVERY_PROJECTILE ? "Projectile" : ab.delivery == rpg::DELIVERY_AOE_SELF ? "Self burst" : ab.delivery == rpg::DELIVERY_AOE_GROUND ? "Ground AoE" : "Instant";
+            formatstring(lines[n].text)("%s  |  %s", delstr, ab.damagetype);
+            lines[n].scale = 1.0f; n++;
+        }
+        return n;
+    }
+
+    // v0.1.42-test-fixes (Nov 3, Ed: the hud-cleanup plates look terrible
+    // as boxes on round globes and over the sky): same centered text,
+    // but contrast comes from the engine's own TEXT_SHADOW (black copy
+    // at -2,-2, then the normal white copy) instead of a drawn plate.
+    // Same idiom the battleground queue overlay already uses; the
+    // 3-arg draw_text defaults to white, so this renders exactly like
+    // rpg_hudtextc plus the shadow.
+    static void rpg_hudtextshadow(const char *str, float cx, float cy, float pxh)
+    {
+        float save = gtextscale;
+        float baseh = (curfont && curfont->scale > 0) ? float(curfont->scale) : 59.0f;
+        settextscale(pxh/baseh);
+        float wpx = text_widthf(str);
+        draw_text(str, int(cx - wpx/2), int(cy - pxh/2), 255, 255, 255, 255, TEXT_SHADOW, -1, -1);
+        settextscale(save);
+    }
+
+    // v0.1.42 (tester feedback, Nov 1): clickable action bar. Hit-rects in
+    // virtual coords (hudV-tall space), written by drawrpghud each frame it
+    // draws and cleared (-1) at entry, so stale rects never eat clicks.
+    // Only slots holding an ability get a rect (empty kit frames stay
+    // click-through to the world pick, as before). rpg_hotbarclick is
+    // called from rpg_doclick (client.cpp) after the radar check, before
+    // the world pick, mirroring the chat-tab/radar routing. Clicking a
+    // slot runs the SAME abilityN command its number key runs (which is
+    // rpg_castslot in client.cpp), so cooldowns, mana, targeting and the
+    // server validation are identical to the key path by construction.
+    // NOTE: this block must stay above drawrpghud (which writes the rects);
+    // the radar block below declares its own rects next to its click fn
+    // because drawrpgradar follows it, but drawrpghud precedes this file's
+    // radar section.
+    static float rpg_hotbar_rect[10][4] = {{-1,-1,-1,-1},{-1,-1,-1,-1},{-1,-1,-1,-1},{-1,-1,-1,-1},{-1,-1,-1,-1},{-1,-1,-1,-1},{-1,-1,-1,-1},{-1,-1,-1,-1},{-1,-1,-1,-1},{-1,-1,-1,-1}};
+    // Tooltip hover delay (Dec 1, drag-and-drop step 3, decision D3):
+    // the inventory and character-sheet tooltips wait ~500 ms of
+    // continuous hover on the same cell (rpg.cfg hover_since pattern);
+    // the HUD tooltip popped instantly. Same rule here, in C++: the slot
+    // and the totalmillis it was first hovered. Reset while dragging.
+    static int rpg_tip_hover_slot = -1;
+    static int rpg_tip_hover_since = 0;
+    // Drag-and-drop step 2 (Dec 1): drag state lives in client.cpp; the
+    // HUD reads it through these (same extern pattern as rpg_rmbsteering).
+    extern bool rpg_hotbardraglive();
+    extern int rpg_hotbardragsrc();
+    extern int rpg_hotbardragability();
+    extern void rpg_hotbardragupdate();
+    // Hotbar slot at virtual coords, 0-based, or -1 (shared by the click
+    // path and the drag drop-target pick, so both agree on the geometry).
+    int rpg_hotbarslotat(float vx, float vy)
+    {
+        if(!rpg::mapactive(getclientmap())) return -1;
+        loopi(10)
+        {
+            if(rpg_hotbar_rect[i][0] >= 0 && vx >= rpg_hotbar_rect[i][0] && vx < rpg_hotbar_rect[i][2] &&
+               vy >= rpg_hotbar_rect[i][1] && vy < rpg_hotbar_rect[i][3]) return i;
+        }
+        return -1;
+    }
+    bool rpg_hotbarclick(float vx, float vy)
+    {
+        int i = rpg_hotbarslotat(vx, vy);
+        if(i >= 0)
+        {
+            // Every slot has an abilityN command (Nov 27, assign-to-bar:
+            // ability6-10 exist so assigned abilities on slots 6-10 have
+            // a key/click path like slots 1-5). An empty slot falls
+            // through to the world pick rather than casting nothing.
+            defformatstring(cmd)("ability%d", i+1); execute(cmd); return true;
+        }
+        return false;
     }
 
     void drawrpghud(fpsent *d, int w, int h)
     {
+        // v0.1.42: clear the action-bar hit-rects FIRST, before any early
+        // return, so a dead/spectator/off-map frame never leaves stale
+        // rects behind to eat clicks. The slot loop below rewrites them.
+        loopi(10) loopj(4) rpg_hotbar_rect[i][j] = -1;
+        // Drag-and-drop step 2 (Dec 1): per-frame drag update here as well
+        // as in cursormove, so cursor moves made via cursorset (harness)
+        // trip the 12 px threshold and a GUI/death cancels the drag even
+        // between mouse events.
+        rpg_hotbardragupdate();
         if(!rpg::mapactive(getclientmap())) return;
-        if(d->state == CS_DEAD || d->state == CS_SPECTATOR) return;
+        if(d->state == CS_DEAD || d->state == CS_SPECTATOR)
+        {
+            // v0.1.24: Diablo-style death vignette - fullscreen red tint,
+            // darker at the edges, behind the death window (drawn by the
+            // g3d deathgui on top of the HUD pass).
+            if(d->state == CS_DEAD)
+            {
+                float X = w*hudvirtualheight(h)/h;
+                Texture *vig = textureload("data/hud/death_vignette.png", 3);
+                if(vig) { glBindTexture(GL_TEXTURE_2D, vig->id); rpg_drawtexuv(0, 0, X, hudvirtualheight(h), 0, 0, 1, 1); }
+            }
+            return;
+        }
+        // v0.1.16: use the readable digital font for all HUD text
+        // (health/mana globe numerals, cooldowns, hints) - Ed: make sure
+        // the globe text is legible.
+        pushfont();
+        setfont("digit_white"); // v0.1.22: use clean digital font (was default/blocky)
         int mana = 0, maxmana = 0;
         rpg::getclientmana(mana, maxmana);
         float hpf = d->maxhealth > 0 ? float(d->health) / float(d->maxhealth) : 0;
@@ -2060,10 +2757,10 @@ namespace game
         hpf = clamp(hpf, 0.0f, 1.0f);
         mpf = clamp(mpf, 0.0f, 1.0f);
 
-        float X = w*1800.0f/h;               // virtual width (1800 = virtual height)
+        float X = w*hudvirtualheight(h)/h;   // virtual width (hudV = virtual height)
         float sw = 1500.0f;                  // strip width (native art is 1024x156)
         float sh = sw*156.0f/1024.0f;
-        float sx = (X - sw)/2, sy = 1800.0f - sh - 24.0f;
+        float sx = (X - sw)/2, sy = hudvirtualheight(h) - sh - 24.0f;
         float s = sw/1024.0f;                // native-art -> virtual scale
 
         // Orb fills draw FIRST, generously sized, then the strip frame draws
@@ -2088,12 +2785,18 @@ namespace game
         glBindTexture(GL_TEXTURE_2D, rpg_loadtex("packages/ui/rpg/hud/strip.png")->id);
         rpg_drawtexuv(sx, sy, sw, sh, 0, 0, 1, 1);
 
-        // health numerals on top of everything (20% of orb diameter fits "100/100")
+        // health numerals on top of everything (v0.1.27: 12% of orb diameter,
+        // down from v0.1.25's 16% - Ed: "mana and health font is too big
+        // still". The v0.1.26 editor merge did NOT revert the v0.1.25 sizes
+        // (no font lines in the v0.1.25->v0.1.26 diff); 16% was simply
+        // still too big, so this goes visibly smaller, not sideways.)
         defformatstring(hps)("%d/%d", d->health, d->maxhealth);
-        rpg_hudtextc(hps, xx + osz/2, xy + osz/2, osz*0.20f);
-        // v0.1.12 fix 12: mana globe was missing its text entirely
+        rpg_hudtextshadow(hps, xx + osz/2, xy + osz/2, osz*0.12f);
+
+        // v0.1.17: mana numerals on the mana globe (Ed: mana has no text)
+        // v0.1.27: same 16% -> 12% reduction as health, above.
         defformatstring(mps)("%d/%d", mana, maxmana);
-        rpg_hudtextc(mps, ox + osz/2, oy + osz/2, osz*0.20f);
+        rpg_hudtextshadow(mps, ox + osz/2, oy + osz/2, osz*0.12f);
 
         // experience bar (middle thin recess), native x 153-870, y 28-48
         // User design change Oct 19: center bar is XP (was health); fills toward level-up.
@@ -2105,10 +2808,15 @@ namespace game
 
         // action slots (lower recess): 10 slots on keys 1-0; v0.1.8: the
         // character's class abilities fill slots 1..N in classabilities()
-        // order (Warrior: Power Strike, Rend; Magi: Spark/Arcane/Ice Bolt;
-        // Ranger: Arrow Shot, Venom Shot). Remaining slots are empty kit frames.
+        // order (v0.1.146: filler first — Warrior: Quick Slash, Power
+        // Strike, Rend; Magi: Spark/Arcane/Ice Bolt; Ranger: Quick Shot,
+        // Arrow Shot, Venom Shot). Remaining slots are empty kit frames.
+        // Nov 27 (assign-to-bar): the slots show the RESOLVED hotbar map
+        // (rpg::hotbarmap) instead of the fixed class order — an assigned
+        // ability takes its chosen slot, unassigned slots keep the
+        // auto-fill, and nothing assigned = the old order exactly.
         Texture *slottex = rpg_loadtex("packages/ui/rpg/slots/slot.png");
-        static const char *abiconfiles[8] = {
+        static const char *abiconfiles[19] = {
             "packages/ui/rpg/hud/icon_powerstrike.png", // 0 Power Strike
             "packages/ui/rpg/hud/icon_sparkbolt.png",   // 1 Spark Bolt
             NULL,                                       // 2 Basic (right-click)
@@ -2117,63 +2825,291 @@ namespace game
             "packages/ui/rpg/hud/icon_arrowshot.png",   // 5 Arrow Shot
             "packages/ui/rpg/hud/icon_venomshot.png",   // 6 Venom Shot (v0.1.8)
             "packages/ui/rpg/hud/icon_rend.png",        // 7 Rend (v0.1.8)
+            "packages/ui/rpg/hud/icon_quickshot.png",   // 8 Quick Shot (bow art on the HUD tile, Nov 27)
+            "packages/ui/rpg/hud/icon_quickslash.png",  // 9 Quick Slash (sword art on the HUD tile, Nov 27)
+            "packages/ui/rpg/hud/icon_arcanenova.png",  // 10 Arcane Nova (Magi AoE, Nov 29)
+            "packages/ui/rpg/hud/icon_flamestrike.png", // 11 Flamestrike (Magi AoE, Nov 29)
+            "packages/ui/rpg/hud/icon_blizzard.png",    // 12 Blizzard (Magi AoE, Nov 29)
+            "packages/ui/rpg/hud/icon_cripplingshot.png", // 13 Crippling Shot (Ranger trio, Nov 29)
+            "packages/ui/rpg/hud/icon_volley.png",      // 14 Volley (Ranger trio, Nov 29)
+            "packages/ui/rpg/hud/icon_heartseeker.png", // 15 Heartseeker (Ranger trio, Nov 29)
+            "packages/ui/rpg/hud/icon_shieldsmash.png", // 16 Shield Smash (Warrior trio, Nov 29)
+            "packages/ui/rpg/hud/icon_concussiveblow.png", // 17 Concussive Blow (Warrior trio, Nov 29)
+            "packages/ui/rpg/hud/icon_sweepingblow.png", // 18 Sweeping Blow (Warrior trio, Nov 29)
         };
-        char hudarch[32]; hudarch[0] = '\0';
-        if(player1 && player1->name[0]) rpg::chararchetype(player1->name, hudarch, sizeof(hudarch));
-        int hudids[6]; int hudn = rpg::classabilities(hudarch, hudids, 6);
-        float slotn = 56*s, sloty = sy + 92*s;
+        int hudids[10];
+        if(player1 && player1->name[0]) rpg::hotbarmap(player1->name, hudids, 10);
+        else loopi(10) hudids[i] = -1;
+        // v0.1.30: larger slot boxes, still inside the HUD frame.
+        // 64*s boxes moved up to 84*s keep the bottom at sy+148*s,
+        // inside the strip (strip height is ~156*s, bottom margin kept).
+        // v0.1.31 (Ed, Oct 27): slots still sat below the strip's
+        // black area in game. The strip art is black only from
+        // y 48 to 144 (native 1024x156), transparent below 144, so
+        // 84-148 boxes hung 4px into transparency. At 64*s the
+        // boxes sit 64-128, fully over black with margin both sides,
+        // clear of the XP bar (28-48).
+        float slotn = 64*s, sloty = sy + 64*s;
         loopi(10)
         {
             float qx = sx + (160 + i*70)*s;
             glBindTexture(GL_TEXTURE_2D, slottex->id);
             rpg_drawtexuv(qx, sloty, slotn, slotn, 0, 0, 1, 1);
-            if(i < hudn)
+            if(hudids[i] >= 0)
             {
-                int aid = hudids[i];
-                if(aid >= 0 && aid < 8 && abiconfiles[aid])
+                // v0.1.42: action-bar hit-rect for the click handler (same
+                // geometry as the drawn slot frame and the hover tooltip).
+                rpg_hotbar_rect[i][0] = qx; rpg_hotbar_rect[i][1] = sloty;
+                rpg_hotbar_rect[i][2] = qx + slotn; rpg_hotbar_rect[i][3] = sloty + slotn;
+                // Drag-and-drop step 2 (Dec 1): the drag source slot shows
+                // an empty frame while the drag is live (the icon rides
+                // with the cursor as the ghost, drawn below); the hit
+                // rect stays, so dropping back on the source is a no-op.
+                if(rpg_hotbardragsrc() != i)
                 {
-                    Texture *abtex = rpg_loadtex(abiconfiles[aid]);
-                    glBindTexture(GL_TEXTURE_2D, abtex->id);
-                    rpg_drawtexuv(qx + 4*s, sloty + 4*s, slotn - 8*s, slotn - 8*s, 0, 0, 1, 1);
-                }
-                int cd = rpg::cooldownleft(aid, totalmillis);
-                if(cd > 0)
-                {
-                    rpg_fillrect(qx, sloty, slotn, slotn, 0.0f, 0.0f, 0.0f, 0.65f);
-                    defformatstring(cds)("%.1f", cd/1000.0f);
-                    // cooldown numeral contained in the slot (40% of slot size)
-                    rpg_hudtextc(cds, qx + slotn/2, sloty + slotn/2, slotn*0.40f);
+                    int aid = hudids[i];
+                    if(aid >= 0 && aid < rpg::ABILITY_COUNT && abiconfiles[aid])
+                    {
+                        Texture *abtex = rpg_loadtex(abiconfiles[aid]);
+                        glBindTexture(GL_TEXTURE_2D, abtex->id);
+                        // v0.1.30: icon drops below the top strip reserved
+                        // for the key number inside the box, so number and
+                        // icon never overlap.
+                        rpg_drawtexuv(qx + 9*s, sloty + 18*s, slotn - 18*s, slotn - 18*s, 0, 0, 1, 1);
+                    }
+                    int cd = rpg::cooldownleft(aid, totalmillis);
+                    if(cd > 0)
+                    {
+                        rpg_fillrect(qx, sloty, slotn, slotn, 0.0f, 0.0f, 0.0f, 0.65f);
+                        defformatstring(cds)("%d", (cd+999)/1000); // v0.1.24: whole seconds - digit_white has no "." glyph (it rendered as "0", so 2.5 showed as 205)
+                        // cooldown numeral contained in the slot (v0.1.27: 26% of
+                        // slot size, down from v0.1.25's 32% - same "still too big"
+                        // call as the globe numerals, above)
+                        rpg_hudtextc(cds, qx + slotn/2, sloty + slotn/2, slotn*0.26f);
+                    }
                 }
             }
             defformatstring(knum)("%d", (i+1)%10);
-            // key number sits fully above the slot, inside the lower recess
-            rpg_hudtext(knum, int(qx + 5*s), int(sloty - 8*s - 26*s), 26*s);
+            // v0.1.30: key number inside the slot box, horizontally
+            // centered, in the top strip above the icon. Agreed design
+            // Oct 26: numbers inside, boxes larger, all inside the frame.
+            rpg_hudtextc(knum, qx + slotn/2, sloty + 9*s, 14*s);
         }
 
-        // hint line above the strip, smaller, contained in the gap
-        rpg_hudtext("[I] inventory  [C] character", int(X/2 - 260), int(sy - 44), 30*s);
+        // Drag-and-drop step 2 (Dec 1): while a Shift+drag is live, the
+        // dragged ability's icon follows the cursor (same tile as the
+        // slot, 75% opacity so the world shows through) and the slot
+        // under the cursor gets a gold highlight frame. The source slot
+        // itself was left an empty frame by the loop above.
+        if(rpg_hotbardraglive())
+        {
+            float cx = 0, cy = 0;
+            rpg::cursorget(cx, cy);
+            rpg::cursorclamp(cx, cy, w, h);
+            rpg::cursorget(cx, cy);
+            float vx = cx * hudvirtualheight(h) / h;
+            float vy = cy * hudvirtualheight(h) / h;
+            int hoverSlot = rpg_hotbarslotat(vx, vy);
+            if(hoverSlot >= 0)
+            {
+                float hx = sx + (160 + hoverSlot*70)*s;
+                float hb = 3*s; // gold frame, 3 virtual px thick
+                rpg_fillrect(hx - hb, sloty - hb, slotn + 2*hb, hb, 1.0f, 0.8f, 0.2f, 1.0f);
+                rpg_fillrect(hx - hb, sloty + slotn, slotn + 2*hb, hb, 1.0f, 0.8f, 0.2f, 1.0f);
+                rpg_fillrect(hx - hb, sloty, hb, slotn, 1.0f, 0.8f, 0.2f, 1.0f);
+                rpg_fillrect(hx + slotn, sloty, hb, slotn, 1.0f, 0.8f, 0.2f, 1.0f);
+            }
+            int daid = rpg_hotbardragability();
+            if(daid >= 0 && daid < rpg::ABILITY_COUNT && abiconfiles[daid])
+            {
+                Texture *abtex = rpg_loadtex(abiconfiles[daid]);
+                glBindTexture(GL_TEXTURE_2D, abtex->id);
+                // rpg_drawtexuv resets the colour to opaque, so the
+                // translucent ghost draws via drawquad directly.
+                glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                glColor4f(1, 1, 1, 0.75f);
+                drawquad(vx - slotn/2, vy - slotn/2, slotn, slotn, 0, 0, 1, 1, false, false);
+                glColor4f(1, 1, 1, 1);
+            }
+        }
+
+        // HUD ability tooltip (Ed, Oct 24): hover over an action bar slot to see
+        // what the ability does. Same pattern as character page tooltip: hover
+        // shows info, click still activates. Tooltip appears above the slot.
+        // FIX (Nov 13): the tooltip never showed because this read
+        // ::g3d_cursorpos, which returns (0.5, 0.5) - screen centre -
+        // whenever no 2D GUI is open, i.e. during all of normal mouselook
+        // play, so the hover point sat at the crosshair and never reached
+        // a hotbar slot. The RPG free cursor (rpg::cursorget, screen px)
+        // is the one that actually moves with the mouse during play
+        // (game::cursormove -> cursoraccum), it is the same source the
+        // hotbar click path and the drawn world cursor use, and it is
+        // visible on screen - so hover and click now agree. Convert px
+        // to virtual exactly like rpg_doclick does.
+        {
+            float cx = 0, cy = 0;
+            rpg::cursorget(cx, cy);
+            rpg::cursorclamp(cx, cy, w, h);
+            rpg::cursorget(cx, cy);
+            float vx = cx * hudvirtualheight(h) / h;
+            float vy = cy * hudvirtualheight(h) / h;
+            int hoverSlot = -1;
+            int hoverAid = -1;
+            loopi(10)
+            {
+                if(hudids[i] < 0) continue;
+                float qx = sx + (160 + i*70)*s;
+                if(vx >= qx && vx < qx + slotn && vy >= sloty && vy < sloty + slotn)
+                {
+                    hoverSlot = i;
+                    hoverAid = hudids[i];
+                    break;
+                }
+            }
+            // v0.1.24: tooltip + hint line use digital (full charset).
+            // digit_white is digits/punctuation only, so ability names and
+            // the hint line were invisible in v0.1.23.
+            pushfont();
+            setfont("digital");
+            // Hover delay (Dec 1, step 3, D3): 0.5 s of continuous hover
+            // on the same slot before the tooltip shows (the inventory /
+            // sheet pattern, rpg.cfg hover_since). A live drag resets the
+            // timer, so no tooltip pops the moment a drag ends over a slot.
+            if(rpg_hotbardraglive()) { rpg_tip_hover_slot = -1; rpg_tip_hover_since = 0; }
+            else if(hoverSlot != rpg_tip_hover_slot) { rpg_tip_hover_slot = hoverSlot; rpg_tip_hover_since = totalmillis; }
+            bool tip_ready = hoverSlot >= 0 && (totalmillis - rpg_tip_hover_since) >= 500;
+            if(tip_ready && hoverAid >= 0 && hoverAid < rpg::ABILITY_COUNT && rpg::validability(hoverAid))
+            {
+                float tpxh = 24*s;  // tooltip text height (v0.1.25: was 28*s)
+                float tpad = 12*s;  // padding
+                // Lines come from rpg_tiplines (shared with rpgtesttipfit);
+                // AoE damage already wraps onto two lines there.
+                rpg_tipline tlines[RPG_TIP_MAXLINES];
+                int nlines = rpg_tiplines(hoverAid, tlines, RPG_TIP_MAXLINES);
+                float tw = 420*s;  // tooltip width
+                float th = nlines * (tpxh + 4*s) + tpad*2;
+                // Position: centered on slot, above it, clamped to screen
+                float slotCx = sx + (160 + hoverSlot*70)*s + slotn/2;
+                float tx = slotCx - tw/2;
+                if(tx < 10) tx = 10;
+                if(tx + tw > X - 10) tx = X - 10 - tw;
+                float ty = sloty - th - 12*s;
+                if(ty < 10) ty = sloty + slotn + 12*s;  // below if no room above
+                // Background: dark with border. NOTE (Dec 1): this used
+                // rpg_fillrect, whose bare glDisable + glBegin quads
+                // never rendered a visible box here (the same failure the
+                // BG-cluster CANCEL button hit Nov 3); rpg_solidquad
+                // (blank.png texture + drawquad) is the path that draws.
+                rpg_solidquad(tx, ty, tw, th, 0.05f, 0.05f, 0.08f, 0.92f);
+                // Border (top edge highlight)
+                rpg_solidquad(tx, ty, tw, 2*s, 0.4f, 0.4f, 0.5f, 1.0f);
+                rpg_solidquad(tx, ty + th - 2*s, tw, 2*s, 0.4f, 0.4f, 0.5f, 1.0f);
+                rpg_solidquad(tx, ty, 2*s, th, 0.4f, 0.4f, 0.5f, 1.0f);
+                rpg_solidquad(tx + tw - 2*s, ty, 2*s, th, 0.4f, 0.4f, 0.5f, 1.0f);
+                // Text lines, fit-scaled to the box when over-long.
+                float ly = ty + tpad;
+                loopi(nlines)
+                {
+                    rpg_hudtextfit(tlines[i].text, int(tx + tpad), int(ly), tpxh*tlines[i].scale, tw - 2*tpad);
+                    ly += tpxh*tlines[i].scale + 4*s;
+                }
+            }
+        }
+
+        // v0.1.25: the "[I] inventory [C] character" hint line is GONE - it is
+        // replaced by the clickable radar icons (item 4, drawrpgradar below).
+        popfont(); // end digital (tooltip), restores digit_white context
+        popfont();
     }
+
+    // TEST-ONLY (harness, Dec 1 step 3): engine-measured tooltip line
+    // widths for every ability, in digital-font units against the
+    // 1056-unit body budget (396*s of text at 24*s) and the 918-unit
+    // name budget, plus the fit-scale factor the draw path applies
+    // (1.000 = fits as-is). Measures rpg_tiplines, so the measured
+    // lines are the drawn lines. s cancels (ratios only).
+    ICOMMAND(rpgtesttipfit, "", (),
+    {
+        float save = gtextscale;
+        pushfont(); setfont("digital");
+        float baseh = (curfont && curfont->scale > 0) ? float(curfont->scale) : 59.0f;
+        loopi(rpg::ABILITY_COUNT)
+        {
+            rpg_tipline tlines[RPG_TIP_MAXLINES];
+            int n = rpg_tiplines(i, tlines, RPG_TIP_MAXLINES);
+            loopj(n)
+            {
+                float pxh = 24.0f * tlines[j].scale;
+                settextscale(pxh/baseh);
+                float w = text_widthf(tlines[j].text);
+                // Budget is the text area in the same (s=1) units as w:
+                // tw - 2*tpad = 396; w already carries the pxh scale, so
+                // the budget does NOT divide by pxh (a 1056 here would be
+                // the unscaled advance sum, 2.667x too generous).
+                float budget = 420.0f - 24.0f;
+                float fit = w > budget ? budget/w : 1.0f;
+                conoutf("rpgtesttipfit: id=%d line=%d w=%.0f budget=%.0f fit=%.3f %s", i, j, w, budget, fit, tlines[j].text);
+            }
+        }
+        settextscale(save);
+        popfont();
+    });
+    // TEST-ONLY (harness, Dec 1 step 3): hover-delay state for the
+    // tooltip (slot, ms since hover started, ready = 500 ms elapsed).
+    ICOMMAND(rpgtesttipstate, "", (),
+    {
+        int elapsed = rpg_tip_hover_slot >= 0 ? totalmillis - rpg_tip_hover_since : -1;
+        int ready = (rpg_tip_hover_slot >= 0 && elapsed >= 500 && !rpg_hotbardraglive()) ? 1 : 0;
+        conoutf("rpgtesttipstate: hoverSlot=%d elapsed=%d ready=%d drag=%d", rpg_tip_hover_slot, elapsed, ready, rpg_hotbardraglive() ? 1 : 0);
+    });
 
     // RPG chat box v1 (user design, Oct 19): tabbed World | Clan | System panel,
     // bottom-right of the screen on RPG maps only. Console lines are tapped via
     // rpg_chat_tap (hooked in conoutfv): CON_CHAT -> World, CON_TEAMCHAT -> Clan,
-    // "rpg: " lines -> System. Clan rides the team channel for now: there is NO
-    // clan/guild system in the game yet. The active tab is a VARP so the chat
+    // WoW chat Phase 3 (Nov 25): the active tab is a VARP so the chat
     // prompt (rpgchat in data/menus/rpg.cfg) can route input: World -> say,
-    // Clan -> sayteam, System is read-only and falls back to World.
-    VARP(rpg_chattab, 0, 0, 2);
+    // Clan -> sayclan, Whisper -> reply to the last whisperer, System is
+    // read-only and falls back to World.
+    VARP(rpg_chattab, 0, 0, 3);
+    // WoW chat Phase 3 (Nov 25): dock corner, persisted via VARP (config.cfg).
+    // 0 = docked bottom-right (the v1 position), 1 = docked bottom-left.
+    // The box is C++-drawn, not a 2D menu, so the dock anchor lives here in
+    // place (engine-reference §1: extend the box, do not rebuild it as a
+    // guiframe); the model mirrors guidockright — dock to an edge with a
+    // fixed 24px gap. Changed with `rpgchatdock <0|1>`.
+    VARP(rpg_chatdock, 0, 0, 1);
+    // WoW chat Phase 2 (Nov 23): timestamps default OFF, fading default ON
+    // (WoW defaults). Both persist via VARP.
+    VARP(rpg_chattimestamps, 0, 0, 1);
+    VARP(rpg_chatfade, 0, 1, 1);
+    // WoW chat Phase 2 (Nov 23): substring filter — a line containing this
+    // text is blocked from all tabs. Empty = no filtering. Persists.
+    SVARP(rpg_chatfilter, "");
 
-    enum { RPG_CHAT_WORLD = 0, RPG_CHAT_CLAN = 1, RPG_CHAT_SYSTEM = 2, RPG_CHAT_NTABS = 3 };
-    struct rpg_chatline { string text; };
+    // Tab ids live in game.h (shared with the slash parser, client.cpp).
+    // WoW chat Phase 2 (Nov 23): millis = lastmillis at arrival (fade age),
+    // or -1 for replayed history (stamped on first draw, so the fade clock
+    // starts when the player first sees the line); stamp = "[HH:MM]"
+    // wall-clock prefix at arrival ("" for replayed history).
+    struct rpg_chatline { string text; string stamp; int millis; };
     static vector<rpg_chatline> rpg_chatbuf[RPG_CHAT_NTABS];
-    static const int RPG_CHAT_CAP = 50;
-    static const char *rpg_chatnames[RPG_CHAT_NTABS] = { "World", "Clan", "System" };
-    // channel colors: warm white / green / amber (spirit of the reference box)
+    // WoW chat Phase 1 (Nov 14): scrollback cap 500/tab (was 50), and a
+    // per-tab scroll offset for wheel scrolling. 0 = locked to the newest
+    // line (auto-scroll); >0 = scrolled up by that many lines. The visible
+    // window is RPG_CHAT_VISIBLE lines.
+    static const int RPG_CHAT_CAP = 500;
+    static const int RPG_CHAT_VISIBLE = 8;
+    static int rpg_chatscroll[RPG_CHAT_NTABS] = { 0, 0, 0, 0 };
+    static const char *rpg_chatnames[RPG_CHAT_NTABS] = { "World", "Clan", "System", "Whisper" };
+    // channel colors: warm white / green / amber / pink (WoW whisper pink,
+    // research report §7.1: whisper = pink/purple)
     static const float rpg_chancol[RPG_CHAT_NTABS][3] = {
-        { 1.00f, 0.93f, 0.86f }, { 0.55f, 1.00f, 0.55f }, { 1.00f, 0.78f, 0.42f }
+        { 1.00f, 0.93f, 0.86f }, { 0.55f, 1.00f, 0.55f }, { 1.00f, 0.78f, 0.42f }, { 1.00f, 0.55f, 1.00f }
     };
     // tab hit-rects from the last draw (virtual coords), for click routing
     static float rpg_chattabs[RPG_CHAT_NTABS][4];
+    // chat box rect from the last draw (virtual coords), for wheel hover
+    static float rpg_chatboxrect[4] = { 0, 0, 0, 0 };
 
     // Chat surface (user ruling, Oct 19): the tabbed box is the chat surface
     // on EVERY map (world + battlegrounds). While active, player chat lives
@@ -2189,12 +3125,43 @@ namespace game
     }
 
     bool rpg_serverline(const char *line); // defined below, next to rpg_chattabclick
+
+    // WoW chat Phase 2 (Nov 23): "[HH:MM]" wall-clock prefix, local time.
+    // Same time()/localtime()/strftime idiom as the radar clock (fps.cpp ~3904).
+    static void rpg_chatstamp(string &dst)
+    {
+        time_t now = time(NULL);
+        struct tm *lt = localtime(&now);
+        if(lt)
+        {
+            char tbuf[16];
+            if(strftime(tbuf, sizeof(tbuf), "[%H:%M]", lt) > 0) { copystring(dst, tbuf); return; }
+        }
+        dst[0] = '\0';
+    }
+
+    // WoW chat Phase 2 (Nov 23): AddChatFilter hook — runs in rpg_chat_tap
+    // BEFORE routing. Return true to block the line from every tab (WoW
+    // ChatFrame_AddMessageEventFilter semantics: true = suppress, and a
+    // blocked line reaches no further filter). The stock rule is the
+    // rpg_chatfilter substring var (empty = no filtering); add-on or
+    // engine filters plug in here.
+    static bool rpg_chatfilterline(int type, const char *line)
+    {
+        if(rpg_chatfilter[0] && line && strstr(line, rpg_chatfilter)) return true;
+        return false;
+    }
+
     void rpg_chat_tap(int type, const char *line)
     {
         if(!rpg::connected()) return;
+        // WoW chat Phase 2 (Nov 23): filters run before routing — a blocked
+        // line reaches no tab.
+        if(rpg_chatfilterline(type, line)) return;
         int tab = -1;
         if(type & CON_CHAT) tab = RPG_CHAT_WORLD;
         else if(type & CON_TEAMCHAT) tab = RPG_CHAT_CLAN;
+        else if(type & CON_WHISPER) tab = RPG_CHAT_WHISPER; // WoW chat Phase 3 (Nov 25)
         else if(!strncmp(line, "rpg: ", 5))
         {
             // keep the System tab readable: skip high-frequency debug chatter
@@ -2208,16 +3175,104 @@ namespace game
         if(tab < 0) return;
         vector<rpg_chatline> &b = rpg_chatbuf[tab];
         rpg_chatline cl; copystring(cl.text, line);
+        cl.millis = lastmillis;
+        rpg_chatstamp(cl.stamp);
         b.add(cl);
-        while(b.length() > RPG_CHAT_CAP) b.remove(0);
+        int dropped = 0;
+        while(b.length() > RPG_CHAT_CAP) { b.remove(0); dropped++; }
+        // WoW chat Phase 1 (Nov 14): anchor. If the user scrolled up, keep
+        // the same lines visible: a new line pushes the window down by 1
+        // (offset++), a dropped line pulls it up by 1 (offset--). Net
+        // offset += 1 - dropped. At the bottom (offset 0) nothing changes
+        // and the view auto-scrolls to the newest line.
+        if(rpg_chatscroll[tab] > 0)
+        {
+            rpg_chatscroll[tab] += 1 - dropped;
+            if(rpg_chatscroll[tab] < 0) rpg_chatscroll[tab] = 0;
+        }
+    }
+
+    // WoW chat Phase 3 (Nov 25): CHAT_MSG_* event routing. One entry point
+    // per incoming server chat event (client.cpp parsemessages); the event
+    // selects the tab (via the conoutf type) and the prefix, and the print
+    // goes through conoutf so the Phase 2 filter hook (rpg_chat_tap) and
+    // per-tab persistence apply unchanged. `sender` is the colorname() of
+    // the other party; `tag` is the clan tag for CHAT_MSG_GUILD, else NULL.
+    void rpg_chat_event(int ev, const char *sender, const char *text, const char *tag)
+    {
+        if(!text) return;
+        switch(ev)
+        {
+            case CHAT_MSG_SAY: // World
+                conoutf(CON_CHAT, "%s:\f0 %s", sender ? sender : "", text);
+                break;
+            case CHAT_MSG_GUILD: // Clan
+                if(tag && tag[0]) conoutf(CON_TEAMCHAT, "[%s] %s:\f1 %s", tag, sender ? sender : "", text);
+                else conoutf(CON_TEAMCHAT, "%s:\f1 %s", sender ? sender : "", text);
+                break;
+            case CHAT_MSG_WHISPER: // incoming whisper
+                conoutf(CON_WHISPER, "[Whisper] From %s:\f5 %s", sender ? sender : "", text);
+                break;
+            case CHAT_MSG_WHISPER_INFORM: // outgoing whisper copy from the server
+                conoutf(CON_WHISPER, "[Whisper] To %s:\f5 %s", sender ? sender : "", text);
+                break;
+            case CHAT_MSG_SYSTEM: // System ("rpg: " prefix is what the tap routes on)
+                conoutf("rpg: %s", text);
+                break;
+            default: break;
+        }
+    }
+
+    // WoW chat Phase 3 (Nov 25): set the active tab from the slash parser
+    // (client.cpp). Clamped; the tab strip is 0..RPG_CHAT_NTABS-1.
+    void rpg_chatsettab(int tab)
+    {
+        if(tab < 0) tab = 0;
+        if(tab >= RPG_CHAT_NTABS) tab = RPG_CHAT_NTABS-1;
+        rpg_chattab = tab;
+    }
+
+    // WoW chat Phase 3 (Nov 25): dock the chat box (rpgchatdock <0|1>).
+    // 0 = bottom-right (the v1 position), 1 = bottom-left. Persists via
+    // the rpg_chatdock VARP (config.cfg). Prints a System-tab note so the
+    // player sees the change took.
+    ICOMMAND(rpgchatdock, "i", (int *v),
+    {
+        int d = *v;
+        if(d < 0) d = 0;
+        if(d > 1) d = 1;
+        rpg_chatdock = d;
+        conoutf("rpg: chat docked %s.", d == 1 ? "bottom-left" : "bottom-right");
+    });
+
+    // TEST-ONLY (harness): print the dock corner + box rect recorded by the
+    // last drawrpgchat, so a headless run can prove the dock geometry.
+    ICOMMAND(rpgtestchatrect, "", (),
+    {
+        conoutf("rpgtestchatrect: dock %d box [%.0f %.0f %.0f %.0f] tab %d", rpg_chatdock,
+            rpg_chatboxrect[0], rpg_chatboxrect[1], rpg_chatboxrect[2], rpg_chatboxrect[3], rpg_chattab);
+    });
+
+    // TEST-ONLY (harness): print a chat tab's buffered lines to the console
+    // (stdout in a headless run), so a probe can prove which tab a line
+    // landed in. Prints the tab name, line count and the last 3 lines.
+    void rpg_chatdump(int tab)
+    {
+        if(tab < 0 || tab >= RPG_CHAT_NTABS) { conoutf("rpgtestchatdump: bad tab %d", tab); return; }
+        vector<rpg_chatline> &b = rpg_chatbuf[tab];
+        conoutf("rpgtestchatdump: tab %d (%s) %d lines", tab, rpg_chatnames[tab], b.length());
+        int start = max(0, b.length() - 3);
+        loopi(b.length() - start) conoutf("rpgtestchatdump: [%d] %s", start+i, b[start+i].text);
     }
 
     // colored text helpers (the strip helpers are white-only)
     static void rpg_chattext(const char *str, int left, int top, float pxh, float r, float g, float b)
     {
         // v0.1.8: shadow for readability (Ed: quest tracker unreadable)
-        // v0.1.12 fix 13: 1px shadow (was 2px -- at 26px text the 2px offset
-        // read as fuzzy/double). Ed: chat/tabs font not crisp.
+        // v0.1.30: shadow offset cut from 2px to 1px. Ed, Oct 27: the
+        // 2px black copy read as a double line on chat and the quest
+        // tracker, hard to read. Both use this helper, so one change
+        // covers both; the black plates behind both already give contrast.
         glColor4f(0, 0, 0, 1.0f);
         rpg_hudtext(str, left+1, top+1, pxh);
         glColor4f(r, g, b, 1.0f);
@@ -2226,13 +3281,47 @@ namespace game
     }
     static void rpg_chattextc(const char *str, float cx, float cy, float pxh, float r, float g, float b)
     {
-        // v0.1.12 fix 13: center on measured width, not the 0.5-ratio estimate
+        float wpx = float(strlen(str))*0.5f*pxh;   // FONTW = FONTH/2
+        rpg_chattext(str, int(cx - wpx/2), int(cy - pxh/2), pxh, r, g, b);
+    }
+
+    // WoW chat Phase 2 (Nov 23): fade alpha for a line stamped at `millis`.
+    // Fully visible 12 s, linear fade over the next 3 s, gone after 15 s.
+    // When rpg_chatfade is off the line stays at full alpha until scrolled
+    // out. A millis of -1 (replayed history not yet drawn) never fades —
+    // drawrpgchat stamps it on first draw.
+    static float rpg_chatfadealpha(int millis)
+    {
+        if(millis < 0) return 1.0f;
+        if(!rpg_chatfade) return 1.0f;
+        int age = lastmillis - millis;
+        if(age <= 12000) return 1.0f;
+        if(age >= 15000) return 0.0f;
+        return float(15000 - age)/3000.0f;
+    }
+
+    // WoW chat Phase 2 (Nov 23): rpg_hudtext with an explicit alpha. The
+    // glColor set by the caller is ignored by draw_text (it sets its own
+    // colour from its r/g/b/a params), so fading must go through here.
+    static void rpg_hudtexta(const char *str, int left, int top, float pxh, int alpha)
+    {
         float save = gtextscale;
         float baseh = (curfont && curfont->scale > 0) ? float(curfont->scale) : 59.0f;
         settextscale(pxh/baseh);
-        int w = text_width(str);
+        draw_text(str, left, top, 255, 255, 255, alpha);
         settextscale(save);
-        rpg_chattext(str, int(cx - w/2), int(cy - pxh/2), pxh, r, g, b);
+    }
+
+    // Same two-pass layout as rpg_chattext (1px shadow offset), but with the
+    // fade alpha applied to both passes. Renders identically to rpg_chattext
+    // at full alpha.
+    static void rpg_chattextf(const char *str, int left, int top, float pxh, float a)
+    {
+        int ai = int(a*255.0f);
+        if(ai < 0) ai = 0;
+        if(ai > 255) ai = 255;
+        rpg_hudtexta(str, left+1, top+1, pxh, ai);
+        rpg_hudtexta(str, left, top, pxh, ai);
     }
     // conservative fit: chop lines that would overflow the message area
     static void rpg_chatfit(string &dst, const char *src, float maxw, float pxh)
@@ -2256,6 +3345,130 @@ namespace game
             { rpg_chattab = i; return true; }
         return false;
     }
+
+    // WoW chat Phase 2 (Nov 23): click-to-open. Pure hit-test: true when the
+    // point is inside the chat box rect recorded by drawrpgchat (tabs
+    // included — the tab test above runs first, so this covers the message
+    // area). The dispatcher (rpg_doclick, client.cpp) opens the input.
+    bool rpg_chatboxclick(float vx, float vy)
+    {
+        if(!chatboxactive()) return false;
+        return vx >= rpg_chatboxrect[0] && vx < rpg_chatboxrect[2] &&
+               vy >= rpg_chatboxrect[1] && vy < rpg_chatboxrect[3];
+    }
+
+    // WoW chat Phase 2 (Nov 23): open the chat input prompt — the same
+    // rpgchat input the Y / SLASH keys open (rpg.cfg).
+    void rpg_chatopeninput()
+    {
+        execute("rpgchat \"\"");
+    }
+
+    // WoW chat Phase 2 (Nov 23): chat history persistence. The last
+    // RPG_CHAT_HIST (100) lines per tab are saved to config/chathistory.cfg
+    // (home dir, same config/ convention as config.cfg) on exit and replayed
+    // on startup, with a "--- end of history ---" separator after the
+    // replayed lines in each tab that had history. Lines are stored raw
+    // (no timestamp prefix); replayed lines carry no stamp and age from
+    // first draw, so they fade like any other line when fading is on.
+    static const int RPG_CHAT_HIST = 100;
+    static const char *RPG_CHAT_HISTFILE = "config/chathistory.cfg";
+    static const char *RPG_CHAT_HISTSEP = "--- end of history ---";
+
+    void rpg_chatsave()
+    {
+        stream *f = openutf8file(RPG_CHAT_HISTFILE, "w");
+        if(!f) return;
+        f->printf("# Shattered Shield chat history — last %d lines per tab\n", RPG_CHAT_HIST);
+        loopi(RPG_CHAT_NTABS)
+        {
+            f->printf("#tab %s\n", rpg_chatnames[i]);
+            vector<rpg_chatline> &b = rpg_chatbuf[i];
+            int start = max(0, b.length() - RPG_CHAT_HIST);
+            for(int j = start; j < b.length(); j++)
+            {
+                // the separator is re-added on load, so it must not be
+                // saved or it would accumulate a copy every session
+                if(!strcmp(b[j].text, RPG_CHAT_HISTSEP)) continue;
+                f->printf("%s\n", b[j].text);
+            }
+        }
+        delete f;
+    }
+
+    void rpg_chatload()
+    {
+        static bool loaded = false;
+        if(loaded) return;
+        loaded = true;
+        stream *f = openfile(RPG_CHAT_HISTFILE, "r");
+        if(!f) return; // first run: no history file yet
+        int tab = -1;
+        string linebuf;
+        while(f->getline(linebuf, sizeof(linebuf)))
+        {
+            // stream::getline keeps the trailing newline: strip it (and a
+            // stray CR) so saved lines replay exactly as typed
+            size_t n = strlen(linebuf);
+            while(n > 0 && (linebuf[n-1] == '\n' || linebuf[n-1] == '\r')) linebuf[--n] = '\0';
+            if(linebuf[0] == '#')
+            {
+                if(!strncmp(linebuf, "#tab ", 5))
+                {
+                    tab = -1;
+                    loopi(RPG_CHAT_NTABS) if(!strcmp(linebuf+5, rpg_chatnames[i])) { tab = i; break; }
+                }
+                continue;
+            }
+            if(tab < 0 || !linebuf[0]) continue;
+            vector<rpg_chatline> &b = rpg_chatbuf[tab];
+            rpg_chatline cl; copystring(cl.text, linebuf);
+            cl.millis = -1; // stamped on first draw (see drawrpgchat)
+            cl.stamp[0] = '\0';
+            b.add(cl);
+            while(b.length() > RPG_CHAT_CAP) b.remove(0);
+        }
+        delete f;
+        loopi(RPG_CHAT_NTABS)
+        {
+            vector<rpg_chatline> &b = rpg_chatbuf[i];
+            if(b.empty()) continue;
+            rpg_chatline cl; copystring(cl.text, RPG_CHAT_HISTSEP);
+            cl.millis = -1;
+            cl.stamp[0] = '\0';
+            b.add(cl);
+            while(b.length() > RPG_CHAT_CAP) b.remove(0);
+        }
+    }
+
+    // WoW chat Phase 1 (Nov 14): mouse-wheel scrolling for the chat box.
+    // Called from delta_game_0 (rpg.cfg) before the stock zoom/weapon
+    // cycle. Returns 1 and scrolls the active tab when the cursor is over
+    // the chat box, else 0 (the wheel falls through). dir +1 = wheel up
+    // (older lines), -1 = wheel down (newer lines, toward the bottom).
+    // The box rect is recorded each frame by drawrpgchat. Plain function,
+    // not inline in the ICOMMAND: the macro parser splits on bare commas,
+    // so multi-argument bodies live here instead (same as rpg_doclick).
+    static bool rpg_chatwheel_impl(int dir)
+    {
+        if(!chatboxactive()) return false;
+        int w = 0, h = 0;
+        if(screen) SDL_GetWindowSize(screen, &w, &h);
+        if(!w || !h) return false;
+        float cx = 0, cy = 0;
+        rpg::cursorget(cx, cy); rpg::cursorclamp(cx, cy, w, h);
+        float vscale = hudvirtualheight(h)/h;
+        float vx = cx*vscale, vy = cy*vscale;
+        if(vx < rpg_chatboxrect[0] || vx >= rpg_chatboxrect[2] ||
+           vy < rpg_chatboxrect[1] || vy >= rpg_chatboxrect[3]) return false;
+        int tab = rpg_chattab;
+        int maxscroll = max(0, (int)rpg_chatbuf[tab].length() - RPG_CHAT_VISIBLE);
+        rpg_chatscroll[tab] += (dir > 0) ? 1 : -1;
+        if(rpg_chatscroll[tab] < 0) rpg_chatscroll[tab] = 0;
+        if(rpg_chatscroll[tab] > maxscroll) rpg_chatscroll[tab] = maxscroll;
+        return true;
+    }
+    ICOMMAND(rpg_chatwheel, "i", (int *dir), intret(rpg_chatwheel_impl(*dir) ? 1 : 0));
 
     // TEST-ONLY accessors (harness): the current tab and the tab hit-rect
     // recorded by the last drawrpgchat, for the rpgtesttabclick proof.
@@ -2305,22 +3518,31 @@ namespace game
         // digital.png is the clean readable sans. Scoped to the chat box only -
         // the HUD strip keeps the GUI font.
         pushfont();
-        setfont("digital");
-        float X = w*1800.0f/h;               // virtual width (1800 = virtual height)
+        setfont("digital"); // v0.1.24: digital has the full charset; digit_white is digits-only and made chat text invisible in v0.1.23
+        float X = w*hudvirtualheight(h)/h;   // virtual width (hudV = virtual height)
         // strip right edge, same geometry as drawrpghud (sw=1500 centered)
         float stripr = (X + 1500.0f)/2;
-        float bw = min(640.0f, X - stripr - 48.0f);
-        if(bw < 320.0f) bw = 320.0f;
-        float bx1 = X - 24.0f, bx0 = bx1 - bw;
-        float tabh = 46.0f, lineh = 30.0f, pad = 12.0f;
-        int nlines = 8;
+        float bw = min(704.0f, X - stripr - 48.0f);
+        if(bw < 352.0f) bw = 352.0f;
+        // WoW chat Phase 3 (Nov 25): dock anchor. Bottom-right is the v1
+        // position; bottom-left mirrors it (the strip is centered, so the
+        // free width is the same on both sides). rpg_chatdock persists.
+        float bx0, bx1;
+        if(rpg_chatdock == 1) { bx0 = 24.0f; bx1 = bx0 + bw; }
+        else { bx1 = X - 24.0f; bx0 = bx1 - bw; }
+        float tabh = 50.6f, lineh = 33.0f, pad = 13.2f;
+        int nlines = RPG_CHAT_VISIBLE;
         // framed in-panel input field (MMO layout): the panel grows by the
         // field's height while a chat input is open, history above it.
         bool inputopen = consoleinputisbox();
-        float fieldh = inputopen ? 56.0f : 0.0f;
+        float fieldh = inputopen ? 61.6f : 0.0f;
         float bh = tabh + pad + nlines*lineh + pad + fieldh;
-        float by1 = 1800.0f - 24.0f, by0 = by1 - bh;
+        float by1 = hudvirtualheight(h) - 24.0f, by0 = by1 - bh;
         float msgby1 = by1 - fieldh; // message area bottom (above the field)
+        // WoW chat Phase 1 (Nov 14): record the box rect (virtual coords)
+        // for wheel hover detection (rpg_chatwheel).
+        rpg_chatboxrect[0] = bx0; rpg_chatboxrect[1] = by0;
+        rpg_chatboxrect[2] = bx1; rpg_chatboxrect[3] = by1;
 
         // black transparent plate behind the chat area (readability backing
         // over the 3D scene). v0.1.8: drawn via rpg_solidquad (texture-backed
@@ -2347,19 +3569,37 @@ namespace game
                 rpg_fillrect(tx0+8, by0+tabh-5, tabw-16, 3, cr, cg, cb, 1.0f);
             }
             else { cr = cg = cb = 0.55f; }
-            rpg_chattextc(rpg_chatnames[i], tx0 + tabw/2, by0 + tabh/2, 26.0f, cr, cg, cb);
+            rpg_chattextc(rpg_chatnames[i], tx0 + tabw/2, by0 + tabh/2, 28.6f, cr, cg, cb);
         }
 
-        // messages, bottom-aligned above the input field, most recent first
+        // messages, bottom-aligned above the input field, most recent first.
+        // WoW chat Phase 1 (Nov 14): the visible window ends scroll_offset
+        // lines before the newest line (0 = newest, auto-scroll). Clamped
+        // so the window never runs past the oldest buffered line.
         vector<rpg_chatline> &b = rpg_chatbuf[rpg_chattab];
-        int shown = min(nlines, b.length());
+        int maxscroll = max(0, b.length() - nlines);
+        if(rpg_chatscroll[rpg_chattab] > maxscroll) rpg_chatscroll[rpg_chattab] = maxscroll;
+        if(rpg_chatscroll[rpg_chattab] < 0) rpg_chatscroll[rpg_chattab] = 0;
+        int end = b.length() - rpg_chatscroll[rpg_chattab];
+        int shown = min(nlines, end);
         loopi(shown)
         {
-            string fit; rpg_chatfit(fit, b[b.length()-shown+i].text, bw - 2*pad, lineh*0.9f);
+            rpg_chatline &cl = b[end-shown+i];
+            // WoW chat Phase 2 (Nov 23): replayed history is stamped on
+            // first draw, so its fade clock starts when the player sees it.
+            if(cl.millis < 0) cl.millis = lastmillis;
+            float alpha = rpg_chatfadealpha(cl.millis);
+            if(alpha <= 0.0f) continue; // fully faded: slot stays blank
+            // WoW chat Phase 2 (Nov 23): inline [HH:MM] prefix when the
+            // toggle is on. The prefix is part of the fitted string so it
+            // counts against the message-area width like the rest of the line.
+            string disp;
+            if(rpg_chattimestamps && cl.stamp[0]) formatstring(disp)("%s %s", cl.stamp, cl.text);
+            else copystring(disp, cl.text);
+            string fit; rpg_chatfit(fit, disp, bw - 2*pad, lineh*0.9f);
             float ly = msgby1 - pad - (shown-i)*lineh;
             // lines carry their own \f color codes; the default tint covers plain lines
-            rpg_chattext(fit, int(bx0+pad), int(ly), lineh*0.9f,
-                         rpg_chancol[rpg_chattab][0], rpg_chancol[rpg_chattab][1], rpg_chancol[rpg_chattab][2]);
+            rpg_chattextf(fit, int(bx0+pad), int(ly), lineh*0.9f, alpha);
         }
 
         // framed in-panel input field (user design, Oct 19): a real text-entry
@@ -2367,7 +3607,7 @@ namespace game
         // Typed text + caret render inside the field while typing.
         if(inputopen)
         {
-            float fx0 = bx0 + 8, fx1 = bx1 - 8, fy1 = by1 - 8, fy0 = fy1 - 40.0f;
+            float fx0 = bx0 + 8, fx1 = bx1 - 8, fy1 = by1 - 8, fy0 = fy1 - 44.0f;
             // field fill + steel frame (v0.1.8: solidquad fill, same as panel)
             rpg_solidquad(fx0, fy0, fx1-fx0, fy1-fy0, 0.0f, 0.0f, 0.0f, 0.85f);
             rpg_fillrect(fx0, fy0, fx1-fx0, 2, 0.45f, 0.47f, 0.52f, 0.9f);
@@ -2378,7 +3618,7 @@ namespace game
             defformatstring(is)("%s %s", consoleinputprompt(), consoleinputbuf());
             int cpos = consoleinputpos();
             int cursor = cpos >= 0 ? cpos + 1 + (int)strlen(consoleinputprompt()) : (int)strlen(is);
-            float pxh = 26.0f;
+            float pxh = 28.6f;
             float save = gtextscale;
             float baseh = (curfont && curfont->scale > 0) ? float(curfont->scale) : 59.0f;
             settextscale(pxh/baseh);
@@ -2400,7 +3640,7 @@ namespace game
         extern bool rpg_rmbsteering(); // client.cpp: hide the cursor while right-drag steering
         if(rpg_rmbsteering()) return;
         float cx, cy; rpg::cursorget(cx, cy); rpg::cursorclamp(cx, cy, w, h);
-        float vscale = 1800.0f/h;
+        float vscale = hudvirtualheight(h)/h;
         float sz = 64.0f*vscale;
         // hotspot: the arrow tip sits at the cell CENTER (32,32) in the 64px art
         // (measured on default/attack/glove textures); the old (8,8) value was the
@@ -2427,12 +3667,44 @@ namespace game
     // NAME on one clean line, a HEALTH BAR directly under it. The cramped
     // kit frame and the overlapping numeric HP text are gone. Compact,
     // top center, RPG maps only. Same name+bar treatment for any target
+    // HUD notice (Nov 3, Ed: Insufficient Funds + craft failures need a
+    // visible signal, not just a System-tab/in-window line): big red text
+    // centered under the target area, fading out over 3 seconds. Set by
+    // rpg_shownotice (N_RPG_NOTICE handler + craft-failure results in
+    // client.cpp). Drawn from the HUD pass, so it shows while shop/craft
+    // windows are open; y 192 sits above the centered shop window.
+    static string rpg_noticestr;
+    static int rpg_noticetime = 0;
+    void rpg_shownotice(const char *str)
+    {
+        if(!str || !str[0]) return;
+        copystring(rpg_noticestr, str, sizeof(rpg_noticestr));
+        rpg_noticetime = lastmillis;
+    }
+    void drawrpgnotice(int w, int h)
+    {
+        if(!rpg_noticestr[0] || !rpg_noticetime) return;
+        int elapsed = lastmillis - rpg_noticetime;
+        if(elapsed < 0 || elapsed >= 3000) { if(elapsed >= 3000) rpg_noticestr[0] = '\0'; return; }
+        float X = w*hudvirtualheight(h)/h;
+        float pxh = 48.0f; // large within reason: bigger than the 40 target name
+        pushfont(); setfont("digital"); // digital has the full charset; digit_white is digits-only
+        float save = gtextscale;
+        float baseh = (curfont && curfont->scale > 0) ? float(curfont->scale) : 59.0f;
+        settextscale(pxh/baseh);
+        float wpx = text_widthf(rpg_noticestr);
+        int alpha = int(255*(1.0f - float(elapsed)/3000.0f));
+        draw_text(rpg_noticestr, int(X/2 - wpx/2), int(192 - pxh/2), 255, 0, 0, alpha, TEXT_SHADOW, -1, -1);
+        settextscale(save);
+        popfont();
+    }
+
     // type; the bar color follows the target (hostile red, NPC gold,
     // player green).
     void drawrpgtarget(int w, int h)
     {
         if(!rpg::mapactive(getclientmap())) return;
-        float X = w*1800.0f/h;
+        float X = w*hudvirtualheight(h)/h;
         float cx = X/2;
         // NPC selection (quest chain v1): name + full gold bar + talk hint.
         // NPCs are static data, not entities, so there is no clientnum to resolve.
@@ -2445,8 +3717,12 @@ namespace game
             rpg_solidquad(bx - 2, by - 2, bw + 4, bh + 4, 0.0f, 0.0f, 0.0f, 0.75f);
             rpg_solidquad(bx, by, bw, bh, 0.10f, 0.08f, 0.08f, 0.85f);
             rpg_solidquad(bx, by, bw, bh, 0.95f, 0.75f, 0.25f, 1.0f); // NPC gold, full
-            rpg_hudtextc(nd->name, cx, 76, 40.0f);
-            rpg_hudtextc("Press F to talk", cx, 148, 26.0f);
+            rpg_hudtextshadow(nd->name, cx, 76, 40.0f);
+            // v0.1.25: prompt is distance-aware (same 16u horizontal range
+            // as the server talk check) so it never promises F-talk that
+            // will fail with a System-tab-only message.
+            float hdist = player1 ? vec(player1->o.x, player1->o.y, 0.0f).dist(vec(nd->x, nd->y, 0.0f)) : 0.0f;
+            rpg_hudtextshadow(hdist <= 16.0f ? "Press F to talk" : "Move closer to talk", cx, 148, 26.0f);
             return;
         }
         int cn = rpg::selectedtarget();
@@ -2469,7 +3745,7 @@ namespace game
         rpg_solidquad(bx - 2, by - 2, bw + 4, bh + 4, 0.0f, 0.0f, 0.0f, 0.75f);
         rpg_solidquad(bx, by, bw, bh, 0.10f, 0.08f, 0.08f, 0.85f);
         if(hpf > 0) rpg_solidquad(bx, by, bw*hpf, bh, fr, fg, fb, 1.0f);
-        rpg_hudtextc(d->name, cx, 76, 40.0f);
+        rpg_hudtextshadow(d->name, cx, 76, 40.0f);
     }
 
     // Quest tracker (quest chain v1): current quest name + objective progress,
@@ -2477,34 +3753,165 @@ namespace game
     // v0.1.9: readable digital face (Ed: the Cinzel GUI font is unreadable at
     // tracker sizes) + a transparent black plate behind the two text lines,
     // sized from the text extents (same idiom as the chat box plate).
+    // Ed's frame art (Nov 1 redesign): shared minimap-cluster geometry.
+    // The frame texture is his own 1254x1254 design (converted to RGBA,
+    // packages/ui/rpg/hud/radar_frame.png) — a ring with a clock box
+    // on top, four large button circles below, and two small zoom
+    // sockets upper-right. Fractions measured off that art (1254-square):
+    //   ring center (0.4952, 0.4856), terrain window ELLIPSE rx 0.3110, ry 0.3046
+    //   clock inset center x 0.4992, text at 0.0862, inset height 0.1116 (unchanged)
+    //   circles (center frac, dark-diameter frac):
+    //     char  lower-left          (0.1499, 0.7658) 0.1435  // edge-fit refit, test-fixes
+    //     bag   lower-right         (0.8405, 0.7678) 0.1435  // edge-fit refit, test-fixes
+    //     (Nov 3 HUD cleanup: char/bag centers corrected from the shipped
+    //     radar_frame.png art itself — dark-disc centroids measured
+    //     (195,984)/(1050,984) vs the old (193,991)/(1053,991); the icons
+    //     sat ~1.4 screen px low in their painted circles at 1080p.)
+    //     (v0.1.42-test-fixes: edge-fit on the ring outer edges supersedes
+    //     the dark-disc centroids above; the disc method was biased by ring
+    //     shading, which is why the first correction fell short.)
+    //     craft bottom-center-right (0.6480, 0.9040) 0.1435  // edge-fit refit, test-fixes
+    //     social bottom-center-left (0.3469, 0.8963) 0.1435 (EMPTY)
+    //     zoom+ upper-right small   (0.8153, 0.2184) 0.0877  // edge-fit refit, test-fixes
+    //     zoom- upper-right small   (0.8655, 0.2921) 0.0877  // edge-fit refit, test-fixes
+    //   bottom assembly's outer bottom: 0.9928
+    // The composite scale is UNCHANGED (comp = s*0.39/0.2935, the old
+    // window radius kept as the scale anchor), so the buff row, quest
+    // plate (rim fraction updated to 0.9928), and banner anchors do not
+    // move. The map rect stays s x s centered on the ring center. The
+    // terrain fan is the window's bounding circle (radius 0.4132*s, see
+    // rpg_drawminimap), so it fills the elliptical window edge-to-edge
+    // with the ring hiding the excess; markers clamp at 0.78 as before,
+    // inside the window on both axes (0.39*s < 0.4048*s short axis).
+    // Anchors: composite right edge = old ring-box right edge (X - s/20),
+    // composite top = old top margin (s/20), so the cluster never
+    // clips off the top of the screen.
+    static void rpg_mmgeom(int w, int h, float &s, float &compx, float &compy, float &comp, float &ringcx, float &ringcy, float &mapx, float &mapy)
+    {
+        float X = w*hudvirtualheight(h)/h;
+        s = 427.0f; // int(1800/4*0.95f) since v0.1.31, unchanged
+        comp = s*0.39f/0.2935f;
+        compx = X - s/20 - comp;
+        compy = s/20;
+        ringcx = compx + 0.4952f*comp;
+        ringcy = compy + 0.4856f*comp;
+        mapx = ringcx - s*0.5f;
+        mapy = ringcy - s*0.5f;
+    }
+
+    // Battlegrounds (v0.1.40): RPG minimap fan rect for CTF blip re-targeting.
+    void getrpgminimaprect(int w, int h, float &s, float &x, float &y)
+    {
+        float compx, compy, comp, ringcx, ringcy;
+        rpg_mmgeom(w, h, s, compx, compy, comp, ringcx, ringcy, x, y);
+    }
+
+    // Multi-quest tracker (ported from .43): up to 4 tracked quests stacked
+    // down the right side, with a collapse button at the top of the box.
+    // Hit-rect in virtual coords (hudV-tall space, shared with the rest
+    // of the HUD), written by drawrpgquest each frame it draws and
+    // cleared (-1) at entry, so a stale rect never eats clicks — same
+    // pattern as the hotbar/radar rects. Collapse state is file-static
+    // (persists across frames and map changes within the session, like
+    // rpg_radarzoomidx); default is EXPANDED. No saved-settings persistence.
+    static float rpg_questcollapse_rect[4] = {-1, -1, -1, -1};
+    static bool rpg_questcollapsed = false;
+    bool rpg_questcollapseclick(float vx, float vy)
+    {
+        if(!rpg::mapactive(getclientmap())) return false;
+        if(rpg_questcollapse_rect[0] >= 0 && vx >= rpg_questcollapse_rect[0] && vx < rpg_questcollapse_rect[2] &&
+           vy >= rpg_questcollapse_rect[1] && vy < rpg_questcollapse_rect[3])
+        {
+            rpg_questcollapsed = !rpg_questcollapsed;
+            return true;
+        }
+        return false;
+    }
+
     void drawrpgquest(int w, int h)
     {
+        // Clear the collapse hit-rect FIRST, before any early return, so
+        // an off-map / spectator / no-quest frame never leaves a stale
+        // rect behind to eat clicks (hotbar pattern).
+        loopi(4) rpg_questcollapse_rect[i] = -1;
         if(!rpg::mapactive(getclientmap())) return;
-        int qid = 0, st = -1, kills = 0, need = 0;
-        if(!rpg::getclientquest(qid, st, kills, need)) return;
-        const rpg::questdef *qd = rpg::questdefbyid(qid);
-        if(!qd || !qd->name[0]) return;
+        // Multi-quest tracker: collect up to 4 in-progress quests
+        // (lowest-id first, same order as the old single-quest lookup).
+        // Show ONLY active ones (1-4 plates, never empty plates); draw
+        // nothing when none are active (old behavior).
+        int qids[4], sts[4], kills[4], needs[4];
+        int nq = rpg::getclientquests(qids, sts, kills, needs, 4);
+        if(nq <= 0) return;
         pushfont();
-        setfont("digital");
-        float X = w*1800.0f/h;
-        int rs = 1800/4, rx = int(X - rs - rs/10); // same geometry as drawrpgradar
-        float ty = rs + rs/10 + 36.0f;
-        float nmw = float(strlen(qd->name))*0.5f*30.0f;
-        // quest engine v2: the server sends the objective display text
-        // (N_RPG_QTEXT); kill quests fall back to kills/need.
-        static string progbuf;
-        char objtext[160];
-        const char *prog = NULL;
-        if(rpg::getclientquesttext(qid, objtext, sizeof(objtext))) prog = objtext;
-        else { formatstring(progbuf)("%d/%d", kills, need); prog = progbuf; }
-        float pgw = float(strlen(prog))*0.5f*26.0f;
-        // plate behind both lines (right-aligned pair ending at rx+rs),
-        // sized from the wider line's extent plus padding
-        float platew = max(nmw, pgw);
-        rpg_solidquad(rx + rs - platew - 12.0f, ty - 10.0f, platew + 24.0f,
-                      38.0f + 26.0f + 20.0f, 0.0f, 0.0f, 0.0f, 0.72f);
-        rpg_chattext(qd->name, int(rx + rs - nmw), int(ty), 30.0f, 1.0f, 0.78f, 0.42f);
-        rpg_chattext(prog, int(rx + rs - pgw), int(ty + 38.0f), 26.0f, 1.0f, 1.0f, 1.0f);
+        setfont("digital"); // v0.1.24: digital has the full charset; digit_white is digits-only and made quest names invisible in v0.1.23
+        float X = w*hudvirtualheight(h)/h;
+        // Ed's frame art (Oct 28): shared composite geometry from
+        // rpg_mmgeom (above). The plates' right edge stays at the
+        // composite's right edge (rx+rs = X - s/20, unchanged), and
+        // the top drops below the bottom button circles (rim bottom
+        // 0.9928 of the composite) plus one 24-unit gap — the old
+        // position would sit on top of the circles.
+        float s, compx, compy, comp, ringcx, ringcy, mapx, mapy;
+        rpg_mmgeom(w, h, s, compx, compy, comp, ringcx, ringcy, mapx, mapy);
+        int rs = int(s), rx = int(X - rs - rs/20);
+        float ty0 = compy + 0.9928f*comp + 24.0f;
+        // v0.1.26 (item 2): measure the REAL drawn widths. The old code
+        // estimated width as strlen*0.5*size, but the digital font is
+        // proportional — wide glyphs (caps, M, etc.) run wider than
+        // 0.5x height, so "The Imps Keep Coming" overflowed the plate's
+        // right edge. text_widthf at the same scale rpg_hudtext draws
+        // with gives the true width, so the plate always contains the
+        // text with 16px padding on each side.
+        float baseh = (curfont && curfont->scale > 0) ? float(curfont->scale) : 59.0f;
+        float saveScale = gtextscale;
+        // Collapse button: a 30x30 header button at the TOP of the
+        // tracker box, right edge flush with the plates' right edge
+        // (rx+rs). Its top sits exactly where the old single plate's
+        // top sat (ty0 - 10), which the Oct 28 geometry already proved
+        // clear of the bottom button circles; the plates shift down by
+        // button height + gap so the button never overlaps plate text.
+        // The button position depends only on the minimap geometry, so
+        // it is identical in expanded and collapsed states and the
+        // hit-test always matches what is drawn.
+        const float btn = 30.0f, btngap = 8.0f;
+        float bxl = rx + rs - btn, bxr = rx + rs;
+        float byt = ty0 - 10.0f, byb = byt + btn;
+        rpg_solidquad(bxl, byt, btn, btn, 0.0f, 0.0f, 0.0f, 0.72f);
+        rpg_chattextc(rpg_questcollapsed ? "+" : "-", bxl + btn/2, byt + btn/2, 26.0f, 1.0f, 1.0f, 1.0f);
+        rpg_questcollapse_rect[0] = bxl; rpg_questcollapse_rect[1] = byt;
+        rpg_questcollapse_rect[2] = bxr; rpg_questcollapse_rect[3] = byb;
+        if(!rpg_questcollapsed)
+        {
+            // Stacked plates, full row height (no compaction: 4 plates
+            // + gaps run ~410 units down the side in hudV-tall space,
+            // which Ed explicitly approved). Each plate reuses the old
+            // single-plate drawing (fonts, colors, padding, true-width
+            // measurement, right-alignment), shifted down per quest.
+            const float plateh = 38.0f + 26.0f + 20.0f, plategap = 12.0f;
+            loopi(nq)
+            {
+                const rpg::questdef *qd = rpg::questdefbyid(qids[i]);
+                if(!qd || !qd->name[0]) continue;
+                float ty = ty0 + btn + btngap + i*(plateh + plategap);
+                settextscale(30.0f/baseh); float nmw = text_widthf(qd->name);
+                // quest engine v2: the server sends the objective display text
+                // (N_RPG_QTEXT); kill quests fall back to kills/need.
+                string progbuf;
+                char objtext[160];
+                const char *prog = NULL;
+                if(rpg::getclientquesttext(qids[i], objtext, sizeof(objtext))) prog = objtext;
+                else { formatstring(progbuf)("%d/%d", kills[i], needs[i]); prog = progbuf; }
+                settextscale(26.0f/baseh); float pgw = text_widthf(prog);
+                // plate behind both lines (right-aligned pair ending at rx+rs),
+                // sized from the wider line's TRUE extent plus padding
+                float platew = max(nmw, pgw);
+                rpg_solidquad(rx + rs - platew - 16.0f, ty - 10.0f, platew + 32.0f,
+                              plateh, 0.0f, 0.0f, 0.0f, 0.72f);
+                rpg_chattext(qd->name, int(rx + rs - nmw), int(ty), 30.0f, 1.0f, 0.78f, 0.42f);
+                rpg_chattext(prog, int(rx + rs - pgw), int(ty + 38.0f), 26.0f, 1.0f, 1.0f, 1.0f);
+            }
+        }
+        settextscale(saveScale);
         popfont();
     }
 
@@ -2518,7 +3925,7 @@ namespace game
             {
                 int guts = (d==player1)? d->guts: lastguts;
                 defformatstring(gutss)("\f1Guts: \f3%d", guts);
-                draw_text(gutss, w*1800/h - 420, 1350);
+                draw_text(gutss, w*hudvirtualheight(h)/h - 420, 1350);
 
                 if (guts != lastguts)
                 {
@@ -2529,7 +3936,7 @@ namespace game
                 if (lastgutschange && lastmillis-lastgutschangemillis<2550)
                 {
                     formatstring(gutss)(lastgutschange>0? "\fg+%d": "\fe%d", lastgutschange);
-                    draw_text(gutss, w*1800/h - 262, 1300, 255, 255, 255, 255-((lastmillis-lastgutschangemillis)/10));
+                    draw_text(gutss, w*hudvirtualheight(h)/h - 262, 1300, 255, 255, 255, 255-((lastmillis-lastgutschangemillis)/10));
                 }
 
                 lastguts = guts;
@@ -2542,7 +3949,7 @@ namespace game
             if(shopopen())
             {
                 defformatstring(shoptext)("SHOP: %ds", (shopend-lastmillis+999)/1000);
-                draw_text(shoptext, w*1800/h - 262, 150, 255, 220, 80);
+                draw_text(shoptext, w*hudvirtualheight(h)/h - 262, 150, 255, 220, 80);
             }
             // RPG: no center crosshair on RPG maps - the free cursor is the pointer there.
             if(!d->isInfected() && !rpg::mapactive(getclientmap())) drawcrosshairhud(d, w, h);
@@ -2701,24 +4108,41 @@ namespace game
         glEnd();
     }
 
+    // Nov 1 frame: minimap zoom (tester feedback). Steps; 1.0 is today's
+    // view and the farthest-out level — zoom never goes wider. The index
+    // is file-static, so zoom persists across frames and map changes and
+    // resets only on client restart. No scroll-wheel zoom (buttons only).
+    static const float rpg_radarzoomsteps[4] = { 1.0f, 1.5f, 2.0f, 3.0f };
+    static int rpg_radarzoomidx = 0;
+    static float rpg_radarzoom() { return rpg_radarzoomsteps[rpg_radarzoomidx]; }
+
     // RPG radar minimap: same fan as drawminimap, but at the full-map
     // rpg_radarscale() so the whole map fits the ring.
-    // v0.1.9b (Ed: minimap must stay inside the ring): the fan is drawn at
-    // 0.78 of the rect (matching the marker clamp) so terrain never escapes
-    // the stone-ring opening; 48 segments for a visibly smooth circle.
-    // Texcoords scale with the vertices so the mapping stays truthful.
+    // Nov 1 frame: the terrain window is an ELLIPSE (rx 0.3110, ry 0.3046
+    // of the composite), not a circle. The fan stays CIRCULAR at the
+    // ellipse's bounding radius (rx = s*0.39*0.3110/0.2935 = 0.4132*s,
+    // hence the 0.8264 factors below): the window is contained in that
+    // circle, and the frame's opaque ring hides the fan's excess past
+    // the short axis (0.4132*s - 0.4048*s = 3.6 virtual units). A truly
+    // elliptical fan would stretch terrain ~2% and break the marker
+    // agreement below; the bounding circle keeps the texture mapping
+    // EXACTLY as before (texture radius / screen radius =
+    // 2*rpg_radarscale()/s), so markers plot truthfully at any zoom.
+    // Zoom divides the texture radius (magnified terrain) while the fan
+    // circle stays fixed to the window; markers multiply dir by the same
+    // zoom in rpg_drawmarker. 48 segments for a visibly smooth circle.
     void rpg_drawminimap(fpsent *d, float x, float y, float s)
     {
         vec pos = vec(d->o).sub(minimapcenter).mul(minimapscale).add(0.5f), dir;
         vecfromyawpitch(camera1->yaw, 0, 1, 0, dir);
-        float scale = rpg_radarscale()*0.78f;
+        float scale = rpg_radarscale()*0.8264f/rpg_radarzoom();
         glBegin(GL_TRIANGLE_FAN);
         loopi(48)
         {
             vec tc = vec(dir).rotate_around_z(i/48.0f*2*M_PI);
             glTexCoord2f(pos.x + tc.x*scale*minimapscale.x, pos.y + tc.y*scale*minimapscale.y);
             vec v = vec(0, -1, 0).rotate_around_z(i/48.0f*2*M_PI);
-            glVertex2f(x + 0.5f*s*(1.0f + 0.78f*v.x), y + 0.5f*s*(1.0f + 0.78f*v.y));
+            glVertex2f(x + 0.5f*s*(1.0f + 0.8264f*v.x), y + 0.5f*s*(1.0f + 0.8264f*v.y));
         }
         glEnd();
     }
@@ -2733,7 +4157,7 @@ namespace game
         glEnd();
     }
 
-    void drawblip(fpsent *d, float x, float y, float s, const vec &pos, bool flagblip)
+    void drawblip(fpsent *d, float x, float y, float s, const vec &pos, bool flagblip, float maxdist)
     {
         float scale = calcradarscale();
         vec dir = d->o;
@@ -2741,7 +4165,7 @@ namespace game
         float size = flagblip ? 0.1f : 0.05f,
               xoffset = flagblip ? -2*(3/32.0f)*size : -size,
               yoffset = flagblip ? -2*(1 - 3/32.0f)*size : -size,
-              dist = dir.magnitude2(), maxdist = 0.86f; // new frame art: stay inside the 0.83-opening brass rim
+              dist = dir.magnitude2(); // battlegrounds: clamp is a parameter (FPS 0.86, RPG fan 0.83)
         if(dist >= maxdist) dir.mul(maxdist/dist);
         dir.rotate_around_z(-camera1->yaw*RAD);
         drawradar(x + s*0.5f*(1.0f + dir.x + xoffset), y + s*0.5f*(1.0f + dir.y + yoffset), size*s);
@@ -2757,7 +4181,7 @@ namespace game
         int numgroups = groupplayers();
         if(numgroups < 2) return;
         
-        float screenhalf = (1800*w/h)/2.f, pad = 10, barw = 1536*scorebarsize, barh = 128*scorebarsize, barx = screenhalf-barw/2, bary = pad, blend = 1.f,
+        float screenhalf = (hudvirtualheight(h)*w/h)/2.f, pad = 10, barw = 1536*scorebarsize, barh = 128*scorebarsize, barx = screenhalf-barw/2, bary = pad, blend = 1.f,
             iconw = 88*scorebarsize, icony = bary+(barh-iconw)/2, icongap = 4*scorebarsize, ioverw = 384*scorebarsize, ioverx = screenhalf-ioverw/2,
             wingbgw = 576*scorebarsize, textlogow = 486*scorebarsize, centeroverw = 192*scorebarsize, centeroverx = screenhalf-centeroverw/2,
             textscale = scorebarsize/0.75f;
@@ -2861,7 +4285,7 @@ namespace game
             blendin = (timemillis < fadeinmillis+dispwait ? (timemillis-dispwait)/float(fadeinmillis) : 1.f),
             blendout = timemillis < admillis ? 1.f : (timemillis > admillis+shiftmillis/2.f ? 0.f : 1.f-((timemillis-admillis)/float(shiftmillis/2.f))),
             scale = timemillis > timeframe ? 0.f : (timemillis < admillis ? 1.f : 1.f-((timemillis-admillis)/float(shiftmillis))),
-            logow = 192*scorebarsize, logoh = 64*scorebarsize, gamelogoy = bary+((1800/3.f)*scale), gamelogoh = logoh+logoh*scale,
+            logow = 192*scorebarsize, logoh = 64*scorebarsize, gamelogoy = bary+((hudvirtualheight(h)/3.f)*scale), gamelogoh = logoh+logoh*scale,
             gamelogox = centeroverx-(logow/2)*scale, gamelogow = logow+logow*scale;
 
         if(blendout != 0)
@@ -2911,7 +4335,7 @@ namespace game
     void drawradarfull(fpsent *d, int w, int h)
     {
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-        int s = 1800/4, x = 1800*w/h - s - s/10, y = s/10;
+        int s = 1800/4, x = int(hudvirtualheight(h)*w/h) - s - s/10, y = s/10;
         glColor4f(1, 1, 1, minimapalpha);
         if(minimapalpha >= 1) glDisable(GL_BLEND);
         bindminimap();
@@ -2921,11 +4345,13 @@ namespace game
         settexture("data/hud/radarping.png", 3);
         glColor4f(1, 1, 1, fade > 0.75f ? 0.75f : fade);
         drawradar(x - roffset + rpoffset, y - roffset + rpoffset, rsize*blend);
-        // Shattered Shield frame (user-approved Oct 19): the same stone-ring
-        // art as the RPG radar. Cosmetic only — markers, compass and mode
-        // logic are untouched. (Revelade Revolution keeps stock radar.png;
-        // separate product.)
-        glBindTexture(GL_TEXTURE_2D, rpg_loadtex("packages/ui/rpg/hud/radar_frame.png")->id);
+        // Shattered Shield frame: the CLASSIC stone-ring art (the
+        // pre-Oct-28 radar_frame.png, kept as radar_frame_classic.png).
+        // The RPG radar slot now holds Ed's own cluster art, which is
+        // drawn over a composite rect there — it must NOT be stretched
+        // over this FPS square (its window would not match the FPS fan
+        // and its clock box / circles would sit empty). Cosmetic only.
+        glBindTexture(GL_TEXTURE_2D, rpg_loadtex("packages/ui/rpg/hud/radar_frame_classic.png")->id);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         glColor4f(1, 1, 1, radartexalpha);
         drawradar(x - roffset, y - roffset, rsize);
@@ -3020,9 +4446,10 @@ namespace game
         float scale = rpg_radarscale();
         vec dir = d->o;
         dir.sub(pos).div(scale);
-        // Marker clamp for the frame art (Oct 19): the stone ring's interior
-        // opening is 0.83 of the rect half-width (vs 0.92 stock), so edge
-        // markers are pulled slightly inward to stay inside the brass rim.
+        dir.mul(rpg_radarzoom()); // Nov 1 zoom: markers magnify with the terrain
+        // Marker clamp: edge markers are pulled slightly inward to stay
+        // inside the window. 0.78 in dir units is 0.39*s on screen, inside
+        // the Nov 1 window's short axis (0.4048*s) at any zoom.
         float dist = dir.magnitude2(), maxdist = 0.78f;
         if(dist >= maxdist) dir.mul(maxdist/dist);
         dir.rotate_around_z(-camera1->yaw*RAD);
@@ -3031,25 +4458,228 @@ namespace game
         glColor4f(1, 1, 1, 1.0f);
     }
 
-    void drawrpgradar(fpsent *d, int w, int h)
+    // v0.1.25 (item 4): WoW-style radar icons. Hit-rects in virtual coords
+    // (hudV-tall space), written by drawrpgradar each frame it draws and
+    // cleared (-1) when it does not, so stale rects never eat clicks.
+    // rpg_radariconclick is called from rpg_doclick (client.cpp) before the
+    // world pick, mirroring the chat-tab click routing.
+    static float rpg_radar_char_rect[4] = {-1, -1, -1, -1};
+    static float rpg_radar_bag_rect[4] = {-1, -1, -1, -1};
+    static float rpg_radar_craft_rect[4] = {-1, -1, -1, -1};
+    static float rpg_radar_social_rect[4] = {-1, -1, -1, -1};
+    static float rpg_radar_zoomin_rect[4] = {-1, -1, -1, -1};
+    static float rpg_radar_zoomout_rect[4] = {-1, -1, -1, -1};
+    bool rpg_radariconclick(float vx, float vy)
+    {
+        if(!rpg::mapactive(getclientmap())) return false;
+        if(rpg_radar_char_rect[0] >= 0 && vx >= rpg_radar_char_rect[0] && vx < rpg_radar_char_rect[2] &&
+           vy >= rpg_radar_char_rect[1] && vy < rpg_radar_char_rect[3])
+        {
+            execute("rpgcharacter"); // same as C key: sync + show character sheet
+            return true;
+        }
+        if(rpg_radar_bag_rect[0] >= 0 && vx >= rpg_radar_bag_rect[0] && vx < rpg_radar_bag_rect[2] &&
+           vy >= rpg_radar_bag_rect[1] && vy < rpg_radar_bag_rect[3])
+        {
+            execute("rpginventory"); // same as I key: sync + show inventory
+            return true;
+        }
+        if(rpg_radar_craft_rect[0] >= 0 && vx >= rpg_radar_craft_rect[0] && vx < rpg_radar_craft_rect[2] &&
+           vy >= rpg_radar_craft_rect[1] && vy < rpg_radar_craft_rect[3])
+        {
+            execute("rpgcraft"); // v0.1.35: minimap crafting icon, syncs + shows craft window
+            return true;
+        }
+        if(rpg_radar_social_rect[0] >= 0 && vx >= rpg_radar_social_rect[0] && vx < rpg_radar_social_rect[2] &&
+           vy >= rpg_radar_social_rect[1] && vy < rpg_radar_social_rect[3])
+        {
+            execute("rpgsocial"); // same as O key: request fresh data + show social window
+            return true;
+        }
+        // Nov 1 frame: zoom buttons (glyphs baked into the art's two small
+        // upper-right sockets). Same funnel as the cluster icons (left
+        // clicks only, menu owns the mouse when open). Clicking at either
+        // end of the range still eats the click; the index clamps.
+        if(rpg_radar_zoomin_rect[0] >= 0 && vx >= rpg_radar_zoomin_rect[0] && vx < rpg_radar_zoomin_rect[2] &&
+           vy >= rpg_radar_zoomin_rect[1] && vy < rpg_radar_zoomin_rect[3])
+        {
+            if(rpg_radarzoomidx < 3) rpg_radarzoomidx++;
+            return true;
+        }
+        if(rpg_radar_zoomout_rect[0] >= 0 && vx >= rpg_radar_zoomout_rect[0] && vx < rpg_radar_zoomout_rect[2] &&
+           vy >= rpg_radar_zoomout_rect[1] && vy < rpg_radar_zoomout_rect[3])
+        {
+            if(rpg_radarzoomidx > 0) rpg_radarzoomidx--;
+            return true;
+        }
+        return false;
+    }
+
+    // TEST-ONLY (harness): recorded radar-button rect for rpgtestradarclick.
+    // 0=char, 1=bag, 2=craft, 3=social, 4=zoomin, 5=zoomout. False when the
+    // index is bad or the rect was never recorded (drawrpgradar clears it
+    // to -1 when the radar is not drawn).
+    bool rpg_radarrect(int i, float *r)
+    {
+        const float *src = NULL;
+        switch(i)
+        {
+            case 0: src = rpg_radar_char_rect; break;
+            case 1: src = rpg_radar_bag_rect; break;
+            case 2: src = rpg_radar_craft_rect; break;
+            case 3: src = rpg_radar_social_rect; break;
+            case 4: src = rpg_radar_zoomin_rect; break;
+            case 5: src = rpg_radar_zoomout_rect; break;
+            default: return false;
+        }
+        if(!src || src[0] < 0) return false;
+        r[0] = src[0]; r[1] = src[1]; r[2] = src[2]; r[3] = src[3];
+        return true;
+    }
+
+    // Bundle (Ed, Oct 28, WoW-style buff row): one icon per ACTIVE buff
+    // type at the top of the screen, extending LEFT from the minimap's
+    // left edge (the cluster leaves the top strip left of the ring free).
+    // Icon is the buff's own crafting/item icon (base cell_draught /
+    // cell_tonic — buff rows store magnitude, not tier, so the base icon
+    // is the correct per-type choice). Timer is whole minutes from the
+    // server-clock expiry ("59m"), so it updates exactly once per minute
+    // by construction. Icons vanish on expiry (pruned here + server sync)
+    // and on logout (server clears buffs on disconnect; the next map
+    // load re-syncs empty). Gate is mapactive + alive, NOT showradar:
+    // buff status stays visible even if the player hides the minimap.
+    void drawrpgbuffrow(fpsent *d, int w, int h)
     {
         if(!rpg::mapactive(getclientmap())) return;
         if(d->state == CS_DEAD || d->state == CS_SPECTATOR) return;
-        if(!showradar) return;
+        int attrs[8], exps[8], mags[8];
+        int n = rpg::clientbufflist(attrs, exps, mags, 8);
+        if(n <= 0) return;
+        // Ed's frame art (Oct 28): the row ends one gap left of the
+        // COMPOSITE's left edge (rpg_mmgeom), not the old ring box —
+        // the art extends past the ring on both sides, and the top
+        // box would otherwise collide with the row. Top unchanged
+        // (compy = s/20 = composite top).
+        float s, compx, compy, comp, ringcx, ringcy, mapx, mapy;
+        rpg_mmgeom(w, h, s, compx, compy, comp, ringcx, ringcy, mapx, mapy);
+        float x = compx, y = compy;
+        float B = 94.0f, igap = 12.0f, marg = 24.0f; // B ~= 40px at 768 (Ed's 32-48px spec)
+        float total = n*B + (n-1)*igap;
+        float startx = x - marg - total; // right-aligned: row ends one gap left of the ring
+        int now = (int)time(NULL);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-        int s = 1800/4, x = 1800*w/h - s - s/10, y = s/10;
+        glColor4f(1, 1, 1, 1.0f);
+        loopi(n)
+        {
+            const char *tex = NULL;
+            // v0.1.37 (Ed): plain per-type bottles, NO background — no cell
+            // frame, no rarity backdrop. Tier backgrounds stay inventory-only.
+            if(attrs[i] == rpg::ATTR_STRENGTH) tex = "packages/ui/rpg/icons/icon_buff_strength.png";
+            else if(attrs[i] == rpg::ATTR_VITALITY) tex = "packages/ui/rpg/icons/icon_buff_vitality.png";
+            else continue; // no display icon defined for this buff type yet
+            float ix = startx + i*(B + igap);
+            // v0.1.41 prep (Ed, Oct 31): drop shadow so the clear-glass
+            // bottles read against bright backgrounds. rpg_drawtexuv forces
+            // white, so the shadow pass goes through drawquad directly:
+            // same texture, black, offset down-right, then the real icon
+            // on top. No blur (that would need a new asset); the offset
+            // silhouette is the shadow. Values: offset (8, 10) virtual
+            // units (~3-4px at 768p height), black at 0.65 alpha. The
+            // shadow ends 8 units before the next icon (igap 12), so rows
+            // never bleed into each other. Solid backing plate stays the
+            // fallback if this does not read in game.
+            glBindTexture(GL_TEXTURE_2D, rpg_loadtex(tex)->id);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            glColor4f(0, 0, 0, 0.65f);
+            drawquad(ix + 8.0f, y + 10.0f, B, B, 0, 0, 1, 1, false, false);
+            glColor4f(1, 1, 1, 1.0f);
+            glBindTexture(GL_TEXTURE_2D, rpg_loadtex(tex)->id);
+            rpg_drawtexuv(ix, y, B, B, 0, 0, 1, 1);
+            int mins = (exps[i] - now + 59) / 60; // ceil: 3599s -> 60m, 60s -> 1m
+            if(mins < 1) mins = 1;
+            defformatstring(tbuf)("%dm", mins);
+            rpg_hudtextc(tbuf, ix + B*0.5f, y + B + 16.0f, 22.0f);
+        }
+        // v0.1.37 (Ed): hover tooltip shows the actual bonus, magnitude first.
+        // Hit-test uses the RPG free cursor (screen px -> virtual coords):
+        // g3d_cursorpos is dead-center whenever no 2D menu is open, so it
+        // cannot drive HUD hover in normal play. Skip while a menu owns the
+        // mouse, while editing, or while RMB steering hides the cursor.
+        {
+            extern bool rpg_rmbsteering();
+            if(editmode || g3d_gui2dopen() || rpg_rmbsteering()) return;
+            float pcx = 0, pcy = 0; rpg::cursorget(pcx, pcy);
+            float vscale = hudvirtualheight(h)/h;
+            float vx = pcx*vscale, vy = pcy*vscale;
+            int hover = -1;
+            loopi(n)
+            {
+                float ix = startx + i*(B + igap);
+                if(vx >= ix && vx < ix + B && vy >= y && vy < y + B) { hover = i; break; }
+            }
+            if(hover < 0) return;
+            const char *aname = rpg::attrname(attrs[hover]);
+            if(!aname || !aname[0]) return;
+            defformatstring(tstr)("+%d %s", mags[hover], aname);
+            float tpxh = 26.0f, tpad = 14.0f;
+            float save = gtextscale;
+            float baseh = (curfont && curfont->scale > 0) ? float(curfont->scale) : 59.0f;
+            settextscale(tpxh/baseh);
+            float wpx = text_widthf(tstr);
+            settextscale(save);
+            float tw = wpx + tpad*2, th = tpxh + tpad*2;
+            float X = w*hudvirtualheight(h)/h;
+            float tx = startx + hover*(B + igap) + B*0.5f - tw*0.5f;
+            if(tx < 10) tx = 10;
+            if(tx + tw > X - 10) tx = X - 10 - tw;
+            float ty = y + B + 44.0f; // below the timer line, clear of the icon
+            // v0.1.37 fix (headless proof): the first pass drew the box with
+            // rpg_fillrect, whose immediate-mode quads do not rasterize in
+            // this HUD path (same v0.1.8 chat-plate lesson), so no plate or
+            // border appeared at all. Texture-backed rpg_solidquad (the chat
+            // plate's method) renders, and it resets GL color to white, so
+            // the text below draws at full brightness like the timers.
+            rpg_solidquad(tx, ty, tw, th, 0.08f, 0.08f, 0.12f, 0.95f);
+            rpg_solidquad(tx, ty, tw, 5.0f, 0.65f, 0.65f, 0.75f, 1.0f);
+            rpg_solidquad(tx, ty + th - 5.0f, tw, 5.0f, 0.65f, 0.65f, 0.75f, 1.0f);
+            rpg_solidquad(tx, ty, 5.0f, th, 0.65f, 0.65f, 0.75f, 1.0f);
+            rpg_solidquad(tx + tw - 5.0f, ty, 5.0f, th, 0.65f, 0.65f, 0.75f, 1.0f);
+            glColor4f(1, 1, 1, 1.0f); // rpg_hudtext inherits GL color
+            rpg_hudtext(tstr, int(tx + tpad), int(ty + tpad), tpxh);
+        }
+    }
+
+    void drawrpgradar(fpsent *d, int w, int h)
+    {
+        if(!rpg::mapactive(getclientmap())) { rpg_radar_char_rect[0] = rpg_radar_bag_rect[0] = rpg_radar_craft_rect[0] = rpg_radar_social_rect[0] = rpg_radar_zoomin_rect[0] = rpg_radar_zoomout_rect[0] = -1; return; }
+        if(d->state == CS_DEAD || d->state == CS_SPECTATOR) { rpg_radar_char_rect[0] = rpg_radar_bag_rect[0] = rpg_radar_craft_rect[0] = rpg_radar_social_rect[0] = rpg_radar_zoomin_rect[0] = rpg_radar_zoomout_rect[0] = -1; return; }
+        if(!showradar) { rpg_radar_char_rect[0] = rpg_radar_bag_rect[0] = rpg_radar_craft_rect[0] = rpg_radar_social_rect[0] = rpg_radar_zoomin_rect[0] = rpg_radar_zoomout_rect[0] = -1; return; }
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        // Ed's frame art (Nov 1 redesign): the map rect stays s x s (427, as
+        // since v0.1.31) but is now CENTERED on the art's ring center,
+        // and the frame texture is drawn over the whole composite
+        // (rpg_mmgeom), not over the map rect. The fan is the window's
+        // bounding circle (see rpg_drawminimap), markers clamp inside
+        // the window, and the player arrow uses the map rect
+        // center (= ring center) as before.
+        float s, compx, compy, comp, ringcx, ringcy, mapx, mapy;
+        rpg_mmgeom(w, h, s, compx, compy, comp, ringcx, ringcy, mapx, mapy);
+        float x = mapx, y = mapy;
         glColor4f(1, 1, 1, minimapalpha);
         if(minimapalpha >= 1) glDisable(GL_BLEND);
         bindminimap();
         rpg_drawminimap(d, x, y, s); // full-map scale (Oct 19): whole map inside the ring
         if(minimapalpha >= 1) glEnable(GL_BLEND);
-        // RPG frame art (Oct 19): dark stone ring, rope border, silver studs,
-        // brass inner rim (packages/ui/rpg/hud/radar_frame.png) — the user's
-        // approved replacement for the rejected silver fang-ring art.
+        // Ed's own frame art (Nov 1 redesign, converted to RGBA in
+        // packages/ui/rpg/hud/radar_frame.png): ring + top clock box +
+        // four large button circles + two small zoom sockets, drawn over
+        // the full composite rect. The window is transparent, so the fan
+        // shows through it; the art's own circles are the button
+        // backings (no code-drawn backings below).
         glBindTexture(GL_TEXTURE_2D, rpg_loadtex("packages/ui/rpg/hud/radar_frame.png")->id);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         glColor4f(1, 1, 1, radartexalpha);
-        drawradar(x, y, s);
+        drawradar(compx, compy, comp);
         glColor4f(1, 1, 1, 1.0f);
 
         float msize = s*0.06f, qsize = s*0.09f;
@@ -3108,6 +4738,89 @@ namespace game
             glEnd();
             glColor4f(1, 1, 1, 1.0f);
         }
+
+        // Ed's frame art (Nov 1 redesign): icons sit ON his circles — the
+        // circles ARE the backings, so no icon_backing_circle draws
+        // at all. Each icon is 0.82x its circle's dark diameter, so
+        // the dark interior and the metal rim stay visible around
+        // it. Mapping (Ed): character -> lower-left, bag ->
+        // lower-right, crafting -> bottom-center-right, social ->
+        // bottom-center-left (the reserved slot, filled Nov 27).
+        // Nov 27: these centers are MEASURED from the frame art
+        // itself (dark-disc components in radar_frame.png), not
+        // estimated — the art's circles sit ~2 screen px above the
+        // old estimates, and social sits 1.8px left of the exact
+        // crafting mirror (0.3523), so the constants are the true
+        // disc centers and the icons sit centered in their circles.
+        // The clock text goes in the art's top black
+        // inset box, centered; the code-drawn bottom time box is
+        // GONE entirely. The two small upper-right sockets are the
+        // zoom buttons (glyphs baked into the art): their hit-rects
+        // use the same 0.82x convention.
+        {
+            float chx = compx + 0.1529f*comp, chy = compy + 0.7600f*comp, chz = 0.82f*0.1435f*comp;
+            float bgx = compx + 0.8375f*comp, bgy = compy + 0.7592f*comp, bgz = 0.82f*0.1435f*comp;
+            float crx = compx + 0.6477f*comp, cry = compy + 0.8941f*comp, crz = 0.82f*0.1435f*comp;
+            float sox = compx + 0.3439f*comp, soy = compy + 0.8943f*comp, soz = 0.82f*0.1435f*comp;
+            float zpx = compx + 0.8138f*comp, zpy = compy + 0.2185f*comp, zpz = 0.82f*0.0877f*comp;
+            float zmx = compx + 0.8589f*comp, zmy = compy + 0.3018f*comp, zmz = 0.82f*0.0877f*comp;
+            rpg_radar_char_rect[0] = chx - chz*0.5f; rpg_radar_char_rect[1] = chy - chz*0.5f;
+            rpg_radar_char_rect[2] = chx + chz*0.5f; rpg_radar_char_rect[3] = chy + chz*0.5f;
+            rpg_radar_bag_rect[0] = bgx - bgz*0.5f; rpg_radar_bag_rect[1] = bgy - bgz*0.5f;
+            rpg_radar_bag_rect[2] = bgx + bgz*0.5f; rpg_radar_bag_rect[3] = bgy + bgz*0.5f;
+            rpg_radar_craft_rect[0] = crx - crz*0.5f; rpg_radar_craft_rect[1] = cry - crz*0.5f;
+            rpg_radar_craft_rect[2] = crx + crz*0.5f; rpg_radar_craft_rect[3] = cry + crz*0.5f;
+            rpg_radar_social_rect[0] = sox - soz*0.5f; rpg_radar_social_rect[1] = soy - soz*0.5f;
+            rpg_radar_social_rect[2] = sox + soz*0.5f; rpg_radar_social_rect[3] = soy + soz*0.5f;
+            rpg_radar_zoomin_rect[0] = zpx - zpz*0.5f; rpg_radar_zoomin_rect[1] = zpy - zpz*0.5f;
+            rpg_radar_zoomin_rect[2] = zpx + zpz*0.5f; rpg_radar_zoomin_rect[3] = zpy + zpz*0.5f;
+            rpg_radar_zoomout_rect[0] = zmx - zmz*0.5f; rpg_radar_zoomout_rect[1] = zmy - zmz*0.5f;
+            rpg_radar_zoomout_rect[2] = zmx + zmz*0.5f; rpg_radar_zoomout_rect[3] = zmy + zmz*0.5f;
+            glColor4f(1, 1, 1, 1.0f);
+            glBindTexture(GL_TEXTURE_2D, rpg_loadtex("packages/ui/rpg/hud/icon_radar_char.png")->id);
+            rpg_drawtexuv(chx - chz*0.5f, chy - chz*0.5f, chz, chz, 0, 0, 1, 1);
+            glBindTexture(GL_TEXTURE_2D, rpg_loadtex("packages/ui/rpg/hud/icon_radar_bag.png")->id);
+            rpg_drawtexuv(bgx - bgz*0.5f, bgy - bgz*0.5f, bgz, bgz, 0, 0, 1, 1);
+            // Craft button (Ed, Oct 28): white-outlined hammer icon,
+            // NOT the potion texture — the potion art is the buff icon
+            // and was confusing on the button, and the anvil was hard
+            // to see on the dark circle. Ed picked the hammer.
+            // (packages/ui/rpg/hud/icon_radar_craft_hammer.png, 64x64
+            // RGBA, glyph 42x50 with a white rim) draws at the same
+            // 0.82x size as the char/bag icons so it fills its ring
+            // the same way; the potion texture is untouched and stays
+            // the buff icon only.
+            glBindTexture(GL_TEXTURE_2D, rpg_loadtex("packages/ui/rpg/hud/icon_radar_craft_hammer.png")->id);
+            rpg_drawtexuv(crx - crz*0.5f, cry - crz*0.5f, crz, crz, 0, 0, 1, 1);
+            // Social button (Nov 27): two-person glyph in the reserved
+            // bottom-center-left circle, same 0.82x size and style as
+            // the other cluster icons. Click runs rpgsocial, the same
+            // command the O key calls.
+            glBindTexture(GL_TEXTURE_2D, rpg_loadtex("packages/ui/rpg/hud/icon_radar_social.png")->id);
+            rpg_drawtexuv(sox - soz*0.5f, soy - soz*0.5f, soz, soz, 0, 0, 1, 1);
+            // Clock in the top inset box (white on the art's black
+            // panel; inset height 0.1116 of the composite). Ed, Oct 28:
+            // 12-hour with AM/PM (not 24-hour), one size step bigger,
+            // and bold. The engine has no discrete font-size steps, so
+            // one step is defined here as 0.58 -> 0.68 of inset height.
+            // The engine also has NO bold font (no bold face in
+            // packages/fonts, no bold flag in the text renderer), so
+            // bold is a faithful double-draw: the same string twice,
+            // offset half a screen pixel each side of center, which
+            // thickens the strokes without shifting the centered
+            // position. %I/%p give 12-hour with AM/PM; midnight 00:xx
+            // renders 12:xx AM, noon 12:xx PM. Ed, Oct 28: text nudged
+            // down 0.01 of the composite (about 2-3 screen px at
+            // 768p) from the inset center, 0.0762 -> 0.0862.
+            time_t now = time(NULL);
+            struct tm *lt = localtime(&now);
+            char tbuf[16] = "12:00 AM";
+            if(lt) strftime(tbuf, sizeof(tbuf), "%I:%M %p", lt);
+            float cpxh = 0.68f*0.1116f*comp;
+            float coff = 0.5f*hudvirtualheight(h)/h; // half a screen pixel each side
+            rpg_hudtextc(tbuf, compx + 0.4992f*comp - coff, compy + 0.0862f*comp, cpxh);
+            rpg_hudtextc(tbuf, compx + 0.4992f*comp + coff, compy + 0.0862f*comp, cpxh);
+        }
     }
 
 
@@ -3139,8 +4852,8 @@ namespace game
     VARP(showtimers, 0, 1, 1);
     void drawtimers(fpsent *d, int w, int h)
     {
-        float cs = 0.06f*1800*w/h, blend = 1;
-        int rs = 1800/4, cx = 1800*w/h-(needminimap(!d->isInfected()) ? rs+cs/2 : 0)-rs/10, cy = cs+rs/10;
+        float cs = 0.06f*hudvirtualheight(h)*w/h, blend = 1;
+        int rs = 1800/4, cx = int(hudvirtualheight(h)*w/h)-(needminimap(!d->isInfected()) ? rs+cs/2 : 0)-rs/10, cy = cs+rs/10;
         vec colour(colorteam[dteamnum(d)][0], colorteam[dteamnum(d)][1], colorteam[dteamnum(d)][2]);
         if(m_timed)
         {
@@ -3169,6 +4882,212 @@ namespace game
         else if(ispaused()) drawprogress(cx, cy, 0, 1, cs, false, true, true, colour, blend*0.75f, 1.f, 0.5f, "PAUSED"); // paused
     }
 
+    // Battlegrounds (v0.1.40): top banners for CTF on RPG maps. Ed's rule
+    // (Oct 28): the battleground HUD is the RPG HUD plus mode banners on
+    // top, nothing else changed. The band is the vacant FPS scorebar band
+    // (suppressed on RPG maps), sized to end before the minimap cluster's
+    // left edge and clear the top-left feed. Team names are deliberately
+    // NOT drawn as text (stock names are zombie-shooter names); teams read
+    // by color + score + flag status until the medieval art pass renames
+    // them. All banner state is already on the client: no new protocol.
+    // Battleground score band (v0.1.47 notes fix 8): the stock scorebar
+    // art (data/hud/scorebar.png) is gunmetal + rivets + blood — the
+    // "too metal" look Ed called out. The fantasy band is built from
+    // the same solid-quad + gold-trim idiom as the target plate and the
+    // queue CANCEL button: a dark wood plate, team-colour wings, gold
+    // trim top and bottom. Same geometry as the old band, so the title,
+    // timer and score text keep their coordinates.
+    static void drawbgfantasyband(float barx, float bary, float barw, float barh, float wingw)
+    {
+        rpg_solidquad(barx, bary, barw, barh, 0.10f, 0.08f, 0.07f, 0.92f); // dark wood plate
+        rpg_solidquad(barx, bary, wingw, barh, colorteam[0][0], colorteam[0][1], colorteam[0][2], 0.85f); // Wolf wing
+        rpg_solidquad(barx+barw-wingw, bary, wingw, barh, colorteam[1][0], colorteam[1][1], colorteam[1][2], 0.85f); // Raven wing
+        rpg_solidquad(barx, bary, barw, 3, 0.95f, 0.75f, 0.25f, 1.0f); // gold trim, top
+        rpg_solidquad(barx, bary+barh-3, barw, 3, 0.95f, 0.75f, 0.25f, 1.0f); // gold trim, bottom
+        rpg_solidquad(barx+wingw-2, bary, 2, barh, 0.95f, 0.75f, 0.25f, 0.8f); // gold divider, left wing
+        rpg_solidquad(barx+barw-wingw, bary, 2, barh, 0.95f, 0.75f, 0.25f, 0.8f); // gold divider, right wing
+    }
+
+    void drawctfbanners(fpsent *d, int w, int h)
+    {
+        if(!m_ctf || !rpg::mapactive(getclientmap())) return;
+        float X = w*hudvirtualheight(h)/h;
+        float s, compx, compy, comp, ringcx, ringcy, mapx, mapy;
+        rpg_mmgeom(w, h, s, compx, compy, comp, ringcx, ringcy, mapx, mapy);
+        float barw = min(1536.0f, 2.0f*(compx - X/2.0f) - 40.0f);
+        if(barw < 400) return; // too narrow to be useful; skip rather than overlap
+        float barh = 128.0f, barx = X/2.0f - barw/2.0f, bary = 10.0f;
+        float wingw = min(576.0f, barw*0.375f);
+        drawbgfantasyband(barx, bary, barw, barh, wingw);
+        int s1 = cmode ? cmode->getteamscoreflag(1) : 0;
+        int s2 = cmode ? cmode->getteamscoreflag(2) : 0;
+        int f1 = cmode ? cmode->getflagstatus(1) : -1;
+        int f2 = cmode ? cmode->getflagstatus(2) : -1;
+        static const char *flagstat[3] = { "AT BASE", "CARRIED", "DROPPED" };
+        int secs = maplimit > 0 ? max(maplimit-lastmillis, 0)/1000 : -1;
+        pushfont(); setfont("default"); settextscale(0.7f);
+        draw_textx("CAPTURE THE FLAG", X/2.0f, bary+40, 255, 255, 255, 255, TEXT_CENTER_UP);
+        settextscale(1.f); popfont();
+        // v0.1.47 notes fix 8: timer + scores in the default (fantasy)
+        // font, not the LED digit font; scale 1.2 (down from 1.4/1.5)
+        // because the default face runs wider than the digit face.
+        pushfont(); setfont("default"); settextscale(1.2f);
+        if(secs >= 0) draw_textx("%d:%02d", X/2.0f, bary+110, 255, 255, 255, 255, TEXT_CENTER_UP, -1, -1, secs/60, secs%60);
+        else draw_textx("--:--", X/2.0f, bary+110, 255, 255, 255, 255, TEXT_CENTER_UP);
+        settextscale(1.f); popfont();
+        pushfont(); setfont("default"); settextscale(1.2f);
+        draw_textx("%d", barx+wingw/2, bary+70, colorteam[0][0]*255.f, colorteam[0][1]*255.f, colorteam[0][2]*255.f, 255, TEXT_CENTER_UP, -1, -1, s1);
+        draw_textx("%d", barx+barw-wingw/2, bary+70, colorteam[1][0]*255.f, colorteam[1][1]*255.f, colorteam[1][2]*255.f, 255, TEXT_CENTER_UP, -1, -1, s2);
+        settextscale(1.f); popfont();
+        if(f1 >= 0 && f1 < 3)
+        {
+            pushfont(); setfont("default"); settextscale(0.6f);
+            draw_textx(flagstat[f1], barx+wingw/2, bary+115, 255, 255, 255, 255, TEXT_CENTER_UP);
+            settextscale(1.f); popfont();
+        }
+        if(f2 >= 0 && f2 < 3)
+        {
+            pushfont(); setfont("default"); settextscale(0.6f);
+            draw_textx(flagstat[f2], barx+barw-wingw/2, bary+115, 255, 255, 255, 255, TEXT_CENTER_UP);
+            settextscale(1.f); popfont();
+        }
+    }
+
+    // Battlegrounds KOTH/TFF banners (Nov 6): same top band as the CTF
+    // banner (vacant FPS scorebar band on RPG maps), driven by the
+    // N_BG_POINT state in client.cpp — no new protocol beyond that
+    // message. Team numbers are the mode score: KOTH hold time as
+    // m:ss, TFF points. The chip row under the band names every live
+    // point in its owner's colour (blue Wolf / red Raven / grey
+    // neutral) and appends the live capture % while a team is taking
+    // a point it does not own. No state is kept here: a stale point
+    // table cannot draw, because the call site gates on the live mode.
+    void drawbgpointbanners(fpsent *d, int w, int h)
+    {
+        if(!(m_koth || m_tff) || !rpg::mapactive(getclientmap())) return;
+        float X = w*hudvirtualheight(h)/h;
+        float s, compx, compy, comp, ringcx, ringcy, mapx, mapy;
+        rpg_mmgeom(w, h, s, compx, compy, comp, ringcx, ringcy, mapx, mapy);
+        float barw = min(1536.0f, 2.0f*(compx - X/2.0f) - 40.0f);
+        if(barw < 400) return; // too narrow to be useful; skip rather than overlap
+        float barh = 128.0f, barx = X/2.0f - barw/2.0f, bary = 10.0f;
+        float wingw = min(576.0f, barw*0.375f);
+        drawbgfantasyband(barx, bary, barw, barh, wingw);
+        int secs = maplimit > 0 ? max(maplimit-lastmillis, 0)/1000 : -1;
+        pushfont(); setfont("default"); settextscale(0.7f);
+        draw_textx(m_koth ? "KING OF THE HILL" : "TEAM FREE-FOR-ALL", X/2.0f, bary+40, 255, 255, 255, 255, TEXT_CENTER_UP);
+        settextscale(1.f); popfont();
+        // v0.1.47 notes fix 8: timer + scores in the default (fantasy)
+        // font, not the LED digit font; scale 1.2 (down from 1.4/1.5)
+        // because the default face runs wider than the digit face.
+        pushfont(); setfont("default"); settextscale(1.2f);
+        if(secs >= 0) draw_textx("%d:%02d", X/2.0f, bary+110, 255, 255, 255, 255, TEXT_CENTER_UP, -1, -1, secs/60, secs%60);
+        else draw_textx("--:--", X/2.0f, bary+110, 255, 255, 255, 255, TEXT_CENTER_UP);
+        settextscale(1.f); popfont();
+        pushfont(); setfont("default"); settextscale(1.2f);
+        if(m_koth)
+        {
+            draw_textx("%d:%02d", barx+wingw/2, bary+70, colorteam[0][0]*255.f, colorteam[0][1]*255.f, colorteam[0][2]*255.f, 255, TEXT_CENTER_UP, -1, -1, bg_team_score[0]/60, bg_team_score[0]%60);
+            draw_textx("%d:%02d", barx+barw-wingw/2, bary+70, colorteam[1][0]*255.f, colorteam[1][1]*255.f, colorteam[1][2]*255.f, 255, TEXT_CENTER_UP, -1, -1, bg_team_score[1]/60, bg_team_score[1]%60);
+        }
+        else
+        {
+            draw_textx("%d", barx+wingw/2, bary+70, colorteam[0][0]*255.f, colorteam[0][1]*255.f, colorteam[0][2]*255.f, 255, TEXT_CENTER_UP, -1, -1, bg_team_score[0]);
+            draw_textx("%d", barx+barw-wingw/2, bary+70, colorteam[1][0]*255.f, colorteam[1][1]*255.f, colorteam[1][2]*255.f, 255, TEXT_CENTER_UP, -1, -1, bg_team_score[1]);
+        }
+        settextscale(1.f); popfont();
+        // Point chips: one slot per live point, centred in its slot.
+        if(bg_npoints > 0)
+        {
+            pushfont(); setfont("default"); settextscale(0.55f);
+            loopi(bg_npoints)
+            {
+                const bgpointinfo &pt = bg_points[i];
+                float cx = barx + barw*(i+0.5f)/bg_npoints;
+                int r = 160, g = 160, b = 160;
+                if(pt.owner == 1) { r = colorteam[0][0]*255.f; g = colorteam[0][1]*255.f; b = colorteam[0][2]*255.f; }
+                else if(pt.owner == 2) { r = colorteam[1][0]*255.f; g = colorteam[1][1]*255.f; b = colorteam[1][2]*255.f; }
+                string chiptxt;
+                if(pt.capteam >= 1 && pt.capteam <= 2 && pt.capteam != pt.owner) formatstring(chiptxt)("%s %d%%", bg_point_name(i), pt.capprog/10);
+                else copystring(chiptxt, bg_point_name(i));
+                draw_textx(chiptxt, cx, bary+barh+8, r, g, b, 255, TEXT_CENTER_UP);
+            }
+            settextscale(1.f); popfont();
+        }
+    }
+
+    // Battleground queue Cancel button (v0.1.41, Ed's pick Oct 31):
+    // fixed geometry in the overlay's virtual space (y down from top,
+    // X = w*hudV/h wide, same space as the title/mode/time lines).
+    // 320 wide comfortably holds "CANCEL" at default 0.8 with padding
+    // (worst-case cap advances bound it under 240); 80 tall gives the
+    // 57-tall label room to breathe. Top at 240 = one overlay
+    // line-step below the time line (180) with a 22-unit gap under
+    // the time text (digit font 32 tall at 1.2 = 38, bottom 218).
+    static const float bgcancel_w = 320.0f, bgcancel_h = 80.0f, bgcancel_y = 240.0f;
+    static void bgcancelrect(float X, float &bx, float &by, float &bw, float &bh)
+    {
+        bw = bgcancel_w; bh = bgcancel_h;
+        bx = X/2.0f - bw/2.0f; by = bgcancel_y;
+    }
+
+    // menukey hook (3dgui.cpp): left-click first refusal for the queue
+    // Cancel button. Returns true only when the click actually lands
+    // on the button while a queue is active and no cancel was already
+    // sent: then the click is consumed (the MOUSE1 attack bind never
+    // fires) and the cancel is sent. Anything else returns false and
+    // input flows on untouched. The overlay clears locally at once;
+    // the server ack re-clears it (idempotent). If the click raced the
+    // changemap tick, the server ignores it (queue already gone) and
+    // the client is in the match anyway — leaving a match is separate
+    // work, out of scope.
+    // Shared queue-cancel core (FIX, queue mouse, Nov 14): the state
+    // reset + input restore + N_BG_CANCEL send, used by both the Cancel
+    // button click (which first checks the mouse is over the button)
+    // and the Escape key (which cancels unconditionally). Returns true
+    // if a live queue was cancelled.
+    bool bgqueuedocancel()
+    {
+        if(bgqueue_until <= lastmillis || bgqueue_cancel_sent) return false;
+        bgqueue_cancel_sent = true;
+        bgqueue_until = 0; bgqueue_mode = 0;
+        if(bgqueue_cursorfreed) { bgqueue_cursorfreed = false; grabinput = true; inputgrab(true); }
+        addmsg(N_BG_CANCEL, "r");
+        return true;
+    }
+    ICOMMAND(bgqueuecancel, "", (), { intret(bgqueuedocancel() ? 1 : 0); });
+    ICOMMAND(bgqueueactive, "", (), { intret(bgqueue_until > lastmillis ? 1 : 0); });
+    bool bgqueuecancelclick()
+    {
+        if(bgqueue_until <= lastmillis || bgqueue_cancel_sent) return false;
+        int mx = 0, my = 0;
+        SDL_GetMouseState(&mx, &my);
+        int ww = 0, hh = 0;
+        if(screen) SDL_GetWindowSize(screen, &ww, &hh);
+        if(!ww || !hh) return false;
+        float X = ww*hudvirtualheight(hh)/hh;
+        float bx, by, bw, bh;
+        bgcancelrect(X, bx, by, bw, bh);
+        float vx = mx*hudvirtualheight(hh)/hh, vy = my*hudvirtualheight(hh)/hh;
+        if(vx < bx || vx > bx+bw || vy < by || vy > by+bh) return false;
+        return bgqueuedocancel();
+    }
+
+    ICOMMAND(bgleave, "", (), {
+        // Leave-match trigger (BG cluster, Nov 3): bound to L. Only opens
+        // the confirm dialog during a battleground match (any BG mode);
+        // outside a match it is a no-op with a console note.
+        if(m_ctf || m_koth || m_tff) executestr("showgui bgleaveconfirm");
+        else conoutf("Not in a battleground.");
+    });
+    ICOMMAND(bgleaveconfirm, "", (), {
+        // Confirm dialog LEAVE button: send the leave request, close the
+        // dialog. The server discards our pending tally and acks with
+        // N_BG_LEFT, which disconnects us (voluntary leave, not a kick).
+        addmsg(N_BG_LEAVE, "r");
+        cleargui(1);
+    });
+
     void gameplayhud(int w, int h)
     {
         fpsent *d = hudplayer();
@@ -3180,7 +5099,7 @@ namespace game
         }
 
         glPushMatrix();
-        glScalef(h/1800.0f, h/1800.0f, 1);
+        glScalef(h/hudvirtualheight(h), h/hudvirtualheight(h), 1);
 
         if(player1->state==CS_SPECTATOR)
         {
@@ -3191,25 +5110,125 @@ namespace game
             fpsent *f = followingplayer();
             text_bounds(f ? colorname(f) : " ", fw, fh);
             fh = max(fh, ph);
-            draw_text("SPECTATOR", w*1800/h - tw - pw, 1200 - th - fh);
-            if(f) draw_text(colorname(f), w*1800/h - fw - pw, 1200 - fh);
+            draw_text("SPECTATOR", w*hudvirtualheight(h)/h - tw - pw, 1200 - th - fh);
+            if(f) draw_text(colorname(f), w*hudvirtualheight(h)/h - fw - pw, 1200 - fh);
         }
 
         // RPG: the mode score bar is FPS furniture; hidden on RPG maps only.
         // FPS/battleground modes are untouched (gate only suppresses on RPG maps).
         if(!rpg::mapactive(getclientmap()) && needscorebar(player1)) drawscorebar(d, w, h); // draw scorebar
 
+        // Battlegrounds (v0.1.40): mode banners live in the vacant scorebar
+        // band on RPG maps when the mode is CTF (the FPS scorebar above is
+        // suppressed there, so the two never double-draw).
+        if(m_ctf && rpg::mapactive(getclientmap())) drawctfbanners(d, w, h);
+
+        // Battlegrounds (Nov 6): KOTH/TFF banners in the same band. Same
+        // geometry as the CTF banner; the team numbers are the mode score
+        // (KOTH hold time as m:ss, TFF points), and a chip row under the
+        // band shows every point's owner colour plus live capture %.
+        if((m_koth || m_tff) && rpg::mapactive(getclientmap())) drawbgpointbanners(d, w, h);
+
+        // Battlegrounds (v0.1.40): queue + start countdowns. The queue
+        // shows on the RPG map (top-center is free there: no banners
+        // in RPG mode); the start countdown is big center-screen over
+        // the paused match map. Both are client-local countdowns from
+        // the server's N_BG_QUEUE / N_BG_START receipt time.
+        if(bgqueue_until > lastmillis)
+        {
+            // The button needs a real cursor: free input while queued
+            // (mouse-look pauses for the 45s; WASD still moves). The
+            // engine re-grabs on window focus gain, so re-assert every
+            // frame; the else-branch below restores on queue end.
+            if(grabinput) { grabinput = false; inputgrab(false); }
+            bgqueue_cursorfreed = true;
+            float X = w*hudvirtualheight(h)/h;
+            int secs = (bgqueue_until - lastmillis + 999)/1000;
+            // v0.1.41 prep (Ed, Oct 31): the overlay reads as off-center in
+            // game photos. The centering math itself is sound (TEXT_CENTER_UP
+            // at X/2, proven centered in the headless queue screenshot), but
+            // two real defects made it LOOK off-center: (1) the mode label
+            // never rendered — digit_white has glyphs only for - . / 0-9 :
+            // (data/hud/digit_font.cfg), so "CAPTURE THE FLAG" was silently
+            // dropped and the timer line showed a bare "0:17"; (2) white
+            // text washes out against bright sky. Fix: the mode label gets
+            // its own centered line in the default font (visible), the time
+            // stays in digit_white, and every line gets TEXT_SHADOW. Each
+            // line is independently TEXT_CENTER_UP at X/2, so the block is
+            // centered by construction. (The start-countdown line below
+            // had the same digit_white letter-drop defect — fixed in
+            // the BG cluster by drawing it in the default font.)
+            pushfont(); setfont("default"); settextscale(0.8f);
+            draw_textx("BATTLEGROUND QUEUE", X/2.0f, 60, 255, 255, 255, 255, TEXT_CENTER_UP|TEXT_SHADOW);
+            settextscale(1.f); popfont();
+            pushfont(); setfont("default"); settextscale(0.8f);
+            draw_textx(bgqueue_mode == 7 ? "CAPTURE THE FLAG" : bgqueue_mode == 17 ? "KING OF THE HILL" : bgqueue_mode == 18 ? "TEAM FREE-FOR-ALL" : "BATTLEGROUND", X/2.0f, 120, 255, 255, 255, 255, TEXT_CENTER_UP|TEXT_SHADOW);
+            settextscale(1.f); popfont();
+            pushfont(); setfont("digit_white"); settextscale(1.2f);
+            draw_textx("%d:%02d", X/2.0f, 180, 255, 255, 255, 255, TEXT_CENTER_UP|TEXT_SHADOW, -1, -1, secs/60, secs%60);
+            settextscale(1.f); popfont();
+            // Cancel button (v0.1.41): fixed rect, centered, same
+            // TEXT_SHADOW style as the overlay lines. Click routing is
+            // game::bgqueuecancelclick via menukey (3dgui.cpp); this
+            // block only draws. The button lives only while the queue
+            // block runs: at changemap the overlay (and the button)
+            // is gone, so there is no cancel affordance once the
+            // match starts.
+            // Hover highlight (BG cluster, Nov 3): brighten the button
+            // while the free cursor sits over it, so the click target
+            // is unmistakable. Same mouse->virtual conversion as
+            // bgqueuecancelclick, using the draw block's own w/h.
+            float bx, by, bw, bh;
+            bgcancelrect(X, bx, by, bw, bh);
+            bool bgcancel_hover = false;
+            {
+                int hmx = 0, hmy = 0; SDL_GetMouseState(&hmx, &hmy);
+                float hvx = hmx*hudvirtualheight(h)/h, hvy = hmy*hudvirtualheight(h)/h;
+                bgcancel_hover = hvx >= bx && hvx <= bx+bw && hvy >= by && hvy <= by+bh;
+            }
+            // Solid quads via rpg_solidquad (BG cluster, Nov 3): the old
+            // glDisable + bare drawquad pair sampled the last-bound
+            // texture (digit_white, from the time line just above) and
+            // drew its atlas as the "glyph grid" under CANCEL instead
+            // of a solid box. Binding the 1x1 white texture makes the
+            // button a true solid box, and the hover brightening clean.
+            rpg_solidquad(bx, by, bw, bh, 1, 1, 1, bgcancel_hover ? 0.50f : 0.25f);
+            rpg_solidquad(bx+3, by+3, bw-6, bh-6, 0, 0, 0, bgcancel_hover ? 0.45f : 0.60f);
+            glColor4f(1, 1, 1, 1);
+            pushfont(); setfont("default"); settextscale(0.8f);
+            int btw = 0, bth = 0;
+            text_bounds("CANCEL", btw, bth);
+            draw_textx("CANCEL", X/2.0f, by + (bh + bth)/2.0f, 255, 255, 255, 255, TEXT_CENTER_UP|TEXT_SHADOW); // TEXT_CENTER_UP subtracts height, so the passed y is the text BOTTOM: (bh + bth)/2 centers it in the box (Ed, .46 note 1)
+            settextscale(1.f); popfont();
+        }
+        else if(bgqueue_cursorfreed)
+        {
+            // Queue ended (ack, changemap, or timer expiry): hand the
+            // mouse back exactly as it was.
+            bgqueue_cursorfreed = false;
+            grabinput = true; inputgrab(true);
+        }
+        if(bgstart_until > lastmillis)
+        {
+            float X = w*hudvirtualheight(h)/h;
+            int secs = (bgstart_until - lastmillis + 999)/1000;
+            pushfont(); setfont("default"); settextscale(2.5f);
+            draw_textx("MATCH STARTS IN %d", X/2.0f, hudvirtualheight(h)*0.5f, 255, 255, 255, 255, TEXT_CENTER_UP, -1, -1, secs);
+            settextscale(1.f); popfont();
+        }
+
         // RPG: the compass/radar is FPS furniture; hidden on RPG maps only.
         // FPS/battleground modes are untouched (gate only suppresses on RPG maps).
         if(!rpg::mapactive(getclientmap()) && needminimap(!d->isInfected())) drawradarfull(d, w, h); // draw minimap (FPS path untouched)
         // RPG: the radar is back on RPG maps as the PvE tracker (user design, Oct 19).
-        { extern int rpg_testforce; if(rpg_testforce || rpg::mapactive(getclientmap())) drawrpgradar(d, w, h); }
+        { extern int rpg_testforce; if(rpg_testforce || rpg::mapactive(getclientmap())) { drawrpgradar(d, w, h); drawrpgbuffrow(d, w, h); } }
         if(showtimers) drawtimers(d, w, h);
 
         if(d->state!=CS_EDITING)
         {
             if(d->state!=CS_SPECTATOR) drawhudicons(d, w, h);
             if(d->state!=CS_SPECTATOR) drawrpghud(d, w, h);
+            if(d->state!=CS_SPECTATOR) drawrpgnotice(w, h);
             if(d->state!=CS_SPECTATOR) drawrpgchat(d, w, h);
             if(d->state!=CS_SPECTATOR) { drawrpgtarget(w, h); drawrpgquest(w, h); drawrpgcursor(w, h); }
             if(cmode) cmode->drawhud(d, w, h);

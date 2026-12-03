@@ -1,5 +1,10 @@
 #include "game.h"
+#include "diaglog.h"
+#include "engine.h"
 #include "rpg/rpg.h"
+
+extern int hiddenplayermeshes; // armor swap: defined in engine/rendermodel.cpp
+extern int layerspawners; // MMO editor layer VAR (engine, world.cpp): show NPCs/mobs in edit mode
 
 #if defined(WITH_BULLET) && WITH_BULLET
 //extern vec ballPosition;
@@ -85,25 +90,156 @@ namespace game
 
     void preloadplayermodel()
     {
+        diaglog("preloadplayermodel: entry");
         // RPG maps are third-person only, so the first-person hudgun set
         // (mdl->quad) is never drawn there - skip it (load-time fix, Oct 22).
         // The vwep (hand weapon) IS drawn in third person; keep it.
         bool rpgmap = rpg::mapactive(getincomingmapname());
+        // Load-time fix (Nov 18, stdout.txt profiling): the armor preload
+        // below used to queue EVERY item's attach (both sexes, all three
+        // classes) - 37 models, ~30s of the ~60s load. On the RPG world
+        // map (rpg_01) the player is solo and can only wear their own
+        // class's armor, so preload only that class + the player's sex.
+        // Battleground maps keep the old behavior (bots wear random
+        // models), as does multiplayer or an unknown class.
+        bool bgmap = rpg::bgmap(getincomingmapname());
+        const char *playerclass = NULL; // "Ranger"|"Warrior"|"Magi", NULL = unknown
+        bool playermale = true;
+        const playermodelinfo *pmi = getplayermodelinfo(playermodel);
+        if(pmi && pmi->ffa && pmi->ffa[0])
+        {
+            if(strstr(pmi->ffa, "ranger")) playerclass = "Ranger";
+            else if(strstr(pmi->ffa, "warrior")) playerclass = "Warrior";
+            else if(strstr(pmi->ffa, "wizard") || strstr(pmi->ffa, "sorceress")) playerclass = "Magi";
+            playermale = !strstr(pmi->ffa, "_female");
+        }
+        bool filterarmor = rpgmap && !bgmap && playerclass && !multiplayer(false);
+        // Shoulder (Nov 16, Ed: shoulders replace the visible cape):
+        // the pauldron pair is preloaded by the data-driven loop below
+        // (it reads every item's attach path), so no explicit preload
+        // is needed here. The cape is stats-only now and renders nothing,
+        // so it is no longer preloaded either.
+        // Armor attach preload (Nov 11, Ed's equip-freeze fix): the
+        // armor attach models were NOT preloaded, so the first equip of
+        // each piece loaded its IQM + textures synchronously in the
+        // render thread (~3s freeze per piece). Queue every attach path
+        // in the item table here, so the cost lands on the loading
+        // screen (with progress) instead. Boots split into _l/_r, same
+        // as the render code. Data-driven: when Warrior mail / Magi
+        // cloth gain attach models, they preload automatically with no
+        // code change. RPG maps only (attaches never render on FPS
+        // maps). The shoulder pauldron preloads here the same way.
+        if(rpgmap)
+        {
+            loopi(rpg::itemcount())
+            {
+                const rpg::itemdef &def = rpg::item(i);
+                // Armor attach (female default) and male variant (.132):
+                // boots split into _l/_r, same as the render code.
+                // When filterarmor is set (RPG world, solo, known class),
+                // skip other classes' armor (armorclass gate) and preload
+                // only the player's sex variant; otherwise both variants.
+                if(filterarmor && def.armorclass && def.armorclass[0] && strcmp(def.armorclass, playerclass)) continue;
+                const char *attaches[2];
+                int nattach = 0;
+                if(filterarmor)
+                {
+                    const char *a = (playermale && def.attach_male && def.attach_male[0]) ? def.attach_male : def.attach;
+                    if(a && a[0]) attaches[nattach++] = a;
+                }
+                else
+                {
+                    if(def.attach && def.attach[0]) attaches[nattach++] = def.attach;
+                    if(def.attach_male && def.attach_male[0]) attaches[nattach++] = def.attach_male;
+                }
+                loopj(nattach)
+                {
+                    const char *apath = attaches[j];
+                    if(def.slot == rpg::SLOT_FEET)
+                    {
+                        defformatstring(bootl)("%s_l", apath);
+                        defformatstring(bootr)("%s_r", apath);
+                        diaglog("preloadplayermodel: loading armor attach '%s'", bootl);
+                        preloadmodel(bootl);
+                        diaglog("preloadplayermodel: loading armor attach '%s'", bootr);
+                        preloadmodel(bootr);
+                    }
+                    else
+                    {
+                        diaglog("preloadplayermodel: loading armor attach '%s'", apath);
+                        preloadmodel(apath);
+                    }
+                }
+                // Weapon model (vwep, .132): the RPG item's hand weapon
+                // path. Same first-equip hitch as armor had; preload it
+                // here so the cost lands on the loading screen. When
+                // filterarmor is set, only the player's class weapons
+                // (weaponcat gate); uncategorized weapons preload always.
+                if(def.vwep && def.vwep[0])
+                {
+                    bool vwepok = true;
+                    if(filterarmor && def.weaponcat && def.weaponcat[0])
+                    {
+                        if(!strcmp(playerclass, "Ranger"))
+                            vwepok = !strcmp(def.weaponcat, "bow") || !strcmp(def.weaponcat, "crossbow");
+                        else if(!strcmp(playerclass, "Warrior"))
+                            vwepok = !strcmp(def.weaponcat, "mace") || !strcmp(def.weaponcat, "axe") || !strcmp(def.weaponcat, "sword");
+                        else if(!strcmp(playerclass, "Magi"))
+                            vwepok = !strcmp(def.weaponcat, "staff") || !strcmp(def.weaponcat, "wand") || !strcmp(def.weaponcat, "orb");
+                    }
+                    if(vwepok)
+                    {
+                        diaglog("preloadplayermodel: loading weapon '%s'", def.vwep);
+                        preloadmodel(def.vwep);
+                    }
+                }
+            }
+        }
         loopi(NUMPLAYERMODELS)
         {
             const playermodelinfo *mdl = getplayermodelinfo(i);
             if(!mdl) break;
-            if(i != playermodel && (!multiplayer(false) || forceplayermodels || (!mdl->selectable && !allplayermodels))) continue;
+            // Battlegrounds queue-freeze fix (Oct 31): in a solo local game
+            // multiplayer() is false, so the old guard skipped every model
+            // but the player's own — but battleground bots spawn with random
+            // selectable models, and their first rendered frame then loaded
+            // those bodies + vweps synchronously and froze the RPG world
+            // for ~10s at fill time. On RPG maps (rpg_01, krpg,
+            // ctf_twinkeeps_b1 — the whole queue flow), warm all selectable
+            // models at world entry so the cost lands on the loading screen
+            // (with progress) instead. FPS solo maps keep the old behavior.
+            if(i != playermodel && ((!multiplayer(false) && !rpgmap) || forceplayermodels || (!mdl->selectable && !allplayermodels) || (rpgmap && !bgmap))) continue;
+            diaglog("preloadplayermodel: model i=%d ffa='%s' vwep='%s'", i, mdl->ffa ? mdl->ffa : "", mdl->vwep ? mdl->vwep : "");
             if(m_teammode)
             {
+                diaglog("preloadplayermodel: model i=%d loading blueteam '%s'", i, mdl->blueteam ? mdl->blueteam : "");
                 preloadmodel(mdl->blueteam);
+                diaglog("preloadplayermodel: model i=%d loading redteam '%s'", i, mdl->redteam ? mdl->redteam : "");
                 preloadmodel(mdl->redteam);
             }
-            else preloadmodel(mdl->ffa);
-            if(mdl->vwep) preloadmodel(mdl->vwep);
-            if(mdl->quad && !rpgmap) preloadmodel(mdl->quad);
-            loopj(3) if(mdl->armour[j]) preloadmodel(mdl->armour[j]);
+            else
+            {
+                diaglog("preloadplayermodel: model i=%d loading ffa '%s'", i, mdl->ffa ? mdl->ffa : "");
+                preloadmodel(mdl->ffa);
+            }
+            if(mdl->vwep)
+            {
+                diaglog("preloadplayermodel: model i=%d loading vwep '%s'", i, mdl->vwep);
+                preloadmodel(mdl->vwep);
+            }
+            if(mdl->quad && !rpgmap)
+            {
+                diaglog("preloadplayermodel: model i=%d loading quad '%s'", i, mdl->quad);
+                preloadmodel(mdl->quad);
+            }
+            loopj(3) if(mdl->armour[j])
+            {
+                diaglog("preloadplayermodel: model i=%d loading armour[%d] '%s'", i, j, mdl->armour[j]);
+                preloadmodel(mdl->armour[j]);
+            }
+            diaglog("preloadplayermodel: model i=%d done", i);
         }
+        diaglog("preloadplayermodel: exit");
         ::monster::preloadMonsters();
     }
 
@@ -111,14 +247,62 @@ namespace game
     VAR(testarmour, 0, 0, 1);
     VAR(testteam, 0, 0, 3);
 
+    // --- SHARED PvP weapon glow (Oct 31, Ed's call): ONE signature glow on
+    // every PvP weapon so players recognize PvP gear from afar. Single
+    // color constant: change it here and every PvP weapon changes with it.
+    // Amber/gold, tuned to read at distance: a generous light radius plus a
+    // large glow sprite at the tip (the light alone stops at its radius;
+    // the sprite is visible from anywhere in view).
+    static const int PVPGLOW_COLOR = 0xFFB832; // amber/gold
+    static const float PVPGLOW_LIGHT_RADIUS = 32;
+    static const float PVPGLOW_SPRITE_SIZE = 3.0f;
+
+    static vec pvpglowcolorvec()
+    {
+        return vec(float((PVPGLOW_COLOR >> 16) & 0xFF), float((PVPGLOW_COLOR >> 8) & 0xFF), float(PVPGLOW_COLOR & 0xFF)).div(255.0f);
+    }
+
+    // Spawn one frame of glow at a weapon tip. Called every frame from the
+    // stored tip position (same one-frame-stale pattern as d->muzzle: the
+    // tag is read during batched rendering, so the position is consumed on
+    // the next frame — invisible at 60fps). The dynlight is re-added each
+    // frame with a 100ms fade, which is what makes it steady instead of
+    // flashing; the glow sprite and flame particles overlap across frames
+    // the same way.
+    static void spawnpvpglow(const vec &tip)
+    {
+        vec color = pvpglowcolorvec();
+        adddynlight(tip, PVPGLOW_LIGHT_RADIUS, color, 100, 0, 0, PVPGLOW_LIGHT_RADIUS, color);
+        particle_splash(PART_GLOW, 1, 100, tip, PVPGLOW_COLOR, PVPGLOW_SPRITE_SIZE, 2, 0);
+        regular_particle_flame(PART_FLAME, tip, 1.2f, 2.5f, PVPGLOW_COLOR, 2, 2.0f, 200.0f, 600.0f, -15);
+    }
+
     void renderplayer(fpsent *d, const playermodelinfo &mdl, int team, float fade, bool mainpass)
     {
+        static int diag_rp_calls = 0;
+        bool diag_rp_log = diag_rp_calls < 20;
+        if(diag_rp_log) diaglog("renderplayer: call #%d clientnum=%d state=%d", diag_rp_calls, d->clientnum, (int)d->state);
+        diag_rp_calls++;
         ASSERT(d->gunselect >= 0 && d->gunselect < NUMWEAPS);
+        // PvP glow: consume last frame's stored tip position before the
+        // readout below re-arms it (same pattern as d->muzzle).
+        if(mainpass && d->pvpglowpos.x >= 0) spawnpvpglow(d->pvpglowpos);
         int lastaction = d->lastaction,
             hold = mdl.vwep || d->gunselect==WEAP_PISTOL ? 0
                                                          : clamp<int, int>(ANIM_HOLD1+d->gunselect, ANIM_HOLD1, ANIM_HOLD7)|ANIM_LOOP,
             attack = clamp<int, int>(ANIM_ATTACK1+d->gunselect, ANIM_ATTACK1, ANIM_ATTACK7),
             delay = mdl.vwep ? 300 : weapons[d->gunselect].attackdelay+50;
+        // RPG Warrior guard (Dec 3 playtest): mdl.vwep forces hold=0
+        // above, so the dwarf never plays "hold 1" (CombatIdle1H01,
+        // blade up) and stands in Idle01 (blade straight down).
+        // Restore the guard for armed Warriors on RPG maps; the
+        // attack/taunt overrides below still take precedence.
+        if(rpg::mapactive(getclientmap()) && mdl.vwep && d->state==CS_ALIVE)
+        {
+            char arch[32];
+            if(rpg::classforname(d->name, arch, sizeof(arch)) && !strcmp(arch, "Warrior"))
+                hold = ANIM_HOLD1|ANIM_LOOP;
+        }
         // v0.1.10 fix 4: BowDraw anim (41 frames @ speed 20) runs ~2s; the
         // 300ms vwep window cut it off before it was visible. Extend the
         // window for bow shots (lastattackgun==6) so the full draw plays.
@@ -180,8 +364,12 @@ namespace game
             hold = attack = ANIM_TAUNT;
             delay = 1000;
         }
-        modelattach a[5];
-        static const char * const vweps[] = {"playermodels/vwep/fist", "playermodels/vwep/shotg", "playermodels/vwep/chaing", "playermodels/vwep/rocket", "playermodels/vwep/rifle", "playermodels/vwep/flameg", "playermodels/vwep/cbow", "playermodels/vwep/gl", "playermodels/vwep/healer", "playermodels/vwep/mortar", "playermodels/vwep/pistol", "playermodels/vwep/hand"};
+        modelattach a[13]; // 12 entries max (weapon, tip, powerup, shield, shoulder, offhand, muzzle, helm, torso, legs, boot_l, boot_r) + terminator
+        // v0.1.16: Revelade FPS vweps removed (Ed). Vweps organized by class:
+        // ranger/bow, warrior/mace, magi/ (empty, for future staff). The array
+        // is sized for the weapon slots; unused slots fall back to the first
+        // entry. New class vweps go in their class folder.
+        static const char * const vweps[] = {"playermodels/vwep/ranger/bow/01", "playermodels/vwep/warrior/mace/01", "playermodels/vwep/stick"};
         int ai = 0;
         // --- RPG: Shattered Shield inventory (milestone step 4, additive; see src/rpg) ---
         // An equipped RPG weapon is always shown (even with fists selected, the normal RPG state).
@@ -198,6 +386,100 @@ namespace game
             a[ai++] = modelattach("tag_weapon", rpgvwep && rpgvwep[0] ? rpgvwep : (mdl.vwep ? mdl.vwep : vweps[
                 d->gunselect + (d->gunselect == WEAP_FIST && d->ammo[d->gunselect] < 1 ? sizeof(vweps)/sizeof(vweps[0]) - 1 : 0)
             ]), vanim, vtime);
+            // PvP glow readout: MUST come after the tag_weapon attach above.
+            // link() recurses into already-linked parts, so this entry finds
+            // tag_tip inside the just-attached vwep and records its world
+            // position (same mechanism as tag_muzzle, one level deeper).
+            // A vwep without tag_tip leaves the sentinel untouched: no glow.
+            if(mainpass && rpgvwep && rpgvwep[0] && rpg::vwep_has_pvpglow(rpgvwep))
+            {
+                d->pvpglowpos = vec(-1, -1, -1);
+                a[ai++] = modelattach("tag_tip", &d->pvpglowpos);
+            }
+        }
+        // --- Shoulder (Nov 16, Ed: shoulders replace the visible cape)
+        // --- The pauldron pair (base for shoulder designs) is a rigid
+        // static model baked in spine_03-local space (see
+        // packages/models/playermodels/attachments/shoulder/01/iqm.cfg).
+        // The tag is defined with IDENTITY offset in each player model's
+        // iqm.cfg (spine_03); any offset would shift the pauldrons off
+        // the shoulders. Default anim (-1): the shoulders have no frames,
+        // so they render in bind pose at the animated spine tag - the
+        // same static-attach pattern as the bow vwep. Gated on an
+        // equipped shoulder item (rpg::shoulderfor, filled by N_RPG_ARMOR
+        // with slot SLOT_SHOULDER): a character with no shoulder item
+        // equipped renders no pauldrons. Fail-safe: link() returns false
+        // when tag_shoulder is missing and the entry is skipped with the
+        // body still rendering; a missing shoulder file is skipped the
+        // same way by rendermodel.
+        // The cape is stats-only now (Nov 16, Ed): it still equips to
+        // SLOT_CAPE and gives its stats, but no cape model is attached,
+        // so nothing renders. The cape and the shoulders can be worn at
+        // the same time (more stat options).
+        if(rpg::mapactive(getclientmap()))
+        {
+            const char *shoulder = rpg::shoulderfor(d->clientnum);
+            if(shoulder && shoulder[0]) a[ai++] = modelattach("tag_shoulder", shoulder);
+            // --- Off hand (Nov 15, Ed: "an off hand") --- Magi orb /
+            // Warrior shield, attached to tag_offhand on the left hand.
+            // Same pattern as the shoulder: gated on an equipped off-hand
+            // item (rpg::offhandfor, filled by N_RPG_ARMOR with slot
+            // SLOT_OFFHAND); a character with nothing equipped renders
+            // no off-hand item. Fail-safe: link() returns false when
+            // tag_offhand is missing and the entry is skipped.
+            const char *offhand = rpg::offhandfor(d->clientnum);
+            if(offhand && offhand[0]) a[ai++] = modelattach("tag_offhand", offhand);
+        }
+        // --- RPG armor (class-based, .132): attach equipped armor pieces
+        // to body tags and hide the body meshes underneath. The server
+        // sends each client's equipped armor attach path per slot via
+        // N_RPG_ARMOR (rpg::equippedattach reads the item's
+        // ss_item_attach, with the male variant for the Magi cloth set
+        // and enhbase resolution for enhanced pieces); the client caches
+        // it in armorfor(). The tag and hide bits come from the SLOT,
+        // not the item name or the model dir, so new armor needs only an
+        // ss_item_attach line and new character models need nothing.
+        // Class enforcement is in the equip gate (armorclass); the render
+        // code never checks class. Boots split into _l/_r, same as the
+        // preload. Hidden bits: Body_Torso=2, Body_Legs=4, Body_Feet=8,
+        // Hair=16 (see hiddenmeshbit in engine/skelmodel.h). HEAD hides
+        // the Hair only (full-face helm; hiding Body_Head would leave
+        // floating eyes since Eyes is a separate mesh). Works for every
+        // client, not just player1: the server broadcasts armor for all
+        // clients, so other players and bots render their armor too.
+        // Boot paths must outlive the loop: modelattach keeps the pointer.
+        hiddenplayermeshes = 0;
+        if(rpg::mapactive(getclientmap()))
+        {
+            static const struct { int slot; const char *tag; int hidden; } armorslots[] =
+            {
+                { rpg::SLOT_HEAD,  "tag_helm",   16 },
+                { rpg::SLOT_TORSO, "tag_torso",  2 },
+                { rpg::SLOT_LEGS,  "tag_legs",   4 },
+                { rpg::SLOT_FEET,  "tag_boot_l", 8 },
+                { rpg::SLOT_FEET,  "tag_boot_r", 8 },
+            };
+            string bootl, bootr;
+            loopi(sizeof(armorslots)/sizeof(armorslots[0]))
+            {
+                const char *path = rpg::armorfor(d->clientnum, armorslots[i].slot);
+                if(!path || !path[0]) continue;
+                if(armorslots[i].slot == rpg::SLOT_FEET)
+                {
+                    if(!strcmp(armorslots[i].tag, "tag_boot_l"))
+                    {
+                        formatstring(bootl)("%s_l", path);
+                        a[ai++] = modelattach(armorslots[i].tag, bootl);
+                    }
+                    else
+                    {
+                        formatstring(bootr)("%s_r", path);
+                        a[ai++] = modelattach(armorslots[i].tag, bootr);
+                    }
+                }
+                else a[ai++] = modelattach(armorslots[i].tag, path);
+                hiddenplayermeshes |= armorslots[i].hidden;
+            }
         }
         if(d->state==CS_ALIVE)
         {
@@ -221,7 +503,10 @@ namespace game
             case 1: mdlname = mdl.blueteam; break;
             case 2: mdlname = mdl.redteam; break;
         }
+        if(diag_rp_log) diaglog("renderplayer: model clientnum=%d d->playermodel=%d global playermodel=%d mdl.ffa=%s mdl.vwep=%s hiddenbits=%d", d->clientnum, d->playermodel, playermodel, mdl.ffa ? mdl.ffa : "(null)", mdl.vwep ? mdl.vwep : "(null)", hiddenplayermeshes);
         renderclient(d, mdlname, a[0].tag ? a : NULL, hold, attack, delay, lastaction, intermission && d->state!=CS_DEAD ? 0 : showpain, fade, ragdoll && mdl.ragdoll, d==player1);
+        if(diag_rp_log) diaglog("renderplayer: after renderclient clientnum=%d", d->clientnum);
+        hiddenplayermeshes = 0;
 
         const playerclassinfo &pci = game::getplayerclassinfo(hudplayer());
         if(pci.abilities & ABILITY_SEE_HEALTH && d->state == CS_ALIVE && !d->isInfected() && !hudplayer()->isInfected())
@@ -337,12 +622,32 @@ namespace game
         {
             fpsent *d = players[i];
             if(d == player1 || d->state==CS_SPECTATOR || d->state==CS_SPAWNING || d->lifesequence < 0 || d == exclude || (d->state==CS_DEAD && hidedead)) continue;
+            // Step 4: Spawners layer off hides mobs in edit mode (MMO tab).
+            if(editmode && !layerspawners && d->ai.type == ai::AI_TYPE_MONSTER) continue;
             int team = 0;
             if((teamskins || m_teammode) && !(m_infection && d->isInfected())) team = !strcmp(d->team, TEAM_0) ? 1 : 2; // player1->team experimental
             renderplayer(d, getplayermodelinfo(d), team, 1, mainpass);
             copystring(d->info, colorname(d));
             if (d->isInfected()) concatstring(d->info, "  infected");
-            if(d->state!=CS_DEAD) particle_text(d->abovehead(), d->info, PART_TEXT, 1, team ? (team==1 ? 0x6496FF : 0xFF4B19) : 0x1EC850, 2.0f);
+            if(d->state!=CS_DEAD && d->ai.type != ai::AI_TYPE_MONSTER) particle_text(d->abovehead(), d->info, PART_TEXT, 1, team ? (team==1 ? 0x6496FF : 0xFF4B19) : 0x1EC850, 2.0f);
+            // Step 4 (Dec 3, 2026): edit-mode mob labels. Monsters get no
+            // name label in play; in edit mode label them "<type> #<nearest
+            // spawn>" so Ed can tell them apart and see which spawn point
+            // the gizmo will move.
+            else if(editmode && layerspawners && d->state!=CS_DEAD && d->ai.type == ai::AI_TYPE_MONSTER)
+            {
+                int bs = -1; float bd = 1e18f;
+                loopj(rpg::spawnpointcount())
+                {
+                    const rpg::spawndef *sp = rpg::spawnpoint(j);
+                    float dd = d->o.squaredist(vec(sp->x, sp->y, sp->z));
+                    if(dd < bd) { bd = dd; bs = j; }
+                }
+                string moblabel;
+                if(bs >= 0) formatstring(moblabel)("%s #%d", d->name, bs);
+                else copystring(moblabel, d->name);
+                particle_textcopy(d->abovehead(), moblabel, PART_TEXT, 1, 0xFF8000, 3.5f);
+            }
             renderhitbox(d);
         }
         loopv(ragdolls)
@@ -364,13 +669,125 @@ namespace game
         // NPC quest givers are static data (src/rpg), not entities: idle each
         // one's model at its map position on RPG maps only. NULL light gets
         // proper world lighting via lightreaching.
-        if(rpg::mapactive(getclientmap()))
+        // v0.1.47 notes fix 2: never on battleground maps (the NPC table
+        // belongs to the world; the gate makes the code match its comment).
+        if(rpg::mapactive(getclientmap()) && !rpg::bgmap(getclientmap()))
+        {
+            // PvP glow positions, one per NPC index (same one-frame-stale
+            // pattern as the player path). Any NPC model carrying a tag_tip
+            // joint glows — the gold imp vendor variant will carry one at
+            // its baked staff's tip. Models without the tag keep the
+            // sentinel: no glow, no behavior change.
+            static vector<vec> npcglowpos;
             for(int ni = 0; ni < rpg::npccount(); ni++)
             {
                 const rpg::npcdef *nd = rpg::npcat(ni);
-                if(nd && nd->model && nd->model[0])
-                    rendermodel(NULL, nd->model, ANIM_IDLE|ANIM_LOOP, vec(nd->x, nd->y, nd->z), nd->yaw, 0);
+                if(!nd) continue;
+                // Step 4 (Dec 3, 2026): edit-mode NPC labels + fallback marker.
+                // NPCs get no label in play; in edit mode show "<name> [<type>]"
+                // above the model. A model-less NPC still gets its label plus
+                // an orange PART_EDIT splash, so it is never invisible.
+                if(editmode && layerspawners)
+                {
+                    int npccolor = !strcmp(nd->type, "vendor") ? 0xFFD700 : (!strcmp(nd->type, "questgiver") ? 0x1EC850 : 0xFFFFFF);
+                    defformatstring(npclabel)("%s [%s]", nd->name, nd->type[0] ? nd->type : "ambient");
+                    particle_textcopy(vec(nd->x, nd->y, nd->z + 70), npclabel, PART_TEXT, 1, npccolor, 3.5f);
+
+                    if(!nd->model[0]) regular_particle_splash(PART_EDIT, 2, 40, vec(nd->x, nd->y, nd->z + 10), 0xFF8000, 1.5f);
+                }
+                if(!nd->model[0]) continue;
+                if(editmode && !layerspawners) continue; // Spawners layer off: hide the model in edit mode
+                while(npcglowpos.length() <= ni) npcglowpos.add(vec(-1, -1, -1));
+                modelattach *na = NULL;
+                modelattach nat[2];
+                if(mainpass)
+                {
+                    if(npcglowpos[ni].x >= 0) spawnpvpglow(npcglowpos[ni]);
+                    npcglowpos[ni] = vec(-1, -1, -1);
+                    nat[0] = modelattach("tag_tip", &npcglowpos[ni]);
+                    na = nat;
+                }
+                rendermodel(NULL, nd->model, ANIM_IDLE|ANIM_LOOP, vec(nd->x, nd->y, nd->z), nd->yaw, 0, MDL_CULL_VFC|MDL_CULL_DIST|MDL_CULL_OCCLUDED|MDL_LIGHT, NULL, na);
             }
+            // Step 4: spawn-point markers. A spawn point whose mob is dead or
+            // not yet spawned has no visible model; mark it in edit mode so
+            // the point itself is visible, selectable, and movable.
+            if(editmode && layerspawners)
+            {
+                loopi(rpg::spawnpointcount())
+                {
+                    const rpg::spawndef *sp = rpg::spawnpoint(i);
+                    if(!sp) continue;
+                    bool hasmob = false;
+                    loopvj(players)
+                    {
+                        fpsent *d = players[j];
+                        if(d && d != player1 && d->state != CS_DEAD && d->ai.type == ai::AI_TYPE_MONSTER && d->o.squaredist(vec(sp->x, sp->y, sp->z)) < 60*60) { hasmob = true; break; }
+                    }
+                    if(!hasmob)
+                    {
+                        defformatstring(splabel)("%s #%d (empty)", sp->type, i);
+                        particle_textcopy(vec(sp->x, sp->y, sp->z + 40), splabel, PART_TEXT, 1, 0xFF8000, 3.5f);
+                        regular_particle_splash(PART_EDIT, 2, 40, vec(sp->x, sp->y, sp->z + 10), 0xFF8000, 1.5f);
+                    }
+                }
+            }
+            // Click-to-select ring (Nov 13, Ed): a small flat ring on the
+            // ground under the selected target's feet - the small ring
+            // under the character in the PoE reference, not a large AOE
+            // ring. Red for a hostile monster, gold for an NPC (matching
+            // the target-frame colours in drawrpgtarget). RPG world only
+            // (this whole block is already gated on mapactive && !bgmap),
+            // main pass only so it never doubles in a shadow pass.
+            if(mainpass)
+            {
+                vec ringpos(0, 0, 0);
+                float ringr = 0;
+                bool ringnpc = false;
+                int selt = rpg::selectedtarget();
+                int seln = rpg::selectednpc();
+                if(selt >= 0)
+                {
+                    fpsent *mon = getclient(selt);
+                    if(mon && mon->state != CS_DEAD)
+                    {
+                        ringpos = mon->feetpos();
+                        ringr = max(mon->radius, 7.0f);
+                    }
+                }
+                else if(seln >= 0)
+                {
+                    const rpg::npcdef *nd = rpg::npcat(seln);
+                    if(nd)
+                    {
+                        ringpos = vec(nd->x, nd->y, nd->z);
+                        ringr = 7.0f;
+                        ringnpc = true;
+                    }
+                }
+                if(ringr > 0)
+                {
+                    float outr = ringr + 2.0f, inr = outr - 1.5f;
+                    float cz = ringpos.z + 0.5f;
+                    lineshader->set();
+                    glDisable(GL_TEXTURE_2D);
+                    if(ringnpc) glColor3f(0.95f, 0.75f, 0.25f);
+                    else glColor3f(0.85f, 0.12f, 0.10f);
+                    glBegin(GL_TRIANGLE_STRIP);
+                    loopi(25)
+                    {
+                        const vec2 &sc = sincos360[(i % 24) * (360 / 24)];
+                        glVertex3f(ringpos.x + inr*sc.x, ringpos.y + inr*sc.y, cz);
+                        glVertex3f(ringpos.x + outr*sc.x, ringpos.y + outr*sc.y, cz);
+                    }
+                    glEnd();
+                    glEnable(GL_TEXTURE_2D);
+                }
+                // Magi AoE (Nov 29): live AoE discs + the placing ring,
+                // terrain-conforming (client.cpp rpg_drawaoe).
+                rpg_drawaoe();
+            }
+        }
         rendermovables();
         entities::renderentities();
         renderbouncers();
@@ -687,12 +1104,20 @@ namespace game
     {
         for(int i = S_JUMP; i <= S_SPLASH2; i++) preloadsound(i);
         for(int i = S_JUMPPAD; i <= S_PISTOL; i++) preloadsound(i);
-        for(int i = S_V_BOOST; i <= S_V_QUAD10; i++) preloadsound(i);
+        // v0.1.26 (item 7): was S_V_BOOST..S_V_QUAD10. The two
+        // health_boost voice files do not exist and nothing ever
+        // plays S_V_BOOST/S_V_BOOST10, so preloading them only
+        // produced FAILED TO LOAD SAMPLE errors. Preload only
+        // the quad sounds (files exist, and S_V_QUAD/S_V_QUAD10
+        // ARE played). Enum and sounds.cfg order untouched, so
+        // no sound index shifts.
+        for(int i = S_V_QUAD; i <= S_V_QUAD10; i++) preloadsound(i);
         for(int i = S_BURN; i <= S_HIT; i++) preloadsound(i);
     }
 
     void preload()
     {
+        diaglog("game::preload: entry incomingmap='%s'", getincomingmapname());
         // --- RPG: Shattered Shield (load-time fix, Oct 22) ---
         // RPG maps are always played in the detached follow cam (third
         // person; drawhudgun() also bails in edit mode), so the first-person
@@ -702,12 +1127,13 @@ namespace game
         // clientmap, so keying that loop on getclientmap() never fired on
         // first entry). FPS maps unchanged.
         bool rpgmap = rpg::mapactive(getincomingmapname());
-        if(hudgun && !rpgmap) preloadweapons();
-        preloadprojmodels();
+        if(hudgun && !rpgmap) { diaglog("game::preload: preloadweapons"); preloadweapons(); diaglog("game::preload: preloadweapons done"); }
+        diaglog("game::preload: preloadprojmodels"); preloadprojmodels(); diaglog("game::preload: preloadprojmodels done");
         preloadplayermodel();
-        preloadsounds();
-        entities::preloadentities();
+        diaglog("game::preload: preloadsounds"); preloadsounds(); diaglog("game::preload: preloadsounds done");
+        diaglog("game::preload: preloadentities"); entities::preloadentities(); diaglog("game::preload: preloadentities done");
         // if(m_sp) preloadmonsters(); TODO
+        diaglog("game::preload: exit");
     }
 
 }

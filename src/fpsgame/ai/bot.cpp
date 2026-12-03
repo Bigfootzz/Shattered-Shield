@@ -1,4 +1,6 @@
 #include "game.h"
+#include "rpg/rpg.h"
+#include "rpg/abilities.h"
 
 namespace ai
 {
@@ -473,7 +475,12 @@ namespace ai
 
         void BotAi::killed(fpsent *d, fpsent *e)
         {
-            if(d->ai.local && d->ai.type == AI_TYPE_BOT) getBotState(d)->reset();
+            // Real-kill crash guard (Nov 8, .55 follow-up): getBotState()
+            // asserts ai.data, but release builds skip the assert, so a
+            // bot whose AI state was never created (or was freed) would
+            // crash on ->reset(). The first real kill in .55 crashed in
+            // death processing; this closes that hole.
+            if(d->ai.local && d->ai.type == AI_TYPE_BOT && d->ai.data) getBotState(d)->reset();
         }
 
         void BotAi::itemSpawned(fpsent *d, int ent)
@@ -527,6 +534,28 @@ namespace ai
             {
                 ai->switchstate(b, AI_S_INTEREST, AI_T_NODE, ai->route[0]);
                 return 1;
+            }
+            // Battlegrounds (bot movement fix, Nov 10, Ed): bots sat in
+            // WAIT until bumped because randomnode would not pick a
+            // waypoint at spawn (no enemy in range, and the random pick
+            // kept failing its checks), so logic() kept calling
+            // stopmoving() on them. Fall back to the single closest
+            // waypoint and route to it directly, so the bot starts moving
+            // toward the action instead of waiting for a bump. Only on
+            // battleground modes; other maps keep the old behavior.
+            // FIX (Note 102, Nov 14): the radius was 0, and
+            // closestwaypoint only returns waypoints within its radius
+            // (dist < mindist*mindist), so it always returned -1 and
+            // this fallback never ran. Use SIGHTMAX so it finds the
+            // closest waypoint within 1024 units.
+            if(m_ctf || m_koth || m_tff)
+            {
+                int n = closestwaypoint(d->feetpos(), SIGHTMAX, true, d);
+                if(n >= 0 && n != d->lastnode && makeroute(d, b, n))
+                {
+                    ai->switchstate(b, AI_S_INTEREST, AI_T_NODE, ai->route[0]);
+                    return 1;
+                }
             }
             return 0; // but don't pop the state
         }
@@ -987,7 +1016,10 @@ namespace ai
                             break;
                         case 4: ai->reset(true); break;
                         case 5: ai->reset(false); break;
-                        case 6: default: suicide(d); return; break; // this is our last resort..
+                        // No suicide: a blocked bot resets and re-paths instead of dying.
+                        // Suiciding a stuck bot just respawns it into the same spot and
+                        // floods the log with self-kills (bots died on spawn in CTF).
+                        case 6: default: ai->reset(false); ai->blocktime = ai->blockseq = 0; return; break;
                     }
                 }
             }
@@ -1007,7 +1039,9 @@ namespace ai
                             break;
                         case 4: ai->reset(true); break;
                         case 5: ai->reset(false); break;
-                        case 6: default: suicide(d); return; break; // this is our last resort..
+                        // No suicide: same as the blocked ladder above. A bot that cannot
+                        // reach its target node resets and picks a new route instead of dying.
+                        case 6: default: ai->reset(false); ai->targtime = ai->targseq = 0; return; break;
                     }
                 }
             }
@@ -1028,12 +1062,57 @@ namespace ai
                     {
                         case 1: ai->reset(true); break;
                         case 2: ai->reset(false); break;
-                        case 3: default: suicide(d); return; break; // this is our last resort..
+                        // No suicide: a bot that cannot find a target yet resets and keeps
+                        // looking instead of dying. Freshly spawned bots need time to
+                        // navigate toward the enemy; killing them after 3s of no target
+                        // is what made bots die on spawn unless they engaged.
+                        case 3: default: ai->reset(false); ai->huntseq = 0; ai->lasthunt = lastmillis; return; break;
                     }
                 }
             }
         }
         
+        // Battlegrounds (v0.1.40, Slice 3; class spells, Nov 3, Ed:
+        // each class casts its own spells, and bots must not all do
+        // the same thing): bots cast RPG abilities, never FPS guns,
+        // on battleground maps. The bot's RPG archetype (from its
+        // character row, set by bg_fillbots) picks the class list
+        // via rpg::classabilities, and the bot rotates through that
+        // list so Magi vary Spark/Arcane/Ice, Rangers vary Arrow/
+        // Venom, and Warriors vary Power Strike/Rend. Melee abilities
+        // only fire in melee range; at range a Warrior bot simply
+        // closes in (FPS AI movement) instead of casting. The server
+        // re-validates everything (class, mana, cooldown, range,
+        // line of sight, enemy team), so this is only a trigger: a
+        // cast that would fail is dropped server-side. Throttled
+        // locally so one bot does not spam a message every think tick.
+        void bg_botcast(fpsent *d)
+        {
+            BotAiInfo *ai = getBotState(d);
+            if(lastmillis - ai->lastbgcast < 1500) return;
+            fpsent *e = ai->enemy >= 0 ? getclient(ai->enemy) : NULL;
+            if(!e || e->state != CS_ALIVE || isteam(d->team, e->team)) return;
+            string arch;
+            const char *archname = "Magi";
+            if(rpg::chararchetype(d->name, arch, sizeof(arch)) && arch[0]) archname = arch;
+            int ids[4]; int n = rpg::classabilities(archname, ids, 4);
+            if(n <= 0) { ids[0] = 1; n = 1; } // fallback: Magi Spark Bolt
+            float dist = e->o.dist(d->o);
+            loopi(n)
+            {
+                int id = ids[(ai->bgcastidx + i) % n];
+                const rpg::abilitydef &ab = rpg::ability(id);
+                float margin = ab.melee ? 0 : 5; // ranged: old 115-for-120 margin
+                if(dist > ab.range - margin) continue;
+                ai->lastbgcast = lastmillis;
+                ai->bgcastidx = (ai->bgcastidx + i + 1) % n;
+                addmsg(N_RPG_CAST, "rci3", d, id, int(d->yaw), e->clientnum);
+                return;
+            }
+            // No ability in range: do not burn the throttle, so the
+            // bot re-checks next think tick as it closes distance.
+        }
+
         void logic(fpsent *d, aistate &b, bool run)
         {
             bool allowmove = canmove(d) && b.type != AI_S_WAIT;
@@ -1043,9 +1122,19 @@ namespace ai
                 if(allowmove)
                 {
                     if(!request(d, b)) target(d, b, WEAP_IS_MELEE(d->gunselect), b.idle ? true : false);
-                    BotAiInfo *ai = getBotState(d);
-                    shoot(d, ai->target);
                 }
+                // Battlegrounds (v0.1.40, stall fix): bots cast RPG abilities
+                // whenever alive with a sighted in-range enemy, even in
+                // AI_S_WAIT. Gating casts on allowmove silenced all combat
+                // whenever all flags were home: on waypoint-less maps the
+                // only route-free state is flag-driven PURSUE, so with flags
+                // home every bot sat in WAIT (dowait still acquires enemies
+                // via target(), but logic() never called bg_botcast). The
+                // server still re-validates every cast (live match only,
+                // class, mana, cooldown, range, line of sight, enemy team).
+                BotAiInfo *ai = getBotState(d);
+                if(m_ctf && rpg::mapactive(getclientmap())) bg_botcast(d);
+                else if(allowmove) shoot(d, ai->target);
                 if(!intermission)
                 {
                     if(d->ragdoll) cleanragdoll(d);

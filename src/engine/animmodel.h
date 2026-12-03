@@ -1,3 +1,5 @@
+#include "diaglog.h"
+
 VARFP(lightmodels, 0, 1, 1, preloadmodelshaders());
 VARFP(envmapmodels, 0, 1, 1, preloadmodelshaders());
 VARFP(glowmodels, 0, 1, 1, preloadmodelshaders());
@@ -908,10 +910,16 @@ struct animmodel : model
     {
         LINK_TAG = 0,
         LINK_COOP,
-        LINK_REUSE
+        LINK_REUSE,
+        LINK_SKIN
     };
 
     virtual int linktype(animmodel *m) const { return LINK_TAG; }
+
+    // LINK_SKIN: give the attach model a copy of this model's animation frames,
+    // so a skinned attach can interpolate the same pose with its own skeleton.
+    // No-op by default; skelmodel overrides it to copy framebones.
+    virtual void linkanimframes(animmodel *parent) {}
 
     void render(int anim, int basetime, int basetime2, float pitch, const vec &axis, const vec &forward, dynent *d, modelattach *a)
     {
@@ -932,6 +940,14 @@ struct animmodel : model
                     continue;
                 }
                 part *p = m->parts[0];
+                {   // DIAGNOSTIC v0.1.124: log attach linktype (first 60). linktype: 0=LINK_TAG 1=LINK_COOP 2=LINK_REUSE 3=LINK_SKIN (animmodel.h enum).
+                    static int diag_attach_n = 0;
+                    if(diag_attach_n < 60)
+                    {
+                        diaglog("rpg: attach #%d tag='%s' name='%s' loaded=%d linktype=%d", diag_attach_n, a[i].tag ? a[i].tag : "(null)", a[i].name ? a[i].name : "(null)", (m && m->loaded) ? 1 : 0, (int)linktype(m));
+                        diag_attach_n++;
+                    }
+                }
                 switch(linktype(m))
                 {
                     case LINK_TAG:
@@ -975,6 +991,11 @@ struct animmodel : model
 
                 case LINK_REUSE:
                     p->render(anim | ANIM_REUSE, basetime, basetime2, pitch, axis, forward, d, as); 
+                    break;
+
+                case LINK_SKIN:
+                    m->linkanimframes(this);
+                    p->render(anim | ANIM_REUSE, basetime, basetime2, pitch, axis, forward, d, as);
                     break;
             }
         }

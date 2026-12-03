@@ -23,6 +23,7 @@ namespace game { extern bool rpg_ownline(int type, const char *line); } // Shatt
 // live only in the box: the stock left-side feed and bottom-left input line
 // are suppressed. The full debug console (behind its key) is untouched.
 namespace game { extern bool chatboxactive(); }
+namespace game { extern bool chattabclick(); } // chat tab hit at the cursor: true = a tab was hit and switched
 // Chat-box input surface: the game renders an input opened with the 'b'
 // inputcommand flag inside its own panel instead of the stock bottom-left
 // line. The typing/commit machinery (consolekey, hline::run) is unchanged.
@@ -159,7 +160,14 @@ ICOMMAND(clearconsole, "", (), { while(conlines.length()) delete[] conlines.pop(
 // them, and the chat box System tab collects them via rpg_chat_tap.
 static bool rpg_hidefromfeed(int type, const char *line)
 {
-    return !fullconsole && game::rpg_ownline(type, line);
+    if(fullconsole) return false;
+    if(game::rpg_ownline(type, line)) return true;
+    if(!line) return false;
+    // v0.1.22: hide voice/debug lines that leak into top-left feed (Ed screenshots)
+    if(strstr(line, "VOICE/") != NULL) return true;
+    if(strstr(line, "HEALTH_BOOST") != NULL) return true;
+    if(strstr(line, "S_V_") != NULL) return true;
+    return false;
 }
 #else
 static bool rpg_hidefromfeed(int type, const char *line) { (void)type; (void)line; return false; }
@@ -224,9 +232,9 @@ int renderconsole(int w, int h, int abovehud)                   // render buffer
         int minifilter = miniconfilter;
 #ifndef STANDALONE
         // Shattered Shield: while the chat box is the chat surface, player
-        // chat (CON_CHAT/CON_TEAMCHAT, see game.h) lives only in the box -
+        // chat (CON_CHAT/CON_TEAMCHAT/CON_WHISPER, see game.h) lives only in the box -
         // mask it from the stock left-side feed. Full console unaffected.
-        if(game::chatboxactive()) minifilter &= ~((1<<8)|(1<<9));
+        if(game::chatboxactive()) minifilter &= ~((1<<8)|(1<<9)|(1<<14)); // CON_CHAT | CON_TEAMCHAT | CON_WHISPER (WoW chat Phase 3)
 #endif
         drawconlines(miniconskip, miniconfade, (miniconwidth*(w - 2*(conpad + conoff)))/100, min(FONTH*miniconsize, abovehud - y), conpad+conoff, minifilter, abovehud, -1);
     }
@@ -469,6 +477,9 @@ struct hline
 
     void run()
     {
+        // Add-on sandbox (Nov 14): a console command typed by the player
+        // is a hardware event, so it may call gameplay actions.
+        ScopedHardwareEvent hardware_event;
         if(flags&CF_EXECUTE && buf[0]=='/') execute(buf+1);
         else if(action)
         {
@@ -521,6 +532,9 @@ COMMAND(onrelease, "s");
 
 void execbind(keym &k, bool isdown)
 {
+    // Add-on sandbox (Nov 14): a key press/release is a hardware event,
+    // so commands bound to keys may call gameplay actions.
+    ScopedHardwareEvent hardware_event;
     loopv(releaseactions)
     {
         releaseaction &ra = releaseactions[i];
@@ -681,7 +695,12 @@ void keypress(int code, bool isdown, int cooked)
     if(haskey && haskey->pressed) execbind(*haskey, isdown); // allow pressed keys to release
     else if(!menukey(code, isdown, cooked)) // 3D GUI mouse button intercept
     {
-        if(commandmillis >= 0) consolekey(code, isdown, cooked);
+        // Chat tabs stay clickable while the chat input is open (Nov 29):
+        // a left click on a tab switches it and the input stays open with
+        // its text. Without this, consolekey swallows mouse clicks while
+        // commandmillis >= 0 and tabs only work after ESC.
+        if(code == -1 && isdown && commandmillis >= 0 && (commandflags & CF_CHATBOX) && game::chattabclick()) { }
+        else if(commandmillis >= 0) consolekey(code, isdown, cooked);
         else if(haskey) execbind(*haskey, isdown);
     }
 }

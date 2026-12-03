@@ -176,6 +176,9 @@ struct ctfclientmode : clientmode, ai::bot::BotGameMode
         f.dropcount = 0;
         f.owner = f.dropper = -1;
         f.invistime = invistime;
+        // CTF diagnostics (Nov 28): score/return were the only flag events
+        // with no server log line (dropflag/died already log).
+        conoutf("ctf: returnflag: flag %d (team %d) returned", i, f.team);
 #else
         loopv(players) players[i]->flagpickup &= ~(1<<f.id);
         f.vistime = vistime;
@@ -211,6 +214,57 @@ struct ctfclientmode : clientmode, ai::bot::BotGameMode
     {
         loopk(2) if(scores[k]) tscores.add(teamscore(ctfflagteam(k+1), scores[k]));
     }
+
+    // Battlegrounds (v0.1.40): fallback flag positions for battleground
+    // maps whose FLAG entities never survive load. krpg ships gametype
+    // "rpg" != gameident "fps", so samegame==false drops every
+    // game-specific entity at load (see entities.cpp preloadentities
+    // comment) -- the map file cannot be the flag source there. The
+    // data file is the single source of truth for BOTH sides: the
+    // server needs flag positions for take/score logic, the client
+    // needs them locally for blips, carry icon and touch detection
+    // (initflags only syncs state, not positions). Lines:
+    //   <map> <team 1|2> <x> <y> <z>   (blank lines and #-comments skipped)
+    // Runs from the game root in both deployments (Windows stage dir,
+    // Linux repo root), so a plain relative open is correct.
+    static int loadbgfallbackflags(const char *map, vec *outpos, int *outteam, int maxn)
+    {
+        int n = 0;
+        FILE *f = fopen("data/rpg/bgflags.cfg", "r");
+        if(!f) return 0;
+        char line[256];
+        while(n < maxn && fgets(line, sizeof(line), f))
+        {
+            if(line[0] == '#' || line[0] == '\n' || line[0] == '\r') continue;
+            char m[64]; int team; float x, y, z;
+            if(sscanf(line, "%63s %d %f %f %f", m, &team, &x, &y, &z) != 5) continue;
+            if(strcmp(m, map) || team < 1 || team > 2) continue;
+            outpos[n] = vec(x, y, z);
+            outteam[n] = team;
+            n++;
+        }
+        fclose(f);
+        return n;
+    }
+
+#ifndef SERVMODE
+    // Battlegrounds (v0.1.40): banner data for drawctfbanners in fps.cpp.
+    int getteamscoreflag(int team) { return totalscore(team); }
+    // -1 = no flag info (hold mode / no such flag); 0 at base, 1 carried, 2 dropped.
+    int getflagstatus(int team)
+    {
+        if(m_hold) return -1;
+        loopv(flags)
+        {
+            flag &f = flags[i];
+            if(f.team != team) continue;
+            if(f.owner) return 1;
+            if(f.droptime) return 2;
+            return 0;
+        }
+        return -1;
+    }
+#endif
 
     bool insidebase(const flag &f, const vec &o)
     {
@@ -270,6 +324,13 @@ struct ctfclientmode : clientmode, ai::bot::BotGameMode
             if(e.type != FLAG || e.attr2 < 1 || e.attr2 > 2) continue;
             if(!addflag(flags.length(), e.o, e.attr2, m_protect ? lastmillis : 0)) break;
         }
+        // Battlegrounds (v0.1.40): no entity flags (see loader comment).
+        if(!m_hold && flags.empty())
+        {
+            vec fbpos[2]; int fbteam[2];
+            int nfb = loadbgfallbackflags(smapname, fbpos, fbteam, 2);
+            loopi(nfb) addflag(flags.length(), fbpos[i], fbteam[i], m_protect ? lastmillis : 0);
+        }
         notgotflags = false;
     }
 
@@ -284,6 +345,10 @@ struct ctfclientmode : clientmode, ai::bot::BotGameMode
         loopv(flags) if(flags[i].owner==ci->clientnum)
         {
             flag &f = flags[i];
+            // CTF death-crash diagnostic (Nov 8): log the drop so a
+            // crash log shows whether death processing reached the flag drop.
+            conoutf("ctf: dropflag: '%s' (cn %d) drops flag %d (team %d) at (%.0f, %.0f, %.0f)",
+                    ci->name, ci->clientnum, i, f.team, ci->state.o.x, ci->state.o.y, ci->state.o.z);
             if(m_protect && insidebase(f, ci->state.o))
             {
                 returnflag(i);
@@ -307,8 +372,16 @@ struct ctfclientmode : clientmode, ai::bot::BotGameMode
 
     bool died(clientinfo *ci, clientinfo *actor)
     {
+        // CTF death-crash diagnostic (Nov 8): log every CTF death so a
+        // crash log shows whether death processing entered died() at all.
+        conoutf("ctf: died: victim '%s' (cn %d) killed by '%s' (cn %d)",
+                ci->name, ci->clientnum, actor ? actor->name : "<none>", actor ? actor->clientnum : -1);
         dropflag(ci, ctftkpenalty && actor && actor != ci && isteam(actor->team, ci->team) ? actor : NULL);
         loopv(flags) if(flags[i].dropper == ci->clientnum) { flags[i].dropper = -1; flags[i].dropcount = 0; }
+        // CTF death-crash diagnostic (Nov 8, .55 follow-up): log when died()
+        // completes, so the next crash log shows whether it got past dropflag
+        // and the flag loop or died inside them.
+        conoutf("ctf: died: done for '%s' (cn %d)", ci->name, ci->clientnum);
         return false;
     }
 
@@ -344,9 +417,22 @@ struct ctfclientmode : clientmode, ai::bot::BotGameMode
         returnflag(relay >= 0 ? relay : goal, m_protect ? lastmillis : 0);
         ci->state.flags++;
         int team = ctfteamflag(ci->team), score = addscore(team, 1);
+        // CTF diagnostics (Nov 28): score/return were the only flag events
+        // with no server log line (dropflag/died already log).
+        conoutf("ctf: scoreflag: '%s' (cn %d) scores flag %d (flag team %d), team %d now %d",
+                ci->name, ci->clientnum, goal, flags[goal].team, team, score);
         if(m_hold) spawnflag(goal);
         sendf(-1, 1, "rii9", N_SCOREFLAG, ci->clientnum, relay, relay >= 0 ? ++flags[relay].version : -1, goal, ++flags[goal].version, flags[goal].spawnindex, team, score, ci->state.flags);
-        if(score >= FLAGLIMIT) startintermission();
+        // Battlegrounds (v0.1.40): first to 3 captures wins on
+        // battleground maps (stock FLAGLIMIT 10 everywhere else).
+        // Team 1 = Wolf, team 2 = Raven (TEAM_0 blue text, TEAM_1 red).
+        int winlimit = (m_ctf && rpg::mapactive(smapname)) ? 3 : FLAGLIMIT;
+        if(score >= winlimit)
+        {
+            if(m_ctf && rpg::mapactive(smapname))
+                sendservmsgf("%s team wins the battleground!", team == 1 ? "Wolf" : "Raven");
+            startintermission();
+        }
     }
 
     void takeflag(clientinfo *ci, int i, int version)
@@ -470,29 +556,39 @@ struct ctfclientmode : clientmode, ai::bot::BotGameMode
         }
     }
 
-    void drawblip(fpsent *d, float x, float y, float s, int i, bool flagblip)
+    void drawblip(fpsent *d, float x, float y, float s, int i, bool flagblip, float maxdist = 0.86f)
     {
         flag &f = flags[i];
         settexture(m_hold && (!flagblip || !f.owner || lastmillis%1000 < 500) ? (flagblip ? "data/hud/blip_neutral_flag.png" : "data/hud/blip_neutral.png") :
                     (!(m_hold ? ctfteamflag(f.owner->team) : f.team - 1) ?
                         (flagblip ? "data/hud/blip_blue_flag.png" : "data/hud/blip_blue.png") :
                         (flagblip ? "data/hud/blip_red_flag.png" : "data/hud/blip_red.png")), 3);
-        game::drawblip(d, x, y, s, flagblip ? (f.owner ? f.owner->o : (f.droptime ? f.droploc : f.spawnloc)) : f.spawnloc, flagblip);
+        game::drawblip(d, x, y, s, flagblip ? (f.owner ? f.owner->o : (f.droptime ? f.droploc : f.spawnloc)) : f.spawnloc, flagblip, maxdist);
     }
 
     void drawhud(fpsent *d, int w, int h)
     {
+        // Battlegrounds (v0.1.40): on RPG maps the CTF furniture moves to
+        // the RPG layout — carry icon out of the bottom strip (banner band
+        // instead), blips on the RPG fan rect, no CTF respawn countdown
+        // (the RPG 10s death window governs respawn there, Ed Oct 30).
+        bool rpgmap = rpg::mapactive(getclientmap());
         if(d->state == CS_ALIVE)
         {
             loopv(flags) if(flags[i].owner == d)
             {
-                int x = HICON_X + 2*HICON_STEP;
-                drawicon(m_hold ? HICON_NEUTRAL_FLAG : (flags[i].team==ctfteamflag(d->team) ? HICON_BLUE_FLAG : HICON_RED_FLAG), x, 1600);
+                int x = HICON_X + 2*HICON_STEP, y = 1600;
+                if(rpgmap)
+                {
+                    float X = w*1800.0f/h;
+                    x = int(X/2 - HICON_SIZE/2); y = 150;
+                }
+                drawicon(m_hold ? HICON_NEUTRAL_FLAG : (flags[i].team==ctfteamflag(d->team) ? HICON_BLUE_FLAG : HICON_RED_FLAG), x, y);
                 if(m_hold)
                 {
                     glPushMatrix();
                     glScalef(2, 2, 1);
-                    draw_textf("%d", (x + HICON_SIZE + HICON_SPACE)/2, HICON_TEXTY/2, max(HOLDSECS - (lastmillis - flags[i].owntime)/1000, 0));
+                    draw_textf("%d", (x + HICON_SIZE + HICON_SPACE)/2, (y + 44)/2, max(HOLDSECS - (lastmillis - flags[i].owntime)/1000, 0));
                     glPopMatrix();
                 }
                 break;
@@ -500,25 +596,27 @@ struct ctfclientmode : clientmode, ai::bot::BotGameMode
         }
 
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-        int s = 1800/4, x = 1800*w/h - s - s/10, y = s/10;
+        float s, x, y, blipclamp = 0.86f;
+        if(rpgmap) { game::getrpgminimaprect(w, h, s, x, y); blipclamp = 0.83f; }
+        else { s = 1800/4; x = 1800*w/h - s - s/10; y = s/10; }
         if(m_hold)
         {
             settexture("data/hud/blip_neutral.png", 3);
-            loopv(holdspawns) game::drawblip(d, x, y, s, holdspawns[i].o, false);
+            loopv(holdspawns) game::drawblip(d, x, y, s, holdspawns[i].o, false, blipclamp);
         }
         loopv(flags)
         {
             flag &f = flags[i];
             if(m_hold ? f.spawnindex < 0 : !ctfflagteam(f.team)) continue;
-            if(!m_hold) drawblip(d, x, y, s, i, false);
+            if(!m_hold) drawblip(d, x, y, s, i, false, blipclamp);
             if(f.owner)
             {
                 if(!m_hold && lastmillis%1000 >= 500) continue;
             }
             else if(f.droptime && (f.droploc.x < 0 || lastmillis%300 >= 150)) continue;
-            drawblip(d, x, y, s, i, true);
+            drawblip(d, x, y, s, i, true, blipclamp);
         }
-        if(d->state == CS_DEAD && (m_efficiency || !m_protect))
+        if(d->state == CS_DEAD && (m_efficiency || !m_protect) && !rpgmap)
         {
             int wait = respawnwait(d);
             if(wait>=0)
@@ -636,6 +734,18 @@ struct ctfclientmode : clientmode, ai::bot::BotGameMode
                 if(!addflag(index, e->o, e->attr2, m_protect ? 0 : -1000)) continue;
                 flags[index].spawnangle = e->attr1;
                 flags[index].light = e->light;
+            }
+            // Battlegrounds (v0.1.40): same fallback as the server side.
+            if(!m_hold && flags.empty())
+            {
+                vec fbpos[2]; int fbteam[2];
+                int nfb = loadbgfallbackflags(getclientmap(), fbpos, fbteam, 2);
+                loopi(nfb)
+                {
+                    int index = flags.length();
+                    if(!addflag(index, fbpos[i], fbteam[i], m_protect ? 0 : -1000)) continue;
+                    flags[index].spawnangle = 0;
+                }
             }
         }
     }
@@ -942,7 +1052,25 @@ struct ctfclientmode : clientmode, ai::bot::BotGameMode
     void pickspawn(fpsent *d)
     {
         if(!m_hold || !pickholdspawn(d))
-            findplayerspawn(d, -1, m_hold ? 0 : ctfteamflag(d->team));
+        {
+            int tag = m_hold ? 0 : ctfteamflag(d->team);
+            // Battlegrounds (v0.1.40): krpg's single playerstart is
+            // team-neutral (attr2 0), so a teamed player never matches
+            // the team tag and stock findplayerspawn falls back to map
+            // center (players spawn falling from the sky). On
+            // battleground maps only, retry with any playerstart when
+            // no team-matching spawn exists; classic CTF maps keep
+            // stock behavior (their spawns carry team attrs, so the
+            // team call matches and this never runs).
+            if(rpg::mapactive(getclientmap()))
+            {
+                bool anymatch = false;
+                const vector<extentity *> &ents = entities::getents();
+                loopv(ents) if(ents[i]->type == ET_PLAYERSTART && (tag < 0 || ents[i]->attr2 == tag)) { anymatch = true; break; }
+                if(!anymatch) tag = -1;
+            }
+            findplayerspawn(d, -1, tag);
+        }
     }
 
     bool aihomerun(fpsent *d, ai::bot::aistate &b)

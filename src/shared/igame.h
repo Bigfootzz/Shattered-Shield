@@ -33,6 +33,15 @@ namespace game
     extern void gameconnect(bool _remote);
     extern bool allowedittoggle();
     extern void edittoggled(bool on);
+    // MMO editor (Dec 3, 2026): the game-side 3D gizmo target (an NPC
+    // or a mob spawn point). The engine gizmo (world.cpp) asks the game
+    // for the target origin and routes drags here; the game owns the
+    // selection (set by the npcpick command, client.cpp).
+    extern bool editgizmoorigin(vec &o); // true + fills o when a game target is set
+    extern bool editgizmocanyaw(); // true when the current target carries a yaw (NPC)
+    extern bool editgizmove(int axis, float amount); // apply an axis drag delta; true when applied
+    extern bool editgizmoyaw(int degrees); // apply a yaw drag step (NPC only); true when applied
+    extern void editgizmoclear(); // drop the game gizmo target
     extern void writeclientinfo(stream *f);
     extern void toserver(char *text);
     extern void sayteam(char *text);
@@ -41,6 +50,7 @@ namespace game
     extern bool ispaused();
     extern int scaletime(int t);
     extern bool allowmouselook();
+    extern bool freezecursor(); // true while a battleground queue is active; the engine must not re-grab the mouse then
     extern void cursormove(int dx, int dy); // raw mouse deltas for game cursors (called even when mouse-look is gated off)
 
     extern const char *gameident();
@@ -49,6 +59,7 @@ namespace game
     extern const char *defaultconfig();
     extern const char *autoexec();
     extern void loadconfigs();
+    extern void rpg_chatsave(); // fps.cpp: persist chat history on exit (WoW chat Phase 2)
     extern const char *getentname(dynent *d);
 
     extern void updateworld();
@@ -62,6 +73,7 @@ namespace game
     extern void dynentcollide(physent *d, physent *o, const vec &dir);
     extern const char *getclientmap();
     extern const char *getmapinfo();
+    extern const char *getloadtip(); // load-screen tip (step 8): random tip or NULL when none loaded
     extern void resetgamestate();
     // RR -> Different suicide types
     enum
@@ -90,6 +102,8 @@ namespace game
     extern bool canjump();
     extern bool allowmove(physent *d);
     extern void doattack(bool on, bool altfire);
+    extern bool bgqueuecancelclick(); // battleground queue Cancel button hit: true = click consumed (cancel sent)
+    extern bool getbgloadinfo(const char *&mapdisplay, const char *&modelabel, const char *&flavor); // battlegrounds load screen: true only while a battleground match map is loading (flag set in changemapserv around load_world, cleared after startgame); fills the display strings
     extern dynent *iterdynents(int i);
     extern int numdynents();
     extern void rendergame(bool mainpass);

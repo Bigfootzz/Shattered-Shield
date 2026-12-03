@@ -1,0 +1,287 @@
+// npcs.cpp - NPC content for the quest engine (editor Phase 1, Oct 24, 2026).
+//
+// NPCs are per-map data: data/rpg/npcs_<map>.cfg, in the flat ss_* setter
+// syntax (same parser as the item/quest content files: quoted strings,
+// // comments, strict, never executed). Loaded at map change on BOTH client
+// and server (game layer calls loadnpcs); the tables are read-only afterwards
+// except for editor mutations, which are in-memory until savenpcs.
+//
+// Fallback: when the data file is missing or fails validation, the hardcoded
+// table below (the pre-Phase-1 NPCS[] contents, byte-identical positions)
+// is used, so the game still works on maps without an NPC file. The fallback
+// is transitional: once every shipped map has an NPC file, it can be removed.
+#include "rpg.h"
+#include "items.h"
+#include "cube.h"
+#include <vector>
+#include <string>
+#include <cstdio>
+
+namespace rpg
+{
+    // ---- storage (static array, so npcat pointers stay stable across edits) ----
+    static npcdef npcs[MAXNPCS];
+    static int nnpcs = 0;
+    static char loaded_map[128] = "";
+    static bool from_file = false;
+
+    // ---- fallback table: pre-Phase-1 NPCS[] contents, verbatim, PLUS the
+    // Call to Arms board (Nov 1, NOT verbatim - deliberate). Quest giver
+    // ids resolve at quest-parse time against this table when the map's
+    // NPC file is missing/invalid; without a board entry here, a broken
+    // rpg_01 NPC file would fail "board" resolution and disable ALL quest
+    // content. The board row uses the live mount position (rpg_01 north
+    // wall), so fallback behavior matches the file.
+    static const npcdef FALLBACK_NPCS[] =
+    {
+        { "maren", "Elder Maren", "npcs/female_peasant_static", 2228.0f, 1980.0f, 2116.0f, 135.0f, "maren_main", "questgiver" },
+        { "tomas", "Tomas", "npcs/male_peasant_static", 2220.0f, 1980.0f, 2116.0f, 115.0f, "tomas_main", "questgiver" },
+        { "corvin", "Corvin", "npcs/male_peasant_static", 3062.0f, 2612.0f, 2116.0f, 270.0f, "corvin_main", "questgiver" },
+        { "glimmer", "Glimmer", "npcs/imp_vendor", 3030.0f, 2590.0f, 2116.0f, 180.0f, "vendor_main", "vendor" },
+        { "blasque", "Blasque", "npcs/imp_vendor_gold_staff", 1800.0f, 2054.0f, 2144.0f, 83.0f, "vendor_pvp", "vendor" },
+        { "board", "Call to Arms", "objects/notice_board", 1778.0f, 2052.0f, 2161.0f, 0.0f, "board_main", "questgiver" },
+    };
+    static const int FALLBACK_COUNT = sizeof(FALLBACK_NPCS)/sizeof(FALLBACK_NPCS[0]);
+
+    static void use_fallback(const char *mapname)
+    {
+        nnpcs = 0;
+        loopi(FALLBACK_COUNT)
+        {
+            if(nnpcs >= MAXNPCS) break;
+            npcs[nnpcs++] = FALLBACK_NPCS[i];
+        }
+        copystring(loaded_map, mapname ? mapname : "");
+        from_file = false;
+    }
+
+    // ---- accessors (declared in rpg.h) ----
+    int npccount() { return nnpcs; }
+    const npcdef *npcat(int i) { return (i >= 0 && i < nnpcs) ? &npcs[i] : NULL; }
+    int npcindexbyid(const char *id)
+    {
+        if(!id || !id[0]) return -1;
+        loopi(nnpcs) if(!strcmp(npcs[i].id, id)) return i;
+        return -1;
+    }
+    const char *npcs_loaded_map() { return loaded_map; }
+    bool npcs_from_file() { return from_file; }
+
+    // ---- parser (same pattern as quests.cpp) ----
+    struct nparse
+    {
+        int curnpc;
+        int errors;
+        nparse() : curnpc(-1), errors(0) {}
+    };
+    static nparse NP;
+
+    static bool nline(const char *cmd, int argc, const char *argv[], std::string &err)
+    {
+        #define NERR(...) do { \
+            char _b[256]; formatstring(_b)(__VA_ARGS__); \
+            err = _b; NP.errors++; return false; } while(0)
+        #define NEEDNPC() do { if(NP.curnpc < 0) NERR("'%s' outside any ss_npc", cmd); } while(0)
+
+        if(!strcmp(cmd, "ss_npc"))
+        {
+            if(argc != 1) NERR("ss_npc takes 1 arg");
+            if(nnpcs >= MAXNPCS) NERR("too many NPCs (max %d)", MAXNPCS);
+            if(npcindexbyid(argv[0]) >= 0) NERR("duplicate npc id '%s'", argv[0]);
+            npcdef &nd = npcs[nnpcs];
+            memset(&nd, 0, sizeof(nd));
+            copystring(nd.id, argv[0], sizeof(nd.id));
+            // Defaults: ambient villager, no dialogue. Quest/vendor fields
+            // are filled by later setters or by the Phase 2/3 editor.
+            copystring(nd.type, "ambient", sizeof(nd.type));
+            nd.x = nd.y = nd.z = 0.0f;
+            nd.yaw = 0.0f;
+            NP.curnpc = nnpcs;
+            nnpcs++;
+            return true;
+        }
+        if(!strcmp(cmd, "ss_npc_name"))     { NEEDNPC(); if(argc != 1) NERR("ss_npc_name takes 1 arg"); copystring(npcs[NP.curnpc].name, argv[0], sizeof(npcs[NP.curnpc].name)); return true; }
+        if(!strcmp(cmd, "ss_npc_model"))    { NEEDNPC(); if(argc != 1) NERR("ss_npc_model takes 1 arg"); copystring(npcs[NP.curnpc].model, argv[0], sizeof(npcs[NP.curnpc].model)); return true; }
+        if(!strcmp(cmd, "ss_npc_dialogue")) { NEEDNPC(); if(argc != 1) NERR("ss_npc_dialogue takes 1 arg"); copystring(npcs[NP.curnpc].dialogue, argv[0], sizeof(npcs[NP.curnpc].dialogue)); return true; }
+        if(!strcmp(cmd, "ss_npc_type"))     { NEEDNPC(); if(argc != 1) NERR("ss_npc_type takes 1 arg"); copystring(npcs[NP.curnpc].type, argv[0], sizeof(npcs[NP.curnpc].type)); return true; }
+        if(!strcmp(cmd, "ss_npc_pos"))
+        {
+            NEEDNPC();
+            if(argc != 3) NERR("ss_npc_pos takes 3 args (x y z)");
+            npcs[NP.curnpc].x = (float)atof(argv[0]);
+            npcs[NP.curnpc].y = (float)atof(argv[1]);
+            npcs[NP.curnpc].z = (float)atof(argv[2]);
+            return true;
+        }
+        if(!strcmp(cmd, "ss_npc_yaw"))
+        {
+            NEEDNPC();
+            if(argc != 1) NERR("ss_npc_yaw takes 1 arg");
+            npcs[NP.curnpc].yaw = (float)atof(argv[0]);
+            return true;
+        }
+        NERR("unknown npc directive '%s'", cmd);
+        #undef NERR
+        #undef NEEDNPC
+    }
+
+    bool loadnpcs(const char *mapname)
+    {
+        if(!mapname || !mapname[0])
+        {
+            // No map (menus, empty edit map): keep whatever is loaded, or
+            // fall back so early npccount() calls don't return zero.
+            if(nnpcs == 0) use_fallback("");
+            return false;
+        }
+        // Already loaded for this map: no-op (map changes call this fresh).
+        if(!strcmp(loaded_map, mapname) && (from_file || nnpcs > 0)) return from_file;
+        // v0.1.47 notes fix 2: the fallback table is the RPG-world NPC
+        // set (Maren/Tomas/Corvin/Glimmer/Blasque). It used to load for
+        // ANY map whose npcs_<map>.cfg was missing, so Blasque's shop
+        // opened in every battleground. Only rpg_01 falls back now;
+        // every other map gets an empty table when its file is missing
+        // or unparsable, and a failed parse NEVER restores the previous
+        // map's table (that path could carry RPG NPCs into a BG map).
+        bool isrpgworld = !strcmp(mapname, "rpg_01");
+
+        defformatstring(path)("data/rpg/npcs_%s.cfg", mapname);
+        if(!contentfileexists(path))
+        {
+            if(isrpgworld)
+            {
+                conoutf("rpg: npcs: %s missing - using hardcoded fallback NPCs", path);
+                use_fallback(mapname);
+            }
+            else
+            {
+                conoutf("rpg: npcs: %s missing - no NPCs on this map", path);
+                nnpcs = 0;
+                from_file = false;
+                copystring(loaded_map, mapname, sizeof(loaded_map));
+            }
+            return false;
+        }
+        nnpcs = 0;
+        NP = nparse();
+        std::string err;
+        if(!parsecontentfile(path, nline, err))
+        {
+            conoutf("rpg: npcs: %s parse failed (%s) - %s", path, err.c_str(), isrpgworld ? "using fallback NPCs" : "no NPCs on this map");
+            if(isrpgworld) { use_fallback(mapname); return false; }
+            nnpcs = 0;
+            from_file = false;
+            copystring(loaded_map, mapname, sizeof(loaded_map));
+            return false;
+        }
+        // Validate: every NPC needs an id, name, and model. Position (0,0,0)
+        // is allowed (editor may place then move), but warn on it.
+        loopi(nnpcs)
+        {
+            if(!npcs[i].id[0] || !npcs[i].name[0] || !npcs[i].model[0])
+            {
+                conoutf("rpg: npcs: %s: entry %d missing id/name/model - %s", path, i, isrpgworld ? "using fallback NPCs" : "no NPCs on this map");
+                if(isrpgworld) { use_fallback(mapname); return false; }
+                nnpcs = 0;
+                from_file = false;
+                copystring(loaded_map, mapname, sizeof(loaded_map));
+                return false;
+            }
+            if(npcs[i].x == 0 && npcs[i].y == 0 && npcs[i].z == 0)
+                conoutf("rpg: npcs: warning: '%s' at (0,0,0) - move it in the editor", npcs[i].id);
+        }
+        copystring(loaded_map, mapname, sizeof(loaded_map));
+        from_file = true;
+        conoutf("rpg: npcs: loaded %d NPCs for '%s' from %s", nnpcs, mapname, path);
+        return true;
+    }
+
+    bool savenpcs(const char *mapname)
+    {
+        if(!mapname || !mapname[0]) mapname = loaded_map;
+        if(!mapname || !mapname[0]) { conoutf("rpg: npcs: savenpcs: no map name"); return false; }
+        defformatstring(path)("data/rpg/npcs_%s.cfg", mapname);
+        FILE *f = fopen(path, "wb");
+        if(!f) { conoutf("rpg: npcs: cannot write %s", path); return false; }
+        fprintf(f, "// Shattered Shield NPC content - written by the in-editor NPC tool (F7).\n");
+        fprintf(f, "// NPCs for %s. Flat ss_* setter lines, // comments, quoted strings.\n", mapname);
+        fprintf(f, "// Hand-editable: the game reloads this file on map change.\n\n");
+        loopi(nnpcs)
+        {
+            const npcdef &nd = npcs[i];
+            fprintf(f, "ss_npc          \"%s\"\n", nd.id);
+            fprintf(f, "ss_npc_name     \"%s\"\n", nd.name);
+            fprintf(f, "ss_npc_model    \"%s\"\n", nd.model);
+            fprintf(f, "ss_npc_pos      %.1f %.1f %.1f\n", nd.x, nd.y, nd.z);
+            fprintf(f, "ss_npc_yaw      %.1f\n", nd.yaw);
+            fprintf(f, "ss_npc_type     %s\n", nd.type[0] ? nd.type : "ambient");
+            fprintf(f, "ss_npc_dialogue \"%s\"\n", nd.dialogue);
+            fprintf(f, "\n");
+        }
+        fclose(f);
+        copystring(loaded_map, mapname, sizeof(loaded_map));
+        from_file = true;
+        conoutf("rpg: npcs: saved %d NPCs to %s", nnpcs, path);
+        return true;
+    }
+
+    int npc_add(const char *id, const char *name, const char *model, float x, float y, float z, float yaw, const char *dialogue, const char *type)
+    {
+        if(!id || !id[0]) return -1;
+        if(npcindexbyid(id) >= 0) return -1; // duplicate id
+        if(nnpcs >= MAXNPCS) return -1;
+        npcdef &nd = npcs[nnpcs];
+        memset(&nd, 0, sizeof(nd));
+        copystring(nd.id, id, sizeof(nd.id));
+        copystring(nd.name, name ? name : id, sizeof(nd.name));
+        copystring(nd.model, model && model[0] ? model : "npcs/male_peasant_static", sizeof(nd.model));
+        nd.x = x; nd.y = y; nd.z = z; nd.yaw = yaw;
+        copystring(nd.dialogue, dialogue ? dialogue : "", sizeof(nd.dialogue));
+        copystring(nd.type, type && type[0] ? type : "ambient", sizeof(nd.type));
+        return nnpcs++;
+    }
+
+    bool npc_move(int idx, float x, float y, float z, float yaw)
+    {
+        if(idx < 0 || idx >= nnpcs) return false;
+        npcs[idx].x = x; npcs[idx].y = y; npcs[idx].z = z; npcs[idx].yaw = yaw;
+        return true;
+    }
+
+    bool npc_remove(int idx)
+    {
+        if(idx < 0 || idx >= nnpcs) return false;
+        for(int i = idx; i + 1 < nnpcs; i++) npcs[i] = npcs[i+1];
+        nnpcs--;
+        return true;
+    }
+
+    // Editor Phase 2 (Dec 3, 2026): set an NPC's type / dialogue in
+    // memory (until savenpcs). Type is one of the three known kinds
+    // ("questgiver", "vendor", "ambient"); anything else is rejected so
+    // a typo cannot silently store a kind nothing recognises. Dialogue
+    // is a dialogue-graph name; an unknown graph only warns (the graph
+    // may be added next, or the quests file may load later) but the
+    // value is still stored, so the editor never refuses a forward edit.
+    bool npc_set_type(int idx, const char *type)
+    {
+        if(idx < 0 || idx >= nnpcs) return false;
+        if(!type || !type[0]) return false;
+        if(strcmp(type, "questgiver") && strcmp(type, "vendor") && strcmp(type, "ambient"))
+        {
+            conoutf("rpg: npcs: unknown type '%s' (questgiver, vendor, ambient)", type);
+            return false;
+        }
+        copystring(npcs[idx].type, type, sizeof(npcs[idx].type));
+        return true;
+    }
+
+    bool npc_set_dialogue(int idx, const char *dialogue)
+    {
+        if(idx < 0 || idx >= nnpcs) return false;
+        copystring(npcs[idx].dialogue, dialogue ? dialogue : "", sizeof(npcs[idx].dialogue));
+        if(dialogue && dialogue[0] && !questgraph(dialogue))
+            conoutf("rpg: npcs: warning: dialogue '%s' has no graph loaded - quests for this NPC will fail validation until the graph exists", dialogue);
+        return true;
+    }
+}

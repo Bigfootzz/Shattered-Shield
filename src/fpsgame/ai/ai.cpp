@@ -1,6 +1,8 @@
 #include "game.h"
+#include "diaglog.h"
 
 extern int fog;
+extern int layerwaypoints;
 
 namespace ai
 {
@@ -276,6 +278,18 @@ namespace ai
 
     void update()
     {
+        // DIAGNOSTIC (v0.1.67): .66 proved the crash is after a cast that
+        // kills a bot, in the unbracketed code after the cast returns.
+        // Bracket the server AI update (think loop) start/end, throttled
+        // to 1/sec so the log stays readable. If the next log ends with
+        // "ai update start" and no "ai update done", the crash is inside
+        // the AI think; if both fire, it is after the AI update.
+        // (v0.1.136): diaglog() writes to stdout + diaglog.txt, NOT the
+        // in-game console -- the conoutf version flooded the console once a
+        // second and hid GPS output. Crash bracketing is unchanged.
+        static int diag_ai_last = 0;
+        bool diag_ai_log = totalmillis - diag_ai_last >= 1000;
+        if(diag_ai_log) { diag_ai_last = totalmillis; diaglog("rpg: ai update start"); }
         if(intermission) { loopv(players) if(players[i]->ai.local) players[i]->stopmoving(); }
         else // fixed rate logic done out-of-sequence at 1 frame per second for each ai
         {
@@ -292,10 +306,15 @@ namespace ai
             }
             int count = 0;
             AI_MULTI_DISPATCH(ai->startThink());
-            loopv(players) if(players[i]->ai.local) getAiType(players[i])->think(players[i], ++count == iteration ? true : false);
+            loopv(players) if(players[i]->ai.local)
+            {
+                if(server::bg_bot_held(players[i]->clientnum)) { players[i]->stopmoving(); continue; }
+                getAiType(players[i])->think(players[i], ++count == iteration ? true : false);
+            }
             AI_MULTI_DISPATCH(ai->endThink());
             if(++iteration > count) iteration = 0;
         }
+        if(diag_ai_log) { diaglog("rpg: ai update done"); }
     }
 
     bool badhealth(fpsent *d)
@@ -454,7 +473,7 @@ namespace ai
                 alive++;
                 getAiType(players[i])->render(players[i], float(alive)/float(total));
             }
-            if(aidebug >= 4)
+            if(aidebug >= 4 && layerwaypoints)
             {
                 int cur = 0;
                 loopv(obstacles.obstacles)

@@ -28,8 +28,32 @@ struct menu : g3d_callback
     // menu's own art shows over the live world. Per-menu: other menus keep
     // their skin.
     bool noskin;
+    // v0.1.25: vertical lift for 2D menus, in fractions of screen height
+    // (0.15 = 15% higher). Set by the guilift init-script command; used by
+    // the dialogue window, which Ed reports has never sat in the right
+    // place (it overlapped the bottom HUD strip). 0 = default centering.
+    float yoff;
+    // v0.1.103: horizontal shift for 2D menus, in fractions of screen
+    // width (0.30 = 30% right). Set by the guishiftx init-script command;
+    // used by the spells floating panel, which docks right of the
+    // character sheet. 0 = default centering.
+    float xoff;
+    // Panel slot (Nov 13, UI enhancement Phase 2, WoW UIPanel): menus
+    // sharing a slot are mutually exclusive - opening one closes the
+    // others in that slot, so only one main panel is open at a time.
+    // Set by the guipanel init-script command (e.g. "main"). NULL =
+    // no slot (floating companion panels like the spells panel).
+    const char *panel;
+    // Dock (Nov 13, UI enhancement Phase 2): dock this window's left
+    // edge to the right edge of a centered window of dockw FONTW,
+    // plus a dockgap FONTW gap. Set by the guidockright init-script
+    // command. 0 = no dock (plain centering + guishiftx). Replaces the
+    // guishiftx guess for the spells panel: the sheet is a fixed 34
+    // FONTW (guiframe), the panel a fixed 20, so the dock is computed
+    // from the real widths and the current scale, not a magic fraction.
+    float dockw, dockgap;
 
-    menu() : name(NULL), header(NULL), contents(NULL), initscript(NULL), onclear(NULL), showtab(true), noskin(false) {}
+    menu() : name(NULL), header(NULL), contents(NULL), initscript(NULL), onclear(NULL), showtab(true), noskin(false), yoff(0), xoff(0), panel(NULL), dockw(0), dockgap(0) {}
 
     void gui(g3d_gui &g, bool firstpass)
     {
@@ -166,6 +190,17 @@ void pushgui(menu *m, int pos = -1)
         menustart = totalmillis;
     }
     if(m->initscript) execute(m->initscript);
+    // Panel manager: opening a menu closes any other open menu in the
+    // same slot (set by guipanel in the init script, above). Reverse
+    // order so removals do not shift the indices still to visit.
+    if(m->panel)
+    {
+        loopvrev(guistack)
+        {
+            menu *o = guistack[i];
+            if(o != m && o->panel && !strcmp(o->panel, m->panel)) removegui(o);
+        }
+    }
 }
 
 void restoregui(int pos)
@@ -179,7 +214,13 @@ void restoregui(int pos)
 void showgui(const char *name)
 {
     menu *m = guis.access(name);
-    if(!m) return;
+    // v0.1.27 (item 5): the old silent return made a missing GUI
+    // indistinguishable from a working key - F7 in edit mode produced
+    // nothing at all, with no clue whether the bind fired, the GUI was
+    // unregistered, or something else. Log the miss so the console
+    // names it. (showgui is event-driven, not per-frame, so this cannot
+    // spam.)
+    if(!m) { conoutf("showgui: unknown menu '%s' (not registered)", name ? name : "?"); return; }
     int pos = guistack.find(m);
     if(pos<0) pushgui(m);
     else restoregui(pos);
@@ -201,6 +242,16 @@ void togglegui(const char *name)
     else removegui(m);
 }
 ///RR
+
+// Is the named 2D GUI currently open? (Nov 3, Ed: vendor/dialogue
+// auto-close gates on the window itself, never on a possibly stale
+// open flag, so Esc/X closes can never make it close another window.)
+bool guishowing(const char *name)
+{
+    if(!name) return false;
+    loopv(guistack) if(guistack[i]->name && !strcmp(guistack[i]->name, name)) return true;
+    return false;
+}
 
 int cleargui(int n)
 {
@@ -255,6 +306,71 @@ void guinoskin()
 bool guimenuskindisabled()
 {
     return currentMenu && currentMenu->noskin;
+}
+
+// v0.1.25: same pattern as guinoskin, for the per-menu vertical lift.
+// Intended for a menu's init script (e.g. "guilift 0.15" lifts the menu by
+// 15% of screen height). 3dgui's adjustscale() applies it to 2D menus.
+void guilift(float *off)
+{
+    if(guistack.empty()) return;
+    guistack.last()->yoff = *off;
+}
+
+// 3dgui render path asks this per frame: lift of the menu being rendered.
+float guimenuyoff()
+{
+    return currentMenu ? currentMenu->yoff : 0;
+}
+
+// v0.1.103: same pattern as guilift, for the per-menu horizontal shift.
+// Intended for a menu's init script (e.g. "guishiftx 0.30" shifts the
+// menu 30% of screen width right). 3dgui's adjustscale() applies it
+// to 2D menus.
+void guishiftx(float *off)
+{
+    if(guistack.empty()) return;
+    guistack.last()->xoff = *off;
+}
+
+// 3dgui render path asks this per frame: horizontal shift of the menu
+// being rendered.
+float guimenuxoff()
+{
+    return currentMenu ? currentMenu->xoff : 0;
+}
+
+// Panel slot (Nov 13, UI enhancement Phase 2): marks the menu being
+// opened as occupying a named slot (e.g. "main"). pushgui closes any
+// other open menu in the same slot after the init script runs, so only
+// one main panel is open at a time. Companion panels (spells) use no
+// slot and stay open alongside the main panel.
+void guipanel(char *slot)
+{
+    if(guistack.empty()) return;
+    guistack.last()->panel = slot;
+}
+
+// Dock (Nov 13, UI enhancement Phase 2): dock the menu being opened
+// to the right of a centered window of <width> FONTW, with a <gap>
+// FONTW gap. 3dgui's adjustscale() applies it to 2D menus.
+void guidockright(float *width, float *gap)
+{
+    if(guistack.empty()) return;
+    guistack.last()->dockw = *width;
+    guistack.last()->dockgap = *gap;
+}
+
+// 3dgui render path asks this per frame: dock target of the menu being
+// rendered (width in FONTW, 0 = no dock), and the gap in FONTW.
+float guimenudockw()
+{
+    return currentMenu ? currentMenu->dockw : 0;
+}
+
+float guimenudockgap()
+{
+    return currentMenu ? currentMenu->dockgap : 0;
 }
 
 void guistayopen(uint *contents)
@@ -312,6 +428,31 @@ void guibutton(char *name, char *action, char *icon, int *minwidth)
     }
 }
 
+//@DOC name and icon are optional
+// Framed button (v0.1.148-test, Ed Nov 25): same as guibutton, but the
+// label renders inside a dark fill + steel border (gui::button framed
+// path in 3dgui.cpp), so action controls read as buttons, not bare text.
+// Optional 5th arg fillcolor (Nov 27, crafting buttons): an RGB fill
+// (e.g. 0xB34700 burnt orange); 0 (default) keeps the dark fill, so
+// every existing caller is unchanged.
+void guibuttonframed(char *name, char *action, char *icon, int *minwidth, int *fillcolor)
+{
+    if(!cgui) return;
+    bool hideicon = !strcmp(icon, "0");
+    int ret = cgui->button(name, GUI_BUTTON_COLOR, hideicon ? NULL : (icon[0] ? icon : (strstr(action, "showgui") ? "menu" : "action")), *minwidth, true, *fillcolor);
+    if(ret&G3D_UP)
+    {
+        updatelater.add().schedule(action[0] ? action : name);
+        if(shouldclearmenu) clearlater = true;
+    }
+    else if(ret&G3D_ROLLOVER)
+    {
+        alias("guirollovername", name);
+        alias("guirolloveraction", action);
+        alias("guirolloveranyaction", action);
+    }
+}
+
 void guiimage(char *path, char *action, float *scale, int *overlaid, char *alt, int *colour)
 {
     if(!cgui) return;
@@ -346,6 +487,67 @@ void guiimage(char *path, char *action, float *scale, int *overlaid, char *alt, 
         alias("guirolloveranyaction", action);
     }
 }
+// (drag-and-drop step 7, Dec 1): drag-aware image. Same
+// signature and missing-art behaviour as guiimage, but the widget
+// runs through gui::dragimage() (src/engine/3dgui.cpp), which owns
+// the Shift+drag state machine: Shift+press arms, 12 px of movement
+// makes the drag live, release drops (from/to via guidrag*), and a
+// live drag never fires the click action. Rollover aliases are set
+// exactly as in guiimage, so the hover tracker keeps working.
+void guidragimage(char *path, char *action, float *scale, int *overlaid, char *alt, int *colour)
+{
+    if(!cgui) return;
+    Texture *t = textureload(path, 0, true, false);
+    if(t==notexture)
+    {
+        if(alt[0]) t = textureload(alt, 0, true, false);
+        if(t==notexture)
+        {
+            float s = *scale; if(s==0) s = 1;
+            int size = int(s*2*FONTH)-4; // SHADOW, as in gui::image()
+            cgui->layoutbox(size+4, size+4);
+            return;
+        }
+    }
+    int ret = cgui->dragimage(t, *scale, *overlaid!=0, *colour, action, path);
+    if(ret&G3D_UP)
+    {
+        if(*action)
+        {
+            updatelater.add().schedule(action);
+            if(shouldclearmenu) clearlater = true;
+        }
+    }
+    else if(ret&G3D_ROLLOVER)
+    {
+        alias("guirolloverimgpath", path);
+        alias("guirolloverimgaction", action);
+        alias("guirolloveranyaction", action);
+    }
+}
+// (drag-and-drop step 7, full): defer a script action to the next
+// menuprocess() run. Menu script that runs during the draw pass (the
+// inventory drop handler) executes at hardware-event depth 0, so a
+// gameplay command called directly from it hits the add-on sandbox
+// gate (require_hardware_event) and does nothing. Deferred actions
+// run inside menuprocess()'s ScopedHardwareEvent -- the same path
+// every GUI button click takes (updatelater) -- so the drop handler
+// schedules its rpginvmove here instead of calling it directly.
+void guidefer(char *action)
+{
+    if(action && action[0]) updatelater.add().schedule(action);
+}
+// v0.1.36 (WoW-style tight windows, Ed Oct 28): textured background for
+// content-fitted windows. Draws the texture stretched over the current
+// list's box; contributes no layout size (see gui::backgroundtex). A
+// missing texture draws nothing and reserves nothing, unlike guiimage.
+void guibackgroundtex(char *path)
+{
+    if(!cgui) return;
+    Texture *t = textureload(path, 0, true, false);
+    if(t==notexture) return;
+    cgui->backgroundtex(t);
+}
 
 void guicolor(int *color)
 {
@@ -365,6 +567,11 @@ void guitext(char *name, char *icon, int *minwidth)
 {
     bool hideicon = icon[0] == '\0' || !strcmp(icon, "0");
     if(cgui) cgui->text(name, !hideicon && icon[0] ? GUI_BUTTON_COLOR : GUI_TEXT_COLOR, hideicon ? NULL : (icon[0] ? icon : "info"), *minwidth);
+}
+
+void guitextfit(char *text, float *maxw, float *scale)
+{
+    if(cgui) cgui->textfit(text, GUI_TEXT_COLOR, *maxw, *scale);
 }
 
 void guititle(char *name, int *minwidth)
@@ -560,6 +767,48 @@ void guilist(uint *contents)
     cgui->poplist();
 }
 
+// Scrollable list (Nov 13, spells panel): wraps content in a
+// fixed-height viewport that clips and scrolls on the mouse wheel.
+// maxh is in FONTH units. The content must be a single vertical
+// guilist (the scroll list takes the opposite direction from its
+// parent, so callers wrap the rows in one). Header/bar stay
+// outside the scroll region, fixed.
+void guiscroll(char *name, float *maxh, uint *contents)
+{
+    if(!cgui) return;
+    cgui->scrollbegin(name, *maxh);
+    execute(contents);
+    cgui->scrollend();
+}
+
+// Fixed-size frame (Nov 13, UI enhancement): a fixed-width, fixed-height
+// viewport. Same engine machinery as guiscroll (clip + wheel scroll +
+// draggable scrollbar), but the parent reserves the fixed width too, so
+// the region never grows with content. w is in FONTW units, h in FONTH.
+// The content must be a single vertical guilist (the frame list takes
+// the opposite direction from its parent, so callers wrap the rows in
+// one), exactly as for guiscroll.
+void guiframe(char *name, float *w, float *h, uint *contents)
+{
+    if(!cgui) return;
+    cgui->scrollbegin(name, *h, *w);
+    execute(contents);
+    cgui->scrollend();
+}
+// Minimum-size box (Nov 13, Gemini-verified UI fix): enforces a minimum
+// content size with NO scissor clipping and NO scroll. The parent
+// reserves max(content, minimum), so a window holds one size across
+// tabs and grows gracefully if content exceeds it. Replaces guiframe
+// as the outer window wrapper; guiscroll stays for inner lists only.
+// w in FONTW, h in FONTH.
+void guiminbox(float *w, float *h, uint *contents)
+{
+    if(!cgui) return;
+    cgui->minboxbegin(*w, *h);
+    execute(contents);
+    cgui->minboxend(*w, *h);
+}
+
 void guialign(int *align, uint *contents)
 {
     if(!cgui) return;
@@ -627,14 +876,21 @@ void guitextscale(float *scale, uint *contents)
 
 COMMAND(newgui, "ssss");
 COMMAND(guibutton, "sssi");
+COMMAND(guibuttonframed, "sssii");
 COMMAND(guitext, "ssi");
+COMMAND(guitextfit, "sff");
 COMMAND(guiheader, "s");
 ICOMMAND(cleargui, "i", (int *n), intret(cleargui(*n)));
 COMMAND(showgui, "s");
+ICOMMAND(guishowing, "s", (char *name), intret(guishowing(name) ? 1 : 0));
 COMMAND(hidegui, "s");
 COMMAND(togglegui, "s"); // RR
 COMMAND(guionclear, "s");
 COMMAND(guinoskin, "");
+COMMAND(guilift, "f");
+COMMAND(guishiftx, "f");
+COMMAND(guipanel, "s");
+COMMAND(guidockright, "ff");
 COMMAND(guistayopen, "e");
 COMMAND(guinopressed, "e");
 COMMAND(guinoautotab, "e");
@@ -642,6 +898,9 @@ COMMAND(guitextscale, "fe");
 COMMAND(guimerge, "e");
 
 COMMAND(guilist, "e");
+COMMAND(guiscroll, "sfe");
+COMMAND(guiframe, "sffe");
+COMMAND(guiminbox, "ffe");
 COMMAND(guialign, "ie");
 COMMAND(guititle, "si");
 COMMAND(guibar,"");
@@ -649,6 +908,9 @@ COMMAND(guistrut,"fi");
 COMMAND(guispring, "i");
 COMMAND(guicolumn, "i");
 COMMAND(guiimage,"ssfisi");
+COMMAND(guidragimage,"ssfisi");
+COMMAND(guidefer, "s");
+COMMAND(guibackgroundtex,"s");
 COMMAND(guislider,"sbbs");
 COMMAND(guilistslider, "sss");
 COMMAND(guinameslider, "ssss");
@@ -787,11 +1049,28 @@ void menuprocess()
 {
     processingmenu = true;
     int wasmain = mainmenu, level = guistack.length();
-    loopv(updatelater) updatelater[i].run();
+    // v0.1.47 notes fix 1(a): the ESC Leave button ([cleargui; bgleave])
+    // opened the confirm dialog and the auto-clear below immediately
+    // closed it again: cleargui dropped the stack to 0, showgui pushed
+    // the dialog back to depth 1, so level==length held and clearguis(1)
+    // popped the dialog in the same frame ("nothing happened"). The
+    // auto-clear must only fire when the scheduled action left the SAME
+    // menu on top (a plain button that did not navigate anywhere); a
+    // different menu on top means the action navigated, and closing it
+    // would undo the navigation.
+    menu *topbefore = guistack.empty() ? NULL : guistack.last();
+    {
+        // Add-on sandbox (Nov 14): deferred GUI actions (button clicks,
+        // slider/field changes) run inside a hardware-event scope, so
+        // gameplay commands called from them are allowed. Load-time and
+        // timer-driven code runs at depth 0 and is blocked.
+        ScopedHardwareEvent hardware_event;
+        loopv(updatelater) updatelater[i].run();
+    }
     updatelater.shrink(0);
     if(wasmain > mainmenu || clearlater)
     {
-        if(wasmain > mainmenu || level==guistack.length()) clearguis(level); 
+        if(wasmain > mainmenu || (level==guistack.length() && !guistack.empty() && guistack.last()==topbefore)) clearguis(level); 
         clearlater = false;
     }
     if(mainmenu && !isconnected(true) && guistack.empty()) showgui("main");

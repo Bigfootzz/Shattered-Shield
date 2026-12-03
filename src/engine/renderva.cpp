@@ -464,6 +464,12 @@ void rendermapmodels()
     lastvisiblemms = &visiblemms;
     findvisiblemms(ents);
 
+    // MMO editor layer: hide props (mapmodels) in edit mode.
+    // findvisiblemms still runs above so e.visible stays
+    // consistent; the reflection pass sees e.visible set and
+    // skips them too.
+    if(editmode && !layerprops) return;
+
     static int skipoq = 0;
     bool doquery = hasOQ && oqfrags && oqmm;
 

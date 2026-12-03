@@ -1,5 +1,9 @@
 // creation of scoreboard
 #include "game.h"
+#include "engine.h" // v0.1.25: textureload for the death-window logo
+#include "rpg/rpg.h"
+#include <map>
+#include <string>
 
 extern float gtextscale; //TODO: move to some header file
 
@@ -118,8 +122,50 @@ namespace game
         return numgroups;
     }
 
+    // BG scoreboard class names (Ed, .46 notes): show the RPG archetype
+    // (Magi/Warrior/Ranger) instead of the old FPS class name, because a
+    // player's FPS playerclass is not their RPG archetype (4 FPS classes
+    // vs 3 RPG classes, and bot FPS classes are assigned independently).
+    // Empty archetype (no character row, or an empty stored archetype)
+    // falls back to the FPS class name, so non-RPG games are unchanged.
+    // Cached per name with a 5s refresh: renderscoreboard runs every
+    // frame while open, and chararchetype() opens the character DB per
+    // call, so an uncached lookup would hammer the DB at intermission.
+    struct scorearch { std::string text; int when; };
+    static const char *scoreboard_classname(fpsent *o)
+    {
+        static std::map<std::string, scorearch> cache;
+        std::map<std::string, scorearch>::iterator it = cache.find(o->name);
+        if(it == cache.end() || lastmillis - it->second.when > 5000)
+        {
+            string arch;
+            const char *shown = game::getplayerclassinfo(o).name;
+            if(rpg::chararchetype(o->name, arch, sizeof(arch)) && arch[0]) shown = arch;
+            scorearch entry; entry.text = shown; entry.when = lastmillis;
+            if(it == cache.end()) it = cache.insert(std::make_pair(std::string(o->name), entry)).first;
+            else it->second = entry;
+        }
+        return it->second.text.c_str();
+    }
+
+    // Battleground map pretty name (Ed, Nov 10): the real map name for
+    // the intermission header. Mirrors the load-screen mapping in
+    // client.cpp getbgloadinfo(); unknown maps fall back to the raw
+    // map filename so the header never comes up blank.
+    static const char *bgmapdisplay()
+    {
+        const char *mname = getclientmap();
+        if(!strcmp(mname, "ctf_twinkeeps_b1")) return "Twin Keeps";
+        if(!strcmp(mname, "koth_riverbend_b1")) return "Riverbend";
+        if(!strcmp(mname, "tff_craterbattlefield_b1")) return "Crater Battlefield";
+        return mname[0] ? mname : "[new map]";
+    }
+
     void renderscoreboard(g3d_gui &g, bool firstpass)
     {
+        // v0.1.24: clean digital font instead of the default blackletter face
+        pushfont();
+        setfont("digital");
         const ENetAddress *address = connectedpeer();
         if(showservinfo && address)
         {
@@ -129,6 +175,17 @@ namespace game
      
         g.pushlist();
         g.spring();
+        // Battleground intermission (Ed, Nov 10): the header shows just
+        // the map's real name, centered across the top — not the mode,
+        // not the map filename, not the word "intermission". The pretty
+        // name comes from bgmapdisplay() below (Twin Keeps / Riverbend /
+        // Crater Battlefield). Other scoreboards keep the old header.
+        if(intermission && (m_ctf || m_koth || m_tff))
+        {
+            g.text(bgmapdisplay(), 0xFFFF80);
+        }
+        else
+        {
         g.text(server::modename(gamemode), 0xFFFF80);
         g.separator();
         const char *mname = getclientmap();
@@ -150,11 +207,16 @@ namespace game
             }
         }
         if(ispaused()) { g.separator(); g.text("paused", 0xFFFF80); }
+        }
         g.spring();
         g.poplist();
 
         extern int spawnwait;
-        float spawnms = float(cmode? cmode->respawnmillis(player1): spawnwait-float(lastmillis-player1->lastpain))/1000.f;
+        // v0.1.24: on RPG maps the respawn timer is the 10s death window
+        // countdown, not spawnwait, so the Tab scoreboard shows the same
+        // number the death window counts down from.
+        float spawnms = rpg::mapactive(getclientmap()) ? float(10 - (lastmillis-player1->lastpain)/1000)
+                                                       : float(cmode? cmode->respawnmillis(player1): spawnwait-float(lastmillis-player1->lastpain))/1000.f;
         if(player1->state==CS_DEAD && spawnms>0.f)
         {
             //g.separator();
@@ -182,38 +244,6 @@ namespace game
                     b; \
                 }
 
-            g.pushlist();
-            if(sg.team && m_teammode)
-            {
-                g.pushlist();
-                g.background(bgcolor, numgroups>1 ? 3 : 5);
-                g.strut(1);
-                g.poplist();
-            }
-            g.text("", 0, " ");
-            loopscoregroup(o,
-            {
-                if(highlightscore && (multiplayer(false) || demoplayback || players.length() > 1))
-                {
-                    if (o==player1)
-                    {
-                        g.pushlist();
-                        g.background(0x808080, numgroups>1 ? 3 : 5);
-                    }
-                }
-                const playermodelinfo &mdl = getplayermodelinfo(o);
-                const char *icon = sg.team && m_teammode && strcmp(sg.team, "infected") ? (!strcmp(sg.team, TEAM_0) ? mdl.blueicon : mdl.redicon) : mdl.ffaicon;
-
-                const char *privIcon = getPrivilegeIcon(o->privilege);
-                if(privIcon)
-                {
-                    icon = privIcon;
-                }
-
-                g.text("", 0, icon);
-                if(o==player1 && highlightscore && (multiplayer(false) || demoplayback || players.length() > 1)) g.poplist();
-            });
-            g.poplist();
 
             if(sg.team && m_teammode)
             {
@@ -279,7 +309,7 @@ namespace game
                     if(o->state==CS_DEAD) status = (status>>1)&0x7F7F7F;
                 }
                 g.pushlist();
-                    formatstring(playername)("\f-%s", colorname(o));
+                    formatstring(playername)("\f-%s", o->name); // Scoreboard shows plain names: no bot [cn] tags (Ed, .46 note 6). colorname() elsewhere is unchanged, so chat disambiguation keeps its suffixes.
                     g.text(playername, status, NULL, 17);
 
                     g.strut(0.5);
@@ -288,7 +318,7 @@ namespace game
                         //g.textf("<none>", 0xFFFFDD, NULL, 10); //TODO: clantag
                         if (m_classes)
                         {
-                            g.textf("%s", 0xFFFFDD, NULL, game::getplayerclassinfo(o).name);
+                            g.textf("%s", 0xFFFFDD, NULL, scoreboard_classname(o));
                         }
                     gtextscale *= 1.5;
                 g.poplist();
@@ -374,6 +404,7 @@ namespace game
                 }
             }
         }
+        popfont(); // restore font (scoreboard used digital)
     }
 
     struct scoreboardgui : g3d_callback
@@ -408,9 +439,67 @@ namespace game
 
     } scoreboard;
 
+    // v0.1.24: Diablo-style death window. Replaces the scoreboard-on-death
+    // on RPG maps (deathstate/client no longer call showscores there).
+    // Big "YOU HAVE DIED." title over the red vignette (drawn in
+    // drawrpghud), a 10s countdown during which Respawn is shown greyed
+    // and NOT clickable, then a Respawn button that calls the existing
+    // respawn() (location logic untouched). No "Exit to Menu" by design.
+    // The Tab scoreboard is untouched and still works separately.
+    struct deathgui : g3d_callback
+    {
+        vec menupos;
+
+        void gui(g3d_gui &g, bool firstpass)
+        {
+            if(player1->state != CS_DEAD || intermission || !rpg::mapactive(getclientmap())) return;
+            // allowinput=true so the cursor appears and the button is clickable
+            g.start(player1->lastpain, 0.03f, NULL, true);
+            // v0.1.25 (item 5): game logo above the title (Ed: swap the knife
+            // for the games logo). Note: the death window code never had a
+            // knife texture - the dagger in Ed's screenshot is the killer
+            // Puglin's weapon in the death-camera view overlapping the
+            // window. The logo is therefore added to the window itself,
+            // prominently, where Ed asked for it. Title, countdown, Respawn
+            // button and red vignette are unchanged.
+            // v0.1.27 (item 8): the whole column is centered as a group.
+            // title() already centers, but image/text/button left-align
+            // at the box edge, which put the logo and the countdown
+            // lines right of center in Ed's screenshot. Centered
+            // variants (g3d_gui imagecenter/textcenter/buttoncenter)
+            // fix the logo, the countdown lines and the Respawn button;
+            // the title was already centered and is unchanged.
+            Texture *logo = textureload("packages/ui/rpg/menu/logo.png", 3);
+            if(logo) g.imagecenter(logo, 2.5f, false);
+            g.title("YOU HAVE DIED.", 0xFF2020);
+            int remain = 10 - (lastmillis - player1->lastpain)/1000;
+            if(remain > 0)
+            {
+                g.textfcenter("Respawn in %d...", 0xFFFFDD, NULL, remain);
+                g.textcenter("Respawn", 0x808080);
+            }
+            else
+            {
+                g.textcenter("Your journey is not over yet.", 0xFFFFDD);
+                if(g.buttoncenter("Respawn", 0xFFFFFF, "action")&G3D_UP) respawn();
+            }
+            g.end();
+        }
+
+        void render()
+        {
+            if(player1->state == CS_DEAD && !intermission && rpg::mapactive(getclientmap()))
+            {
+                menupos = menuinfrontofplayer();
+                g3d_addgui(this, menupos, GUI_FORCE_2D);
+            }
+        }
+    } deathwindow;
+
     void g3d_gamemenus()
     {
         scoreboard.render();
+        deathwindow.render();
     }
 
     VARFN(scoreboard, showscoreboard, 0, 0, 1, scoreboard.show(showscoreboard!=0));

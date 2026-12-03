@@ -115,6 +115,7 @@ extern physent *camera1;                // special ent that acts as camera, same
 
 extern int worldscale, worldsize;
 extern int mapversion;
+extern int layerprops, layerwaypoints, layergeometry, layerspawners;
 extern char *maptitle;
 extern vector<ushort> texmru;
 extern int xtraverts, xtravertsva;
@@ -131,6 +132,11 @@ extern int scr_w, scr_h;
 extern int zpass, glowpass;
 
 extern vector<int> entgroup;
+// Armor swap (Nov 10): bitmask of player body-part meshes to hide on the
+// next model render. Set by the game before rendering a player with armor
+// equipped, cleared after. Bits: 1=Body_Head, 2=Body_Torso, 4=Body_Legs,
+// 8=Body_Feet. The engine only knows mesh names, not RPG armor.
+extern int hiddenplayermeshes;
 
 // rendertext
 struct font
@@ -162,6 +168,13 @@ extern float gtextscale;
 extern int hwtexsize, hwcubetexsize, hwmaxaniso, maxtexsize;
 
 extern Texture *textureload(const char *name, int clamp = 0, bool mipit = true, bool msg = true);
+// Parallel-decode staging (texture.cpp; decode runs on workers, GL upload
+// stays on the main thread): predecode a texture's image data without
+// uploading, stage it by key, take it back for upload, then drop leftovers.
+bool predecodetexture(ImageData &d, const char *name, int *compress);
+void addstagedtexture(const char *key, ImageData *img, int compress);
+ImageData *takestagedtexture(const char *key, int *compress);
+void endstagedtextures();
 extern int texalign(void *data, int w, int bpp);
 extern void cleanuptexture(Texture *t);
 extern void loadalphamask(Texture *t);
@@ -465,6 +478,9 @@ extern int connectwithtimeout(ENetSocket sock, const char *hostname, const ENetA
 extern void addserver(const char *name, int port = 0, const char *password = NULL, bool keep = false);
 extern void writeservercfg();
 
+// auto-connect: find the dedicated server from the master list (serverbrowser.cpp)
+namespace serverbrowser { extern bool finddedicatedserver(char *ip, int maxip, int &port); }
+
 // client
 extern void localdisconnect(bool cleanup = true);
 extern void localservertoclient(int chan, ENetPacket *packet);
@@ -512,6 +528,7 @@ enum
 extern bool initwarning(const char *desc, int level = INIT_RESET, int type = CHANGE_GFX);
 
 extern bool grabinput, minimized;
+extern void inputgrab(bool on);
 
 extern void pushevent(const SDL_Event &e);
 extern bool interceptkey(int sym);
@@ -630,6 +647,7 @@ extern bool limitsky();
 extern void g3d_render();
 extern bool g3d_windowhit(bool on, bool act);
 extern bool g3d_gui2dopen();
+extern bool guishowing(const char *name); // menus.cpp: named 2D GUI open?
 
 // menus
 extern int mainmenu;

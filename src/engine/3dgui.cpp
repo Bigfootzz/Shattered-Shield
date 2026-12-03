@@ -8,6 +8,12 @@
 #include "textedit.h"
 #include "translate.h" //RR -> translatable guis
 
+// Shared HUD scale factor (Video tab slider), defined in fpsgame/fps.cpp
+// inside namespace game: the same factor the HUD pass uses, so menus and
+// HUD scale together. Declared here rather than via a header: the engine
+// has no fpsgame header dependency, and 3dgui builds client-only.
+namespace game { float hudscalefactor(int h); }
+
 static bool layoutpass, actionon = false;
 static int mousebuttons = 0;
 static struct gui *windowhit = NULL;
@@ -45,6 +51,99 @@ VARP(guiiconcolorr, 0, 255, 255);
 VARP(guiiconcolorg, 0, 15, 255);
 VARP(guiiconcolorb, 0, 15, 255);
 ///RR
+
+// Scrollable GUI list (Nov 13, spells panel). The GUI is stateless, so a
+// scroll region's offset lives here, keyed by name (same pattern as the
+// named text editors). The viewport rect is recorded in GUI coords during
+// the render pass so the wheel handler in keypress() can hit-test it
+// against the last frame's cursor. A region only scrolls when its content
+// is taller than its viewport; otherwise the wheel falls through to the
+// stock window-cycling behaviour.
+struct scrollstate
+{
+    char *name;
+    int scroll;      // current offset in pixels, 0 = top
+    int contenth;    // total content height, pixels (layout pass)
+    int maxh;        // viewport cap, pixels (from the script's FONTH value)
+    int viewh;       // viewport height, pixels
+    int viewx, viewy, vieww; // viewport rect in GUI coords (render pass)
+    // Fixed-width frame (Nov 13, guiframe): maxw is the width cap in
+    // pixels (0 = no cap, the viewport is the content width, as for
+    // guiscroll); contentw is the total content width, pixels.
+    int maxw;
+    int contentw;
+    scrollstate() : name(NULL), scroll(0), contenth(0), maxh(0), viewh(0), viewx(0), viewy(0), vieww(0), maxw(0), contentw(0) {}
+};
+static vector<scrollstate> scrollstates;
+static scrollstate *getscrollstate(const char *name)
+{
+    loopv(scrollstates) if(scrollstates[i].name && !strcmp(scrollstates[i].name, name)) return &scrollstates[i];
+    scrollstate &s = scrollstates.add();
+    s.name = newstring(name);
+    return &s;
+}
+// The scroll regions currently open between scrollbegin/scrollend.
+// A stack, so a guiscroll nested inside a guiframe (the crafting
+// Materials/Gear lists live inside the crafting frame) restores the
+// outer region on close instead of losing it.
+static vector<scrollstate *> scrollstack;
+
+// Active scroll clip rects, in GUI coords (hitx/hity space). Pushed by
+// scrollbegin, popped by scrollend. ishit() rejects hits outside the
+// innermost clip so a child drawn below the fold can't steal a click
+// meant for a widget underneath the viewport.
+struct scrollclip { int x, y, w, h; };
+static vector<scrollclip> scrollclips;
+
+// Draggable scrollbar (Nov 13): which region's thumb is being dragged,
+// and the cursor's offset below the thumb top at grab time (so the thumb
+// doesn't jump to the cursor). scrollwasdown is the button state from
+// the previous frame's render, updated once per frame in g3d_render();
+// a drag only starts on a fresh press over the track, never when the
+// press began on another widget and the cursor drifted onto it.
+static scrollstate *dragscroll = NULL;
+static int draggraboff = 0;
+static bool scrollwasdown = false;
+
+// (drag-and-drop step 7, Dec 1): Shift+drag state for
+// drag-aware GUI images (guidragimage, see menus.cpp). Follows the
+// scrollbar-drag pattern above: all state lives in C++, the script
+// layer only queries it through guidrag* ICOMMANDs. A guiimage action
+// fires on click only and the script has no press/hold/release events,
+// so the engine must own the drag.
+//   - Press: a fresh LEFT press (G3D_DOWN) on a guidragimage while
+//     Shift is held arms the drag. Shift is read at press time from
+//     SDL_GetModState() (Shift keys fall through ignored in the GUI key
+//     handler, menukey, so key events cannot supply it). Under Xvfb no
+//     real Shift key is ever down; the harness sets guidragtestshift
+//     (guitestshift) instead. Production reads real SDL state only.
+//   - Live: the drag goes live only after the cursor moves more than
+//     GUIDRAG_PX screen px from the press point. 12 px, the same
+//     threshold as the hotbar drag (RPG_RMB_DRAGPX) and the locked
+//     design rule for both surfaces; the scrollbar's >2 px is in GUI
+//     units and is far too twitchy for a drag that must never fire by
+//     accident. A Shift+press released before the threshold is a plain
+//     click: the widget's own G3D_UP action fires (select / cast).
+//   - Drop: on release, a live drag records from = pressed action,
+//     to = hovered dragimage action ("" = outside the grid: the drag
+//     cancels, nothing changes). While live, the release never fires
+//     the widget under the cursor (G3D_UP masked in dragimage()).
+//   - Ghost: the dragged cell's texture follows the cursor, drawn by
+//     g3d_render() in screen space; the menu script cannot draw
+//     outside its own layout.
+// State values (guidragstate): 0 idle, 1 armed, 2 live, 3 dropped
+// (a drop is recorded until the script reads it and calls guidragclear).
+#define GUIDRAG_PX 12.0f
+static bool guidragarmed = false, guidraglive = false;
+static float guidragpressx = 0, guidragpressy = 0; // press point, cursor 0..1
+static char guidragpressaction[256] = "", guidragpresspath[256] = "";
+static Texture *guidragpresstex = NULL;
+static float guidragpresssize = 0; // cell box, GUI units (for the ghost)
+static float guidragpressscalex = 0, guidragpressscaley = 0; // gui scale at press
+static char guidraghover[256] = ""; // dragimage action under the cursor this frame
+static int guidragstate = 0;
+static char guidragdropfrom[256] = "", guidragdropto[256] = "";
+static int guidragtestshift = 0; // harness Shift override (see guitestshift)
 
 struct gui : g3d_gui
 {
@@ -222,9 +321,201 @@ struct gui : g3d_gui
         }
     }
 
+    // Scrollable list (Nov 13, spells panel). Wraps a vertical list in a
+    // fixed-height viewport: content taller than maxh is clipped to the
+    // viewport (glScissor, same GUI->screen conversion as the model
+    // previews) and offset by the scroll amount; the mouse wheel over the
+    // viewport moves it (see keypress). The parent only ever reserves the
+    // viewport height, so the window never grows past it. maxh is in
+    // FONTH units, matching guistrut usage in scripts. The content must
+    // be a single vertical guilist (the scroll list itself takes the
+    // opposite direction from its parent, so callers wrap the rows in
+    // one). The header/bar stay outside the scroll region, fixed.
+    // Fixed-width frame (Nov 13, guiframe): maxw is an optional width
+    // cap in FONTW units (0 = no cap, the viewport is the content
+    // width, as for guiscroll). When maxw > 0 the parent reserves the
+    // capped width too, so the region is a fixed-size frame: content
+    // wider than maxw is clipped to the frame (no horizontal scroll).
+    void scrollbegin(const char *name, float maxh, float maxw = 0)
+    {
+        scrollstate *st = getscrollstate(name);
+        scrollstack.add(st);
+        if(layoutpass)
+        {
+            st->maxh = int(maxh*FONTH);
+            st->maxw = int(maxw*FONTW);
+            pushlist();
+            return;
+        }
+        // Render pass: clamp the offset to the content measured in the
+        // layout pass, then clip + offset the children.
+        int maxscroll = max(st->contenth - st->viewh, 0);
+        if(st->scroll < 0) st->scroll = 0;
+        if(st->scroll > maxscroll) st->scroll = maxscroll;
+        pushlist();
+        st->viewx = curx;
+        st->viewy = cury;
+        st->vieww = xsize;
+        st->viewh = ysize;
+        // Clip when the content overflows the viewport in either
+        // dimension: taller than the height (scrolls) or, for a fixed
+        // width frame, wider than the width (clipped, no horizontal
+        // scroll in Phase 1). Without the width arm, wide content
+        // would draw outside the frame's box.
+        if(st->contenth > st->viewh || (st->maxw > 0 && st->contentw > st->vieww))
+        {
+            int x1 = int(floor(scr_w*(st->viewx*scale.x+origin.x))),
+                y1 = int(floor(scr_h*(1 - ((st->viewy+st->viewh)*scale.y+origin.y)))),
+                x2 = int(ceil(scr_w*((st->viewx+st->vieww)*scale.x+origin.x))),
+                y2 = int(ceil(scr_h*(1 - (st->viewy*scale.y+origin.y))));
+            glScissor(x1, y1, x2-x1, y2-y1);
+            glEnable(GL_SCISSOR_TEST);
+            scrollclip &c = scrollclips.add();
+            c.x = st->viewx; c.y = st->viewy; c.w = st->vieww; c.h = st->viewh;
+        }
+        cury -= st->scroll;
+    }
+
+    void scrollend()
+    {
+        // The region is the one scrollbegin opened; the stack restores
+        // the outer region when a guiscroll closes inside a guiframe.
+        scrollstate *st = NULL;
+        if(scrollstack.length()) st = scrollstack.pop();
+        if(!st) { poplist(); return; }
+        if(layoutpass)
+        {
+            st->contenth = ysize;
+            st->viewh = min(ysize, st->maxh);
+            ysize = st->viewh;
+            // Fixed-width frame: cap the width the same way, so the
+            // parent reserves the frame width, not the content width.
+            // The content width is recorded for diagnostics; the clip
+            // in the render pass cuts off anything wider than the frame.
+            st->contentw = xsize;
+            if(st->maxw > 0)
+            {
+                st->vieww = min(xsize, st->maxw);
+                xsize = st->vieww;
+            }
+            poplist();
+            return;
+        }
+        // The clip in scrollbegin fires on either dimension overflowing
+        // (height, or width for a fixed-width frame), so the pop +
+        // scissor disable must use the same condition; the scrollbar
+        // itself is vertical-only (height overflow).
+        bool clipped = st->contenth > st->viewh || (st->maxw > 0 && st->contentw > st->vieww);
+        bool overflowing = st->contenth > st->viewh;
+        if(clipped)
+        {
+            if(scrollclips.length()) scrollclips.pop();
+            glDisable(GL_SCISSOR_TEST);
+        }
+        // poplist() restores cury by the list height, so set it to the
+        // viewport bottom first (children advanced it by the full
+        // content height from the scrolled start).
+        cury = st->viewy + st->viewh;
+        if(overflowing)
+        {
+            // Scrollbar indicator on the viewport's right edge: track +
+            // thumb sized/placed by the scroll fraction. Drawn, not laid
+            // out, so it never moves the cursor. Wheel scrolls; the thumb
+            // is draggable (Nov 13): grab it on a fresh press, or jump
+            // the track to the cursor and grab from there.
+            int barw = 5;
+            int trackx = st->viewx + st->vieww - barw;
+            int thumbh = max(10, st->viewh * st->viewh / max(st->contenth, 1));
+            int maxscroll = max(st->contenth - st->viewh, 1);
+            int thumby = st->viewy + (st->viewh - thumbh) * st->scroll / maxscroll;
+            glDisable(GL_TEXTURE_2D);
+            notextureshader->set();
+            glColor3f(0.12f, 0.12f, 0.12f);
+            rect_(trackx, st->viewy, barw, st->viewh);
+            glColor3f(0.65f, 0.65f, 0.65f);
+            rect_(trackx, thumby, barw, thumbh);
+            glEnable(GL_TEXTURE_2D);
+            defaultshader->set();
+            bool isdown = (mousebuttons & G3D_PRESSED) != 0;
+            if(dragscroll == st)
+            {
+                if(isdown)
+                {
+                    int newscroll = int((gui::hity - draggraboff - st->viewy) * maxscroll / max(st->viewh - thumbh, 1));
+                    st->scroll = clamp(newscroll, 0, maxscroll);
+                }
+                else dragscroll = NULL;
+            }
+            else if(isdown && !scrollwasdown && !dragscroll)
+            {
+                if(gui::hitx >= trackx && gui::hitx < trackx + barw && gui::hity >= st->viewy && gui::hity < st->viewy + st->viewh)
+                {
+                    if(gui::hity >= thumby && gui::hity < thumby + thumbh)
+                        draggraboff = int(gui::hity - thumby);
+                    else
+                    {
+                        st->scroll = clamp(int((gui::hity - st->viewy - thumbh/2) * maxscroll / max(st->viewh - thumbh, 1)), 0, maxscroll);
+                        draggraboff = thumbh/2;
+                    }
+                    dragscroll = st;
+                }
+            }
+        }
+        poplist();
+    }
+
+    // Minimum-size box (Nov 13, Gemini-verified UI fix): enforces a
+    // minimum content size with NO scissor clipping and NO scroll. The
+    // parent reserves max(content, minimum), so a window holds one size
+    // across tabs (all tabs render at the minimum) and grows gracefully
+    // if content ever exceeds it, instead of clipping the footer.
+    // Uses pushlist()/poplist() so the depth parity matches guiframe
+    // exactly (callers keep the same guilist nesting). minw in FONTW,
+    // minh in FONTH.
+    void minboxbegin(float minw, float minh)
+    {
+        pushlist();
+    }
+    void minboxend(float minw, float minh)
+    {
+        if(layoutpass)
+        {
+            xsize = max(xsize, int(minw*FONTW));
+            ysize = max(ysize, int(minh*FONTH));
+        }
+        poplist();
+    }
+
     // RR: Add minimum width var
     int text  (const char *text, int color, const char *icon, int minwidth) { autotab(); return button_(text, color, icon, false, false, minwidth); }
-    int button(const char *text, int color, const char *icon, int minwidth) { autotab(); return button_(text, color, icon, true, false, minwidth); }
+
+    // Fit-to-width text (Nov 27, Ed: text must scale with the UI and stay
+    // inside its own box at any resolution -- never a fixed shrink, never
+    // clipped): measure the line at the preferred scale; if it is wider
+    // than maxw FONTW, reduce the scale just enough to fit. Where the line
+    // already fits, the preferred scale is used unchanged, so this is a
+    // no-op at resolutions and aspect ratios where the authored scale
+    // fits. The bound is in FONTW, so it scales with the UI: the same line
+    // fits at 720p, 1080p and 4:3 without the script knowing the
+    // resolution. The layout width is the fitted width, so the parent box
+    // never grows past maxw and no line runs past a box edge. scale <= 0
+    // keeps the current guitextscale.
+    int textfit(const char *text, int color, float maxw, float scale)
+    {
+        autotab();
+        float oldscale = gtextscale;
+        if(scale > 0) gtextscale = scale;
+        int maxwpx = int(maxw * FONTW);
+        if(text && maxwpx > 0)
+        {
+            int w = text_width(text);
+            if(w > maxwpx && w > 0) gtextscale = gtextscale * float(maxwpx) / float(w);
+        }
+        int ret = button_(text, color, NULL, false, false, 0);
+        gtextscale = oldscale;
+        return ret;
+    }
+    int button(const char *text, int color, const char *icon, int minwidth, bool framed, int fillcolor = 0) { autotab(); return button_(text, color, icon, true, false, minwidth, framed, fillcolor); }
     int title (const char *text, int color, const char *icon, int minwidth) { autotab(); return button_(text, color, icon, false, true, minwidth); }
     ///RR
     void separator() { autotab(); line_(FONTH/3); }
@@ -308,7 +599,24 @@ struct gui : g3d_gui
         if(shouldmergehits) return windowhit==this && (ishorizontal() ? hitx>=x && hitx<x+w : hity>=y && hity<y+h);
         if(ishorizontal()) h = ysize;
         else w = xsize;
-        return windowhit==this && hitx>=x && hity>=y && hitx<x+w && hity<y+h;
+        if(!(windowhit==this && hitx>=x && hity>=y && hitx<x+w && hity<y+h)) return false;
+        // Scrolled-out: the cursor must also be inside every active scroll
+        // viewport, or a child drawn below the fold could steal a click
+        // meant for a widget underneath the viewport.
+        loopv(scrollclips)
+        {
+            scrollclip &c = scrollclips[i];
+            if(!(hitx>=c.x && hitx<c.x+c.w && hity>=c.y && hity<c.y+c.h)) return false;
+        }
+        // Scrollbar strip: an overflowing region's 5px track owns its
+        // right edge, so a click there drags the thumb (see scrollend)
+        // instead of reaching the row widget underneath it.
+        loopv(scrollstates)
+        {
+            scrollstate &st = scrollstates[i];
+            if(st.contenth > st.viewh && hitx>=st.viewx+st.vieww-5 && hitx<st.viewx+st.vieww && hity>=st.viewy && hity<st.viewy+st.viewh) return false;
+        }
+        return true;
     }
 
     // RR: Colorizable images
@@ -320,6 +628,80 @@ struct gui : g3d_gui
         if(visible()) icon_(t, overlaid, curx, cury, size, ishit(size+SHADOW, size+SHADOW), colour);
         return layout(size+SHADOW, size+SHADOW);
     }
+    // (drag-and-drop step 7): drag-aware image. Draws and lays
+    // out exactly like image(), but owns the Shift+drag state machine
+    // (see the guidrag* statics above). Draw-pass only: the layout pass
+    // must not observe button state, or a press would arm twice.
+    //   - Hover: any dragimage under the cursor records its action in
+    //     guidraghover for this frame (cleared each frame in
+    //     g3d_render()), so the drop target is known even when the
+    //     release lands on an empty cell or outside the grid ("").
+    //   - Arm: fresh press (G3D_DOWN) on this widget while Shift is held
+    //     (SDL mod state at press time, or the guitestshift override).
+    //     A press without Shift, or on a widget with no action, arms
+    //     nothing: the widget behaves exactly like guiimage.
+    //   - Release: while a drag is live the release is a drop, never a
+    //     click, so G3D_UP is masked out of the return value and the
+    //     widget's action does not fire. Before the threshold the drag
+    //     never went live, so G3D_UP passes through and the action fires
+    //     as a plain click (Shift+click selects the cell).
+    // The live transition and the drop recording live in g3d_render():
+    // the transition must run even when the cursor is over no widget,
+    // and the drop must be recorded even when the release lands outside
+    // every widget.
+    int dragimage(Texture *t, float scale, bool overlaid, int colour, const char *action, const char *path)
+    {
+        autotab();
+        if(scale==0) scale = 1;
+        int size = (int)(scale*2*FONTH)-SHADOW;
+        if(visible()) icon_(t, overlaid, curx, cury, size, ishit(size+SHADOW, size+SHADOW), colour);
+        if(!layoutpass)
+        {
+            bool hit = ishit(size+SHADOW, size+SHADOW);
+            if(hit && action && action[0]) copystring(guidraghover, action, sizeof(guidraghover));
+            if(hit && (mousebuttons & G3D_DOWN) && action && action[0] && !guidragarmed)
+            {
+                bool shift = (SDL_GetModState() & KMOD_SHIFT) != 0 || guidragtestshift != 0;
+                if(shift)
+                {
+                    guidragarmed = true; guidraglive = false;
+                    guidragpressx = cursorx; guidragpressy = cursory;
+                    copystring(guidragpressaction, action, sizeof(guidragpressaction));
+                    copystring(guidragpresspath, path ? path : "", sizeof(guidragpresspath));
+                    guidragpresstex = t;
+                    guidragpresssize = float(size); // the icon size, not the layout box: the ghost must match the icon
+                    guidragpressscalex = this->scale.x; guidragpressscaley = this->scale.y;
+                    guidragstate = 1;
+                    guidragdropfrom[0] = guidragdropto[0] = '\0';
+                    conoutf("guidrag: armed '%s' (Shift held)", guidragpressaction);
+                }
+            }
+        }
+        int ret = layout(size+SHADOW, size+SHADOW);
+        if(!layoutpass && guidraglive && (ret & G3D_UP)) ret &= ~G3D_UP;
+        return ret;
+    }
+    // v0.1.27 (item 8): horizontally-centered variants. Same layout
+    // bookkeeping as the left-aligned versions, but drawn centered in
+    // the box: during the draw pass xsize is the full box width (the
+    // layout pass computed it first), exactly how button_ centers
+    // titles. During the layout pass nothing draws, so the centering
+    // offset only applies when visible.
+    int imagecenter(Texture *t, float scale, bool overlaid, int colour)
+    {
+        autotab();
+        if(scale==0) scale = 1;
+        int size = (int)(scale*2*FONTH)-SHADOW;
+        if(visible())
+        {
+            int x = curx;
+            if(isvertical()) x += (xsize-(size+SHADOW))/2;
+            icon_(t, overlaid, x, cury, size, ishit(size+SHADOW, size+SHADOW), colour);
+        }
+        return layout(size+SHADOW, size+SHADOW);
+    }
+    int textcenter(const char *text, int color, const char *icon, int minwidth) { autotab(); return button_(text, color, icon, false, true, minwidth); }
+    int buttoncenter(const char *text, int color, const char *icon, int minwidth) { autotab(); return button_(text, color, icon, true, true, minwidth); }
     ///RR
 
     int texture(VSlot &vslot, float scale, bool overlaid)
@@ -646,6 +1028,67 @@ struct gui : g3d_gui
         defaultshader->set();
     }
 
+    // v0.1.36 (WoW-style tight windows, Ed Oct 28): textured background
+    // stretched over the CURRENT list's full box (xsize x ysize at
+    // curx/cury). Layout pass: no-op, so it contributes no size and no
+    // hit target — the menu rect is exactly the content rect. Render
+    // pass: draws first (place it as the first child of the menu), so
+    // content draws over it. The menu rect is centered on screen by
+    // the engine, so the background's center is the menu center in
+    // every state: per-window tight frames with aligned centers and
+    // no tab-switch center shift, with no per-state size modeling.
+    // Tint mirrors icon_() (white lerped to light, which is white for
+    // 2D menus), so the parchment looks exactly as it did via guiimage.
+    // 3-slice vertical draw (Nov 13, Gemini-verified UI fix): the steel
+    // texture is a plain stretch, so a variable-height window squashed
+    // or stretched the title plaque. Draw it in 3 vertical bands so the
+    // plaque and bottom border keep a fixed height and only the middle
+    // body stretches. UV splits: plaque v=[0,0.18], body v=[0.18,0.90],
+    // border v=[0.90,1.0]. Top plaque 3.5 FONTH (matches the header
+    // guilist: 0.9 top margin + ~1.0 title + 1.6 bottom margin);
+    // bottom border 1.5 FONTH.
+    void backgroundtex(Texture *t)
+    {
+        if(layoutpass) return;
+        if(!visible()) return;
+        glBindTexture(GL_TEXTURE_2D, t->id);
+        vec color = colorfromhex(0xFFFFFF).lerp(light, 1.f);
+        glColor3fv(color.v);
+        const float v_top = 0.18f;
+        const float v_bot = 0.90f;
+        int top_h = min(ysize, int(3.5f * FONTH));
+        int bot_h = min(max(0, ysize - top_h), int(1.5f * FONTH));
+        int mid_h = max(0, ysize - top_h - bot_h);
+        float x0 = curx, x1 = curx + xsize;
+        float y0 = cury;
+        float y1 = y0 + top_h;
+        float y2 = y1 + mid_h;
+        float y3 = y2 + bot_h;
+        glBegin(GL_QUADS);
+        // 1. Top title plaque (fixed height, never squashes)
+        glTexCoord2f(0.0f, 0.0f);  glVertex2f(x0, y0);
+        glTexCoord2f(1.0f, 0.0f);  glVertex2f(x1, y0);
+        glTexCoord2f(1.0f, v_top); glVertex2f(x1, y1);
+        glTexCoord2f(0.0f, v_top); glVertex2f(x0, y1);
+        // 2. Middle body (stretches to fit window height)
+        if(mid_h > 0)
+        {
+            glTexCoord2f(0.0f, v_top); glVertex2f(x0, y1);
+            glTexCoord2f(1.0f, v_top); glVertex2f(x1, y1);
+            glTexCoord2f(1.0f, v_bot); glVertex2f(x1, y2);
+            glTexCoord2f(0.0f, v_bot); glVertex2f(x0, y2);
+        }
+        // 3. Bottom border (fixed height)
+        if(bot_h > 0)
+        {
+            glTexCoord2f(0.0f, v_bot); glVertex2f(x0, y2);
+            glTexCoord2f(1.0f, v_bot); glVertex2f(x1, y2);
+            glTexCoord2f(1.0f, 1.0f);  glVertex2f(x1, y3);
+            glTexCoord2f(0.0f, 1.0f);  glVertex2f(x0, y3);
+        }
+        glEnd();
+    }
+
     // RR -> colorizable icons
     void icon_(Texture *t, bool overlaid, int x, int y, int size, bool hit, int colour = 0xFFFFFF, const char *name = "")
     {
@@ -818,7 +1261,7 @@ struct gui : g3d_gui
     }
 
     // RR -> Minimum width
-    int button_(const char *rawText, int color, const char *icon, bool clickable, bool center, int minwidth)
+    int button_(const char *rawText, int color, const char *icon, bool clickable, bool center, int minwidth, bool framed = false, int fillcolor = 0)
     {
         // RR: Try to find a translation
         const char *text = rawText[0] == 't' && rawText[1] == ':' ? getTranslation((rawText+2)) : rawText;
@@ -840,12 +1283,60 @@ struct gui : g3d_gui
         }
         ///RR
 
+        // Framed button (v0.1.148-test, Ed Nov 25): action controls render
+        // as visibly framed buttons, not bare text. The engine has no
+        // framed button style (guibutton's 4th arg is minwidth, not a
+        // style), so button_ draws the frame itself: dark fill + steel
+        // border, the same flat-plate idiom as the RPG chat plates in
+        // fps.cpp (rpg_fillrect). Padding is 1 FONTW each side; the layout
+        // width includes it so frames never overlap neighbours.
+        const int fpad = framed ? FONTW : 0;
         if(visible())
         {
-            bool hit = ishit(w, FONTH);
-            if(hit && clickable) color = 0xFF0000;	
-            int x = curx;	
+            bool hit = ishit(w + 2*fpad, FONTH, curx - fpad, cury);
+            if(hit && clickable && !fillcolor) color = 0xFF0000;
+            int x = curx;
             if(isvertical() && center) x += (xsize-w)/2;
+
+            if(framed)
+            {
+                // Frame: fill + 2-unit steel border, 1-unit inset top/bottom
+                // (Dec 1 .157 playtest: the 1-unit border rasterized
+                // unreliably at ~0.5 screen px and read as a white edge;
+                // 2 units draws solid, inset inside the existing box,
+                // so no layout changes.)
+                // so stacked rows keep a hairline gap. Hover brightens the fill.
+                // Untextured quads MUST run under notextureshader: with the
+                // default shader active the quads sample the stale bound
+                // texture (font atlas, mostly transparent) and render
+                // invisible — the first version of this frame drew nothing.
+                // Same wrap as background() elsewhere in this file.
+                int fx = x - fpad, fy = cury + 1, fw = w + 2*fpad, fh = FONTH - 2;
+                glDisable(GL_TEXTURE_2D);
+                notextureshader->set();
+                if(fillcolor)
+                {
+                    // Custom fill (Nov 27, crafting buttons): the
+                    // caller passes an RGB fill (0 = the default dark
+                    // fill below). Hover brightens it; the steel border
+                    // is unchanged, and the text keeps its normal color
+                    // on hover (red text on orange would be unreadable)
+                    // — the brighter fill is the hover cue.
+                    float fr = ((fillcolor>>16)&0xFF)/255.0f, fg = ((fillcolor>>8)&0xFF)/255.0f, fb = (fillcolor&0xFF)/255.0f;
+                    if(hit && clickable) { fr = min(fr*1.3f, 1.0f); fg = min(fg*1.3f, 1.0f); fb = min(fb*1.3f, 1.0f); glColor4f(fr, fg, fb, 0.95f); }
+                    else glColor4f(fr, fg, fb, 0.92f);
+                }
+                else if(hit && clickable) glColor4f(0.14f, 0.14f, 0.19f, 0.95f);
+                else glColor4f(0.10f, 0.10f, 0.14f, 0.92f);
+                rect_(fx, fy, fw, fh);
+                glColor4f(0.38f, 0.40f, 0.45f, 0.95f);
+                rect_(fx, fy, fw, 2);
+                rect_(fx, fy + fh - 2, fw, 2);
+                rect_(fx, fy, 2, fh);
+                rect_(fx + fw - 2, fy, 2, fh);
+                glEnable(GL_TEXTURE_2D);
+                defaultshader->set();
+            }
 
             if(icon)
             {
@@ -874,7 +1365,7 @@ struct gui : g3d_gui
             if(icon && text) x += padding;
             if(text) text_(text, x, cury, color, center || (hit && clickable && actionon), hit && clickable);
         }
-        return layout(w, FONTH);
+        return layout(w + 2*fpad, FONTH);
     }
 
     static Texture *skintex, *overlaytex, *slidertex;
@@ -977,14 +1468,48 @@ struct gui : g3d_gui
 
     void adjustscale()
     {
-        int w = xsize + (skinx[2]-skinx[1])*SKIN_SCALE + (skinx[10]-skinx[9])*SKIN_SCALE, h = ysize + (skiny[9]-skiny[7])*SKIN_SCALE;
-        if(tcurrent) h += ((skiny[5]-skiny[1])-(skiny[3]-skiny[2]))*SKIN_SCALE + FONTH-2*INSERT;
-        else h += (skiny[6]-skiny[3])*SKIN_SCALE;
+        // Skinless menus (guinoskin, e.g. all RPG windows) draw no engine
+        // skin, so the skin margins must be zero here too. Previously
+        // adjustscale() always added the skinx/skiny margins even for
+        // noskin menus, so w/h (and the origin derived from them) were
+        // computed for a larger box than the one actually drawn, shifting
+        // the window left/up. (Nov 13, Gemini-verified UI fix.)
+        bool noskin = guimenuskindisabled();
+        int skinw = noskin ? 0 : (skinx[2]-skinx[1])*SKIN_SCALE + (skinx[10]-skinx[9])*SKIN_SCALE;
+        int skinh = noskin ? 0 : (skiny[9]-skiny[7])*SKIN_SCALE;
+        int skinhead = noskin ? 0 : (skiny[6]-skiny[3])*SKIN_SCALE;
+        int skintab = noskin ? 0 : ((skiny[5]-skiny[1])-(skiny[3]-skiny[2]))*SKIN_SCALE;
+        int w = xsize + skinw, h = ysize + skinh;
+        if(tcurrent) h += skintab + FONTH-2*INSERT;
+        else h += skinhead;
 
         float aspect = forceaspect ? 1.0f/forceaspect : float(scr_h)/float(scr_w), fit = 1.0f;
         if(w*aspect*basescale>1.0f) fit = 1.0f/(w*aspect*basescale);
         if(h*basescale*fit>maxscale) fit *= maxscale/(h*basescale*fit);
-        origin = vec(0.5f-((w-xsize)/2 - (skinx[2]-skinx[1])*SKIN_SCALE)*aspect*scale.x*fit, 0.5f + (0.5f*h-(skiny[9]-skiny[7])*SKIN_SCALE)*scale.y*fit, 0);
+        origin = vec(0.5f-((w-xsize)/2 - (noskin ? 0 : (skinx[2]-skinx[1])*SKIN_SCALE))*aspect*scale.x*fit, 0.5f + (0.5f*h-(noskin ? 0 : (skiny[9]-skiny[7])*SKIN_SCALE))*scale.y*fit, 0);
+        // v0.1.25: per-menu vertical lift for 2D menus (guilift init command).
+        // Normalized y grows downward (glOrtho 0,1,1,0), so subtracting moves
+        // the menu UP. Only the dialogue uses it today (0.15 = 15% of screen).
+        if(gui2d) origin.y -= guimenuyoff();
+        // v0.1.103: per-menu horizontal shift for 2D menus (guishiftx init
+        // command). Normalized x grows rightward, so adding moves the menu
+        // RIGHT. The spells floating panel uses it to dock right of the
+        // character sheet.
+        // Phase 2 dock (Nov 13): if the menu docks (guidockright), its
+        // center is computed from the real widths instead of a magic
+        // fraction: the target is a centered window of dockw FONTW, so
+        // this window's left content edge sits at the target's right
+        // content edge plus a dockgap FONTW gap. The skin extends a few
+        // pixels into the gap on both sides, which the gap absorbs.
+        // Dock replaces guishiftx when set; otherwise the shift applies.
+        if(gui2d)
+        {
+            float dockw = guimenudockw();
+            if(dockw > 0)
+                origin.x = 0.5f + ((dockw*FONTW)/2 + guimenudockgap()*FONTW + xsize/2) * aspect * scale.x * fit;
+            else
+                origin.x += guimenuxoff();
+        }
         scale = vec(aspect*scale.x*fit, scale.y*fit, 1);
     }
 
@@ -1010,7 +1535,15 @@ struct gui : g3d_gui
     {
         if(gui2d)
         {
-            initscale *= 0.025f;
+            // Menu windows scale with the HUD Scale factor (the same factor
+            // the HUD pass uses). start() runs in both passes every frame,
+            // so a slider drag or resolution change rescales open windows
+            // live, with no reopen needed. 2D only; 3D-attached world GUIs
+            // keep their own scale. Everything downstream (adjustscale fit
+            // and centering, draw matrix, hit test) derives from basescale,
+            // so clicks stay consistent with visuals with no hit-test
+            // logic changes.
+            initscale *= 0.025f * game::hudscalefactor(scr_h);
             if(allowinput) hascursor = true;
         }
         basescale = initscale;
@@ -1251,8 +1784,31 @@ bool menukey(int code, bool isdown, int cooked)
 
     if(fieldmode == FIELDSHOW || !e)
     {
-        if(windowhit) switch(code)
+        if(windowhit)
         {
+            // Mouse wheel over a scrollable list scrolls it instead of
+            // cycling the window stack (Nov 13, spells panel). Only when
+            // the cursor is over a viewport whose content overflows; the
+            // viewport rects are in GUI coords, same as hitx/hity from
+            // the last render pass. Wheel up shows earlier content,
+            // wheel down shows later content, two text lines per notch.
+            if(isdown && (code==-4 || code==-5))
+            {
+                loopv(scrollstates)
+                {
+                    scrollstate &st = scrollstates[i];
+                    if(st.contenth > st.viewh && gui::hitx>=st.viewx && gui::hitx<st.viewx+st.vieww && gui::hity>=st.viewy && gui::hity<st.viewy+st.viewh)
+                    {
+                        int maxscroll = st.contenth - st.viewh;
+                        st.scroll += (code==-4 ? -1 : 1) * FONTH*2;
+                        if(st.scroll < 0) st.scroll = 0;
+                        if(st.scroll > maxscroll) st.scroll = maxscroll;
+                        return true;
+                    }
+                }
+            }
+            switch(code)
+            {
             case -4: // window "management"
                 if(isdown)
                 {
@@ -1288,7 +1844,17 @@ bool menukey(int code, bool isdown, int cooked)
                     else windowhit->savedorigin->sub(vec(camdir).mul(guipushdist));
                 }
                 return true;
+            }
         }
+
+        // Shattered Shield battlegrounds (v0.1.41): the queue Cancel
+        // button is a raw HUD draw, not a GUI window, so GUI
+        // hit-testing never sees it. Give the game first refusal on
+        // left-clicks nothing else consumed: a click on the button
+        // sends the cancel and returns true here, so the MOUSE1 attack
+        // bind never fires for a button click. Menus, console, and
+        // field editing all run before this point and still win.
+        if(code==-1 && isdown && game::bgqueuecancelclick()) return true;
 
         return false;
     }
@@ -1394,6 +1960,12 @@ void g3d_render()
     windowhit = NULL;
     if(actionon) mousebuttons |= G3D_PRESSED;
 
+    // (step 7): fresh drag hover each frame, cleared here (not
+    // inside the 2D draw block) so a release in a frame with no 2D gui
+    // open (menu closed mid-drag) still finalizes with to = "" instead
+    // of a stale hovered cell. The draw pass repopulates it below.
+    guidraghover[0] = '\0';
+
     gui::reset();
     guis2d.shrink(0);
     guis3d.shrink(0);
@@ -1449,7 +2021,43 @@ void g3d_render()
         glPushMatrix();
         glLoadIdentity();
 
+        // (step 7): the live transition. Runs here, before the
+        // widgets draw, so it fires even when the cursor is over no
+        // widget, and so a drag that goes live this frame already masks
+        // G3D_UP in the widgets drawn below. Distance is in real screen
+        // px (cursor fractions x screen size), the same 12 px as the
+        // hotbar. (guidraghover is cleared at the top of g3d_render().)
+        if(guidragarmed && !guidraglive && (mousebuttons & G3D_PRESSED) &&
+           (fabs(cursorx-guidragpressx)*scr_w > GUIDRAG_PX || fabs(cursory-guidragpressy)*scr_h > GUIDRAG_PX))
+        {
+            guidraglive = true; guidragstate = 2;
+            conoutf("guidrag: live '%s' (moved past %g px)", guidragpressaction, GUIDRAG_PX);
+        }
+
         loopvrev(guis2d) guis2d[i].draw();
+
+        // (step 7): engine-drawn drag ghost. The menu script
+        // cannot draw outside its own layout, so the engine draws the
+        // dragged cell's texture as a translucent quad centred on the
+        // cursor, in normalized screen space (the ortho above is
+        // 0..1). Size comes from the press-time cell box x the
+        // press-time gui scale, so the ghost matches the cell exactly.
+        // defaultshader first: the last widget drawn may have left
+        // notextureshader active, which would draw the quad untextured.
+        if(guidraglive && guidragpresstex)
+        {
+            float halfw = guidragpresssize*guidragpressscalex*0.5f;
+            float halfh = guidragpresssize*guidragpressscaley*0.5f;
+            defaultshader->set();
+            glBindTexture(GL_TEXTURE_2D, guidragpresstex->id);
+            glColor4f(1, 1, 1, 0.75f);
+            glBegin(GL_TRIANGLE_STRIP);
+            glTexCoord2f(0, 0); glVertex2f(cursorx-halfw, cursory-halfh);
+            glTexCoord2f(1, 0); glVertex2f(cursorx+halfw, cursory-halfh);
+            glTexCoord2f(0, 1); glVertex2f(cursorx-halfw, cursory+halfh);
+            glTexCoord2f(1, 1); glVertex2f(cursorx+halfw, cursory+halfh);
+            glEnd();
+        }
 
         glMatrixMode(GL_PROJECTION);
         glPopMatrix();
@@ -1470,6 +2078,40 @@ void g3d_render()
         keyrepeat(fieldmode!=FIELDSHOW || editmode);
     }
 
+    // (step 7): drop finalization. Runs after the draw pass,
+    // so the release frame's hover (guidraghover, set by the widgets
+    // drawn above) is final, and so a live drag's G3D_UP masking has
+    // already kept the release from firing a click. The button is up
+    // exactly when actionon cleared (g3d_windowhit on release); while
+    // it is held, actionon stays true and nothing finalizes.
+    //   - Live drag: record from = pressed action, to = hovered
+    //     dragimage action ("" = released outside the grid: the drag
+    //     cancels, nothing changes). State 3 until the script reads it
+    //     and calls guidragclear. The engine itself moves nothing: the
+    //     menu's drop handler sends the move (rpginvmove, deferred
+    //     through guidefer so it runs inside a hardware event — the
+    //     draw pass runs at hardware depth 0, see menus.cpp).
+    //   - Armed but never live (Shift+click, no move): a plain click.
+    //     The widget's own G3D_UP action already fired; nothing to
+    //     record, back to idle.
+    if(guidragarmed && !actionon)
+    {
+        if(guidraglive)
+        {
+            copystring(guidragdropfrom, guidragpressaction, sizeof(guidragdropfrom));
+            copystring(guidragdropto, guidraghover, sizeof(guidragdropto));
+            guidragstate = 3;
+            if(guidragdropto[0]) conoutf("guidrag: drop '%s' -> '%s'", guidragdropfrom, guidragdropto);
+            else conoutf("guidrag: drop '%s' -> (outside grid, cancelled)", guidragdropfrom);
+        }
+        else guidragstate = 0;
+        guidragarmed = guidraglive = false;
+        guidragpresstex = NULL;
+    }
+
+    // Scrollbar drag edge detection (Nov 13): record this frame's button
+    // state so a drag only starts on a fresh press over the track.
+    scrollwasdown = (mousebuttons & G3D_PRESSED) != 0;
     mousebuttons = 0;
 }
 
@@ -1506,5 +2148,31 @@ ICOMMAND(rpgtestguistate, "s", (char *f),
     fprintf(fp, "guiopen=%d cursor=%.3f,%.3f windowhit=%d rollover=%s\n",
         g3d_gui2dopen() ? 1 : 0, cursorx, cursory, windowhit ? 1 : 0, ro ? ro : "(null)");
     fprintf(fp, "actionon=%d mousebuttons=%d layoutpass=%d guis2d=%d\n", actionon ? 1 : 0, mousebuttons, layoutpass ? 1 : 0, guis2d.length());
+    fprintf(fp, "guidrag state=%d armed=%d live=%d press='%s' hover='%s' from='%s' to='%s'\n",
+        guidragstate, guidragarmed ? 1 : 0, guidraglive ? 1 : 0,
+        guidragpressaction, guidraghover, guidragdropfrom, guidragdropto);
     fclose(fp);
 });
+
+// (drag-and-drop step 7): the drag state API for menus.
+// guidragstate: 0 idle, 1 armed (Shift+press, under threshold),
+// 2 live (past 12 px), 3 dropped (drop recorded, read it via
+// guidragfrom/guidragto, then guidragclear). guidragto is "" when the
+// release landed outside every drag cell: the drag cancels.
+// guidraghover: the dragimage action under the cursor right now
+// ("" over no drag cell); the menu uses it for the hover highlight.
+// guitestshift: TEST-ONLY Shift override (same pattern as the hotbar's
+// rpgtestshift in client.cpp). Under Xvfb no real Shift key is ever
+// down, so the harness sets this to 1 before a drag press and 0 after;
+// production always reads the real SDL_GetModState().
+ICOMMAND(guidragstate, "", (), intret(guidragstate));
+ICOMMAND(guidragfrom, "", (), result(guidragdropfrom));
+ICOMMAND(guidragto, "", (), result(guidragdropto));
+// (drag-and-drop step 7, full): the pressed action while a drag is
+// armed/live ("" when idle). The menu reads it to draw the source cell
+// as an empty frame during the drag; guidragfrom only reports the drop
+// source after the release (state 3).
+ICOMMAND(guidragpress, "", (), result(guidragpressaction));
+ICOMMAND(guidraghover, "", (), result(guidraghover));
+ICOMMAND(guidragclear, "", (), { guidragstate = 0; guidragdropfrom[0] = guidragdropto[0] = '\0'; });
+ICOMMAND(guitestshift, "i", (int *v), { guidragtestshift = *v != 0; conoutf("guitestshift: %d", guidragtestshift ? 1 : 0); });

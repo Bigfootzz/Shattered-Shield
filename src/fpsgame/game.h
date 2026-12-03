@@ -12,7 +12,8 @@ enum
     CON_GAMEINFO   = 1<<10,
     CON_FRAG_SELF  = 1<<11,
     CON_FRAG_OTHER = 1<<12,
-    CON_TEAMKILL   = 1<<13
+    CON_TEAMKILL   = 1<<13,
+    CON_WHISPER    = 1<<14 // WoW chat Phase 3 (Nov 25): whisper lines -> Whisper tab
 };
 
 // network quantization scale
@@ -115,6 +116,8 @@ namespace game
     extern const playerclassinfo &getplayerclassinfo(fpsstate *);
     extern const playermodelinfo *getplayermodelinfo(int n);
     extern const int NUMPLAYERMODELS;
+    void rpg_shownotice(const char *str); // HUD notice (fps.cpp): big red fading text under the target area
+    void rpg_chat_event(int ev, const char *sender, const char *text, const char *tag = NULL); // WoW chat Phase 3 (fps.cpp): CHAT_MSG_* event -> tab + prefix, via conoutf
 };
 
 
@@ -181,6 +184,9 @@ enum
     M_SURVIVAL   = 1<<22,
     M_ONETEAM    = 1<<23,
     M_JUGGERNAUT = 1<<24,
+    M_RPG        = 1<<25,
+    M_KOTH       = 1<<26, // Shattered Shield battlegrounds (Nov 6): King of the Hill
+    M_TFF        = 1<<27, // Shattered Shield battlegrounds (Nov 6): Team Free-For-All
 };
 
 struct Mutator
@@ -200,6 +206,8 @@ const static Mutator mutators[] =
     {M_CAPTURE,     "\fbCapture: "      "\fr .\n"},
     {M_REGEN,       "\fbRegen: "        "\fr .\n"},
     {M_CTF,         "\fbCTF: "          "\frBring the enemies' flag to your base to score points.\n"},
+    {M_KOTH,        "\fbKing of the Hill: " "\frHold the points to earn time. First to 4 minutes wins.\n"},
+    {M_TFF,         "\fbTeam Free-For-All: " "\frKills and captured points score. First to 1000 wins.\n"},
     {M_PROTECT,     "\fbProtect: "      "\frTouch the enemies' flag to score points.\n"},
     {M_HOLD,        "\fbHold: "         "\frHold the flag for 10 seconds to score for your team.\n"},
     {M_EDIT,        "\fbCoop-edit: "    "\frEdit maps with other players.\n"},
@@ -234,7 +242,7 @@ struct GameMode
 enum
 {
     MIN_GAMEMODE = -3,
-    MAX_GAMEMODE = 15
+    MAX_GAMEMODE = 18
 };
 
 const static GameMode gameModes[] =
@@ -258,6 +266,9 @@ const static GameMode gameModes[] =
     {13,    M_TEAM | M_INFECTION | M_JUGGERNAUT,                    "juggernaut",           "juggernaut",   NULL },
     {14,    M_SURVIVAL | M_ONETEAM | M_OVERTIME,                    "survival",             "survival",     NULL },
     {15,    M_NOITEMS | M_EFFICIENCY | M_CTF | M_HOLD | M_TEAM,     "efficiency hold",      "effichold",    NULL },
+    {16,    M_RPG,                                                "RPG",                  "rpg",          NULL },
+    {17,    M_TEAM | M_KOTH,                                      "koth",                 "koth",         NULL },
+    {18,    M_TEAM | M_TFF,                                       "tff",                  "tff",          NULL },
 };
 
 #define RR_NUM_GAMEMODE (sizeof(gameModes)/sizeof(GameMode))
@@ -306,7 +317,7 @@ inline const GameMode *getGameModeS(const char *shortName)
 #ifdef CLIENT
 
 #define DEFAULT_MAP "rpg_01"
-#define DEFAULT_MODE 7
+#define DEFAULT_MODE 16
 
 /**
  * Paths to the models
@@ -336,6 +347,15 @@ inline const GameMode *getGameModeS(const char *shortName)
 #define m_capture      (m_check(gamemode, M_CAPTURE))
 #define m_regencapture (m_checkall(gamemode, M_CAPTURE | M_REGEN))
 #define m_ctf          (m_check(gamemode, M_CTF))
+#define m_koth         (m_check(gamemode, M_KOTH))
+#define m_tff          (m_check(gamemode, M_TFF))
+// Shattered Shield battleground mode ids (Nov 6): 7 CTF, 17 KOTH, 18 TFF.
+// The queue/load/score flows key off these ids, not the M_CTF flag, so
+// the stock CTF variants (8-11, 15) never enter the battleground flow.
+#define BG_MODE_CTF 7
+#define BG_MODE_KOTH 17
+#define BG_MODE_TFF 18
+inline bool bg_isbgmode(int mode) { return mode == BG_MODE_CTF || mode == BG_MODE_KOTH || mode == BG_MODE_TFF; }
 #define m_protect      (m_checkall(gamemode, M_CTF | M_PROTECT))
 #define m_hold         (m_checkall(gamemode, M_CTF | M_HOLD))
 #define m_infection    (m_check(gamemode, M_INFECTION))
@@ -351,7 +371,7 @@ inline const GameMode *getGameModeS(const char *shortName)
 #define m_demo         (m_check(gamemode, M_DEMO))
 #define m_edit         (m_check(gamemode, M_EDIT))
 #define m_lobby        (m_check(gamemode, M_LOBBY))
-#define m_timed        (m_checknot(gamemode, M_DEMO|M_DMSP|M_EDIT|M_LOCAL))
+#define m_timed        (m_checknot(gamemode, M_DEMO|M_DMSP|M_EDIT|M_LOCAL|M_RPG))
 #define m_botmode      (m_checknot(gamemode, M_DEMO|M_LOCAL))
 #define m_mp(mode)     (m_checknot(mode, M_LOCAL))
 
@@ -647,6 +667,31 @@ enum
     CONNECTION_STATE_CONNECTED
 };
 
+// Shattered Shield chat tabs (WoW chat Phase 3, Nov 25): shared by the chat
+// box (fps.cpp) and the slash parser (client.cpp). Order is the tab-strip
+// order; the values are UI ids, not wire values, so appending is safe.
+enum
+{
+    RPG_CHAT_WORLD = 0,
+    RPG_CHAT_CLAN = 1,
+    RPG_CHAT_SYSTEM = 2,
+    RPG_CHAT_WHISPER = 3,
+    RPG_CHAT_NTABS = 4
+};
+
+// WoW chat Phase 3 (Nov 25): CHAT_MSG_* events (research report §7.4).
+// rpg_chat_event() (fps.cpp) maps each event to its tab + prefix; the
+// print goes through conoutf so the Phase 2 filter hook and per-tab
+// persistence apply unchanged.
+enum
+{
+    CHAT_MSG_SAY = 0,            // World channel (N_TEXT)
+    CHAT_MSG_GUILD,              // Clan channel (N_SAYTEAM / N_RPG_CLANCHAT)
+    CHAT_MSG_WHISPER,            // incoming whisper (N_RPG_WHISPER, inform 0)
+    CHAT_MSG_WHISPER_INFORM,     // outgoing whisper copy (N_RPG_WHISPER, inform 1)
+    CHAT_MSG_SYSTEM              // system lines (N_RPG_QMSG, "rpg: " prefix)
+};
+
 enum
 {
     N_CONNECT = 0, N_SERVINFO, N_WELCOME, N_INITCLIENT, N_POS, N_TEXT, N_SOUND, N_CDIS,
@@ -686,9 +731,15 @@ enum
     N_RPG_DROP,    // c->s: drop item into the world (item id string)
     N_RPG_INVL,    // c->s: request inventory+equipment sync (no args)
     N_RPG_INV,     // s->c: inventory sync (inv string, equip string)
+    N_RPG_GOLD,    // s->c: copper sync (total copper int) — v0.1.23 currency
+    N_RPG_VENDOR,  // s->c: open vendor GUI (vendor id int: 0 Glimmer, 1 Blasque) — v0.1.23 vendor, id added Oct 31
+    N_RPG_BUY,     // c->s: buy item from vendor (item id string) — v0.1.23
+    N_RPG_SELL,    // c->s: sell item to vendor (item id string) — v0.1.23
     N_RPG_LOOT,    // s->c: loot drop spawned (idx, item, x, y, z as DMF ints)
     N_RPG_UNLOOT,  // s->c: loot drop removed (idx)
     N_RPG_VWEP,    // s->c: equipped weapon model for a client (clientnum, path; "" clears)
+    N_RPG_APPEAR,  // s->c: appearance/playermodel change for a client (clientnum, playermodel index) — outfit equip/unequip, Nov 10
+    N_RPG_ARMOR,   // s->c: equipped armor attach for a client (clientnum, slot, path; "" clears) — armor attach, Nov 10
     N_RPG_MANA,    // s->c: mana update for the caster (mana, maxmana)
     N_RPG_CD,      // s->c: ability cooldown started (ability, waitms)
     N_RPG_HPMAX,   // s->c: RPG engine max-HP sync (maxhp)
@@ -709,7 +760,78 @@ enum
     N_RPG_PROJ,     // s->c: projectile spawned (projid, castercn, targetcn, ability, x, y, z)
     N_RPG_PROJHIT,  // s->c: projectile landed (projid, targetcn, damage)
     N_RPG_PROJFIZZLE, // s->c: projectile fizzled, target gone (projid)
+    // Shattered Shield crafting Phase 1 (additive, Oct 27)
+    N_RPG_CRAFT,    // c->s: craft request (item id string, item id string)
+    N_RPG_CRAFTL,   // c->s: request discovered-recipe list (no args)
+    N_RPG_RECIPES,  // s->c: discovered recipes, one formatted line per recipe, \n-separated
+    N_RPG_CRAFTRESULT, // s->c: craft result (success int, message string) — v0.1.34
+    N_RPG_BUFFS,    // s->c: active buff sync (attr, expires unix, mag; attr -1 = clear all, 2 ints) — bundle, Oct 28; mag added v0.1.37
+    // Battlegrounds (v0.1.40)
+    N_BG_QUEUE,     // s->c: battleground queue status (mode int, seconds remaining; seconds <= 0 = clear)
+    N_BG_START,     // s->c: match start countdown (seconds)
+    N_BG_CANCEL,    // c->s: leave the battleground queue (no args) — v0.1.41, Ed's Cancel button pick
+    N_BG_LEAVE,     // c->s: leave the battleground match (no args) — BG cluster, Nov 3, per-player
+    N_BG_LEFT,      // s->c: leave ack, client disconnects itself (no args) — BG cluster, Nov 3
+    N_RPG_FLOATDMG, // s->c: floating damage number (damage, x, y, z as DMF ints) -- to the attacker only
+    N_RPG_EMBERS, // s->c: Embers sync (total Embers int) — Oct 31, Blasque shop
+    N_RPG_NOTICE, // s->c: HUD notice (string) — appended last so no existing wire value moves
+    N_BG_POINT,   // s->c: battleground point state (mode, score1, score2, point idx, owner, capteam, cap progress 0..1000) — Nov 6, KOTH/TFF
+    // WoW chat Phase 3 (Nov 25): appended last so no existing wire value moves.
+    N_RPG_WHISPER, // c->s: whisper send (target name, text); s->c: whisper line (sender cn, text, inform 0 = incoming / 1 = outgoing copy)
+    N_RPG_CLANSAY, // c->s: clan send (text); server fans out as N_RPG_CLANCHAT
+    // Shattered Shield social window v1 (.148, Nov 25): appended last so no
+    // existing wire value moves. One request packet + one sync packet, kind-
+    // tagged (SOC_* below). Payloads are \n-separated lines, fields
+    // separated by \x1f (same precedent as N_RPG_RECIPES, one line per
+    // recipe) — no new packet per list, and no fixed-size arrays.
+    N_RPG_SOCREQ, // c->s: social data request (kind int, arg string)
+    N_RPG_SOCSYNC, // s->c: social data sync (kind int, payload string)
+    // MMO phase 2 (Nov 27): account login, before character select.
+    // Appended last so no existing wire value moves. The exchange is
+    // salt-request -> salt -> login -> loginok/loginfail; see
+    // server.cpp (N_RPG_SALTREQ/N_RPG_LOGIN handlers) and client.cpp.
+    N_RPG_SALTREQ, // c->s: salt request (account name)
+    N_RPG_SALT,    // s->c: salt for the account (salt string, exists int: 1 = account exists, 0 = new, salt is pending until first login completes)
+    N_RPG_LOGIN,   // c->s: login attempt (account, answer hash, stored hash or "" when the account exists)
+    N_RPG_LOGINOK, // s->c: login accepted (account id, recovery code string: "" when already confirmed)
+    N_RPG_LOGINFAIL, // s->c: login refused (reason string)
+    // MMO phase 2 recovery code (Nov 28): appended last so no existing
+    // wire value moves. The code is shown once, at account creation or
+    // until confirmed; the ack marks it shown server-side.
+    N_RPG_RECOVERYACK, // c->s: player confirmed seeing the recovery code (no args)
+    // Password reset with recovery code (Nov 28): appended last so no
+    // existing wire value moves. The exchange reuses the salt flow:
+    // salt-request -> salt -> resetreq (account, code, new stored
+    // hash) -> resetok (account id, FRESH recovery code) or
+    // resetfail (reason). The fresh code rides the same recovery
+    // window + type-"confirm" gate as the creation code, and the
+    // reset also authenticates the session (server sets accountid),
+    // so the confirm ack lands. A wrong code fails WITHOUT minting
+    // anything, so the good code stays valid.
+    N_RPG_RESETREQ, // c->s: password reset (account, recovery code, new stored hash Tiger(salt + " " + new password))
+    N_RPG_RESETOK, // s->c: reset accepted (account id, fresh recovery code string)
+    N_RPG_RESETFAIL, // s->c: reset refused (reason string)
+    // Magi AoE (Nov 29): appended last so no existing wire value moves.
+    // CASTGROUND: client asks for a ground AoE (ability, x, y, z DMF ints).
+    // AOE: server announces an AoE (aoeid, castercn, ability, x, y, z, delayms).
+    // AOELAND: the delayed burst lands (aoeid). AOEEND: the AoE ends (aoeid).
+    N_RPG_CASTGROUND, // c->s: ground AoE cast request (ability, x, y, z)
+    N_RPG_AOE, // s->c: AoE announced (aoeid, castercn, ability, x, y, z, delayms)
+    N_RPG_AOELAND, // s->c: delayed AoE burst lands (aoeid)
+    N_RPG_AOEEND, // s->c: AoE ends (aoeid)
+    N_RPG_INVMOVE, // c->s: move one inventory slot (from, to slot indices 0..47; fixed slots, Dec 1)
     NUMSV
+};
+
+// Social sync kinds (N_RPG_SOCREQ / N_RPG_SOCSYNC), .148 Nov 25.
+enum
+{
+    SOC_ROSTER = 0, // clan roster + header (motd/info/counts/my privs)
+    SOC_FRIENDS,    // friend list
+    SOC_WHO,        // online-player list (arg = zone filter substring, "" = all)
+    SOC_LOG,        // clan action log (newest first)
+    SOC_RANKS,      // clan rank list (rank, name, privs)
+    SOC_IGNORE      // ignore list (mute/block rows)
 };
 
 static const int msgsizes[] =               // size inclusive message token, 0 for variable or not-checked sizes
@@ -743,9 +865,14 @@ static const int msgsizes[] =               // size inclusive message token, 0 f
     N_DEMOPACKET, 0,
     N_RPG_CAST, 4, // (ability id, client-advisory yaw, advisory selected target, -1 = none)
     N_RPG_EQUIP, 0, N_RPG_UNEQUIP, 2, N_RPG_USE, 0, N_RPG_DROP, 0, N_RPG_INVL, 1,
-    N_RPG_INV, 0, N_RPG_LOOT, 6, N_RPG_UNLOOT, 2, N_RPG_VWEP, 0, N_RPG_MANA, 3, N_RPG_CD, 3, N_RPG_HPMAX, 2,
+    N_RPG_INV, 0, N_RPG_GOLD, 2, N_RPG_VENDOR, 2, N_RPG_BUY, 0, N_RPG_SELL, 0, N_RPG_LOOT, 6, N_RPG_UNLOOT, 2, N_RPG_VWEP, 0, N_RPG_APPEAR, 3, N_RPG_ARMOR, 0, N_RPG_MANA, 3, N_RPG_CD, 3, N_RPG_HPMAX, 2,
     N_RPG_TALK, 2, N_RPG_QMSG, 0, N_RPG_QUEST, 5, N_RPG_DIALOG, 0, N_RPG_RESPOND, 2, N_RPG_QTEXT, 0, N_RPG_CLANCHAT, 0, N_RPG_CLAN, 0, N_RPG_HP, 2, N_RPG_MOBHOME, 5,
     N_RPG_PROJ, 8, N_RPG_PROJHIT, 4, N_RPG_PROJFIZZLE, 2,
+    N_RPG_CRAFT, 0, N_RPG_CRAFTL, 1, N_RPG_RECIPES, 0, N_RPG_CRAFTRESULT, 0,
+    N_BG_QUEUE, 3, N_BG_START, 2, N_BG_CANCEL, 1, N_BG_LEAVE, 1, N_BG_LEFT, 1, N_RPG_FLOATDMG, 5, N_RPG_EMBERS, 2, N_RPG_NOTICE, 0, N_BG_POINT, 8, N_RPG_WHISPER, 0, N_RPG_CLANSAY, 0, N_RPG_SOCREQ, 0, N_RPG_SOCSYNC, 0,
+    N_RPG_SALTREQ, 0, N_RPG_SALT, 0, N_RPG_LOGIN, 0, N_RPG_LOGINOK, 2, N_RPG_LOGINFAIL, 0,
+    N_RPG_RECOVERYACK, 1, N_RPG_RESETREQ, 0, N_RPG_RESETOK, 0, N_RPG_RESETFAIL, 0,
+    N_RPG_CASTGROUND, 5, N_RPG_AOE, 8, N_RPG_AOELAND, 2, N_RPG_AOEEND, 2, N_RPG_INVMOVE, 3,
     -1
 };
 
@@ -753,10 +880,15 @@ static const int msgsizes[] =               // size inclusive message token, 0 f
 #define RR_SERVER_PORT 16960
 #define RR_SERVINFO_PORT 16961
 
-#define RR_MASTER_PORT 16962
-#define RR_MASTER_HOST "rr.master.theintercooler.com"
+#define RR_MASTER_PORT 16963
+// SS dedicated-server master (Dec 3): the default master is the PC master
+// on Ed's game PC (Tailscale 100.99.77.23), the only master our server
+// registers with. The old public Revelade master never lists it, so a
+// fresh install could never find the server via auto-connect. These are
+// defaults only: mastername / masterport remain user-overridable.
+#define RR_MASTER_HOST "100.99.77.23"
 
-#define PROTOCOL_VERSION 267            // bump when protocol changes
+#define PROTOCOL_VERSION 276            // bump when protocol changes (276: N_RPG_INV fixed 48-slot serialisation — 48 entries in slot order, ":0;" = empty — Dec 1; an old client refuses a login-expecting server at N_SERVINFO)
 #define DEMO_VERSION 1                  // bump when demo format changes
 #define DEMO_MAGIC "REVREV_DEMO"
 
@@ -770,8 +902,8 @@ struct demoheader
 #define MAXNAMELEN 15
 #define MAXTEAMLEN 10
 
-#define TEAM_0 "survivor"
-#define TEAM_1 "scavenger"
+#define TEAM_0 "wolf" // BG teams: Wolf (blue) vs Raven (red), Ed .46 notes
+#define TEAM_1 "raven"
 
 #define TEAM_0_COLOR_TEXT "\fb"
 #define TEAM_1_COLOR_TEXT "\fr"
@@ -998,6 +1130,16 @@ struct fpsstate
 
 struct fpsent : dynent, fpsstate
 {
+    // Magi AoE (Nov 29): Blizzard movement slow, percent of maxspeed lost
+    // while WE_SLOWED is active. Marginal by design (Ed: ~3% for 5s);
+    // tuneable. Shared by the client prediction (updateEffects below) and
+    // the server physics (server.cpp updateEffects).
+    static const int RPG_SLOW_PCT = 3;
+    // Ranger trio (Nov 29): Crippling Shot movement slow, ~5% (Ed).
+    // Separate bit (WE_SLOWED_STRONG); the two slows do not stack, the
+    // stronger one wins (updateEffects below).
+    static const int RPG_SLOW_STRONG_PCT = 5;
+    static const int RPG_SLOW_DURATIONMS = 5000; // refreshed by each Blizzard tick while inside
     int weight;                         // affects the effectiveness of hitpush
     int clientnum, privilege, lastupdate, plag, ping;
     int lifesequence;                   // sequence id for each respawn, used in damage test
@@ -1020,6 +1162,7 @@ struct fpsent : dynent, fpsstate
     int ownernum, lastnode;
 
     vec muzzle;
+    vec pvpglowpos; // PvP weapon tip, read from the vwep's tag_tip during render (sentinel = no glow)
 
     fpsent() :
         weight(100),
@@ -1040,7 +1183,8 @@ struct fpsent : dynent, fpsstate
         
         follow(-1),
         ownernum(-1),
-        muzzle(-1, -1, -1)
+        muzzle(-1, -1, -1),
+        pvpglowpos(-1, -1, -1)
     {
         name[0] = team[0] = info[0] = 0;
         respawn(0);
@@ -1060,6 +1204,20 @@ struct fpsent : dynent, fpsstate
         else
         {
             maxspeed = initialSpeed;
+        }
+        // Magi AoE (Nov 29): Blizzard slow, applied after the slime halving
+        // so the two stack multiplicatively. 3% is marginal by design.
+        // Ranger trio (Nov 29): Crippling Shot slow is stronger (5%,
+        // WE_SLOWED_STRONG) and does NOT stack with the 3% slow — the
+        // stronger one wins, so standing in both a Blizzard and a net
+        // slows 5%, not 8%.
+        if(effects & WE_SLOWED_STRONG)
+        {
+            maxspeed = maxspeed * (100 - RPG_SLOW_STRONG_PCT) / 100;
+        }
+        else if(effects & WE_SLOWED)
+        {
+            maxspeed = maxspeed * (100 - RPG_SLOW_PCT) / 100;
         }
     }
     void hitpush(int damage, const vec &dir, fpsent *actor, int gun)
@@ -1086,7 +1244,14 @@ struct fpsent : dynent, fpsstate
     {
         dynent::reset();
         fpsstate::respawn();
-        initialSpeed = maxspeed = !m_classes ? 100 : game::getplayerclassinfo(this).maxspeed;
+        // Walk speed -5% (Ed, Nov 13) then another -5% (Ed, Nov 14):
+        // the walk anim plays slow but the character moved fast, so the
+        // feet slid. Scaling the base speed here covers every fpsent
+        // (players, bots, monsters) because they all respawn through
+        // this path; updateEffects() derives maxspeed from initialSpeed,
+        // so the reduction carries through. Total -10%: 100 -> 90,
+        // 80 -> 72, 75 -> 67, 115 -> 103.
+        initialSpeed = maxspeed = int((!m_classes ? 100 : game::getplayerclassinfo(this).maxspeed) * 0.90f);
         respawned = suicided = -1;
         lastaction = 0;
         lastattackgun = gunselect;
@@ -1192,6 +1357,9 @@ namespace game
         virtual void drawblips(fpsent *d, int w, int h, int x, int y, int s, float rscale) {}
         virtual int getteamscore(const char *team) { return 0; }
         virtual void getteamscores(vector<teamscore> &scores) {}
+        // Battlegrounds (v0.1.40): CTF banner data. Defaults mean "no flag info".
+        virtual int getteamscoreflag(int team) { return 0; }
+        virtual int getflagstatus(int team) { return -1; } // -1 none; 0 at base, 1 carried, 2 dropped
         virtual fpsent *getclient(int cn) { return NULL; }
         virtual void update(int curtime) {}
         virtual void message(int type, ucharbuf &p) {}
@@ -1210,10 +1378,12 @@ namespace game
 
     // fps
     extern int gamemode, nextmode;
+    extern int localmode;
     extern string clientmap;
     extern bool intermission;
     extern int maptime, maprealtime, maplimit;
     extern fpsent *player1;
+    extern int sessionid; // MMO phase 2 (Nov 27): defined in client.cpp; fps.cpp needs it for the login challenge answer
     extern vector<fpsent *> players, clients;
     extern int lastspawnattempt;
     extern int lasthit;
@@ -1263,7 +1433,25 @@ namespace game
     extern float calcradarscale();
     extern void drawminimap(fpsent *d, float x, float y, float s);
     extern void drawradar(float x, float y, float s);
-    extern void drawblip(fpsent *d, float x, float y, float s, const vec &pos, bool flagblip);
+    extern void drawblip(fpsent *d, float x, float y, float s, const vec &pos, bool flagblip, float maxdist = 0.86f);
+    // Battlegrounds (v0.1.40): RPG minimap fan rect, for CTF blip re-targeting on RPG maps.
+    extern void getrpgminimaprect(int w, int h, float &s, float &x, float &y);
+    // Battlegrounds (v0.1.40): queue/start countdown ends (lastmillis; 0 = inactive), queue mode, prev map/mode for the Abbott return spawn.
+    extern int bgqueue_until, bgqueue_mode, bgstart_until, bgprevmode;
+    extern bool bgqueue_cancel_sent; // Cancel sent for the current queue (blocks double-sends; re-armed by N_BG_QUEUE)
+    extern string bgprevmap;
+    // Battlegrounds KOTH/TFF point state (Nov 6): synced from the server
+    // via N_BG_POINT. Team scores are the mode score (KOTH hold seconds,
+    // TFF points); index 0 = team 1 (Blue/Wolf), 1 = team 2 (Red/Raven).
+    // capprog is per-mille of the point's capture time (0..1000).
+    // Defined in client.cpp; the server never references these.
+    struct bgpointinfo { int owner, capteam, capprog; }; // owner/capteam: 0 neutral, 1 Blue, 2 Red
+    extern int bg_point_mode;
+    extern int bg_team_score[2];
+    extern int bg_npoints;
+    extern bgpointinfo bg_points[8];
+    extern const char *bg_point_name(int idx);
+    extern int bg_team_score_for(const char *team); // mode team score, or -1 when no point-mode state
     extern void drawprogress(int x, int y, float start, float length, float size, bool left, bool sec, bool millis = false, const vec &colour = vec(1, 1, 1), float fade = 1, float skew = 1, float textscale = 1, const char *text = NULL, ...) PRINTFARGS(13, 14);
 
 
@@ -1300,7 +1488,25 @@ namespace game
     extern int parseplayer(const char *arg);
     extern void addmsg(int type, const char *fmt = NULL, ...);
     extern void switchname(const char *name);
+    extern void sendintro(); // N_CONNECT sender (client.cpp); also called from rpg_enterworld after login, when the SERVINFO handler deferred it
     extern void switchteam(const char *name);
+    // MMO phase 2 (Nov 27): client-side account login state (fps.cpp).
+    // The N_SERVINFO handler defers sendintro() until these say logged
+    // in; gamedisconnect clears them. rpg_introsent() reports whether
+    // sendintro() has run on the current connection.
+    extern bool rpg_isloggedin();
+    extern int rpg_accountid();
+    extern bool rpg_login_pending();
+    extern void rpg_send_saltreq();
+    extern void rpg_on_salt(const char *salt, int exists);
+    extern void rpg_on_loginok(int accountid, const char *code);
+    extern void rpg_on_loginfail(const char *reason);
+    extern bool rpg_reset_pending();
+    extern void rpg_on_resetok(int accountid, const char *code);
+    extern void rpg_on_resetfail(const char *reason);
+    extern void rpg_clearlogin();
+    extern bool rpg_introsent();
+    extern void rpg_drawaoe(); // Magi AoE (Nov 29): draw live AoE discs + the placing ring (client.cpp); called from render.cpp's RPG block
     extern void sendmapinfo();
     extern void stopdemo();
     extern void changemap(const char *name, int mode);
@@ -1368,6 +1574,7 @@ namespace game
 
     extern int groupplayers();
     extern void showscores(bool on);
+    extern bool respawn(); // v0.1.24: death window Respawn button (defined in fps.cpp)
     extern void getbestplayers(vector<fpsent *> &best);
     extern void getbestteams(vector<const char *> &best);
 
@@ -1391,6 +1598,7 @@ namespace server
     extern const char *modename(int n, const char *unknown = "unknown");
     extern const char *mastermodename(int n, const char *unknown = "unknown");
     extern void startintermission();
+    extern bool bg_bot_held(int cn); // BG fillbot hold gate for ai::update (BG cluster, Nov 3)
     extern void stopdemo();
     extern void forcemap(const char *map, int mode);
     extern void forcepaused(bool paused);

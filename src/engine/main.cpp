@@ -37,6 +37,7 @@ void quit()                     // normal exit
     abortconnect();
     disconnect();
     localdisconnect();
+    game::rpg_chatsave(); // WoW chat Phase 2 (Nov 23): persist chat history
     writecfg();
     cleanup();
     exit(EXIT_SUCCESS);
@@ -340,6 +341,60 @@ void renderprogress(float bar, const char *text, GLuint tex, bool background)   
     defaultshader->set();
     glColor3f(1, 1, 1);
 
+    // Battlegrounds load screen (Oct 31, Ed's request): when a battleground
+    // match map is loading, show a dedicated screen instead of the generic
+    // one -- the existing loadscreen art as the base, a dark plate, and the
+    // map display name + mode + prepare line, centered in a middle band.
+    // This draws on EVERY progress step of the load, which covers both load
+    // paths: menu/startup loads (where restorebackground() already drew the
+    // logo art) and in-game changemap loads (where restorebackground() is
+    // skipped because a frame was rendered, so without this the screen
+    // would stay the frozen last frame). The progress bar below still
+    // draws as usual and never overlaps: the text band ends well above it
+    // (bar top sits at h - 0.1125*min(w,h); the band ends near 0.55*h).
+    {
+        const char *bgmap = NULL, *bgmode = NULL, *bgflavor = NULL;
+        if(game::getbgloadinfo(bgmap, bgmode, bgflavor))
+        {
+            // Full-bleed base art (covers the frozen frame on in-game
+            // changemaps; identical to what restorebackground draws on
+            // menu/startup loads).
+            settexture("packages/ui/rpg/menu/loadscreen.png", 0);
+            glColor4f(1.f, 1.f, 1.f, 1.f);
+            glBegin(GL_TRIANGLE_STRIP);
+            glTexCoord2f(0, 0); glVertex2f(0, 0);
+            glTexCoord2f(1, 0); glVertex2f(w, 0);
+            glTexCoord2f(0, 1); glVertex2f(0, h);
+            glTexCoord2f(1, 1); glVertex2f(w, h);
+            glEnd();
+            // Text block metrics (same pattern as renderbackground's
+            // caption: pixel width = text_width * tsz).
+            float m = float(min(w, h));
+            float tszMap = 0.085f*m/FONTH, tszMode = 0.05f*m/FONTH, tszFlav = 0.035f*m/FONTH;
+            float wMap = text_width(bgmap)*tszMap, wMode = text_width(bgmode)*tszMode, wFlav = text_width(bgflavor)*tszFlav;
+            float bw = max(wMap, max(wMode, wFlav)) + 0.08f*m;
+            float y0 = 0.30f*h;
+            float bh = (0.085f + 0.02f + 0.05f + 0.015f + 0.035f)*m + 0.06f*m;
+            // Dark plate behind the text for legibility over the art.
+            glDisable(GL_TEXTURE_2D);
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            glColor4f(0.f, 0.f, 0.f, 0.55f);
+            glBegin(GL_QUADS);
+            glVertex2f(0.5f*(w - bw), y0 - 0.03f*m); glVertex2f(0.5f*(w + bw), y0 - 0.03f*m);
+            glVertex2f(0.5f*(w + bw), y0 + bh); glVertex2f(0.5f*(w - bw), y0 + bh);
+            glEnd();
+            glEnable(GL_TEXTURE_2D);
+            // Map display name (gold), mode (white), flavor (light gray).
+            float y = y0;
+            glPushMatrix(); glTranslatef(0.5f*(w - wMap), y, 0); glScalef(tszMap, tszMap, 1); draw_text(bgmap, 0, 0, 250, 179, 66, 255); glPopMatrix();
+            y += 0.085f*m + 0.02f*m;
+            glPushMatrix(); glTranslatef(0.5f*(w - wMode), y, 0); glScalef(tszMode, tszMode, 1); draw_text(bgmode, 0, 0, 255, 255, 255, 255); glPopMatrix();
+            y += 0.05f*m + 0.015f*m;
+            glPushMatrix(); glTranslatef(0.5f*(w - wFlav), y, 0); glScalef(tszFlav, tszFlav, 1); draw_text(bgflavor, 0, 0, 200, 200, 200, 255); glPopMatrix();
+        }
+    }
+
     float fh = 0.075f*min(w, h), fw = fh*10,
           fx = renderedframe ? w - fw - fh/4 : 0.5f*(w - fw),
           fy = renderedframe ? fh/4 : h - fh*1.5f;
@@ -370,8 +425,90 @@ void renderprogress(float bar, const char *text, GLuint tex, bool background)   
     // gold fill (ember-gold), inset within the track
     float bh = fh - 8, by = fy + 4;
     float bx = fx + 4, bw = fw - 8;
-    // CLEANUP item 3: the per-file loading text is no longer drawn in the
-    // bar (callers still pass it; it is simply not rendered).
+    // Nov 18 (.141, Note 227): the per-file loading text is drawn UNDER
+    // the bar again (CLEANUP item 3 had removed it, so a slow load showed
+    // only a bare bar and read as a hang). Clean and simple: one short
+    // status line, light gray, centered under the bar - what is loading
+    // right now ("loading textures...", "remipping...", ...). Ed: "Something
+    // clean and not crazy."
+    if(text && text[0])
+    {
+        glEnable(GL_TEXTURE_2D);
+        int tw = text_width(text);
+        float tsz = 0.028f*min(w, h)/FONTH;
+        float tx = 0.5f*(w - tw*tsz);
+        float ty = fy + fh + 0.012f*min(w, h);
+        glPushMatrix();
+        glTranslatef(tx, ty, 0);
+        glScalef(tsz, tsz, 1);
+        draw_text(text, 0, 0, 200, 200, 200, 255);
+        glPopMatrix();
+        glDisable(GL_TEXTURE_2D);
+    }
+    // (drag-and-drop step 8): load-screen tip, drawn above the caption.
+    // The design said "under the progress bar", but the status line
+    // already sits 0.012*min below the bar bottom and its text runs
+    // to ~1 px from the screen edge at 540p, so a second line below
+    // it would draw off-screen. Above the bar there is open space,
+    // but the renderbackground caption ("loading...") sits directly
+    // above the bar (top edge ~452 at 540p) -- the first version
+    // drew the tip at the bar-top gap and it ran straight through
+    // the caption (seen headless Dec 1: LOADING over the middle of
+    // the tip). So the tip anchors to the caption's top edge
+    // instead, in the open band between the Battlegrounds text (ends
+    // near 0.55*h) and the caption. Same centered, light-gray,
+    // 0.028f status-line pattern, with a "Tip: " prefix like
+    // getmapinfo's. The tip is
+    // picked once per map load and cached, keyed on the loading map
+    // name: a fresh random pick on every progress step would flicker
+    // between tips mid-load. Only while loading (!renderedframe):
+    // in-game progress calls (lightmaps, shaders) keep the plain
+    // bar. If the longest tip is wider than 90% of the screen the
+    // scale drops just enough to fit, the same fit idea as
+    // guitextfit.
+    if(!renderedframe)
+    {
+        static char loadtip[512] = "";
+        static char loadtipmap[256] = "";
+        if(!loadtip[0] || strcmp(loadtipmap, backgroundmapname) != 0)
+        {
+            const char *tip = game::getloadtip();
+            if(tip && tip[0])
+            {
+                copystring(loadtip, tip, sizeof(loadtip));
+                copystring(loadtipmap, backgroundmapname, sizeof(loadtipmap));
+            }
+            else loadtip[0] = '\0';
+        }
+        if(loadtip[0])
+        {
+            defformatstring(tipline)("Tip: %s", loadtip);
+            glEnable(GL_TEXTURE_2D);
+            float ttsz = 0.028f*min(w, h)/FONTH;
+            int ttw = text_width(tipline);
+            if(ttw*ttsz > 0.9f*w) ttsz *= 0.9f*w/float(ttw*ttsz);
+            float ttx = 0.5f*(w - ttw*ttsz);
+            // Caption top edge, same formula as renderbackground:
+            // ty = h - 0.075*1.5*min - 1.25*FONTH*captsz.
+            float captsz = 0.04f*min(w, h)/FONTH;
+            float capty = h - 0.075f*1.5f*min(w, h) - 1.25f*FONTH*captsz;
+            float tty = capty - 0.012f*min(w, h) - 0.028f*min(w, h);
+            glPushMatrix();
+            glTranslatef(ttx, tty, 0);
+            glScalef(ttsz, ttsz, 1);
+            draw_text(tipline, 0, 0, 200, 200, 200, 255);
+            glPopMatrix();
+            glDisable(GL_TEXTURE_2D);
+        }
+    }
+    // Nov 18 (.142, Note 233): Ed sees NO loading bar. The gold fill
+    // above only drew when bar > 0, but most load steps are indeterminate
+    // (renderprogress(0, ...): 'computing normals...', 'clearing
+    // lightmaps...'), so the bar sat empty (bare silver track) for the
+    // whole 60s load and read as no bar at all. Now bar <= 0 draws an
+    // indeterminate sweep: a gold segment that glides back and forth
+    // (2s cycle on totalmillis), so the bar visibly works even when no
+    // step reports a fraction. Determinate steps (bar > 0) still fill.
     if(bar > 0)
     {
         float fillw = bw * (bar > 1 ? 1 : bar);
@@ -384,6 +521,23 @@ void renderprogress(float bar, const char *text, GLuint tex, bool background)   
         glBegin(GL_QUADS);
         glVertex2f(bx, by); glVertex2f(bx + fillw, by);
         glVertex2f(bx + fillw, by + 2); glVertex2f(bx, by + 2);
+        glEnd();
+    }
+    else
+    {
+        float segw = bw*0.25f;
+        float phase = float(totalmillis % 2000)/2000.0f;
+        float pos = phase < 0.5f ? phase*2.0f : 2.0f - phase*2.0f;
+        float sx = bx + pos*(bw - segw);
+        glColor4f(0.98f, 0.70f, 0.26f, 1.0f);
+        glBegin(GL_QUADS);
+        glVertex2f(sx, by); glVertex2f(sx + segw, by);
+        glVertex2f(sx + segw, by + bh); glVertex2f(sx, by + bh);
+        glEnd();
+        glColor4f(1.0f, 0.85f, 0.45f, 0.9f);
+        glBegin(GL_QUADS);
+        glVertex2f(sx, by); glVertex2f(sx + segw, by);
+        glVertex2f(sx + segw, by + 2); glVertex2f(sx, by + 2);
         glEnd();
     }
 
@@ -504,7 +658,13 @@ void cleargamma()
 
 VAR(dbgmodes, 0, 0, 1);
 
-int desktopw = 0, desktoph = 0;
+// v0.1.37 (Ed): desktop resolution exposed to script (read-only: min > max
+// sets IDF_READONLY, so menus can read $desktopw/$desktoph but not write
+// them) for the Resolution menu's Native button. Plain VAR, NOT VARP, so
+// these are never written to config: the startup query below refreshes
+// them on every launch, so no stale value can survive a display change.
+VAR(desktopw, 1, 0, 0);
+VAR(desktoph, 1, 0, 0);
 
 void setupscreen(int &usedcolorbits, int &useddepthbits, int &usedfsaa)
 {
@@ -524,6 +684,17 @@ void setupscreen(int &usedcolorbits, int &useddepthbits, int &usedfsaa)
 #endif
     }
     screen_fullscreen = fullscreen;
+    // v0.1.37 (Ed): first run (scr unset) defaults to the desktop's native
+    // resolution instead of the smallest same-aspect mode >= default (e.g.
+    // 1366x768 on a 1920x1080 display). Only when BOTH are unset: a single
+    // -1 keeps the old aspect derivation, and a manual pick keeps persisting
+    // as today, since scr is then set and this never re-applies. If the
+    // desktop query failed (0), fall through to the old behavior.
+    if(scr_w < 0 && scr_h < 0 && desktopw > 0 && desktoph > 0)
+    {
+        scr_w = desktopw;
+        scr_h = desktoph;
+    }
     int nummodes = SDL_GetNumDisplayModes(0);
     if(nummodes > 0)
     {
@@ -845,7 +1016,13 @@ void checkinput()
                     screenres(&event.window.data1, &event.window.data2);
                 }
                 #endif
-                if(event.window.event == SDL_WINDOWEVENT_FOCUS_GAINED)
+                // FIX (queue mouse, Nov 14): do not re-grab the mouse on
+                // focus gain while a battleground queue is active. The
+                // queue overlay freed the cursor so the player can click
+                // Cancel; re-grabbing here re-enables relative mode,
+                // which warps the cursor to screen center and pins it
+                // there until the queue ends or Cancel is clicked.
+                if(event.window.event == SDL_WINDOWEVENT_FOCUS_GAINED && !game::freezecursor())
                     inputgrab(grabinput = true);
                 else if(event.window.event == SDL_WINDOWEVENT_FOCUS_LOST)
                     inputgrab(grabinput = false);
@@ -898,6 +1075,24 @@ void checkinput()
                 keypress(-event.button.button, event.button.state!=0, 0);
                 lasttype = event.type;
                 lastbut = event.button.button;
+                break;
+            case SDL_MOUSEWHEEL:
+                // Wheel zoom (Nov 3): SDL2 delivers the wheel ONLY as
+                // SDL_MOUSEWHEEL, never as a button event, so without
+                // this case a scroll notch fell through the switch
+                // unhandled and wheel zoom never fired. Route each
+                // notch through the stock MOUSE4/MOUSE5 binds so the
+                // existing universaldelta -> delta_game_0 ->
+                // followcamzoom chain runs unchanged (edit vs game
+                // and modifiers included). Wheel up (y>0) zooms in,
+                // wheel down zooms out; horizontal wheel ignored.
+                if(event.wheel.y != 0)
+                {
+                    int btn = event.wheel.y > 0 ? 4 : 5;
+                    int steps = event.wheel.y > 0 ? event.wheel.y : -event.wheel.y;
+                    if(steps > 10) steps = 10;
+                    for(int s = 0; s < steps; s++) { keypress(-btn, true, 0); keypress(-btn, false, 0); }
+                }
                 break;
         }
         input::processEvent(event);
@@ -1057,6 +1252,33 @@ namespace console
 }
 
 VAR(numcpus, 1, 1, 16);
+
+// Add-on platform (Nov 13, UI enhancement Phase 3): load UI add-ons from
+// data/addons/<name>/addon.cfg at startup, after the base menus and game
+// config. Each add-on folder is a self-contained UI extension written in
+// CubeScript using the same GUI commands (guiframe, guibutton, ...).
+// Add-ons run at startup, not in response to a hardware event, so they
+// may only build UI and read game state; gameplay actions (equip, use,
+// cast, ...) are only valid inside a button/click callback, which IS a
+// hardware event (WoW's protected-function rule). Settings persist via
+// the stock `persist` command. A folder without addon.cfg is ignored;
+// a missing data/addons/ folder is not an error. Re-running is safe:
+// newgui overwrites an existing menu of the same name.
+void loadaddons()
+{
+    vector<char *> entries;
+    if(!listdir("data/addons", true, NULL, entries)) return;
+    loopv(entries)
+    {
+        char *name = entries[i];
+        if(!strcmp(name, ".") || !strcmp(name, "..")) continue;
+        defformatstring(path)("data/addons/%s/addon.cfg", name);
+        if(!findfile(path, "rb")) continue;
+        execfile(path, false);
+    }
+    loopv(entries) delete[] entries[i];
+}
+ICOMMAND(loadaddons, "", (), loadaddons());
 
 #ifdef __APPLE__
 int real_main(int argc, char **argv)
@@ -1314,6 +1536,8 @@ int main(int argc, char **argv)
     execfile(gamecfgname);
 
     game::loadconfigs();
+
+    loadaddons();
 
     identflags |= IDF_PERSIST;
 

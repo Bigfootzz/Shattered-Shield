@@ -2233,7 +2233,8 @@ static void gl_drawframe_real(int w, int h)
 
     if(limitsky()) drawskybox(farplane, true);
 
-    rendergeom(causticspass);
+    // MMO editor layer: hide world geometry in edit mode
+    if(!editmode || layergeometry) rendergeom(causticspass);
 
     extern int outline;
     if(!wireframe && editmode && outline) renderoutline();
@@ -2684,6 +2685,10 @@ ICOMMAND(getcrosshair, "i", (int *i),
 void drawcrosshair(int w, int h)
 {
     bool windowhit = g3d_windowhit(true, false);
+    // Dec 1 .157 playtest: the FPS center dot rendered in third-person
+    // (over the character's head). Hide it there; the GUI cursor path
+    // (windowhit) and first-person are untouched.
+    if(!windowhit && isthirdperson()) return;
     if(!windowhit && (hidehud || mainmenu || cameracap || game::isinfected())) return; //(hidehud || player->state==CS_SPECTATOR || player->state==CS_DEAD)) return;
 
     float r = 1, g = 1, b = 1, f = 1, cx = 0.5f, cy = 0.5f, chsize;
@@ -2831,6 +2836,8 @@ void gl_drawhud(int w, int h)
             int roffset = 0;
             if(showfps)
             {
+                pushfont();
+                setfont("digit_white"); // v0.1.22: FPS uses clean digital font
                 static int lastfps = 0, prevfps[3] = { 0, 0, 0 }, curfps[3] = { 0, 0, 0 };
                 if(totalmillis - lastfps >= statrate)
                 {
@@ -2843,6 +2850,7 @@ void gl_drawhud(int w, int h)
                 if(showfpsrange) draw_textf("fps %d+%d-%d", conw-7*FONTH, conh-FONTH*6/2 - (1340*h/1800), curfps[0], curfps[1], curfps[2]);
                 else draw_textf("fps %d", conw-5*FONTH, conh-FONTH*6/2 - (1340*h/1800), curfps[0]);
                 roffset += FONTH;
+                popfont();
             }
 
             if(wallclock)

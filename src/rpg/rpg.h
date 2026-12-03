@@ -13,7 +13,7 @@ namespace rpg
     // XP awarded server-side per monster kill (additive to kill handling)
     const int XP_PER_MONSTER_KILL = 25;
     // Highest level covered by the threshold table
-    const int MAX_LEVEL = 10;
+    const int MAX_LEVEL = 50;
 
     struct charinfo
     {
@@ -28,8 +28,115 @@ namespace rpg
 
     // Character lifecycle. Returns true when the character already existed
     // (row loaded), false when it was created fresh with defaults.
-    bool onconnect(const char *name);
+    // MMO phase 2 (Nov 27): accountid >= 0 binds the load to that
+    // account — an unclaimed row is claimed (cap permitting), a row
+    // owned by another account refuses (false). accountid -1 is the
+    // legacy/bot path (bots are created by onconnect with no account).
+    bool onconnect(const char *name, int accountid = -1);
+    // --- accounts (MMO phase 2, Nov 27): identity moves from the bare
+    // character name to an account (auto-created on first login; see
+    // server.cpp login handlers). accounts(id, username UNIQUE, salt,
+    // hash, created); characters.account is NULL while unclaimed.
+    // Stored hash construction (from the engine's actual helpers):
+    // stored = Tiger(salt + " " + password) via hashstring; the wire
+    // answer is hashpassword(cn, sessionid, stored), the engine's
+    // existing challenge-response shape, so the password never crosses
+    // the wire and is stored only as the salted hash. The stored hash
+    // itself crosses the wire once, at account creation, inside the
+    // login message — a passive observer at creation time learns the
+    // verifier (no TLS in this engine); the cert auth path is the
+    // mitigation, out of scope.
+    // account_salt fills salt_out and sets exists (1 = account exists,
+    // 0 = new; the salt is held pending in memory until the first login
+    // completes, then stored with the account). Returns false on bad input.
+    bool account_salt(const char *username, char *salt, int max, bool &exists);
+    // account_login verifies the challenge answer; >0 = account id,
+    // -1 = wrong password, 0 = bad input or no salt was requested first.
+    // A new account is created (salt + stored hash) when the answer
+    // verifies against the provided stored hash. recoverycode is filled
+    // with the plaintext recovery code whenever the account's code has
+    // never been confirmed (just created, or recovery_shown = 0), and
+    // left "" otherwise; a fresh code is generated and its hash stored
+    // each time, since only the hash is ever persisted.
+    int account_login(const char *username, const char *answer, const char *stored, int clientnum, int sessionid, char *recoverycode, int maxcode);
+    // account_recoveryack marks the account's recovery code shown (the
+    // player confirmed it); true when a row was updated.
+    bool account_recoveryack(int accountid);
+    // account_reset (Nov 28): password reset with a recovery code.
+    // Verifies code against the stored Tiger(salt + " " + code) hash
+    // (same construction as creation); on success sets the password
+    // hash to stored (Tiger(salt + " " + new password), computed by
+    // the client from the salt exchange, so the new password never
+    // crosses the wire), mints a FRESH recovery code, stores only its
+    // hash, marks it unshown, and fills freshcode with the plaintext
+    // for the recovery window. Returns the account id on success,
+    // -1 on a wrong code or unknown account, 0 on bad input. On
+    // failure NOTHING is minted or changed, so a wrong code cannot
+    // consume the good one.
+    int account_reset(const char *username, const char *code, const char *stored, char *freshcode, int maxcode);
+    int account_charcount(int accountid); // owned non-bot characters
+    // account_canenter: the named character may load under this account
+    // (owned by it, unclaimed and under the cap, or not yet created).
+    bool account_canenter(int accountid, const char *name);
+    bool claimchar(int accountid, const char *name); // bind an unclaimed character (cap enforced)
+    bool characcount(const char *name, int &accountid); // false when no row; accountid -1 when unclaimed
+    // Battlegrounds (v0.1.40, Slice 3): set a character's archetype row
+    // (bots are created by onconnect with an empty archetype; the class
+    // gate in rpg_cast reads this column). No-op when the row is missing.
+    bool setarchetype(const char *name, const char *arch);
+    // Battlegrounds (bot weapon fix, Nov 10): set a character's model
+    // (appearance) row. Bots are created by onconnect with an empty
+    // appearance, so classfor() falls back to nothing and the class
+    // weapon equip in bg_fillbots can be refused by the weapon gate,
+    // leaving the bot on a wrong-model default weapon (mace/sword).
+    // Setting the model to match the archetype makes the class
+    // derivation (archetype, then model) and the weapon gate agree.
+    // No-op when the row is missing.
+    bool setmodel(const char *name, const char *model);
+    // Bot flag (Nov 13, v0.1.99 playtest: bots on the select screen).
+    // Marks a character row as a bot (battleground / world bot) so the
+    // character select filter can exclude it by data instead of by name.
+    // Set by bg_fillbots right after onconnect creates the bot row.
+    // No-op when the row is missing.
+    bool setbot(const char *name, bool bot);
+    // Action-bar assignment (Nov 27, Ed: Spells panel CAST replaced by an
+    // assign-to-bar control, WoW spellbook style). Per-character hotbar
+    // layout, stored in the characters.hotbar column as CSV of 10 ability
+    // ids (slot 1..10, -1 = unassigned). Resolved map: an assigned ability
+    // takes its chosen slot; any other slot keeps the class auto-fill
+    // (classabilities order), except an auto-filled ability that is
+    // assigned elsewhere is suppressed there, so no ability appears twice.
+    // Nothing assigned = today's fixed auto-fill, byte for byte.
+    // gethotbar/sethotbar are the raw column access (fail closed when the
+    // row/column is missing, same pattern as setarchetype/setmodel/setbot).
+    // hotbarmap resolves the 10 slots for a character (-1 = empty slot);
+    // hotbarability is the 1-based slot lookup. hotbarassign puts an owned
+    // ability in the first free slot (returns false when the bar is full
+    // or the ability is not in the character's class list); hotbarunassign
+    // removes an assignment (auto-fill returns). hotbarslot returns the
+    // 1-based assigned slot for an ability, or 0 when it is not assigned.
+    // hotbarset (Dec 1, drag-and-drop step 1) writes ONE stored slot:
+    // slot 1..10, ability -1 clears it, any other ability must be owned
+    // (same checks as hotbarassign). A duplicate ability in two slots is
+    // refused by swapping: the other slot takes this slot's old stored
+    // value (or -1). Then sethotbar + cache reload, same as the others.
+    bool hotbarset(const char *name, int slot, int ability);
+    static const int HOTBAR_SLOTS = 10;
+    bool gethotbar(const char *name, int *out, int max);
+    bool sethotbar(const char *name, const int *slots, int n);
+    int hotbarmap(const char *name, int *out, int max);
+    int hotbarability(const char *name, int slot);
+    bool hotbarassign(const char *name, int ability, int &slotout);
+    bool hotbarunassign(const char *name, int ability);
+    int hotbarslot(const char *name, int ability);
     void ondisconnect(const char *name, const char *map, float x, float y, float z, float yaw);
+    // Reload quest + repeatable caches from the DB for an already-connected
+    // client. Needed because onconnect runs before the first map change, so
+    // the connect-time cache load ran with zero quest definitions and the
+    // validquest filter dropped every stored row. Called after loadquests()
+    // in changemap, once definitions exist; safe to repeat on later map
+    // changes because quest/repeatable writes are write-through.
+    void reloadquestcaches(const char *name);
     void savepos(const char *name, const char *map, float x, float y, float z, float yaw);
 
     // Award XP. Returns the new level, or -1 when the character is unknown
@@ -40,6 +147,40 @@ namespace rpg
 
     // Cumulative XP required to REACH the given level (2..MAX_LEVEL); -1 out of range.
     int xpforlevel(int level);
+
+    // --- currency v1 (v0.1.23): copper/silver/gold, stored as total copper ---
+    // 100 copper = 1 silver, 100 silver = 1 gold (1 gold = 10,000 copper).
+    // Item `value` fields are in copper (potion 10c, sword 60c, etc.).
+    // Sell price = value / 2 (rounded down), tunable later.
+    // Starting copper for new characters: 50 (enough for potions, not gear).
+    const int COPPER_PER_SILVER = 100;
+    const int SILVER_PER_GOLD = 100;
+    const int COPPER_PER_GOLD = 10000;
+    const int STARTING_COPPER = 50;
+    const int SELL_DIVISOR = 2; // sell price = value / SELL_DIVISOR
+    int getcopper(const char *name);              // total copper, -1 when unknown
+    int addcopper(const char *name, int amount);  // returns new total, -1 when unknown
+    bool spendcopper(const char *name, int amount); // false when insufficient
+    int sellprice(int itemidx);                   // value / SELL_DIVISOR, 0 when invalid
+    // --- PvP currency (Oct 31): Embers, mirroring copper ---
+    // Per-character balance (characters.embers); spent at Blasque only.
+    int getembers(const char *name);              // total Embers, -1 when unknown
+    int addembers(const char *name, int amount);  // returns new total, -1 when unknown
+    bool spendembers(const char *name, int amount); // false when insufficient
+    // --- class derivation for the PvP shop purchase gate (Oct 31) ---
+    // Same derivation as the weapon equip gate (archetype first, model-dir
+    // fallback); false on unknown class, and the caller fails closed.
+    bool classforname(const char *name, char *out, int max);
+    // --- vendor buy gate (Ed, Nov 13 vendor rule) ---
+    // A vendor sells only items the buyer can use. Classed weapons
+    // (weaponcat) and classed armor (armorclass) require the buyer's
+    // class to match (same derivation as the equip gate: classforname,
+    // archetype first, model-dir fallback). Unclassed items (rings,
+    // necklaces, cape, puglin stick, etc.) are universal and sell to
+    // all classes. Unknown buyer class or unknown item fails closed.
+    // PvP (ember-price) items keep their own pvpclass gate in rpg_buy
+    // and are NOT covered here.
+    bool buyallowed(const char *name, const char *itemid);
 
     // --- ability layer v1 (milestone step 3): session state, server-authoritative ---
     // Mana and cooldowns live only for connected characters (cleared on
@@ -89,26 +230,67 @@ namespace rpg
     // Equipment effects (weapon damage, armor) and loot apply there and only
     // there, so FPS-mode behavior on other maps is never altered.
     bool mapactive(const char *map);
+    // Battleground maps only (subset of mapactive). NPC models never
+    // render there (v0.1.47 notes fix 2): the RPG NPC table belongs to
+    // the world, so even a stale table entry cannot put a vendor on a
+    // battleground map.
+    bool bgmap(const char *map);
 
     struct itemstack { int item; int count; }; // item = index into the items table
 
+    static const int BAG_SLOTS = 48; // fixed bag slots 0..47 (Dec 1, Ed's word): gaps persist, drag places / swaps by slot
+
     // All server-side and server-validated. Mutations persist write-through.
-    bool additem(const char *name, const char *itemid, int count);    // false: unknown item/char
+    bool additem(const char *name, const char *itemid, int count);    // false: unknown item/char, or bag full (no free slot)
     bool removeitem(const char *name, const char *itemid, int count);// false: not enough
     int itemcount(const char *name, const char *itemid);
-    bool getinventory(const char *name, itemstack *out, int maxout, int &n); // session cache
+    bool getinventory(const char *name, itemstack *out, int maxout, int &n); // session cache; emits exactly BAG_SLOTS entries in slot order, item -1 = empty slot
+    bool moveinv(const char *name, int from, int to); // fixed slots (Dec 1, Ed's word): place on an empty slot, swap on a different item, stack-merge on the same item; false when invalid
     bool equipitem(const char *name, const char *itemid);  // validates slot; swaps occupied slot back to inv
+    const char *equipdeny(); // reason for the last equipitem refusal ("" when it did not refuse on class grounds)
     bool unequipslot(const char *name, int slot);
     int equippeditem(const char *name, int slot);          // item index, or -1
     int weapondamage(const char *name);                    // equipped mainhand bonus (0 when none)
     int armorvalue(const char *name);                      // sum of equipped armor values
     int usestack(const char *name, const char *itemid);     // consumable: heal amount, -1 when unusable
+    // --- crafting Phase 2: timed stat buffs (buff consumables) ---
+    // Buffs are session-bound: they persist through death (death never
+    // touches this table) but are cleared on logout/disconnect, and a
+    // fresh login never inherits prior-session rows. Expiry is server
+    // clock (Unix time), so map changes and battleground mode changes
+    // never reset the timer. Different buff types stack; the same type
+    // never stacks (re-use refreshes the remaining time).
+    const int BUFF_DURATION_SEC = 3600; // approved default (1 hour); the server
+                                        // passes its rpg_buff_duration_sec VAR per use
+    int buffmagnitude(int tier); // tier 0..4 -> 2/3/5/7/10, clamped
+    bool applybuff(const char *name, int attr, int magnitude, int durationsec); // set/refresh one buff type
+    int buffbonus(const char *name, int attr); // active magnitude, 0 when none/expired
+    // --- crafting Phase 3: persistent gear bonuses (armor only) ---
+    // gearbonus() sums equipped armor pieces' gearstat bonuses for one
+    // attribute AFTER class weighting (favored full, rest half rounded
+    // down); 0 when nothing equipped or class unknown. effectiveattr()
+    // is the single stacking rule: base (= level) + gear (weighted) +
+    // timed buff (full). Server-authoritative; recomputed on every read,
+    // so equip/unequip/level/buff changes need no invalidation.
+    int gearbonus(const char *name, int attr);
+    int effectiveattr(const char *name, int level, int attr);
+    int maxmanafor(const char *name, int level); // stat_maxmana with gear+buff Wisdom
+    bool buffactive(const char *name, int attr, int &magnitude, int &secondsleft);
+    int buffprune(const char *name, int *expired, int maxexpired); // drop expired rows, return count + attrs
+    void clearbuffs(const char *name); // logout: drop all rows + cache
+    int bufflist(const char *name, int *attrs, int *mags, int *secsleft, int max); // active buffs (debug/display)
     const char *equippedvwep(const char *name);             // equipped weapon model path, or NULL
+    const char *equippedattach(const char *name, int slot); // equipped armor attach path for a slot, or NULL
     void saveinv(const char *name);                        // write-through persistence of inv+equipment
 
     // --- loot drops v1 (milestone step 4): server-side ---
-    struct lootdrop { int idx; int item; float x, y, z; int born; };
-    int spoilloot(int item, float x, float y, float z);     // returns drop idx, -1 on bad item
+    // MMO phase 2 (Nov 27): loot ownership. owner is the character
+    // name stamped at kill/drop time ("" = unowned, anyone may take
+    // it). A name, not a clientnum: a reconnect gets a new clientnum,
+    // but the character name is stable, and party membership is by
+    // name too (see rpg_lootcanpick in server.cpp).
+    struct lootdrop { int idx; int item; float x, y, z; int born; char owner[64]; };
+    int spoilloot(int item, float x, float y, float z, const char *owner = NULL); // returns drop idx, -1 on bad item
     void setlootborn(int idx, int now);                   // stamp server time at spawn
     bool getlootdrops(lootdrop *out, int maxout, int &n);
     bool takeloot(int idx);                                 // remove (picked up / expired)
@@ -121,13 +303,29 @@ namespace rpg
     // into the client too, so the GUI/HUD read these. Never authoritative.
     void setvwep(int clientnum, const char *path);   // "" clears the override
     const char *vwepfor(int clientnum);               // NULL = use the model's default vwep
+    void setarmor(int clientnum, int slot, const char *path); // "" clears the slot's attach
+    const char *armorfor(int clientnum, int slot);    // NULL = no attach for that slot
+    void setcape(int clientnum, const char *path); // "" clears the cape attach
+    const char *capefor(int clientnum);    // NULL = no cape equipped
+    void setoffhand(int clientnum, const char *path); // "" clears the off-hand attach
+    const char *offhandfor(int clientnum); // NULL = no off-hand item equipped
+    void setshoulder(int clientnum, const char *path); // "" clears the shoulder attach
+    const char *shoulderfor(int clientnum); // NULL = no shoulder item equipped
+    void setclientoffhand(const char *path); // local sheet cache: mirror an off-hand attach path into clequip (Note 119)
+    void clearpresentation(); // world entry: drop all stale vwep/armor/cape cache entries
+    bool vwep_has_pvpglow(const char *path);          // client: true when the vwep path is a PvP weapon (data/rpg/pvpglow.cfg)
     void setmana(int mana, int maxmana);
     bool getclientmana(int &mana, int &maxmana);
     void setcooldown(int ability, int waitms, int now);
     int cooldownleft(int ability, int now);           // ms remaining, 0 when ready
-    void setinv(const char *invstr, const char *equipstr, int level, int xp); // "id:count;..." / "slot:id;..."
+    void setinv(const char *invstr, const char *equipstr, int level, int xp); // fixed 48-slot wire: "id:count;..." x48 in slot order, ":0;" = empty slot / "slot:id;..."
     bool getclientinv(itemstack *out, int maxout, int &n, int equipped[SLOT_COUNT]);
     bool getclientstats(int &level, int &xp); // level/xp from the last N_RPG_INV
+    // Client copper cache (from N_RPG_GOLD, never authoritative).
+    void setclientcopper(int copper);
+    int getclientcopper(); // total copper, 0 when unset
+    void setclientembers(int embers);
+    int getclientembers(); // total Embers, 0 when unset (Blasque shop display)
     void setclientxp(int xp); // TEST-ONLY: set client XP for HUD verification
     void setloot(int idx, int item, float x, float y, float z);
     void removeloot(int idx);
@@ -147,37 +345,80 @@ namespace rpg
     int questmobmarkers(float *out, int maxout); // 0 today: no quest system yet
     int gathermarkers(float *out, int maxout);    // 0 today: no gathering yet
 
-    // --- quest chain v1: NPC quest givers (static data, shared client+server) ---
-    // NPCs are NOT entities: one static table both sides read. The client
-    // renders each NPC's model idling at its map position, the pick code
-    // tests the same cylinders, the radar reads the same positions, and the
-    // server range-checks talk requests against the same coordinates.
+    // --- quest chain v1: NPC quest givers (data-driven since editor Phase 1) ---
+    // NPCs are NOT entities: one per-map data file (data/rpg/npcs_<map>.cfg)
+    // is loaded at map change on both client and server. The client renders
+    // each NPC's model idling at its map position, the pick code tests the
+    // same cylinders, the radar reads the same positions, and the server
+    // range-checks talk requests against the same coordinates. A hardcoded
+    // fallback table (in rpg.cpp) is used ONLY when the data file is missing.
     struct npcdef
     {
-        const char *id;      // stable id ("maren") used by quest data
-        const char *name;    // display name ("Elder Maren")
-        const char *model;   // model path ("playermodels/warrior_female")
-        float x, y, z;       // feet position on the map
-        float yaw;           // facing (degrees, engine yaw convention)
-        const char *dialogue;// root dialogue graph name ("maren_main")
+        char id[64];       // stable id ("maren") used by quest data
+        char name[96];     // display name ("Elder Maren")
+        char model[128];   // model path ("npcs/female_peasant_static")
+        float x, y, z;     // feet position on the map
+        float yaw;         // facing (degrees, engine yaw convention)
+        char dialogue[64]; // root dialogue graph name ("maren_main"); "vendor_main" = vendor marker
+        char type[32];     // "questgiver", "vendor", "ambient" (editor Phase 1; behaviour in Phase 2/3)
     };
     int npccount();
     const npcdef *npcat(int i); // NULL when out of range
     int npcindexbyid(const char *id); // -1 when unknown
+    // Editor Phase 1: load NPCs for a map from data/rpg/npcs_<map>.cfg.
+    // Falls back to the hardcoded table when the file is missing or invalid.
+    // Returns true when the data file was loaded, false on fallback.
+    // Called by the game layer at map change (client changemapserv, server changemap).
+    bool loadnpcs(const char *mapname);
+    // The map name the NPC table was last loaded for ("" when never loaded).
+    const char *npcs_loaded_map();
+    // True when the current NPC table came from a data file (not fallback).
+    bool npcs_from_file();
+    // Editor Phase 1: write the current NPC table back to data/rpg/npcs_<map>.cfg
+    // in ss_* syntax. Returns false on write failure. Does not touch the fallback.
+    bool savenpcs(const char *mapname);
+    // Editor Phase 1 mutations (in-memory only until savenpcs). Returns the new
+    // index on add, or -1 when the table is full / id already exists.
+    int npc_add(const char *id, const char *name, const char *model, float x, float y, float z, float yaw, const char *dialogue, const char *type);
+    // Move/rotate an NPC in memory. Returns false when idx is out of range.
+    bool npc_move(int idx, float x, float y, float z, float yaw);
+    // Remove an NPC in memory (shifts later entries down). Returns false when idx is out of range.
+    bool npc_remove(int idx);
+    // Editor Phase 2 (Dec 3, 2026): set an NPC's type / dialogue in
+    // memory (until savenpcs). npc_set_type only accepts the three
+    // known kinds ("questgiver", "vendor", "ambient") and returns false
+    // otherwise; npc_set_dialogue stores any graph name but warns when
+    // no such graph is loaded. Both return false when idx is out of range.
+    bool npc_set_type(int idx, const char *type);
+    bool npc_set_dialogue(int idx, const char *dialogue);
+    // Maximum NPCs per map (static storage, so npcat pointers stay stable).
+    enum { MAXNPCS = 64 };
 
     // --- ambient monster spawns (world map): static spawn-point table ---
     // Each row is one spawn point. Adding monster types later is a DATA
     // change: put the type key in `type`; the server resolves it to a
     // monster type id ("zombie" = random zombie today; bestiary keys will
     // resolve in the same place when those types land in monster.cpp).
+    // Content lives in data/rpg/spawns_<map>.cfg, loaded by loadspawns()
+    // at map load (same pattern as loadnpcs/loadquests); the hardcoded
+    // FALLBACK_SPAWNS[] in rpg.cpp is used when the file is missing or
+    // unparsable on rpg_01. type/area are fixed arrays (not pointers) so
+    // a cfg-loaded row owns its strings and spawnpoint() stays stable.
+    enum { MAXSPAWNS = 32 };
     struct spawndef
     {
-        const char *type;   // monster set key, e.g. "zombie"
-        float x, y, z;      // feet position on the map (spawner nudges +2)
-        const char *area;   // human label for logs/docs, e.g. "south fields"
+        char type[32];   // monster set key, e.g. "zombie"
+        float x, y, z;   // feet position on the map (spawner nudges +2)
+        char area[64];   // human label for logs/docs, e.g. "south fields"
     };
     int spawnpointcount();
     const spawndef *spawnpoint(int i); // NULL when out of range
+    bool loadspawns(const char *mapname);
+    // Editor (Dec 3, 2026): move a spawn point in memory + write the
+    // spawns file back (mirrors npc_move / savenpcs). Used by the 3D
+    // gizmo when a mob spawn is the gizmo target; persist with spawn_save.
+    bool spawn_move(int idx, float x, float y, float z);
+    bool savespawns(const char *mapname);
 
     // --- quest engine v2 (data-driven): quest + dialogue definitions ---
     // Quests, their staged objectives, and NPC dialogue node graphs are
@@ -188,19 +429,29 @@ namespace rpg
     // node, sends node text + response buttons; the client sends back only a
     // button index. Conditions/actions are the CLOSED vocabularies below -
     // dialogue data can never execute arbitrary script.
-    enum { QOBJ_NONE = 0, QOBJ_KILL, QOBJ_FETCH, QOBJ_TALK };
+    // Battleground objectives (Call to Arms, Nov 1): BGKILL counts enemy
+    // combatants felled in battlegrounds (game time only, killer only);
+    // BGWIN counts battleground wins (objarg "any" = any mode, else a mode
+    // key such as "ctf"); BGWINALL counts DISTINCT modes won (objcount =
+    // modes required). BGKILL/BGWIN progress reuses the rpg_quests.kills
+    // column (semantically "stage progress" for kill-like objectives, NOT
+    // a monster-kill count) so no schema change is needed; BGWINALL
+    // progress lives in rpg_bgmodewins rows (see bgrecordmodewin).
+    enum { QOBJ_NONE = 0, QOBJ_KILL, QOBJ_FETCH, QOBJ_TALK,
+           QOBJ_BGKILL, QOBJ_BGWIN, QOBJ_BGWINALL };
     struct queststage
     {
         int stage;            // stage number (>= 1)
         int objtype;          // QOBJ_*
         char objarg[64];      // kill: monster class ("any"/"champion"/"imp"...);
-                              // fetch: unused (roll from fetch pool); talk: npc id
-        int objcount;         // kill/fetch count
+                              // fetch: unused (roll from fetch pool); talk: npc id;
+                              // bgwin: mode key ("any" = any mode, else "ctf"/"koth"/"tff")
+        int objcount;         // kill/fetch/bgkill count; bgwinmodes = modes required
         char journal[256];    // journal line for this stage
     };
     struct questdef
     {
-        int qid;              // permanent append-only id (1..3 Maren, 4 relay, 5 errand, 6 fetch)
+        int qid;              // permanent append-only id (1..3 Maren, 4 relay, 5 errand, 6 fetch, 9..11 Call to Arms)
         char key[64];         // "cull_the_imps"
         char name[96];        // "Cull the Imps"
         int giver;            // npc index (resolved from ss_quest_giver id)
@@ -215,7 +466,7 @@ namespace rpg
     };
     // Dialogue condition/action vocabularies (closed - add to the enum AND
     // the server executor; never arbitrary script).
-    enum { CND_STAGE = 0, CND_HASITEM, CND_LEVEL, CND_QUESTDONE, CND_OBJREADY, CND_COOLDOWNREADY };
+    enum { CND_STAGE = 0, CND_HASITEM, CND_LEVEL, CND_QUESTDONE, CND_OBJREADY, CND_COOLDOWNREADY, CND_RECIPES };
     enum { CMP_EQ = 0, CMP_GE, CMP_LE, CMP_LT, CMP_GT };
     struct dlgcond
     {
@@ -226,12 +477,13 @@ namespace rpg
         char item[64];        // hasitem
     };
     enum { ACT_SETSTAGE = 0, ACT_COMPLETEQUEST, ACT_GIVEITEM, ACT_TAKEITEM,
-           ACT_GIVEXP, ACT_GIVEFETCHXP, ACT_SPAWNCHAMPION, ACT_ROLLFETCH };
+           ACT_GIVEXP, ACT_GIVEFETCHXP, ACT_SPAWNCHAMPION, ACT_ROLLFETCH,
+           ACT_GIVEMONEY, ACT_BGQUEUE };
     struct dlgaction
     {
         int verb;             // ACT_*
         int qid;
-        int n;                // setstage stage / givexp amount
+        int n;                // setstage stage / givexp amount / givemoney copper
         char item[64];        // giveitem/takeitem ("rolled" = the fetch roll)
         int count;
     };
@@ -256,8 +508,9 @@ namespace rpg
         char name[64];
         int nnodes; dlgnode nodes[48];
     };
-    // Content API (both sides). loadquests() runs at init; defs are read-only
-    // afterwards. Returns false when data/rpg/quests.cfg failed validation
+    // Content API (both sides). loadquests() runs after NPCs load at map
+    // change, retried until success; defs are read-only afterwards.
+    // Returns false when data/rpg/quests.cfg failed validation
     // (the server logs the reason and keeps running with no quest content).
     bool loadquests();
     int questdefcount();
@@ -279,13 +532,22 @@ namespace rpg
     // Stages are integers: 0 = never started (no row yet), 1..N in progress,
     // finalstage = done. questsetstage upserts and resets progress; write-through.
     int queststate(const char *name, int qid);          // stage, 0 when never started
-    int questkills(const char *name, int qid);          // progress counter for kill stages
+    int questkills(const char *name, int qid);          // progress counter for kill-like stages
     void questsetstage(const char *name, int qid, int stage);
-    void questaddprogress(const char *name, int qid, int n = 1); // kill stages only
+    void questaddprogress(const char *name, int qid, int n = 1); // kill-like stages (KILL/BGKILL/BGWIN)
     bool questiscomplete(const char *name, int qid);    // stage == finalstage
-    // Objective bookkeeping for sync/display. have/need: kill -> kills/count;
+    // Objective bookkeeping for sync/display. have/need: kill/bgkill -> kills/count;
+    // bgwin -> wins/1; bgwinmodes -> distinct modes won/modes required;
     // fetch -> min(have,amount)/amount; talk/none -> 0/0.
     void questprogress(const char *name, int qid, int &have, int &need);
+    // Battleground mode wins (Call to Arms quest 9): one row per (character,
+    // mode) won while the quest is active. INSERT OR IGNORE (a repeat win in
+    // the same mode adds nothing). Rows are cleared when the quest's stage
+    // is set to 0 (turn-in consumption), so a repeated quest starts clean.
+    // Direct SQL (a character holds at most a few mode rows; no cache lifecycle).
+    void bgrecordmodewin(const char *name, const char *mode);
+    int bgmodewincount(const char *name);
+    void bgclearmodewins(const char *name);
     // Server-evaluated condition (needs character state). Client never evaluates.
     bool dlgcondmet(const char *name, const dlgcond &c);
     // Called from the server kill path for every monster kill by a player.
@@ -294,9 +556,31 @@ namespace rpg
     // tracked champion clientnum; otherwise the victim's class name). Party
     // credit is preserved: the caller loops party members. Appends counted
     // qids to `counted` (up to maxcounted) and returns how many counted.
+    // Server stability step 2 (Nov 28): targetgeneration binds the
+    // "champion" match to the tracked champion's incarnation (-1 skips
+    // the generation check; callers pass the victim's botgeneration).
     int questonkill(const char *name, const char *victimclass, int targetclientnum,
-                    bool ismonster, int *counted, int maxcounted);
-    // --- repeatables (fetch template): additive table rpg_repeatables ---
+                    bool ismonster, int *counted, int maxcounted, int targetgeneration = -1);
+    // Called from the server battleground paths (NOT questonkill, which is
+    // monster-gated and RPG-map-scoped). questonbgkill counts one enemy
+    // combatant toward EVERY active BGKILL quest. questonbgwin counts a win
+    // toward EVERY active BGWIN quest whose objarg is "any" or the won mode,
+    // and records the mode toward EVERY active BGWINALL quest (only when the
+    // mode is new for that character). Both append counted qids (up to
+    // maxcounted) and return how many counted. Killer/winner only: NO party
+    // sharing (mirrors the Embers grants, which pay the killer/winner only);
+    // the caller gates on game time, human actor, and enemy/winning-team.
+    int questonbgkill(const char *name, int *counted, int maxcounted);
+    int questonbgwin(const char *name, const char *mode, int *counted, int maxcounted);
+    // --- crafting recipes (Phase 1, Oct 27): per-character discovered
+    // recipes, additive table rpg_recipes. One row per (character, recipe
+    // key); the key is the canonical ingredient key from crafting.h, so a
+    // recipe discovered in either slot order is one row. Server-side only;
+    // the client displays the server's formatted lines, never its own rows.
+    bool recipediscovered(const char *name, const char *key);
+    void discoverrecipe(const char *name, const char *key);
+    // Discovered keys in discovery order (rowid order). Returns count filled.
+    int recipelist(const char *name, char keys[][256], int maxkeys);
     // One row per (character, quest): the rolled item/amount and the earliest
     // re-accept time. Server-side only.
     bool repeatableready(const char *name, int qid); // cooldown elapsed (or never rolled)
@@ -323,21 +607,118 @@ namespace rpg
     int clan_membercount(int id);
     void clan_tagof(const char *name, char *tag); // empty if none
     int clan_memberlist(int id, char names[][64], int *ranks, int max); // returns count
+    // --- social window v1 (.148, Nov 25): ranks, notes, MOTD, log, friends ---
+    // Privilege bits, stored per rank in rpg_clan_ranks (see below). Rank 0
+    // (Leader) always has every privilege, whatever the stored flags say.
+    enum {
+        CLAN_PRIV_INVITE = 1<<0,  // invite to the clan
+        CLAN_PRIV_KICK = 1<<1,    // kick members below own rank
+        CLAN_PRIV_PROMOTE = 1<<2, // promote/demote, up to 1 rank below own
+        CLAN_PRIV_MOTD = 1<<3,    // set the message of the day
+        CLAN_PRIV_NOTE = 1<<4,    // edit public member notes
+        CLAN_PRIV_ONOTE = 1<<5,   // view/modify officer notes
+        CLAN_PRIV_INFO = 1<<6,    // modify clan information
+        CLAN_PRIV_CONTROL = 1<<7, // edit ranks + privileges
+        CLAN_PRIV_CHAT = 1<<8,    // speak in clan chat (listening is universal)
+        CLAN_PRIV_ALL = 0x1FF
+    };
+    int clan_priv_default(int rank); // default privs for a fresh rank index
+    bool clan_haspriv(const char *name, int priv); // leader always true
+    // Rank store (rpg_clan_ranks, seeded lazily with 3 defaults per clan).
+    void clan_ranks_ensure(int id);
+    int clan_rankcount(int id);
+    bool clan_rankname(int id, int rank, char *buf, int buflen);
+    int clan_rankprivs(int id, int rank);
+    bool clan_setrankname(int id, int rank, const char *name);
+    bool clan_setrankpriv(int id, int rank, int priv, bool on);
+    bool clan_rankadd(int id, const char *name); // appends a new lowest rank (max 8)
+    bool clan_rankdel(int id); // removes the lowest rank; false when members hold it or only 2 ranks left
+    // Member notes (31 chars each; officer note visible to officers+ only).
+    bool clan_setnote(const char *name, const char *note, bool officer);
+    bool clan_getnotes(const char *name, char *note, int notelen, char *onote, int onotelen);
+    // Message of the day + clan information (rpg_clans columns).
+    bool clan_setmotd(int id, const char *motd);
+    bool clan_getmotd(int id, char *buf, int buflen);
+    bool clan_setinfo(int id, const char *info);
+    bool clan_getinfo(int id, char *buf, int buflen);
+    // Action log (rpg_clan_log): joins, leaves, kicks, promotes, demotes,
+    // rank changes, disbands. Lines are "ts\x1factor\x1faction\x1ftarget",
+    // newest first.
+    void clan_log(int id, const char *actor, const char *action, const char *target);
+    int clan_loglist(int id, char lines[][256], int max);
+    // Friends (rpg_friends): no existence check on the target — an offline
+    // or mistyped name just shows as offline, WoW-style.
+    bool friend_add(const char *owner, const char *target);
+    bool friend_remove(const char *owner, const char *target);
+    bool friend_is(const char *owner, const char *target);
+    int friend_list(const char *owner, char names[][64], int max);
+    // Character lookup for roster/who rows (level, class, last map, last seen).
+    bool charinfo(const char *name, int *level, char *archetype, int alen, char *map, int mlen, int *lastseen);
+    bool charisbot(const char *name); // characters.bot flag (Who list skips bots)
+    // Ignore lists (rpg_mutes / rpg_blocks), same shape as friend_list.
+    int mutelist(const char *owner, char names[][64], int max);
+    int blocklist(const char *owner, char names[][64], int max);
+    // "5m ago" / "2h ago" / "3d ago" / "never" for a unix timestamp (0 = now).
+    void fmt_timeago(int ts, char *buf, int buflen);
+    // --- social window v1 (.148): client-side cache (never authoritative) ---
+    // Filled by N_RPG_SOCSYNC; the GUI reads it through the accessors below.
+    void rpg_social_sync(int kind, const char *payload);
+    int rpg_social_tab(); void rpg_social_settab(int tab); // 0 Friends, 1 Clan, 2 Who
+    int rpg_social_mode(); void rpg_social_setmode(int mode); // 0 Player Status, 1 Guild Status
+    bool rpg_social_showoff(); void rpg_social_setshowoff(bool on);
+    bool rpg_social_control(); void rpg_social_setcontrol(bool on);
+    bool rpg_social_info(); void rpg_social_setinfo(bool on);
+    int rpg_social_sel(); void rpg_social_setsel(int idx); // -1 = none
+    int rpg_social_rank_sel(); void rpg_social_setrank_sel(int idx); // -1 = none
+    int rpg_social_rows(int tab); // visible rows (clan list honours show-offline)
+    void rpg_social_cell(int tab, int row, int col, char *buf, int buflen);
+    // One pre-formatted list row (name padded, class-coloured) + header line.
+    void rpg_social_row(int tab, int row, char *buf, int buflen);
+    void rpg_social_rowheader(int tab, char *buf, int buflen);
+    void rpg_social_claninfo(char *name, int nlen, char *tag, int tlen, char *leader, int llen, char *motd, int mlen, char *info, int ilen, int *count, int *online, int *myprivs);
+    int rpg_social_rankrows();
+    void rpg_social_rankcell(int row, int col, char *buf, int buflen);
+    int rpg_social_rankprivs_sel(); // stored privs of the selected rank
+    int rpg_social_logrows();
+    void rpg_social_logline(int i, char *buf, int buflen);
+    int rpg_social_ignorerows(); // "name\x1fkind" rows (muted/blocked)
+    void rpg_social_ignorecell(int row, int col, char *buf, int buflen);
+    // Selected-row details (tab 0/1/2): name, rank index, rank name, online,
+    // level, class, zone, last-seen text, public note, officer note.
+    void rpg_social_selinfo(char *name, int nlen, int *rank, char *rankname, int rnlen, int *online, int *level, char *cls, int clen, char *zone, int zlen, char *lastseen, int llen, char *note, int notelen, char *onote, int olen);
+    bool rpg_social_can(int priv); // my stored privs (leader = all)
+    void rpg_social_dump(); // conoutf cache summary (harness)
     // --- clan system v1: client presentation cache (never authoritative) ---
     void setclientclan(int id, int rank, const char *name, const char *tag);
     bool getclientclan(int &id, int &rank, char *name, char *tag); // true when in a clan
     // --- character select (ITEM 5): client-side direct rpg.db access ---
     // Lists up to max characters (name, level, archetype, model). Returns count.
     // Opens its own SQLite handle; safe to call from the main menu.
-    int charlist(char names[][64], int *levels, char archetypes[][32], char models[][64], int max);
+    int charlist(char names[][64], int *levels, char archetypes[][32], char models[][64], int max, int accountid = -1, int *owned = NULL);
+    // MMO phase 2 (Nov 27): charlist with accountid >= 0 lists only that
+    // account's characters plus unclaimed ones (owned first, then
+    // unclaimed, each by last_seen DESC); owned[i] is 1 for owned rows.
+    // accountid -1 keeps the old behaviour (every non-bot character).
+    bool charexists(const char *name); // true if a character row with this name exists
     bool chararchetype(const char *name, char *out, int max); // archetype for one character ("" if unknown)
     bool charmodel(const char *name, char *out, int max); // model dir for one character ("" if unknown)
-    bool charcreate(const char *name, const char *archetype, const char *model); // false if name taken or 3+ chars
-    bool chardelete(const char *name);
+    // Outfit appearance swap (Nov 10, Warrior equip test): apply or remove an
+    // outfit suffix on a character's model dir. suffix like "_ranger" applies
+    // it (base + suffix); NULL reverts to the base model. The base is the
+    // current appearance with any known outfit suffix stripped, so outfits
+    // swap cleanly and unequip reverts. Writes the new model dir to outmodel
+    // and updates the DB; returns false when the character/model is unknown.
+    bool applyoutfit(const char *name, const char *suffix, char *outmodel, int maxout);
+    bool charcreate(const char *name, const char *archetype, const char *model, int accountid = -1); // false if name taken or 3+ chars (per-account when accountid >= 0)
+    bool chardelete(const char *name, int accountid = -1); // refuses a character owned by another account
     // Champion tracking (server-side session state; the champion is a real
     // monster client spawned by the quest system, not a test spawn).
-    void setchampioncn(int cn);
+    // Server stability step 2 (Nov 28): the champion binds by (clientnum,
+    // generation), same shape as the ambient fix — a recycled bot slot can
+    // no longer inherit the champion's engagement, leash or quest credit.
+    void setchampioncn(int cn, int gen);
     int championcn();          // -1 when none tracked
+    int championgen();         // botgeneration of the tracked champion
     void clearchampioncn();
 
     // --- mouse & targeting v1 (milestone step 6): client presentation state ---
@@ -362,7 +743,17 @@ namespace rpg
     // quest log (a derived view - no new table).
     void setclientquest(int qid, int state, int kills, int need);
     void setclientquesttext(int qid, const char *text); // objective display text
+    // Bundle (Oct 28): HUD buff display, client presentation cache (never
+    // authoritative). One entry per active buff type the server has told
+    // us about (attr -> server-clock expiry + magnitude). The server syncs
+    // on use, expiry, and every map change; buffs clear server-side on logout.
+    // v0.1.37: magnitude rides the sync so the buff-row hover tooltip can
+    // show "+N Strength" (tier backgrounds stay inventory-only).
+    void setclientbuff(int attr, int expires, int mag);
+    void clearclientbuffs();
+    int clientbufflist(int *attrs, int *exps, int *mags, int max); // active, expiry-pruned, attr order
     bool getclientquest(int &qid, int &state, int &kills, int &need); // tracked quest
+    int getclientquests(int *qids, int *states, int *kills, int *needs, int max); // up to max in-progress quests, lowest-id first (multi-quest tracker)
     bool getclientquesttext(int qid, char *buf, int buflen);
     int clientqueststate(int qid); // -1 when the client has no row for qid
     // True when a monster with this display name is a current quest target.
