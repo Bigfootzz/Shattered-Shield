@@ -7452,17 +7452,61 @@ namespace server
     }
 
     // Outfit appearance (Nov 10, Warrior equip test): resolve a model dir to
-    // its playermodel index by scanning the game_fps.cfg playermodeldir
-    // aliases, mirroring the client's rpg_modelidx. Returns -1 when the dir
-    // is not registered.
+    // its playermodel index. The mapping lives in data/game_fps.cfg
+    // (playermodeldir<N> = "<dir>") — the same file the client reads via
+    // CubeScript aliases, so the indices match the client's by
+    // construction. The server has no console alias system (see
+    // command_server.h), so it parses the file directly instead of
+    // getalias(). New archetypes only need a playermodeldir entry in
+    // game_fps.cfg. Returns -1 when the dir is not registered.
     static int rpg_modelidx(const char *model)
     {
         if(!model || !model[0]) return -1;
+        // Playermodel dirs, loaded once from data/game_fps.cfg and cached.
+        // A missing or unreadable file leaves the table empty, so lookups
+        // return -1 (the callers already handle that by keeping the
+        // current playermodel).
+        static char dirs[16][64];
+        static bool loaded = false;
+        if(!loaded)
+        {
+            loaded = true;
+            loopi(16) dirs[i][0] = '\0';
+            stream *f = openfile("data/game_fps.cfg", "r");
+            if(f)
+            {
+                char line[512];
+                while(f->getline(line, sizeof(line)))
+                {
+                    const char *p = line;
+                    while(*p == ' ' || *p == '\t') p++;
+                    if(strncmp(p, "playermodeldir", 14) || !isdigit(p[14])) continue;
+                    const char *d = p + 14;
+                    while(isdigit(*d)) d++;
+                    if(*d != ' ' && *d != '\t' && *d != '=') continue;
+                    int idx = atoi(p + 14);
+                    if(idx < 0 || idx >= 16) continue;
+                    const char *eq = strchr(p, '=');
+                    if(!eq) continue;
+                    const char *q1 = strchr(eq, '"');
+                    if(!q1) continue;
+                    const char *q2 = strchr(q1 + 1, '"');
+                    if(!q2 || q2 == q1 + 1) continue;
+                    size_t n = (size_t)(q2 - q1 - 1);
+                    if(n >= sizeof(dirs[0])) n = sizeof(dirs[0]) - 1;
+                    memcpy(dirs[idx], q1 + 1, n);
+                    dirs[idx][n] = '\0';
+                }
+                delete f;
+            }
+            else conoutf("rpg: could not open data/game_fps.cfg, playermodel lookup disabled");
+        }
+        // Match the client's rpg_modelidx: stop at the first unregistered
+        // index, so a gap in the file cannot resolve a later entry.
         loopi(16)
         {
-            defformatstring(alias)("playermodeldir%d", i);
-            const char *dir = getalias(alias);
-            if(dir && dir[0] && !strcmp(dir, model)) return i;
+            if(!dirs[i][0]) break;
+            if(!strcmp(dirs[i], model)) return i;
         }
         return -1;
     }
