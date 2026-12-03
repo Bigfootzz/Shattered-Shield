@@ -2832,12 +2832,14 @@ namespace server
         if(m_edit || !loadents(smapname, ments, &mcrc))
         {
             sendservmsg("Requesting entities from clients.");
+            freeworldoctree(); // Octree load (Dec 3): no entities means no map - drop the previous map's tree so raycubelos never tests LOS against stale geometry.
             return;
         }
         else
         {
             sendservmsgf("Loaded %i entities from map file.", ments.length());
         }
+        loadworldoctree(smapname); // Octree load (Dec 3): (re)load the octree for server-side spell LOS; frees the old tree first.
         loopv(ments) if(canspawnitem(ments[i].type))
         {
             server_entity se = { NOTUSED, 0, false };

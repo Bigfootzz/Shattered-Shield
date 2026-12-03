@@ -20,6 +20,9 @@ set(SERVER_SOURCES
 
     ${CMAKE_CURRENT_SOURCE_DIR}/../engine/server
     ${CMAKE_CURRENT_SOURCE_DIR}/../engine/worldio
+    ${CMAKE_CURRENT_SOURCE_DIR}/../engine/worldio_server
+    ${CMAKE_CURRENT_SOURCE_DIR}/../engine/octa
+    ${CMAKE_CURRENT_SOURCE_DIR}/../engine/raycube_server
 
     ${CMAKE_CURRENT_SOURCE_DIR}/../fpsgame/ai/monster
 
