@@ -292,6 +292,17 @@ namespace game
                                                          : clamp<int, int>(ANIM_HOLD1+d->gunselect, ANIM_HOLD1, ANIM_HOLD7)|ANIM_LOOP,
             attack = clamp<int, int>(ANIM_ATTACK1+d->gunselect, ANIM_ATTACK1, ANIM_ATTACK7),
             delay = mdl.vwep ? 300 : weapons[d->gunselect].attackdelay+50;
+        // RPG Warrior guard (Dec 3 playtest): mdl.vwep forces hold=0
+        // above, so the dwarf never plays "hold 1" (CombatIdle1H01,
+        // blade up) and stands in Idle01 (blade straight down).
+        // Restore the guard for armed Warriors on RPG maps; the
+        // attack/taunt overrides below still take precedence.
+        if(rpg::mapactive(getclientmap()) && mdl.vwep && d->state==CS_ALIVE)
+        {
+            char arch[32];
+            if(rpg::classforname(d->name, arch, sizeof(arch)) && !strcmp(arch, "Warrior"))
+                hold = ANIM_HOLD1|ANIM_LOOP;
+        }
         // v0.1.10 fix 4: BowDraw anim (41 frames @ speed 20) runs ~2s; the
         // 300ms vwep window cut it off before it was visible. Extend the
         // window for bow shots (lastattackgun==6) so the full draw plays.
