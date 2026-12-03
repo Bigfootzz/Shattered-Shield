@@ -2080,6 +2080,13 @@ namespace game
     static string rpg_account_name = "";
     static string rpg_login_password = "";
     static bool rpg_login_inflight = false;
+    // Login trap (Dec 3): a player who connected first (main screen /
+    // server browser) has already sent N_CONNECT, so the salt exchange
+    // cannot run on this connection. Set when rpg_login / rpg_reset
+    // asks to disconnect and reconnect; the credentials are preserved
+    // across the disconnect so the reconnect logs in automatically
+    // via the SERVINFO handler.
+    static bool rpg_relogin_pending = false;
     // Password reset with recovery code (Nov 28): a second inflight
     // flow sharing the salt exchange. The new password is held only
     // until the salt reply arrives, then hashed and cleared; the
@@ -2185,6 +2192,7 @@ namespace game
         rpg_logged_in = true;
         rpg_account_id = accountid;
         rpg_login_inflight = false;
+        rpg_relogin_pending = false;
         rpg_login_password[0] = '\0';
         conoutf("rpg: logged in to account '%s' (id %d)", rpg_account_name, accountid);
         // MMO phase 2 recovery code (Nov 28): a non-empty code means
@@ -2198,6 +2206,7 @@ namespace game
     void rpg_on_loginfail(const char *reason)
     {
         rpg_login_inflight = false;
+        rpg_relogin_pending = false;
         rpg_login_password[0] = '\0';
         conoutf("rpg: login failed: %s", reason ? reason : "");
         defformatstring(cmd)("rpg_loginfailed \"%s\"", reason && reason[0] ? reason : "Login failed.");
@@ -2214,6 +2223,7 @@ namespace game
         rpg_logged_in = true;
         rpg_account_id = accountid;
         rpg_reset_inflight = false;
+        rpg_relogin_pending = false;
         rpg_reset_code[0] = '\0';
         copystring(rpg_account_name, rpg_reset_account, MAXNAMELEN+1);
         rpg_reset_account[0] = '\0';
@@ -2225,6 +2235,7 @@ namespace game
     void rpg_on_resetfail(const char *reason)
     {
         rpg_reset_inflight = false;
+        rpg_relogin_pending = false;
         rpg_reset_code[0] = '\0';
         rpg_reset_newpassword[0] = '\0';
         conoutf("rpg: password reset failed: %s", reason ? reason : "");
@@ -2236,13 +2247,16 @@ namespace game
     {
         rpg_logged_in = false;
         rpg_account_id = -1;
-        rpg_login_inflight = false;
-        rpg_reset_inflight = false;
-        rpg_reset_account[0] = '\0';
-        rpg_reset_code[0] = '\0';
-        rpg_reset_newpassword[0] = '\0';
+        if(!rpg_relogin_pending)
+        {
+            rpg_login_inflight = false;
+            rpg_reset_inflight = false;
+            rpg_reset_account[0] = '\0';
+            rpg_reset_code[0] = '\0';
+            rpg_reset_newpassword[0] = '\0';
+            rpg_login_password[0] = '\0';
+        }
         rpg_recovery_pending = false;
-        rpg_login_password[0] = '\0';
         execute("rpg_loggedout");
     }
 
@@ -2278,12 +2292,26 @@ namespace game
             }
         }
         else if(!rpg_introsent()) rpg_send_saltreq();
-        else conoutf("rpg: already connected without login; disconnect and reconnect to log in");
+        else
+        {
+            // Already connected with N_CONNECT sent: the salt exchange
+            // must run before N_CONNECT, so disconnect and reconnect to
+            // the same server (reconnect uses the stored connectname /
+            // connectport, so a manual direct connect is preserved).
+            // rpg_relogin_pending keeps the credentials across the
+            // disconnect; the SERVINFO handler sends the salt request
+            // because rpg_login_inflight is still set.
+            conoutf("rpg: already connected without login; reconnecting to log in");
+            rpg_relogin_pending = true;
+            disconnect();
+            execute("reconnect \"\"");
+        }
     });
 
     ICOMMAND(rpg_logout, "", (),
     {
         if(!rpg_logged_in && !rpg_login_inflight && !rpg_reset_inflight) { conoutf("rpg: not logged in"); return; }
+        rpg_relogin_pending = false;
         rpg_clearlogin();
         if(isconnected()) disconnect();
         conoutf("rpg: logged out");
@@ -2332,7 +2360,15 @@ namespace game
             }
         }
         else if(!rpg_introsent()) rpg_send_saltreq();
-        else conoutf("rpg: already connected without login; disconnect and reconnect to reset");
+        else
+        {
+            // Same login-trap fix as rpg_login: disconnect and
+            // reconnect so the salt exchange runs before N_CONNECT.
+            conoutf("rpg: already connected without login; reconnecting to reset");
+            rpg_relogin_pending = true;
+            disconnect();
+            execute("reconnect \"\"");
+        }
     });
 
     // MMO phase 2 recovery code (Nov 28): the recovery window's
