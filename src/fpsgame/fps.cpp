@@ -799,8 +799,51 @@ namespace game
 
     int lastinterm = 0;
     bool shownvotes = false;
+
+    // Auto-connect (Dec 3): entering the RPG world connects to the
+    // dedicated server found in the master list, so the friends list and
+    // chat work without opening the server browser and without a
+    // hardcoded address. The world itself stays solo; only the social
+    // layer connects. If the master list has no dedicated server (master
+    // unreachable, or the list has not arrived yet), the client waits a
+    // few seconds for it and then falls back to the local server, so the
+    // player can still play the RPG world offline.
+    static bool rpg_autoconnect_pending = false;
+    static int rpg_autoconnect_start = 0;
+    static const int rpg_autoconnect_timeout = 5000; // ms to wait for the master list
+
+    // Try the dedicated server from the master list now. Returns true
+    // when a connect is already in progress or was just started.
+    static bool rpg_tryautoconnect()
+    {
+        // Already connected, or a connect is already in progress: do not
+        // start a second one (connectserv aborts the in-flight attempt).
+        // This also leaves a manual connect (server browser) alone.
+        if(isconnected(true)) return true;
+        char ip[64]; ip[0] = '\0';
+        int port = 0;
+        if(!serverbrowser::finddedicatedserver(ip, sizeof(ip), port)) return false;
+        if(!ip[0] || port <= 0) return false;
+        connectserv(ip, port, "");
+        return true;
+    }
+
     void updateworld()        // main game update loop
     {
+        // Auto-connect: a login/reset is waiting for the master list to
+        // name the dedicated server. Retry each frame; fall back to the
+        // local server on timeout so the player is never stuck.
+        if(rpg_autoconnect_pending)
+        {
+            if(isconnected()) rpg_autoconnect_pending = false;
+            else if(rpg_tryautoconnect()) rpg_autoconnect_pending = false;
+            else if(totalmillis - rpg_autoconnect_start > rpg_autoconnect_timeout)
+            {
+                rpg_autoconnect_pending = false;
+                conoutf("rpg: no dedicated server found, playing solo");
+                localconnect();
+            }
+        }
         extern int connectionState;
         if(connectionState != CONNECTION_STATE_CONNECTED) { gets2c(); return; }
         if(!maptime) { maptime = lastmillis; maprealtime = totalmillis; return; }
@@ -2222,7 +2265,18 @@ namespace game
         copystring(rpg_account_name, account, MAXNAMELEN+1);
         copystring(rpg_login_password, password, MAXSTRLEN-1);
         rpg_login_inflight = true;
-        if(!isconnected()) localconnect();
+        if(!isconnected())
+        {
+            if(!rpg_tryautoconnect())
+            {
+                // No dedicated server in the master list yet: fetch the
+                // list and wait for it (updateworld retries each frame,
+                // then falls back to the local server on timeout).
+                execute("updatefrommaster");
+                rpg_autoconnect_pending = true;
+                rpg_autoconnect_start = totalmillis;
+            }
+        }
         else if(!rpg_introsent()) rpg_send_saltreq();
         else conoutf("rpg: already connected without login; disconnect and reconnect to log in");
     });
@@ -2265,7 +2319,18 @@ namespace game
         copystring(rpg_reset_code, code, MAXSTRLEN-1);
         copystring(rpg_reset_newpassword, newpassword, MAXSTRLEN-1);
         rpg_reset_inflight = true;
-        if(!isconnected()) localconnect();
+        if(!isconnected())
+        {
+            if(!rpg_tryautoconnect())
+            {
+                // No dedicated server in the master list yet: fetch the
+                // list and wait for it (updateworld retries each frame,
+                // then falls back to the local server on timeout).
+                execute("updatefrommaster");
+                rpg_autoconnect_pending = true;
+                rpg_autoconnect_start = totalmillis;
+            }
+        }
         else if(!rpg_introsent()) rpg_send_saltreq();
         else conoutf("rpg: already connected without login; disconnect and reconnect to reset");
     });
@@ -2408,10 +2473,13 @@ namespace game
             }
             diaglog("rpg_enterworld: charmodel modeldir='%s' playermodel=%d", modeldir, playermodel);
         }
-        // Server hardcoded to local (Oct 21, Ed's call): the Server text
-        // field was removed from the select screen. For testing it's always
-        // local; when it's not, hardcode the server address here.
-        if(!isconnected()) localconnect();
+        // Auto-connect (Dec 3): the dedicated server is found in the
+        // master list, not hardcoded. Falls back to local (solo) when the
+        // list has no dedicated server, so entering the world never fails
+        // for want of a server. (Oct 21, Ed's call: the Server text field
+        // was removed from the select screen; this replaces the local-only
+        // connect that stood in its place.)
+        if(!isconnected() && !rpg_tryautoconnect()) localconnect();
         // MMO phase 2 (Nov 27): the SERVINFO handler deferred
         // sendintro() until the login completed; send it now that a
         // character is chosen.

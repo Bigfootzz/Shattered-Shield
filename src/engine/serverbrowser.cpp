@@ -588,6 +588,53 @@ namespace serverbrowser
     }
     
     COMMAND(loopServers, "re");
+
+    // Auto-connect discovery (Dec 3): find the dedicated Shattered Shield
+    // server from the master list, so the client can connect to the shared
+    // world without a hardcoded address and without opening the server
+    // browser. The master list is the single source of truth; the
+    // registrar populates it. Returns true and fills ip/port when a
+    // server is found. Prefers an entry marked [Official Server], then
+    // one with mode "rpg", then any shattered-shield server.
+    bool finddedicatedserver(char *ip, int maxip, int &port)
+    {
+        ServerInfo *best = NULL;
+        int bestscore = -1;
+        enumerate(servers, ServerInfo *, s,
+        {
+            const char *game = NULL;
+            const char *mode = NULL;
+            const char *name = NULL;
+            const char *sip = NULL;
+            const char *sport = NULL;
+            loopv(s->info)
+            {
+                if(!strcmp(s->info[i].key, "game")) game = s->info[i].value;
+                else if(!strcmp(s->info[i].key, "mode")) mode = s->info[i].value;
+                else if(!strcmp(s->info[i].key, "name")) name = s->info[i].value;
+                else if(!strcmp(s->info[i].key, "ip")) sip = s->info[i].value;
+                else if(!strcmp(s->info[i].key, "port")) sport = s->info[i].value;
+            }
+            if(!game || strcmp(game, "shattered-shield")) continue;
+            if(!sip || !sip[0] || !sport || !sport[0]) continue;
+            int score = 0;
+            if(name && strstr(name, "[Official Server]")) score += 2;
+            if(mode && !strcmp(mode, "rpg")) score += 1;
+            if(score > bestscore) { best = s; bestscore = score; }
+        });
+        if(!best) return false;
+        const char *sip = NULL;
+        const char *sport = NULL;
+        loopv(best->info)
+        {
+            if(!strcmp(best->info[i].key, "ip")) sip = best->info[i].value;
+            else if(!strcmp(best->info[i].key, "port")) sport = best->info[i].value;
+        }
+        if(!sip || !sip[0] || !sport || !sport[0]) return false;
+        copystring(ip, sip, maxip);
+        port = parseint(sport);
+        return port > 0;
+    }
     
     bool isLastVersion = true;
     http_parser *lastversionParser = NULL;

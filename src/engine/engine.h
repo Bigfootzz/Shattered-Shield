@@ -478,6 +478,9 @@ extern int connectwithtimeout(ENetSocket sock, const char *hostname, const ENetA
 extern void addserver(const char *name, int port = 0, const char *password = NULL, bool keep = false);
 extern void writeservercfg();
 
+// auto-connect: find the dedicated server from the master list (serverbrowser.cpp)
+namespace serverbrowser { extern bool finddedicatedserver(char *ip, int maxip, int &port); }
+
 // client
 extern void localdisconnect(bool cleanup = true);
 extern void localservertoclient(int chan, ENetPacket *packet);
