@@ -4294,7 +4294,7 @@ namespace server
                 // set and equip it, so battleground bots look dressed.
                 const char *botarmor[3] = { NULL, NULL, NULL };
                 if(!strcmp(botarch, "Ranger")) { botarmor[0] = "ranger_tunic"; botarmor[1] = "ranger_pants"; botarmor[2] = "ranger_boots"; }
-                else if(!strcmp(botarch, "Warrior")) { botarmor[0] = "chain_tunic"; botarmor[1] = "iron_leggings"; botarmor[2] = "iron_boots"; }
+                else if(!strcmp(botarch, "Warrior")) { botarmor[0] = "plate_tunic"; botarmor[1] = "plate_leggings"; botarmor[2] = "plate_boots"; }
                 else if(!strcmp(botarch, "Magi")) { botarmor[0] = "cloth_tunic"; botarmor[1] = "cloth_leggings"; botarmor[2] = "cloth_boots"; }
                 loopi(3) if(botarmor[i] && rpg::additem(name, botarmor[i], 1))
                 {
