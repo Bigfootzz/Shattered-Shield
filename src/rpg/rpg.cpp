@@ -17,7 +17,11 @@
 
 // Load-path profiling flag (Oct 22, fix-list item 1); defined in
 // fpsgame/client.cpp as VARP(rpg_loadprofile) inside namespace game.
+// Client-only: the dedicated server has no rpg_loadprofile (and no SDL),
+// so the profiling branches below are compiled out of the server build.
+#ifdef CLIENT
 namespace game { extern int rpg_loadprofile; }
+#endif
 // MMO phase 2 (Nov 27): the engine's challenge-response helper lives
 // in ::server (server.cpp, declared in fpsgame/game.h). Declared here
 // so the login check can use the exact same shape; callers pass every
@@ -590,7 +594,9 @@ namespace rpg
     {
         if(!db || !name || !name[0]) return false;
         // Load-path profiling (Oct 22, fix-list item 1): gated, silent by default.
+#ifdef CLIENT
         int t0 = game::rpg_loadprofile ? SDL_GetTicks() : 0;
+#endif
         int level = 1, xp = 0;
         char archbuf[32]; archbuf[0] = '\0';
         bool existed = loadrow(name, level, xp, archbuf, sizeof(archbuf));
@@ -795,7 +801,9 @@ namespace rpg
                 }
             }
         }
+#ifdef CLIENT
         if(game::rpg_loadprofile) conoutf("rpgprof: rpg::onconnect(%s): character+inventory+quest DB load %dms", name, SDL_GetTicks()-t0);
+#endif
         return existed;
     }
 
