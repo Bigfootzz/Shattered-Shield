@@ -3027,7 +3027,7 @@ namespace server
     {
         if(!maprotations.inrange(curmaprotation))
         {
-            changemap("", 1);
+            changemap(smapname[0] ? smapname : DEFAULT_MAP, gamemode);
             return;
         }
         if(next) 
