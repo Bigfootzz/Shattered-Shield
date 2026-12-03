@@ -893,6 +893,7 @@ namespace server
     }
 
 // --- RPG: Shattered Shield persistence (milestone steps 1+2, additive; see src/rpg) ---
+    #ifdef CLIENT
     void rpgstats_cmd(tagval *args, int numargs)
     {
         if(numargs < 1 || !args[0].getstr()[0]) { conoutf("usage: rpgstats <name>"); return; }
@@ -902,6 +903,7 @@ namespace server
         else conoutf("rpgstats: %s -- level %d, xp %d", args[0].getstr(), level, xp);
     }
     COMMANDN(rpgstats, rpgstats_cmd, "sV");
+    #endif
 
     static void rpg_syncinv(clientinfo *cq); // defined with the inventory ops below
     static void rpg_qmsg(clientinfo *cq, const char *line); // quest engine v2, defined below
@@ -1261,6 +1263,7 @@ namespace server
     static void rpg_spawnchampion(clientinfo *cq); // defined with the mob spawns below
     void rpg_respond(clientinfo *cq, int idx); // quest engine v2, defined below
     void rpg_talk(clientinfo *cq, int npcidx); // quest engine v2, defined below
+    #ifdef CLIENT
     void rpggrantxp_cmd(tagval *args, int numargs)
     {
         if(numargs < 2) { conoutf("usage: rpggrantxp <name> <amount>"); return; }
@@ -1287,11 +1290,13 @@ namespace server
         }
     }
     COMMANDN(rpggrantxp, rpggrantxp_cmd, "siV");
+    #endif
 
     // --- RPG: Shattered Shield ability layer (milestone step 3, additive; see src/rpg) ---
     // TEST-ONLY helpers for the scripted harness. Harmless in production: they
     // use the same spawn path as the game modes. Not part of the shipped design.
     void makeInfected(clientinfo *victim, int infectionType, bool forceNetworking); // defined below
+    #ifdef CLIENT
     void rpgmana_cmd(tagval *args, int numargs)
     {
         if(numargs < 1) { conoutf("usage: rpgmana_sv <name>"); return; }
@@ -1300,6 +1305,7 @@ namespace server
         conoutf("rpgmana: %s -- %d/%d", args[0].getstr(), mana, maxmana);
     }
     COMMANDN(rpgmana_sv, rpgmana_cmd, "sV");
+    #endif
 
     // TEST-ONLY HP pin for rpgspawnmonster <hp>: applied inside sendspawn
     // (after spawnstate resets health to the monster-type default), so the
@@ -1312,6 +1318,7 @@ namespace server
     // override for deterministic tests). Uses the mode spawn path
     // (aiman::addai + makeInfected); the normal reinitai/spawn pipeline
     // broadcasts it on the next serverupdate.
+    #ifdef CLIENT
     void rpgspawnmonster_cmd(tagval *args, int numargs)
     {
         if(!rpg::connected()) { conoutf("rpgspawnmonster: character database is not open"); return; }
@@ -1350,9 +1357,11 @@ namespace server
         conoutf("rpgspawnmonster: '%s' (hp %d) at caster '%s'", mi->name, mi->state.health, caster->name);
     }
     COMMANDN(rpgspawnmonster, rpgspawnmonster_cmd, "iV");
+    #endif
     // TEST-ONLY godmode for targeting proofs (server console only). When on,
     // monsters cannot damage players. Does not affect monster-vs-monster or PvP.
     static bool rpg_testgod = false;
+    #ifdef CLIENT
     void rpgtestgod_cmd(tagval *args, int numargs)
     {
         rpg_testgod = numargs >= 1 ? args[0].getint() != 0 : !rpg_testgod;
@@ -1372,9 +1381,11 @@ namespace server
         }
     });
     COMMANDN(rpgtestgod, rpgtestgod_cmd, "iV");
+    #endif
     // TEST-ONLY LoS diagnostic (Oct 21): reports the old single-ray vs new
     // multi-ray LoS check against the nearest live monster. Proves the
     // terrain-bump fix: old ray (eye+12 -> feet+4) vs new (any of +4/+14/+24).
+    #ifdef CLIENT
     void rpgtestlos_cmd(tagval *args, int numargs)
     {
         if(!rpg::connected()) { conoutf("rpgtestlos: character database is not open"); return; }
@@ -1426,9 +1437,11 @@ namespace server
                 best->state.o.x, best->state.o.y, best->state.o.z);
     }
     COMMANDN(rpgtestlos, rpgtestlos_cmd, "V");
+    #endif
     // --- RPG: Shattered Shield inventory (milestone step 4, additive; see src/rpg) ---
     static void rpg_syncinv(clientinfo *cq); // defined with the other inventory ops below
     // TEST-ONLY debug commands (server console only, like rpgspawnmonster).
+    #ifdef CLIENT
     void rpggive_cmd(tagval *args, int numargs)
     {
         if(numargs < 2 || !rpg::connected()) { conoutf("usage: rpggive <name> <itemid> [count]"); return; }
@@ -1442,9 +1455,11 @@ namespace server
         else conoutf("rpggive: failed (unknown item or character)");
     }
     COMMANDN(rpggive, rpggive_cmd, "ssiV");
+    #endif
     // TEST-ONLY (fixed slots, Dec 1): print the server-side inventory
     // slots for a character, exactly as getinventory emits them (slot
     // order, occupied slots only). No gameplay effect.
+    #ifdef CLIENT
     void rpgtestinvdump_cmd(tagval *args, int numargs)
     {
         if(numargs < 1 || !rpg::connected()) { conoutf("usage: rpgtestinvdump <name>"); return; }
@@ -1464,6 +1479,8 @@ namespace server
         conoutf("%s", line);
     }
     COMMANDN(rpgtestinvdump, rpgtestinvdump_cmd, "sV");
+    #endif
+    #ifdef CLIENT
     void rpgforceloot_cmd(tagval *args, int numargs)
     {
         if(numargs < 1 || !rpg::connected()) { conoutf("usage: rpgforceloot <itemid> [dist_ahead]"); return; }
@@ -1488,15 +1505,19 @@ namespace server
         conoutf("rpgforceloot: drop #%d (%s) at '%s' (%.1f ahead)", idx, rpg::itemname(id), caster->name, dist);
     }
     COMMANDN(rpgforceloot, rpgforceloot_cmd, "sfV");
+    #endif
     // TEST-ONLY (fenced): force the next melee ability cast to crit, so the
     // crit multiplier is harness-observable without hundreds of casts at 5.5%.
     // Never game code: the server roll is the real path; this just pins it.
     static bool rpg_forcecrit = false;
+    #ifdef CLIENT
     void rpgforcecrit_cmd() { rpg_forcecrit = true; conoutf("rpgforcecrit: next melee cast will crit"); }
     COMMANDN(rpgforcecrit, rpgforcecrit_cmd, "");
+    #endif
     // Drives the REAL server dodamage() with a monster as the attacker, so the armor
     // hook is exercised through the genuine code path (only the monster's decision
     // to attack is scripted; the damage math, armor absorption and sync are real).
+    #ifdef CLIENT
     void rpgmonsterdmg_cmd(tagval *args, int numargs)
     {
         if(numargs < 2 || !rpg::connected()) { conoutf("usage: rpgmonsterdmg <name> <amount>"); return; }
@@ -1523,7 +1544,9 @@ namespace server
         conoutf("rpgmonsterdmg: '%s' %d -> %d hp (raw %d)", name, hpbefore, victim->state.health, amount);
     }
     COMMANDN(rpgmonsterdmg, rpgmonsterdmg_cmd, "siV");
+    #endif
     // TEST-ONLY: dump player + loot positions for the walk-over diagnostic.
+    #ifdef CLIENT
     void rpgwhere_cmd(tagval *args, int numargs)
     {
         loopv(clients)
@@ -1538,6 +1561,7 @@ namespace server
         if(game::player1) conoutf("rpgwhere: client player1 at (%.1f, %.1f, %.1f) yaw %.1f", game::player1->o.x, game::player1->o.y, game::player1->o.z, game::player1->yaw);
     }
     COMMANDN(rpgwhere, rpgwhere_cmd, "V");
+    #endif
 
     void resetitems()
     {
