@@ -2,6 +2,7 @@
 #include "diaglog.h"
 
 extern int fog;
+extern int layerwaypoints;
 
 namespace ai
 {
@@ -472,7 +473,7 @@ namespace ai
                 alive++;
                 getAiType(players[i])->render(players[i], float(alive)/float(total));
             }
-            if(aidebug >= 4)
+            if(aidebug >= 4 && layerwaypoints)
             {
                 int cur = 0;
                 loopv(obstacles.obstacles)

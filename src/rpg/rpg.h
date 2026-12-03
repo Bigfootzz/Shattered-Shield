@@ -384,6 +384,13 @@ namespace rpg
     bool npc_move(int idx, float x, float y, float z, float yaw);
     // Remove an NPC in memory (shifts later entries down). Returns false when idx is out of range.
     bool npc_remove(int idx);
+    // Editor Phase 2 (Dec 3, 2026): set an NPC's type / dialogue in
+    // memory (until savenpcs). npc_set_type only accepts the three
+    // known kinds ("questgiver", "vendor", "ambient") and returns false
+    // otherwise; npc_set_dialogue stores any graph name but warns when
+    // no such graph is loaded. Both return false when idx is out of range.
+    bool npc_set_type(int idx, const char *type);
+    bool npc_set_dialogue(int idx, const char *dialogue);
     // Maximum NPCs per map (static storage, so npcat pointers stay stable).
     enum { MAXNPCS = 64 };
 
@@ -407,6 +414,11 @@ namespace rpg
     int spawnpointcount();
     const spawndef *spawnpoint(int i); // NULL when out of range
     bool loadspawns(const char *mapname);
+    // Editor (Dec 3, 2026): move a spawn point in memory + write the
+    // spawns file back (mirrors npc_move / savenpcs). Used by the 3D
+    // gizmo when a mob spawn is the gizmo target; persist with spawn_save.
+    bool spawn_move(int idx, float x, float y, float z);
+    bool savespawns(const char *mapname);
 
     // --- quest engine v2 (data-driven): quest + dialogue definitions ---
     // Quests, their staged objectives, and NPC dialogue node graphs are

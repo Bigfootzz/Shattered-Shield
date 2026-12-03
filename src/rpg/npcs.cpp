@@ -255,4 +255,33 @@ namespace rpg
         nnpcs--;
         return true;
     }
+
+    // Editor Phase 2 (Dec 3, 2026): set an NPC's type / dialogue in
+    // memory (until savenpcs). Type is one of the three known kinds
+    // ("questgiver", "vendor", "ambient"); anything else is rejected so
+    // a typo cannot silently store a kind nothing recognises. Dialogue
+    // is a dialogue-graph name; an unknown graph only warns (the graph
+    // may be added next, or the quests file may load later) but the
+    // value is still stored, so the editor never refuses a forward edit.
+    bool npc_set_type(int idx, const char *type)
+    {
+        if(idx < 0 || idx >= nnpcs) return false;
+        if(!type || !type[0]) return false;
+        if(strcmp(type, "questgiver") && strcmp(type, "vendor") && strcmp(type, "ambient"))
+        {
+            conoutf("rpg: npcs: unknown type '%s' (questgiver, vendor, ambient)", type);
+            return false;
+        }
+        copystring(npcs[idx].type, type, sizeof(npcs[idx].type));
+        return true;
+    }
+
+    bool npc_set_dialogue(int idx, const char *dialogue)
+    {
+        if(idx < 0 || idx >= nnpcs) return false;
+        copystring(npcs[idx].dialogue, dialogue ? dialogue : "", sizeof(npcs[idx].dialogue));
+        if(dialogue && dialogue[0] && !questgraph(dialogue))
+            conoutf("rpg: npcs: warning: dialogue '%s' has no graph loaded - quests for this NPC will fail validation until the graph exists", dialogue);
+        return true;
+    }
 }

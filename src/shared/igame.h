@@ -33,6 +33,15 @@ namespace game
     extern void gameconnect(bool _remote);
     extern bool allowedittoggle();
     extern void edittoggled(bool on);
+    // MMO editor (Dec 3, 2026): the game-side 3D gizmo target (an NPC
+    // or a mob spawn point). The engine gizmo (world.cpp) asks the game
+    // for the target origin and routes drags here; the game owns the
+    // selection (set by the npcpick command, client.cpp).
+    extern bool editgizmoorigin(vec &o); // true + fills o when a game target is set
+    extern bool editgizmocanyaw(); // true when the current target carries a yaw (NPC)
+    extern bool editgizmove(int axis, float amount); // apply an axis drag delta; true when applied
+    extern bool editgizmoyaw(int degrees); // apply a yaw drag step (NPC only); true when applied
+    extern void editgizmoclear(); // drop the game gizmo target
     extern void writeclientinfo(stream *f);
     extern void toserver(char *text);
     extern void sayteam(char *text);

@@ -115,6 +115,7 @@ extern physent *camera1;                // special ent that acts as camera, same
 
 extern int worldscale, worldsize;
 extern int mapversion;
+extern int layerprops, layerwaypoints, layergeometry, layerspawners;
 extern char *maptitle;
 extern vector<ushort> texmru;
 extern int xtraverts, xtravertsva;

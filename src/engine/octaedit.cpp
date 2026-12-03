@@ -289,6 +289,7 @@ inline bool isheightmap(int orient, int d, bool empty, cube *c);
 extern void entdrag(const vec &ray);
 extern bool hoveringonent(int ent, int orient);
 extern void renderentselection(const vec &o, const vec &ray, bool entmoving);
+extern int gizmohover(const vec &o, const vec &ray);
 extern float rayent(const vec &o, const vec &ray, float radius, int mode, int size, int &orient, int &ent);
 
 VAR(gridlookup, 0, 0, 1);
@@ -434,6 +435,11 @@ void rendereditcursor()
                 if(mag>1) selchildcount = -mag;
             }
         }
+
+        // MMO gizmo: pick the gizmo axes / yaw ring for this frame
+        // (edit mode, no drag in progress; the draw in
+        // renderentselection and the drag latch in entdrag read gizmohit)
+        gizmohover(player->o, camdir);
     }
 
     glEnable(GL_BLEND);

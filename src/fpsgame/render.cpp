@@ -4,6 +4,7 @@
 #include "rpg/rpg.h"
 
 extern int hiddenplayermeshes; // armor swap: defined in engine/rendermodel.cpp
+extern int layerspawners; // MMO editor layer VAR (engine, world.cpp): show NPCs/mobs in edit mode
 
 #if defined(WITH_BULLET) && WITH_BULLET
 //extern vec ballPosition;
@@ -607,12 +608,32 @@ namespace game
         {
             fpsent *d = players[i];
             if(d == player1 || d->state==CS_SPECTATOR || d->state==CS_SPAWNING || d->lifesequence < 0 || d == exclude || (d->state==CS_DEAD && hidedead)) continue;
+            // Step 4: Spawners layer off hides mobs in edit mode (MMO tab).
+            if(editmode && !layerspawners && d->ai.type == ai::AI_TYPE_MONSTER) continue;
             int team = 0;
             if((teamskins || m_teammode) && !(m_infection && d->isInfected())) team = !strcmp(d->team, TEAM_0) ? 1 : 2; // player1->team experimental
             renderplayer(d, getplayermodelinfo(d), team, 1, mainpass);
             copystring(d->info, colorname(d));
             if (d->isInfected()) concatstring(d->info, "  infected");
             if(d->state!=CS_DEAD && d->ai.type != ai::AI_TYPE_MONSTER) particle_text(d->abovehead(), d->info, PART_TEXT, 1, team ? (team==1 ? 0x6496FF : 0xFF4B19) : 0x1EC850, 2.0f);
+            // Step 4 (Dec 3, 2026): edit-mode mob labels. Monsters get no
+            // name label in play; in edit mode label them "<type> #<nearest
+            // spawn>" so Ed can tell them apart and see which spawn point
+            // the gizmo will move.
+            else if(editmode && layerspawners && d->state!=CS_DEAD && d->ai.type == ai::AI_TYPE_MONSTER)
+            {
+                int bs = -1; float bd = 1e18f;
+                loopj(rpg::spawnpointcount())
+                {
+                    const rpg::spawndef *sp = rpg::spawnpoint(j);
+                    float dd = d->o.squaredist(vec(sp->x, sp->y, sp->z));
+                    if(dd < bd) { bd = dd; bs = j; }
+                }
+                string moblabel;
+                if(bs >= 0) formatstring(moblabel)("%s #%d", d->name, bs);
+                else copystring(moblabel, d->name);
+                particle_textcopy(d->abovehead(), moblabel, PART_TEXT, 1, 0xFF8000, 3.5f);
+            }
             renderhitbox(d);
         }
         loopv(ragdolls)
@@ -647,7 +668,21 @@ namespace game
             for(int ni = 0; ni < rpg::npccount(); ni++)
             {
                 const rpg::npcdef *nd = rpg::npcat(ni);
-                if(!nd || !nd->model[0]) continue;
+                if(!nd) continue;
+                // Step 4 (Dec 3, 2026): edit-mode NPC labels + fallback marker.
+                // NPCs get no label in play; in edit mode show "<name> [<type>]"
+                // above the model. A model-less NPC still gets its label plus
+                // an orange PART_EDIT splash, so it is never invisible.
+                if(editmode && layerspawners)
+                {
+                    int npccolor = !strcmp(nd->type, "vendor") ? 0xFFD700 : (!strcmp(nd->type, "questgiver") ? 0x1EC850 : 0xFFFFFF);
+                    defformatstring(npclabel)("%s [%s]", nd->name, nd->type[0] ? nd->type : "ambient");
+                    particle_textcopy(vec(nd->x, nd->y, nd->z + 70), npclabel, PART_TEXT, 1, npccolor, 3.5f);
+
+                    if(!nd->model[0]) regular_particle_splash(PART_EDIT, 2, 40, vec(nd->x, nd->y, nd->z + 10), 0xFF8000, 1.5f);
+                }
+                if(!nd->model[0]) continue;
+                if(editmode && !layerspawners) continue; // Spawners layer off: hide the model in edit mode
                 while(npcglowpos.length() <= ni) npcglowpos.add(vec(-1, -1, -1));
                 modelattach *na = NULL;
                 modelattach nat[2];
@@ -659,6 +694,29 @@ namespace game
                     na = nat;
                 }
                 rendermodel(NULL, nd->model, ANIM_IDLE|ANIM_LOOP, vec(nd->x, nd->y, nd->z), nd->yaw, 0, MDL_CULL_VFC|MDL_CULL_DIST|MDL_CULL_OCCLUDED|MDL_LIGHT, NULL, na);
+            }
+            // Step 4: spawn-point markers. A spawn point whose mob is dead or
+            // not yet spawned has no visible model; mark it in edit mode so
+            // the point itself is visible, selectable, and movable.
+            if(editmode && layerspawners)
+            {
+                loopi(rpg::spawnpointcount())
+                {
+                    const rpg::spawndef *sp = rpg::spawnpoint(i);
+                    if(!sp) continue;
+                    bool hasmob = false;
+                    loopvj(players)
+                    {
+                        fpsent *d = players[j];
+                        if(d && d != player1 && d->state != CS_DEAD && d->ai.type == ai::AI_TYPE_MONSTER && d->o.squaredist(vec(sp->x, sp->y, sp->z)) < 60*60) { hasmob = true; break; }
+                    }
+                    if(!hasmob)
+                    {
+                        defformatstring(splabel)("%s #%d (empty)", sp->type, i);
+                        particle_textcopy(vec(sp->x, sp->y, sp->z + 40), splabel, PART_TEXT, 1, 0xFF8000, 3.5f);
+                        regular_particle_splash(PART_EDIT, 2, 40, vec(sp->x, sp->y, sp->z + 10), 0xFF8000, 1.5f);
+                    }
+                }
             }
             // Click-to-select ring (Nov 13, Ed): a small flat ring on the
             // ground under the selected target's feet - the small ring

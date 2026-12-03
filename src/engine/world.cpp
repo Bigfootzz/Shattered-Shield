@@ -301,12 +301,14 @@ bool haveselent()
 void entcancel()
 {
     entgroup.shrink(0);
+    game::editgizmoclear(); // Step 4: cancelsel also drops an NPC / mob gizmo target
 }
 
 void entadd(int id)
 {
     undonext = true;
     entgroup.add(id);
+    game::editgizmoclear(); // Step 4: an entity selection replaces an NPC / mob gizmo target
 }
 
 undoblock *newundoent()
@@ -504,10 +506,202 @@ extern void boxs3D(const vec &o, vec s, int g);
 extern bool editmoveplane(const vec &o, const vec &ray, int d, float off, vec &handle, vec &dest, bool first);
 
 int entmoving = 0;
+// --- MMO editor: 3D transform gizmo (Dec 3, 2026) ---
+// Axes (X red, Y green, Z blue) + a yaw ring on the selected entity.
+// Drawn in renderentselection, picked once per frame by gizmohover
+// (called from rendereditcursor), dragged inside entdrag() where it
+// takes precedence over the orient-plane drag while a gizmo part is
+// hovered or latched. Toggle with the `gizmo` VAR (MMO tab).
+VAR(gizmo, 0, 1, 1);
+VAR(gizmosnapground, 0, 0, 1);
+// MMO editor layer visibility (MMO tab). Spawners gates the NPC/mob
+// edit-mode render (step 4); the rest gate here / in the renderers.
+VAR(layerprops, 0, 1, 1);
+VAR(layerwaypoints, 0, 1, 1);
+VAR(layergeometry, 0, 1, 1);
+VAR(layerspawners, 0, 1, 1);
+// MMO editor scatter brush (MMO tab).
+VAR(scattermodel, 0, 27, 1024); // default 27 = vegetation/tree00 (slots 0-26 reference models missing from this tree)
+VAR(scattercount, 1, 12, 64);
+VAR(scatterradius, 8, 64, 512);
+VAR(scatterminspace, 0, 8, 64);
+int gizmohit = -1;       // hovered gizmo part: -1 none, 0 X, 1 Y, 2 Z, 3 yaw ring
+int gizmodragaxis = -1;  // latched axis for the current drag
+static float gizmo_prev = 0;      // previous axis param / ring angle (incremental drag)
+static vec gizmo_origin0;           // gizmo origin latched at drag start (FIXED: the axis is
+                                    // measured from here, not the moving origin, or the drag
+                                    // oscillates - the entity chasing its own axis param)
+static float gizmo_accum = 0;     // fractional remainder for grid-snapped drags
+static float gizmo_yawaccum = 0;  // fractional remainder for yaw drags
+
+// Distance-scaled gizmo length: roughly constant on screen.
+static float gizmolen(const vec &o, const vec &origin)
+{
+    return clamp(origin.dist(o)*0.18f, 24.0f, 128.0f);
+}
+
+static float gizmopicktol(float len)
+{
+    return clamp(len*0.2f, 4.0f, 12.0f);
+}
+
+// Closest approach between the camera ray (origin o, unit dir ray) and
+// the axis line (origin, unit dir a). False if parallel. Sets t (axis
+// param of the closest point), s (ray param) and dist (gap).
+static bool gizmo_axis_closest(const vec &o, const vec &ray, const vec &origin, const vec &a, float &t, float &s, float &dist)
+{
+    vec w0 = vec(o).sub(origin);
+    float b = ray.dot(a), d = ray.dot(w0), e = a.dot(w0);
+    float denom = 1 - b*b;
+    if(fabs(denom) < 1e-6f) return false;
+    t = (e - b*d)/denom;
+    s = b*t - d;
+    vec pr = vec(ray).mul(s).add(o);
+    vec pa = vec(a).mul(t).add(origin);
+    dist = pr.dist(pa);
+    return s > 0;
+}
+
+// Angle (degrees) of the camera ray's hit on the yaw-ring plane
+// (z = origin.z), or -1e9f if the ray is (near-)parallel to the plane.
+static float gizmo_ring_angle(const vec &o, const vec &ray, const vec &origin)
+{
+    if(fabs(ray.z) < 0.05f) return -1e9f;
+    float s = (origin.z - o.z)/ray.z;
+    if(s <= 0) return -1e9f;
+    vec p = vec(ray).mul(s).add(o);
+    return atan2(p.y - origin.y, p.x - origin.x)/RAD;
+}
+
+// Pick the gizmo part under the camera ray. Called once per frame from
+// rendereditcursor (edit mode, no drag in progress). Returns the part
+// id (also stored in gizmohit for the draw + drag latch).
+int gizmohover(const vec &o, const vec &ray)
+{
+    gizmohit = -1;
+    if(!gizmo) return -1;
+    if(!entmoving) gizmodragaxis = -1;
+    vec origin;
+    // Step 4 (Dec 3, 2026): the gizmo can sit on a game target (an NPC or
+    // a mob spawn point) instead of the entity selection. The game owns
+    // that target (npcpick); the engine asks for its origin first.
+    bool gametarget = game::editgizmoorigin(origin);
+    if(!gametarget && !haveselent()) return -1;
+    if(!gametarget) entfocus(entgroup.last(), origin = e.o);
+    float len = gizmolen(o, origin);
+    float tol = gizmopicktol(len);
+    float best = 1e16f;
+    static const vec axes[3] = { vec(1, 0, 0), vec(0, 1, 0), vec(0, 0, 1) };
+    loopi(3)
+    {
+        float t = 0, s = 0, dist = 0;
+        if(gizmo_axis_closest(o, ray, origin, axes[i], t, s, dist) && t >= 0 && t <= len && dist < tol && s < best)
+        {
+            best = s;
+            gizmohit = i;
+        }
+    }
+    // Yaw ring: horizontal circle at origin.z, radius len*0.75.
+    // Only mapmodels carry a yaw (attr1), so only they get a ring;
+    // NPCs carry a yaw too (game target), mob spawn points do not.
+    bool canyaw = gametarget ? game::editgizmocanyaw() : false;
+    if(!gametarget) entfocus(entgroup.last(), canyaw = (e.type == ET_MAPMODEL));
+    if(canyaw && fabs(ray.z) > 0.05f)
+    {
+        float ringr = len*0.75f;
+        float s = (origin.z - o.z)/ray.z;
+        if(s > 0 && s < best)
+        {
+            vec p = vec(ray).mul(s).add(o);
+            float d = sqrtf((p.x-origin.x)*(p.x-origin.x) + (p.y-origin.y)*(p.y-origin.y));
+            if(fabs(d - ringr) < tol)
+            {
+                best = s;
+                gizmohit = 3;
+            }
+        }
+    }
+    return gizmohit;
+}
 
 void entdrag(const vec &ray)
 {
-    if(noentedit() || !haveselent()) return;
+    if(noentedit()) return;
+    // Step 4: a game target (NPC / mob spawn) is a valid gizmo subject
+    // with no entity selection at all.
+    vec gameorigin;
+    bool gametarget = gizmo && game::editgizmoorigin(gameorigin);
+    if(!gametarget && !haveselent()) return;
+    // --- MMO gizmo drag: takes precedence while a gizmo part is hovered/latched ---
+    if(gizmo && (gizmodragaxis >= 0 || (entmoving == 1 && gizmohit >= 0)))
+    {
+        vec origin;
+        if(gametarget) origin = gameorigin;
+        else entfocus(entgroup.last(), origin = e.o);
+        if(entmoving == 1)
+        {
+            if(gizmodragaxis < 0) gizmodragaxis = gizmohit;
+            if(!gametarget) makeundoent();
+            gizmo_origin0 = origin;
+            if(gizmodragaxis < 3)
+            {
+                static const vec axes[3] = { vec(1, 0, 0), vec(0, 1, 0), vec(0, 0, 1) };
+                float t = 0, s = 0, dist = 0;
+                if(gizmo_axis_closest(player->o, ray, gizmo_origin0, axes[gizmodragaxis], t, s, dist)) gizmo_prev = t;
+            }
+            else
+            {
+                float ang = gizmo_ring_angle(player->o, ray, gizmo_origin0);
+                if(ang > -1e8f) gizmo_prev = ang;
+            }
+            gizmo_accum = 0;
+            gizmo_yawaccum = 0;
+        }
+        if(gizmodragaxis < 3)
+        {
+            static const vec axes[3] = { vec(1, 0, 0), vec(0, 1, 0), vec(0, 0, 1) };
+            float t = 0, s = 0, dist = 0;
+            if(gizmo_axis_closest(player->o, ray, gizmo_origin0, axes[gizmodragaxis], t, s, dist))
+            {
+                float dt = t - gizmo_prev;
+                gizmo_prev = t;
+                gizmo_accum += dt;
+                float grid = entselsnap ? sel.grid : 0;
+                float apply = 0;
+                if(grid > 0) { apply = floorf(gizmo_accum/grid)*grid; gizmo_accum -= apply; }
+                else { apply = gizmo_accum; gizmo_accum = 0; }
+                if(apply != 0)
+                {
+                    int ax = gizmodragaxis;
+                    if(gametarget) game::editgizmove(ax, apply);
+                    else groupeditpure(e.o[ax] += apply; if(gizmosnapground && ax != 2) dropenttofloor(&e));
+                }
+            }
+        }
+        else
+        {
+            float ang = gizmo_ring_angle(player->o, ray, gizmo_origin0);
+            if(ang > -1e8f)
+            {
+                float dang = ang - gizmo_prev;
+                while(dang > 180) dang -= 360;
+                while(dang < -180) dang += 360;
+                gizmo_prev = ang;
+                gizmo_yawaccum += dang;
+                float step = entselsnap ? floorf(gizmo_yawaccum/15)*15 : gizmo_yawaccum;
+                int istep = (int)floorf(step);
+                if(istep != 0)
+                {
+                    gizmo_yawaccum -= istep;
+                    if(gametarget) game::editgizmoyaw(istep);
+                    else groupeditpure(if(e.type == ET_MAPMODEL) { e.attr1 += istep; if(e.attr1 >= 360) e.attr1 -= 360; if(e.attr1 < 0) e.attr1 += 360; });
+                }
+            }
+        }
+        entmoving = 2;
+        return;
+    }
+    if(!haveselent()) return; // game target only: no orient-plane drag
 
     float r = 0, c = 0;
     static vec v, handle;
@@ -720,6 +914,53 @@ void renderentselection(const vec &o, const vec &ray, bool entmoving)
         loopv(entgroup) entfocus(entgroup[i], renderentradius(e, true));
         if(enthover>=0) entfocus(enthover, renderentradius(e, true));
     }
+    // --- MMO gizmo: axes + yaw ring on the selection (drawn on top) ---
+    // Step 4: also drawn on a game target (NPC / mob spawn) with no
+    // entity selection. The game target's origin comes from the game.
+    vec gizmoorigin;
+    bool gametarget = gizmo && game::editgizmoorigin(gizmoorigin);
+    if((gizmo && haveselent()) || gametarget)
+    {
+        vec origin;
+        if(gametarget) origin = gizmoorigin;
+        else entfocus(entgroup.last(), origin = e.o);
+        float len = gizmolen(o, origin);
+        float tip = len*0.08f;
+        static const vec axes[3] = { vec(1, 0, 0), vec(0, 1, 0), vec(0, 0, 1) };
+        static const vec colors[3] = { vec(1, 0.25f, 0.25f), vec(0.25f, 1, 0.25f), vec(0.35f, 0.55f, 1) };
+        glDisable(GL_DEPTH_TEST);
+        loopi(3)
+        {
+            bool hot = (gizmohit == i);
+            glColor3f(colors[i].x, colors[i].y, colors[i].z);
+            glLineWidth(hot ? 3 : 2);
+            vec end = vec(axes[i]).mul(len).add(origin);
+            glBegin(GL_LINES);
+            glVertex3fv(origin.v);
+            glVertex3fv(end.v);
+            glEnd();
+            vec bo = vec(end).sub(tip/2);
+            boxs3D(bo, vec(tip), 1);
+        }
+        bool canyaw = gametarget ? game::editgizmocanyaw() : false;
+        if(!gametarget) entfocus(entgroup.last(), canyaw = (e.type == ET_MAPMODEL));
+        if(canyaw)
+        {
+            float ringr = len*0.75f;
+            if(gizmohit == 3) { glColor3f(1, 1, 0.6f); glLineWidth(3); }
+            else { glColor3f(1, 1, 0.2f); glLineWidth(2); }
+            glBegin(GL_LINE_LOOP);
+            loopj(24)
+            {
+                float a = j*(360.0f/24)*RAD;
+                vec p(origin.x + ringr*cosf(a), origin.y + ringr*sinf(a), origin.z + 1);
+                glVertex3fv(p.v);
+            }
+            glEnd();
+        }
+        glLineWidth(1);
+        glEnable(GL_DEPTH_TEST);
+    }
 }
 
 bool enttoggle(int id)
@@ -765,7 +1006,11 @@ ICOMMAND(entmoving, "b", (int *n),
 {
     if(*n >= 0)
     {
-        if(!*n || enthover < 0 || noentedit()) entmoving = 0;
+        // Step 4: a gizmo drag on a game target (NPC / mob spawn) needs no
+        // map entity under the cursor - the axis hover alone latches it.
+        vec go;
+        if(*n && gizmohit >= 0 && game::editgizmoorigin(go)) entmoving = 1;
+        else if(!*n || enthover < 0 || noentedit()) entmoving = 0;
         else
         {
             if(entgroup.find(enthover) < 0) { entadd(enthover); entmoving = 1; }
@@ -991,6 +1236,62 @@ void entpaste()
     int j = 0;
     groupeditundo(e.type = entcopybuf[j++].type;);
 }
+
+
+// Read the gizmo pick result (for testing / debugging): -1 none,
+// 0 X, 1 Y, 2 Z, 3 yaw ring.
+ICOMMAND(gizmopick, "", (), { intret(gizmohit); });
+
+// Print the focused entity position (for testing / debugging).
+ICOMMAND(entpos, "", (), { entfocus(efocus, conoutf("entpos: %.1f %.1f %.1f", e.o.x, e.o.y, e.o.z)); });
+
+// MMO editor: prop scatter / foliage brush (Dec 3, 2026). Places
+// scattercount mapmodels (slot scattermodel) at random positions in a
+// disc of radius scatterradius around the player, random yaw, min
+// spacing scatterminspace, dropped to the floor. One undo undoes the
+// whole scatter. Scale variance is NOT applied: rendermodel has no
+// per-instance scale (model->scale is per-model), so a 0.85-1.15x
+// variance needs a render-path change first.
+ICOMMAND(scatter, "", (),
+{
+    if(noentedit()) return;
+    if(!loadmapmodel(scattermodel)) { conoutf(CON_ERROR, "scatter: no mapmodel in slot %d", scattermodel); return; }
+    entcancel();
+    vec center = player->o;
+    vector<vec> placed;
+    int done = 0;
+    loopi(scattercount)
+    {
+        vec pos;
+        bool ok = false;
+        loopj(8)
+        {
+            float ang = rnd(360)*RAD;
+            float r = sqrtf(rnd(1000)/1000.0f)*scatterradius;
+            pos = vec(center.x + cosf(ang)*r, center.y + sinf(ang)*r, center.z);
+            ok = true;
+            loopv(placed) if(placed[i].dist(pos) < scatterminspace) { ok = false; break; }
+            if(ok) break;
+        }
+        if(!ok) continue;
+        int idx = -1;
+        extentity *e = newentity(true, pos, ET_MAPMODEL, scattermodel, 0, 0, 0, 0, idx);
+        if(!e) continue;
+        e->attr1 = rnd(360);
+        dropenttofloor(e);
+        e->type = ET_EMPTY; // undo snapshot sees an empty slot (see newentity)
+        entadd(idx);
+        placed.add(pos);
+        done++;
+    }
+    if(done > 0)
+    {
+        makeundoent();
+        groupeditpure(e.type = ET_MAPMODEL;);
+        conoutf("scattered %d mapmodels (slot %d)", done, scattermodel);
+    }
+    else conoutf(CON_WARN, "scatter: no placement fit (radius %d, spacing %d)", scatterradius, scatterminspace);
+});
 
 COMMAND(newent, "siiiii");
 COMMAND(delent, "");

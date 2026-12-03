@@ -2233,7 +2233,8 @@ static void gl_drawframe_real(int w, int h)
 
     if(limitsky()) drawskybox(farplane, true);
 
-    rendergeom(causticspass);
+    // MMO editor layer: hide world geometry in edit mode
+    if(!editmode || layergeometry) rendergeom(causticspass);
 
     extern int outline;
     if(!wireframe && editmode && outline) renderoutline();

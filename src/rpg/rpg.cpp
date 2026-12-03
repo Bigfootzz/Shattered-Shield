@@ -2455,6 +2455,39 @@ namespace rpg
         return true;
     }
 
+    // Editor (Dec 3, 2026): move a spawn point in memory (the 3D gizmo
+    // calls this per drag step) + write the spawns file back (spawn_save).
+    // Mirrors npc_move / savenpcs in npcs.cpp. The live mob is server-owned
+    // and re-anchors to the moved point on respawn; the editor moves the
+    // configured point, which is what persists.
+    bool spawn_move(int idx, float x, float y, float z)
+    {
+        if(idx < 0 || idx >= nloaded_spawns) return false;
+        loaded_spawns[idx].x = x; loaded_spawns[idx].y = y; loaded_spawns[idx].z = z;
+        return true;
+    }
+
+    bool savespawns(const char *mapname)
+    {
+        if(!mapname || !mapname[0]) mapname = loaded_spawn_map;
+        if(!mapname || !mapname[0]) { conoutf("rpg: spawns: savespawns: no map name"); return false; }
+        defformatstring(path)("data/rpg/spawns_%s.cfg", mapname);
+        FILE *f = fopen(path, "wb");
+        if(!f) { conoutf("rpg: spawns: cannot write %s", path); return false; }
+        fprintf(f, "// Shattered Shield spawn content - written by the in-editor gizmo (spawn_save).\n");
+        fprintf(f, "// Spawn points for %s. One ss_spawn line per point: type, x, y, z, area label.\n", mapname);
+        fprintf(f, "// Hand-editable: the game reloads this file on map change.\n\n");
+        loopi(nloaded_spawns)
+        {
+            const spawndef &sd = loaded_spawns[i];
+            fprintf(f, "ss_spawn \"%s\" %.1f %.1f %.1f \"%s\"\n", sd.type, sd.x, sd.y, sd.z, sd.area);
+        }
+        fclose(f);
+        copystring(loaded_spawn_map, mapname, sizeof(loaded_spawn_map));
+        conoutf("rpg: spawns: saved %d spawn points to %s", nloaded_spawns, path);
+        return true;
+    }
+
     // Quest engine v2: quest definitions are content now (data/rpg/quests.cfg,
     // parsed by loadquests() in quests.cpp). validquest() is the single range
     // test every quest guard uses: true exactly when a quest def exists.

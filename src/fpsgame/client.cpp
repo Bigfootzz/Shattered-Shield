@@ -12,6 +12,8 @@
 // rendergl.cpp ground-truth camera basis (global scope)
 extern vec camdir, camright, camup;
 extern void inputcommand(char *init, char *action, char *prompt, char *flags); // console.cpp: close the console/chat input
+extern int gizmohit;        // engine (world.cpp): gizmo part under the cursor (-1 none, 0 X, 1 Y, 2 Z, 3 yaw ring)
+extern int gizmosnapground; // engine VAR (world.cpp): snap gizmo X/Y drags to the floor
 
 namespace game
 {
@@ -2320,19 +2322,33 @@ namespace game
     });
     ICOMMAND(npc_add_here, "sss", (char *id, char *name, char *model),
     {
-        if(!player1) { conoutf("rpg: npcs: no player"); return; }
+        if(!player1) { conoutf("rpg: npcs: no player"); intret(-1); return; }
         int idx = rpg::npc_add(id, name, model, player1->o.x, player1->o.y, player1->o.z, player1->yaw, "", "ambient");
-        if(idx < 0) conoutf("rpg: npcs: add failed (duplicate id or table full)");
-        else conoutf("rpg: npcs: added '%s' at (%.0f %.0f %.0f) - save with npc_save", id, player1->o.x, player1->o.y, player1->o.z);
+        if(idx < 0) { conoutf("rpg: npcs: add failed (duplicate id or table full)"); intret(-1); }
+        else { conoutf("rpg: npcs: added '%s' at (%.0f %.0f %.0f) - save with npc_save", id, player1->o.x, player1->o.y, player1->o.z); intret(idx); }
     });
     ICOMMAND(npc_add_view, "sss", (char *id, char *name, char *model),
     {
         vec hit;
-        if(!npc_viewtarget(hit)) { conoutf("rpg: npcs: no camera"); return; }
+        if(!npc_viewtarget(hit)) { conoutf("rpg: npcs: no camera"); intret(-1); return; }
         float yaw = npc_facetowardplayer(hit);
         int idx = rpg::npc_add(id, name, model, hit.x, hit.y, hit.z, yaw, "", "ambient");
-        if(idx < 0) conoutf("rpg: npcs: add failed (duplicate id or table full)");
-        else conoutf("rpg: npcs: added '%s' at (%.0f %.0f %.0f) - save with npc_save", id, hit.x, hit.y, hit.z);
+        if(idx < 0) { conoutf("rpg: npcs: add failed (duplicate id or table full)"); intret(-1); }
+        else { conoutf("rpg: npcs: added '%s' at (%.0f %.0f %.0f) - save with npc_save", id, hit.x, hit.y, hit.z); intret(idx); }
+    });
+    // Editor Phase 2 (Dec 3, 2026): set a selected NPC's type / dialogue.
+    // npc_set_type only accepts the three known kinds; npc_set_dialogue
+    // warns when the graph name has no dialogue graph loaded. Both print
+    // on failure and return 0; 1 on success.
+    ICOMMAND(npc_set_type, "is", (int *i, char *type),
+    {
+        if(!rpg::npc_set_type(*i, type)) { conoutf("rpg: npcs: set type failed (bad index %d or unknown type '%s')", *i, type); intret(0); }
+        else intret(1);
+    });
+    ICOMMAND(npc_set_dialogue, "is", (int *i, char *dialogue),
+    {
+        if(!rpg::npc_set_dialogue(*i, dialogue)) { conoutf("rpg: npcs: set dialogue failed (bad index %d)", *i); intret(0); }
+        else intret(1);
     });
     ICOMMAND(npc_move_here, "i", (int *i),
     {
@@ -2363,6 +2379,171 @@ namespace game
         const char *map = getclientmap();
         if(!map || !map[0]) { conoutf("rpg: npcs: npc_save: no map"); return; }
         if(rpg::savenpcs(map)) conoutf("rpg: npcs: saved to data/rpg/npcs_%s.cfg (reload map for server to pick it up)", map);
+    });
+    ICOMMAND(spawn_save, "", (),
+    {
+        const char *map = getclientmap();
+        if(!map || !map[0]) { conoutf("rpg: spawns: spawn_save: no map"); return; }
+        if(rpg::savespawns(map)) conoutf("rpg: spawns: saved to data/rpg/spawns_%s.cfg (reload map for server to pick it up)", map);
+    });
+
+    // --- MMO editor step 4 (Dec 3, 2026): edit-mode NPC / mob-spawn gizmo target ---
+    // The engine gizmo (world.cpp) asks the game for the target origin and
+    // routes drags here via the game::editgizmo* hooks (igame.h). Target 0 =
+    // none (the engine uses the entity selection), 1 = NPC (rpg::npcat),
+    // 2 = mob spawn point (rpg::spawnpoint). NPCs are client-rendered from
+    // the local table, so a gizmo drag moves the model immediately
+    // (npc_move). Mob spawn points are data; the live mob is server-owned
+    // and re-anchors to the moved point on respawn.
+    static int editgizmo_target = 0, editgizmo_idx = -1;
+
+    bool editgizmoorigin(vec &o)
+    {
+        if(editgizmo_target == 1 && editgizmo_idx >= 0)
+        {
+            const rpg::npcdef *nd = rpg::npcat(editgizmo_idx);
+            if(nd) { o = vec(nd->x, nd->y, nd->z); return true; }
+        }
+        if(editgizmo_target == 2 && editgizmo_idx >= 0)
+        {
+            const rpg::spawndef *sp = rpg::spawnpoint(editgizmo_idx);
+            if(sp) { o = vec(sp->x, sp->y, sp->z); return true; }
+        }
+        return false;
+    }
+    bool editgizmocanyaw() { return editgizmo_target == 1 && editgizmo_idx >= 0 && rpg::npcat(editgizmo_idx) != NULL; }
+    bool editgizmove(int axis, float amount)
+    {
+        if(axis < 0 || axis > 2 || !amount) return false;
+        if(editgizmo_target == 1 && editgizmo_idx >= 0)
+        {
+            const rpg::npcdef *nd = rpg::npcat(editgizmo_idx);
+            if(!nd) return false;
+            vec p(nd->x, nd->y, nd->z);
+            p[axis] += amount;
+            if(gizmosnapground && axis != 2)
+            {
+                entity e; e.type = ET_MAPMODEL; e.o = p; // ET_MAPMODEL: dropheight 0, feet land on the floor
+                dropenttofloor(&e);
+                p.z = e.o.z;
+            }
+            return rpg::npc_move(editgizmo_idx, p.x, p.y, p.z, nd->yaw);
+        }
+        if(editgizmo_target == 2 && editgizmo_idx >= 0)
+        {
+            const rpg::spawndef *sp = rpg::spawnpoint(editgizmo_idx);
+            if(!sp) return false;
+            vec p(sp->x, sp->y, sp->z);
+            p[axis] += amount;
+            if(gizmosnapground && axis != 2)
+            {
+                entity e; e.type = ET_MAPMODEL; e.o = p;
+                dropenttofloor(&e);
+                p.z = e.o.z;
+            }
+            return rpg::spawn_move(editgizmo_idx, p.x, p.y, p.z);
+        }
+        return false;
+    }
+    bool editgizmoyaw(int degrees)
+    {
+        if(!degrees || editgizmo_target != 1 || editgizmo_idx < 0) return false;
+        const rpg::npcdef *nd = rpg::npcat(editgizmo_idx);
+        if(!nd) return false;
+        float yaw = nd->yaw + degrees;
+        while(yaw >= 360) yaw -= 360;
+        while(yaw < 0) yaw += 360;
+        return rpg::npc_move(editgizmo_idx, nd->x, nd->y, nd->z, yaw);
+    }
+    void editgizmoclear() { editgizmo_target = 0; editgizmo_idx = -1; }
+
+    // Perpendicular distance from the camera ray to a point; t = along-ray
+    // distance. Used by npcpick (below) and mirrors the engine's
+    // gizmo_axis_closest (world.cpp), which is static to the engine.
+    static bool ray_point_closest(const vec &o, const vec &ray, const vec &p, float &t, float &dist)
+    {
+        vec d = vec(p).sub(o);
+        t = d.dot(ray);
+        if(t < 0) return false;
+        dist = vec(ray).mul(t).add(o).dist(p);
+        return true;
+    }
+
+    // Click-to-select for the edit-mode NPC / mob gizmo (called from the
+    // stdedit editdrag alias before entdrag). Returns 1 when an NPC or a
+    // mob spawn was selected (the gizmo moves to it and the entity drag is
+    // skipped), 0 otherwise. When a gizmo axis is already hovered the axis
+    // drag owns the click, so stay out. Clicking empty space clears the
+    // game target (deselect). Mobs are picked by the LIVE mob's position
+    // (the visible model) and select its nearest spawn point (the thing
+    // the gizmo moves).
+    ICOMMAND(npcpick, "", (),
+    {
+        if(!editmode || !rpg::mapactive(getclientmap()) || !camera1) { intret(0); return; }
+        if(gizmohit >= 0) { intret(0); return; } // gizmo axis hovered: axis drag owns the click
+        vec o = camera1->o;
+        vec ray = camdir;
+        float best = 1e16f;
+        int besttype = 0;
+        int bestidx = -1;
+        loopi(rpg::npccount())
+        {
+            const rpg::npcdef *nd = rpg::npcat(i);
+            if(!nd) continue;
+            vec c(nd->x, nd->y, nd->z + 30); // mid-body
+            float t = 0;
+            float dist = 0;
+            if(!ray_point_closest(o, ray, c, t, dist)) continue;
+            if(dist < 22 && t < best) { best = t; besttype = 1; bestidx = i; }
+        }
+        loopv(players)
+        {
+            fpsent *d = players[i];
+            if(!d || d == player1 || d->state == CS_DEAD || d->ai.type != ai::AI_TYPE_MONSTER) continue;
+            vec c = vec(d->o).add(vec(0, 0, 30)); // mid-body
+            float t = 0;
+            float dist = 0;
+            if(!ray_point_closest(o, ray, c, t, dist)) continue;
+            if(dist < 25 && t < best)
+            {
+                int bs = -1; float bd = 1e18f;
+                loopj(rpg::spawnpointcount())
+                {
+                    const rpg::spawndef *sp = rpg::spawnpoint(j);
+                    float dd = d->o.squaredist(vec(sp->x, sp->y, sp->z));
+                    if(dd < bd) { bd = dd; bs = j; }
+                }
+                if(bs >= 0) { best = t; besttype = 2; bestidx = bs; }
+            }
+        }
+        if(besttype)
+        {
+            editgizmo_target = besttype; editgizmo_idx = bestidx;
+            if(besttype == 1) { const rpg::npcdef *nd = rpg::npcat(bestidx); conoutf("npcpick: NPC [%d] '%s' (%s)", bestidx, nd ? nd->name : "?", nd ? nd->type : "?"); }
+            else { const rpg::spawndef *sp = rpg::spawnpoint(bestidx); conoutf("npcpick: mob spawn [%d] '%s' %s", bestidx, sp ? sp->type : "?", sp ? sp->area : ""); }
+            intret(1);
+        }
+        else { editgizmoclear(); intret(0); }
+    });
+    // Read the gizmo target (test/debug): target*100 + idx (0 = none,
+    // 1xx = NPC, 2xx = mob spawn). Also prints it to the console.
+    ICOMMAND(gizmotarget, "", (),
+    {
+        conoutf("gizmotarget: %d idx %d", editgizmo_target, editgizmo_idx);
+        intret(editgizmo_target*100 + max(editgizmo_idx, 0));
+    });
+    // Read an NPC / spawn point's position (test/debug, mirrors entpos).
+    ICOMMAND(npcpos, "i", (int *i),
+    {
+        const rpg::npcdef *nd = rpg::npcat(*i);
+        if(nd) conoutf("npcpos: [%d] %.1f %.1f %.1f yaw %.1f", *i, nd->x, nd->y, nd->z, nd->yaw);
+        else conoutf("npcpos: bad index %d", *i);
+    });
+    ICOMMAND(spawnpos, "i", (int *i),
+    {
+        const rpg::spawndef *sp = rpg::spawnpoint(*i);
+        if(sp) conoutf("spawnpos: [%d] %.1f %.1f %.1f", *i, sp->x, sp->y, sp->z);
+        else conoutf("spawnpos: bad index %d", *i);
     });
     ICOMMAND(rpgequip, "s", (char *s), { if(!require_hardware_event("rpgequip")) return; addmsg(N_RPG_EQUIP, "rs", s); });
     ICOMMAND(rpgunequip, "s", (char *s), { if(!require_hardware_event("rpgunequip")) return; addmsg(N_RPG_UNEQUIP, "ri", rpg::slotid(s)); });
@@ -2997,6 +3178,19 @@ namespace game
             return false;
         return true;
     }
+
+    // Quiet edit-availability check for menus (Dec 3, 2026, editor fix):
+    // true everywhere edittoggle can engage (offline, local SP incl. the
+    // RPG world, coop edit, or already editing); false only in online
+    // non-edit multiplayer, where allowedittoggle() refuses. Unlike
+    // allowedittoggle() it prints nothing and does NOT consult the
+    // allowedittoggle alias: the allowspedit key hold is a press-time
+    // rule, not a visibility rule — in SP modes the button shows and a
+    // click without the key prints the hold-the-key error, same as the
+    // E key. The sspause Map Editor button uses this: the old condition
+    // (! (isconnected)) hid the button in local SP, where the client
+    // IS connected (to its own local server) yet editing is allowed.
+    ICOMMAND(editallowed, "", (), intret(editmode || !(isconnected() && multiplayer(false) && !m_edit)));
 
     void edittoggled(bool on)
     {
