@@ -830,9 +830,10 @@ namespace game
 
     void updateworld()        // main game update loop
     {
-        // Auto-connect: a login/reset is waiting for the master list to
-        // name the dedicated server. Retry each frame; fall back to the
-        // local server on timeout so the player is never stuck.
+        // Auto-connect: rpg_autoconnect (menu startup) is waiting for
+        // the master list to name the dedicated server. Retry each
+        // frame; fall back to the local server on timeout so the player
+        // is never stuck.
         if(rpg_autoconnect_pending)
         {
             if(isconnected()) rpg_autoconnect_pending = false;
@@ -2059,363 +2060,88 @@ namespace game
         if(player1 && player1->name[0]) rpg::chararchetype(player1->name, arch, sizeof(arch));
         result(arch);
     });
-    // MMO phase 2 (Nov 27): account login state. The login runs BEFORE
-    // N_CONNECT, so it has to live outside the character-select code:
-    //   rpg_login <account> <password>  -> stores the credentials,
-    //     connects if needed; the SERVINFO handler then starts the
-    //     salt exchange once the sessionid is known.
-    //   N_RPG_SALT(salt, exists)        -> stored = Tiger(salt + " " +
-    //     password) via hashstring; answer = hashpassword(cn, sessionid,
-    //     stored); N_RPG_LOGIN(account, answer, stored-or-"").
-    //     The stored hash crosses the wire ONCE, at account creation,
-    //     as the creation value (a passive observer at creation time
-    //     learns the verifier — no TLS in this engine; documented
-    //     residual risk, cert auth is the out-of-scope mitigation).
-    //   N_RPG_LOGINOK(id) / N_RPG_LOGINFAIL(reason) -> set state.
-    // The password field is a plain guifield (no mask mode exists in
-    // the engine — the same limitation as today's console-typed server
-    // password); a masked field needs engine editor changes.
-    static bool rpg_logged_in = false;
-    static int rpg_account_id = -1;
-    static string rpg_account_name = "";
-    static string rpg_login_password = "";
-    static bool rpg_login_inflight = false;
-    // Login trap (Dec 3): a player who connected first (main screen /
-    // server browser) has already sent N_CONNECT, so the salt exchange
-    // cannot run on this connection. Set when rpg_login / rpg_reset
-    // asks to disconnect and reconnect; the credentials are preserved
-    // across the disconnect so the reconnect logs in automatically
-    // via the SERVINFO handler.
-    static bool rpg_relogin_pending = false;
-    // Password reset with recovery code (Nov 28): a second inflight
-    // flow sharing the salt exchange. The new password is held only
-    // until the salt reply arrives, then hashed and cleared; the
-    // recovery code is held the same way (both are cleared on
-    // success, failure, or logout).
-    static bool rpg_reset_inflight = false;
-    static string rpg_reset_account = "";
-    static string rpg_reset_code = "";
-    static string rpg_reset_newpassword = "";
-    // MMO phase 2 recovery code (Nov 28): true while a code is on
-    // screen awaiting confirm; the client never needs the code value
-    // again after showing it, only that one is pending.
-    static bool rpg_recovery_pending = false;
+    // No-login character registration (v0.1.162, Dec 3, Ed: remove the
+    // sign-in system). There is no account, no password, no recovery
+    // flow. The client is identified by a persistent per-install
+    // client id (rpg_clientid.txt in the engine home dir, next to
+    // rpg.db): a random 32-hex string generated once on first run. It
+    // is an identifier, not a secret — it names the install so the
+    // server can tell MY characters from someone else's. It is sent
+    // with N_RPG_HELLO at SERVINFO time and inside every character
+    // request (list/create/delete). The CHARACTER NAME is the unique
+    // key server-side (characters.name PRIMARY KEY): creation checks
+    // it, deletion frees it.
+    //
+    // Routing: while the client has a server link (isconnected(): an
+    // ENet peer, or the local listen server), list/create/delete go
+    // to the SERVER over direct packets (pre-N_CONNECT, same pattern
+    // the old salt exchange used — addmsg drops pre-N_CONNECT
+    // messages) and the server's registry is the authority. Replies
+    // are async: the handlers below populate the rpg_char* aliases
+    // and drive the menu (the guis re-evaluate every frame, so new
+    // aliases refresh the cards). With NO server link (offline,
+    // master unreachable, before auto-connect lands), the same
+    // commands use the LOCAL rpg.db directly, exactly as before.
+    static string rpg_clientid_buf = "";
+    static bool rpg_clientid_loaded = false;
 
-    bool rpg_isloggedin() { return rpg_logged_in; }
-    int rpg_accountid() { return rpg_account_id; }
-    bool rpg_login_pending() { return rpg_login_inflight; }
-    bool rpg_reset_pending() { return rpg_reset_inflight; }
-
-    // Present a recovery code through the recovery window (shared by
-    // the creation/login path and the reset path: both show the code
-    // behind the same type-"confirm" gate).
-    void rpg_present_recovery(const char *code)
+    const char *rpg_clientid()
     {
-        rpg_recovery_pending = true;
-        conoutf("rpg: recovery code: %s", code);
-        defformatstring(cmd)("rpg_recoveryshow \"%s\"", code);
-        execute(cmd);
+        if(rpg_clientid_loaded) return rpg_clientid_buf;
+        rpg_clientid_loaded = true;
+        rpg_clientid_buf[0] = '\0';
+        const char *p = findfile("rpg_clientid.txt", "w");
+        if(p && p[0])
+        {
+            FILE *f = fopen(p, "r");
+            if(f)
+            {
+                char line[64]; line[0] = '\0';
+                if(fgets(line, sizeof(line), f))
+                {
+                    // strip trailing newline/space
+                    int n = (int)strlen(line);
+                    while(n > 0 && (line[n-1] == '\n' || line[n-1] == '\r' || line[n-1] == ' ' || line[n-1] == '\t')) line[--n] = '\0';
+                    if(n == 32) copystring(rpg_clientid_buf, line, sizeof(rpg_clientid_buf));
+                }
+                fclose(f);
+            }
+            if(!rpg_clientid_buf[0])
+            {
+                // First run: 128 bits from the engine PRNG + clock, as hex.
+                unsigned a = (unsigned)rnd(0x7fffffff), b = (unsigned)rnd(0x7fffffff), c = (unsigned)rnd(0x7fffffff), d = (unsigned)(time(NULL) & 0xffffffff);
+                formatstring(rpg_clientid_buf)("%08x%08x%08x%08x", a, b, c, d);
+                FILE *w = fopen(p, "w");
+                if(w) { fputs(rpg_clientid_buf, w); fclose(w); }
+                conoutf("rpg: new client id %s (saved to %s)", rpg_clientid_buf, p);
+            }
+        }
+        if(!rpg_clientid_buf[0])
+        {
+            // No writable home dir: fall back to a per-process id (the
+            // server still enforces name uniqueness; only the "my
+            // characters" scoping degrades to this session).
+            formatstring(rpg_clientid_buf)("tmp-%08x%08x", (unsigned)rnd(0x7fffffff), (unsigned)(time(NULL) & 0xffffffff));
+            conoutf("rpg: no client id file, using session id %s", rpg_clientid_buf);
+        }
+        return rpg_clientid_buf;
     }
 
-    void rpg_send_saltreq()
+    // Send N_RPG_HELLO: register this install's client id with the
+    // server before N_CONNECT (direct packet: N_CONNECT has not been
+    // sent yet, so addmsg would drop it).
+    void rpg_send_hello()
     {
-        if(!rpg_login_inflight && !rpg_reset_inflight) return;
-        const char *account = rpg_reset_inflight ? rpg_reset_account : rpg_account_name;
-        if(!account || !account[0]) return;
         if(!isconnected()) return;
-        // Pre-N_CONNECT messages cannot use addmsg: it drops them while
-        // connectionState is NONE (it only becomes CONNECTED at
-        // N_WELCOME, after N_CONNECT). Send directly like sendintro.
         packetbuf p(MAXTRANS, ENET_PACKET_FLAG_RELIABLE);
-        putint(p, N_RPG_SALTREQ);
-        sendstring(account, p);
-        sendclientpacket(p.finalize(), 1);
-        conoutf("rpg: requesting salt for account '%s'", account);
-    }
-
-    void rpg_on_salt(const char *salt, int exists)
-    {
-        if(!rpg_login_inflight && !rpg_reset_inflight) return;
-        if(!salt || !salt[0])
-        {
-            bool wasreset = rpg_reset_inflight;
-            rpg_login_inflight = false;
-            rpg_reset_inflight = false;
-            rpg_reset_newpassword[0] = '\0';
-            conoutf("rpg: login failed (no salt from server)");
-            // A reset in flight reports on the reset screen, not login.
-            execute(wasreset ? "rpg_resetfailed \"Server did not answer. Try again.\"" : "rpg_loginfailed \"Server did not answer. Try again.\"");
-            return;
-        }
-        // Password reset (Nov 28): the salt reply answers the reset
-        // flow instead of the login flow. stored = Tiger(salt + " " +
-        // new password), same construction as account creation, so
-        // the new password never crosses the wire; the recovery code
-        // goes with it (the server checks the code before minting).
-        if(rpg_reset_inflight)
-        {
-            string combined;
-            formatstring(combined)("%s %s", salt, rpg_reset_newpassword);
-            char stored[64];
-            if(!hashstring(combined, stored, sizeof(stored))) { rpg_reset_inflight = false; rpg_reset_newpassword[0] = '\0'; return; }
-            rpg_reset_newpassword[0] = '\0';
-            packetbuf p(MAXTRANS, ENET_PACKET_FLAG_RELIABLE);
-            putint(p, N_RPG_RESETREQ);
-            sendstring(rpg_reset_account, p);
-            sendstring(rpg_reset_code, p);
-            sendstring(stored, p);
-            sendclientpacket(p.finalize(), 1);
-            return;
-        }
-        // stored = Tiger(salt + " " + password); the server keeps the
-        // same value, so the two sides agree without the password
-        // crossing the wire. answer = hashpassword(cn, sessionid,
-        // stored) — the session-bound challenge response.
-        string combined;
-        formatstring(combined)("%s %s", salt, rpg_login_password);
-        char stored[64];
-        if(!hashstring(combined, stored, sizeof(stored))) { rpg_login_inflight = false; return; }
-        char answer[128];
-        server::hashpassword(player1->clientnum, sessionid, stored, answer, sizeof(answer));
-        // Same direct-send note as rpg_send_saltreq: addmsg drops
-        // pre-N_CONNECT messages, so build the packet by hand.
-        packetbuf p(MAXTRANS, ENET_PACKET_FLAG_RELIABLE);
-        putint(p, N_RPG_LOGIN);
-        sendstring(rpg_account_name, p);
-        sendstring(answer, p);
-        sendstring(exists ? "" : stored, p);
+        putint(p, N_RPG_HELLO);
+        sendstring(rpg_clientid(), p);
         sendclientpacket(p.finalize(), 1);
     }
 
-    void rpg_on_loginok(int accountid, const char *code)
+    // --- character select aliases (shared by the local + server paths) ---
+    static void rpg_setcharlist(char names[3][64], int levels[3], char archs[3][32], char models[3][64], int n)
     {
-        rpg_logged_in = true;
-        rpg_account_id = accountid;
-        rpg_login_inflight = false;
-        rpg_relogin_pending = false;
-        rpg_login_password[0] = '\0';
-        conoutf("rpg: logged in to account '%s' (id %d)", rpg_account_name, accountid);
-        // MMO phase 2 recovery code (Nov 28): a non-empty code means
-        // this account's code was never confirmed — show the recovery
-        // window instead of character select. Empty code means an
-        // existing, already-confirmed account: straight through.
-        if(code && code[0]) rpg_present_recovery(code);
-        else execute("rpg_loginsuccess");
-    }
-
-    void rpg_on_loginfail(const char *reason)
-    {
-        rpg_login_inflight = false;
-        rpg_relogin_pending = false;
-        rpg_login_password[0] = '\0';
-        conoutf("rpg: login failed: %s", reason ? reason : "");
-        defformatstring(cmd)("rpg_loginfailed \"%s\"", reason && reason[0] ? reason : "Login failed.");
-        execute(cmd);
-    }
-
-    // Password reset with recovery code (Nov 28): RESETOK carries the
-    // account id and the FRESH recovery code. The reset authenticates
-    // the session (the server set accountid), so the fresh code goes
-    // through the same recovery window + type-"confirm" gate as the
-    // creation code; confirming it lands on character select.
-    void rpg_on_resetok(int accountid, const char *code)
-    {
-        rpg_logged_in = true;
-        rpg_account_id = accountid;
-        rpg_reset_inflight = false;
-        rpg_relogin_pending = false;
-        rpg_reset_code[0] = '\0';
-        copystring(rpg_account_name, rpg_reset_account, MAXNAMELEN+1);
-        rpg_reset_account[0] = '\0';
-        conoutf("rpg: password reset for account '%s' (id %d)", rpg_account_name, accountid);
-        if(code && code[0]) rpg_present_recovery(code);
-        else execute("rpg_loginsuccess");
-    }
-
-    void rpg_on_resetfail(const char *reason)
-    {
-        rpg_reset_inflight = false;
-        rpg_relogin_pending = false;
-        rpg_reset_code[0] = '\0';
-        rpg_reset_newpassword[0] = '\0';
-        conoutf("rpg: password reset failed: %s", reason ? reason : "");
-        defformatstring(cmd)("rpg_resetfailed \"%s\"", reason && reason[0] ? reason : "Reset failed.");
-        execute(cmd);
-    }
-
-    void rpg_clearlogin()
-    {
-        rpg_logged_in = false;
-        rpg_account_id = -1;
-        if(!rpg_relogin_pending)
-        {
-            rpg_login_inflight = false;
-            rpg_reset_inflight = false;
-            rpg_reset_account[0] = '\0';
-            rpg_reset_code[0] = '\0';
-            rpg_reset_newpassword[0] = '\0';
-            rpg_login_password[0] = '\0';
-        }
-        rpg_recovery_pending = false;
-        execute("rpg_loggedout");
-    }
-
-    ICOMMAND(rpg_login, "ss", (char *account, char *password),
-    {
-        if(!account || !account[0] || !password || !password[0])
-        {
-            conoutf("rpg: usage: rpg_login <account> <password>");
-            return;
-        }
-        if(rpg_logged_in)
-        {
-            conoutf("rpg: already logged in to '%s'", rpg_account_name);
-            return;
-        }
-        // Filter the account name the same way the server does, so the
-        // name the client shows is the name the server looked up.
-        filtertext(account, account, NAMEALLOWSPACES, MAXNAMELEN);
-        if(!account[0]) { conoutf("rpg: account name is empty after filtering"); return; }
-        copystring(rpg_account_name, account, MAXNAMELEN+1);
-        copystring(rpg_login_password, password, MAXSTRLEN-1);
-        rpg_login_inflight = true;
-        if(!isconnected())
-        {
-            if(!rpg_tryautoconnect())
-            {
-                // No dedicated server in the master list yet: fetch the
-                // list and wait for it (updateworld retries each frame,
-                // then falls back to the local server on timeout).
-                execute("updatefrommaster");
-                rpg_autoconnect_pending = true;
-                rpg_autoconnect_start = totalmillis;
-            }
-        }
-        else if(!rpg_introsent()) rpg_send_saltreq();
-        else
-        {
-            // Already connected with N_CONNECT sent: the salt exchange
-            // must run before N_CONNECT, so disconnect and reconnect to
-            // the same server (reconnect uses the stored connectname /
-            // connectport, so a manual direct connect is preserved).
-            // rpg_relogin_pending keeps the credentials across the
-            // disconnect; the SERVINFO handler sends the salt request
-            // because rpg_login_inflight is still set.
-            conoutf("rpg: already connected without login; reconnecting to log in");
-            rpg_relogin_pending = true;
-            disconnect();
-            execute("reconnect \"\"");
-        }
-    });
-
-    ICOMMAND(rpg_logout, "", (),
-    {
-        if(!rpg_logged_in && !rpg_login_inflight && !rpg_reset_inflight) { conoutf("rpg: not logged in"); return; }
-        rpg_relogin_pending = false;
-        rpg_clearlogin();
-        if(isconnected()) disconnect();
-        conoutf("rpg: logged out");
-    });
-
-    // Password reset with recovery code (Nov 28): rpg_reset <account>
-    // <code> <new password> -> salt exchange (same as login), then
-    // N_RPG_RESETREQ. The new password is hashed client-side and
-    // cleared as soon as the salt reply arrives; a wrong code fails
-    // server-side WITHOUT minting, so the good code stays valid.
-    // The reset screen is a pre-character flow only: it is reachable
-    // from the login window, never from inside the world.
-    ICOMMAND(rpg_reset, "sss", (char *account, char *code, char *newpassword),
-    {
-        if(!account || !account[0] || !code || !code[0] || !newpassword || !newpassword[0])
-        {
-            conoutf("rpg: usage: rpg_reset <account> <recovery code> <new password>");
-            return;
-        }
-        if(rpg_logged_in)
-        {
-            conoutf("rpg: already logged in to '%s'; log out first to reset a password", rpg_account_name);
-            return;
-        }
-        if(rpg_login_inflight || rpg_reset_inflight)
-        {
-            conoutf("rpg: a login or reset is already in progress");
-            return;
-        }
-        filtertext(account, account, NAMEALLOWSPACES, MAXNAMELEN);
-        if(!account[0]) { conoutf("rpg: account name is empty after filtering"); return; }
-        copystring(rpg_reset_account, account, MAXNAMELEN+1);
-        copystring(rpg_reset_code, code, MAXSTRLEN-1);
-        copystring(rpg_reset_newpassword, newpassword, MAXSTRLEN-1);
-        rpg_reset_inflight = true;
-        if(!isconnected())
-        {
-            if(!rpg_tryautoconnect())
-            {
-                // No dedicated server in the master list yet: fetch the
-                // list and wait for it (updateworld retries each frame,
-                // then falls back to the local server on timeout).
-                execute("updatefrommaster");
-                rpg_autoconnect_pending = true;
-                rpg_autoconnect_start = totalmillis;
-            }
-        }
-        else if(!rpg_introsent()) rpg_send_saltreq();
-        else
-        {
-            // Same login-trap fix as rpg_login: disconnect and
-            // reconnect so the salt exchange runs before N_CONNECT.
-            conoutf("rpg: already connected without login; reconnecting to reset");
-            rpg_relogin_pending = true;
-            disconnect();
-            execute("reconnect \"\"");
-        }
-    });
-
-    // MMO phase 2 recovery code (Nov 28): the recovery window's
-    // Continue action. Only proceeds when the confirm field reads
-    // "confirm" (case-insensitive); anything else just shows the error
-    // and stays on the window. The ack is a direct packet: N_CONNECT
-    // has not been sent yet, so addmsg would drop it (same note as the
-    // salt/login sends).
-    ICOMMAND(rpg_recoveryconfirm, "s", (char *confirm),
-    {
-        if(!rpg_recovery_pending)
-        {
-            conoutf("rpg: no recovery code pending");
-            return;
-        }
-        if(!confirm || strcasecmp(confirm, "confirm"))
-        {
-            conoutf("rpg: recovery confirm not typed");
-            execute("rpg_recoverybad \"Type confirm to continue.\"");
-            return;
-        }
-        packetbuf p(MAXTRANS, ENET_PACKET_FLAG_RELIABLE);
-        putint(p, N_RPG_RECOVERYACK);
-        sendclientpacket(p.finalize(), 1);
-        conoutf("rpg: recovery confirmed");
-        rpg_recovery_pending = false;
-        execute("rpg_recoverydone");
-    });
-
-    ICOMMAND(rpg_claimchar, "s", (char *name),
-    {
-        // Claims an unclaimed character for the logged-in account by
-        // entering the world with it (the server claims on load).
-        if(!name || !name[0]) { conoutf("rpg: usage: rpg_claimchar <name>"); return; }
-        if(!rpg_logged_in) { conoutf("rpg: log in first"); return; }
-        defformatstring(cmd)("rpg_enterworld \"%s\"", name);
-        execute(cmd);
-    });
-    ICOMMAND(rpg_charlist, "", (),
-    {
-        char names[3][64]; int levels[3]; char archs[3][32]; char models[3][64]; int owned[3];
-        // MMO phase 2 (Nov 27): the list is scoped to the logged-in
-        // account (owned first, then unclaimed); owned[i] marks owned
-        // rows so the GUI can show the claim state. Unlogged-in the
-        // account is -1 and the list is unscoped (legacy).
-        int n = rpg::charlist(names, levels, archs, models, 3, rpg_accountid(), owned);
-        // use execute+alias (setsvar does not persist for GUI lookup)
         defformatstring(cmd)("alias rpg_charn %d", n); execute(cmd);
         loopi(3)
         {
@@ -2424,7 +2150,194 @@ namespace game
             defformatstring(aa)("alias rpg_chararch%d (concatword \"%s\")", i, i < n ? archs[i] : ""); execute(aa);
             defformatstring(am)("alias rpg_charmodel%d (concatword \"%s\")", i, i < n ? models[i] : ""); execute(am);
             defformatstring(mi)("alias rpg_charmodelidx%d %d", i, i < n ? rpg_modelidx(models[i]) : -1); execute(mi);
-            defformatstring(ao)("alias rpg_charowned%d %d", i, i < n ? owned[i] : 0); execute(ao);
+        }
+    }
+    // Last server-side character list (the reply cache). The menu
+    // shows this while a fresh list is in flight.
+    static char rpg_server_names[3][64];
+    static int rpg_server_levels[3];
+    static char rpg_server_archs[3][32];
+    static char rpg_server_models[3][64];
+    static int rpg_server_n = 0;
+    static bool rpg_charlist_pending = false;
+    // Pending server create: the name/model the reply belongs to, so
+    // the success path can mirror the character into the local DB
+    // (solo fallback) and the failure path can report the name.
+    static string rpg_create_pending_name = "";
+    static string rpg_create_pending_arch = "";
+    static string rpg_create_pending_model = "";
+    static bool rpg_create_pending = false;
+    // Pending server delete: the name the reply belongs to.
+    static string rpg_delete_pending_name = "";
+    static bool rpg_delete_pending = false;
+
+    static void rpg_charlist_local()
+    {
+        char names[3][64]; int levels[3]; char archs[3][32]; char models[3][64];
+        loopi(3) { names[i][0] = '\0'; levels[i] = 0; archs[i][0] = '\0'; models[i][0] = '\0'; }
+        int n = rpg::charlist(names, levels, archs, models, 3);
+        rpg_setcharlist(names, levels, archs, models, n);
+    }
+
+    // Server character list: client id + our local character names
+    // (\x1f-separated) so the server can claim pre-removal legacy rows
+    // for this client. Direct packet (pre-N_CONNECT safe).
+    static void rpg_charlist_server()
+    {
+        char names[3][64]; int levels[3]; char archs[3][32]; char models[3][64];
+        loopi(3) { names[i][0] = '\0'; levels[i] = 0; archs[i][0] = '\0'; models[i][0] = '\0'; }
+        int n = rpg::charlist(names, levels, archs, models, 3);
+        string localnames; localnames[0] = '\0';
+        loopi(n)
+        {
+            if(i) concatstring(localnames, "\x1f");
+            concatstring(localnames, names[i]);
+        }
+        // Mark the request in flight BEFORE sending: the local listen
+        // server answers synchronously inside sendclientpacket
+        // (localclienttoserver processes the packet inline, and the
+        // reply handler runs before this function returns), so setting
+        // pending after the send would overwrite the reply's clear and
+        // the "Contacting server..." line would never go away.
+        rpg_charlist_pending = true;
+        execute("alias rpg_charlist_pending 1");
+        packetbuf p(MAXTRANS, ENET_PACKET_FLAG_RELIABLE);
+        putint(p, N_RPG_CHARLIST);
+        sendstring(rpg_clientid(), p);
+        sendstring(localnames, p);
+        sendclientpacket(p.finalize(), 1);
+        // Show the last server list while the fresh one is in flight
+        // (empty on first run); the reply refreshes it. (In the local
+        // case the reply has already run by now, and this re-shows the
+        // just-updated cache — the handler refreshes it first.)
+        rpg_setcharlist(rpg_server_names, rpg_server_levels, rpg_server_archs, rpg_server_models, rpg_server_n);
+    }
+
+    // Server character-list reply: payload is one
+    // "name|level|arch|model" entry per character, \x1f-separated
+    // ("" = no characters). Refreshes the select-screen aliases.
+    void rpg_on_charlistres(const char *payload)
+    {
+        rpg_charlist_pending = false;
+        execute("alias rpg_charlist_pending 0");
+        char names[3][64]; int levels[3]; char archs[3][32]; char models[3][64];
+        loopi(3) { names[i][0] = '\0'; levels[i] = 0; archs[i][0] = '\0'; models[i][0] = '\0'; }
+        int n = 0;
+        if(payload && payload[0])
+        {
+            // Split on \x1f (no re-entrant split helper in the engine;
+            // entries are short, so a local scan is enough).
+            const char *s = payload;
+            while(*s && n < 3)
+            {
+                const char *sep = strchr(s, '\x1f');
+                int len = sep ? (int)(sep - s) : (int)strlen(s);
+                char entry[160];
+                if(len >= (int)sizeof(entry)) len = sizeof(entry)-1;
+                memcpy(entry, s, len); entry[len] = '\0';
+                // fields: name|level|arch|model
+                char *f1 = strchr(entry, '|');
+                char *f2 = f1 ? strchr(f1+1, '|') : NULL;
+                char *f3 = f2 ? strchr(f2+1, '|') : NULL;
+                if(f1 && f2 && f3)
+                {
+                    *f1 = '\0'; *f2 = '\0'; *f3 = '\0';
+                    copystring(names[n], entry, 64);
+                    levels[n] = atoi(f1+1);
+                    copystring(archs[n], f2+1, 32);
+                    copystring(models[n], f3+1, 64);
+                    n++;
+                }
+                if(!sep) break;
+                s = sep+1;
+            }
+        }
+        // Cache the server list (shown while the next refresh is in flight).
+        loopi(3)
+        {
+            copystring(rpg_server_names[i], names[i], 64);
+            rpg_server_levels[i] = levels[i];
+            copystring(rpg_server_archs[i], archs[i], 32);
+            copystring(rpg_server_models[i], models[i], 64);
+        }
+        rpg_server_n = n;
+        rpg_setcharlist(names, levels, archs, models, n);
+        conoutf("rpg: character list from server: %d character(s)", n);
+    }
+
+    // Server create reply: ok 1 = created (name registered), 0 =
+    // refused with reason ("not available" / "slots full"). Drives
+    // the menu: success lands on character select, refusal on the
+    // create-failed screen with the reason. A success also mirrors
+    // the character into the local DB (solo fallback).
+    void rpg_on_charcreateres(int ok, const char *reason)
+    {
+        // Ignore a reply with no request in flight (stray/duplicate).
+        if(!rpg_create_pending) return;
+        rpg_create_pending = false;
+        defformatstring(cmd)("alias rpg_createok %d", ok ? 1 : 0); execute(cmd);
+        if(ok)
+        {
+            if(rpg_create_pending_name[0])
+                rpg::charcreate(rpg_create_pending_name, rpg_create_pending_arch, rpg_create_pending_model);
+            rpg_create_pending_name[0] = '\0'; rpg_create_pending_arch[0] = '\0'; rpg_create_pending_model[0] = '\0';
+            execute("rpg_charlist; showgui characters");
+        }
+        else
+        {
+            // Fixed display strings (the wire reason is a code, not
+            // display text — never trust it into a CubeScript string).
+            const char *display = "This name is not available, or all 3 character slots are full.";
+            if(reason && !strcmp(reason, "not available")) display = "This name is not available.";
+            else if(reason && !strcmp(reason, "slots full")) display = "All 3 character slots are full.";
+            defformatstring(ec)("alias rpg_createerror \"%s\"", display); execute(ec);
+            rpg_create_pending_name[0] = '\0'; rpg_create_pending_arch[0] = '\0'; rpg_create_pending_model[0] = '\0';
+            conoutf("rpg: character creation refused: %s", display);
+            execute("showgui charcreatefailed");
+        }
+    }
+
+    // Server delete reply: ok 1 = the server removed the character
+    // (the name is available again). Mirror the delete locally and
+    // refresh the list either way (a refusal re-shows the character
+    // from the server list).
+    void rpg_on_chardeleteres(int ok)
+    {
+        // Ignore a reply with no request in flight (stray/duplicate).
+        if(!rpg_delete_pending) return;
+        if(ok && rpg_delete_pending_name[0]) rpg::chardelete(rpg_delete_pending_name);
+        if(!ok) conoutf("rpg: character delete refused by the server");
+        rpg_delete_pending_name[0] = '\0';
+        rpg_delete_pending = false;
+        execute("rpg_charlist");
+    }
+
+    ICOMMAND(rpg_autoconnect, "", (),
+    {
+        // No-login startup connect (v0.1.162): fetch the master list
+        // and connect to the dedicated server when it names one. The
+        // updateworld retry re-tries each frame and falls back to the
+        // local server on timeout, so the player is never stuck.
+        // Called from the main menu at startup (data/menus/main.cfg).
+        if(isconnected()) return;
+        if(!rpg_tryautoconnect())
+        {
+            execute("updatefrommaster");
+            rpg_autoconnect_pending = true;
+            rpg_autoconnect_start = totalmillis;
+        }
+    });
+    ICOMMAND(rpg_charlist, "", (),
+    {
+        // Server link up: ask the server for MY characters (it is the
+        // authority there). No link: the local DB list (solo/offline).
+        // Server replies are async (rpg_on_charlistres refreshes the
+        // aliases); the local path fills them synchronously.
+        if(isconnected()) rpg_charlist_server();
+        else
+        {
+            execute("alias rpg_charlist_pending 0");
+            rpg_charlist_local();
         }
     });
     ICOMMAND(rpg_createchar, "ss", (char *name, char *model),
@@ -2445,30 +2358,81 @@ namespace game
             if(!strcmp(archbuf, "wizard") || !strcmp(archbuf, "sorceress")) copystring(archbuf, "magi", sizeof(archbuf));
             if(archbuf[0] >= 'a' && archbuf[0] <= 'z') archbuf[0] -= 32;
         }
-        int ok = rpg::charcreate(name, archbuf, model, rpg_accountid()) ? 1 : 0;
+        if(!name || !name[0])
+        {
+            defformatstring(cmd)("alias rpg_createok 0"); execute(cmd);
+            execute("alias rpg_createerror \"Enter a name for your hero.\"");
+            execute("showgui charcreatefailed");
+            return;
+        }
+        // Filter the name the same way the server does, so the name
+        // the client shows is the name the server registered.
+        filtertext(name, name, NAMEALLOWSPACES, MAXNAMELEN);
+        if(!name[0])
+        {
+            defformatstring(cmd)("alias rpg_createok 0"); execute(cmd);
+            execute("alias rpg_createerror \"Enter a name for your hero.\"");
+            execute("showgui charcreatefailed");
+            return;
+        }
+        if(isconnected())
+        {
+            // Server-side create: the server checks the name against
+            // its player database ("not available" when taken) and
+            // registers the character. Async: rpg_on_charcreateres
+            // drives the menu. Direct packet (pre-N_CONNECT safe).
+            copystring(rpg_create_pending_name, name, sizeof(rpg_create_pending_name));
+            copystring(rpg_create_pending_arch, archbuf, sizeof(rpg_create_pending_arch));
+            copystring(rpg_create_pending_model, model ? model : "", sizeof(rpg_create_pending_model));
+            rpg_create_pending = true;
+            packetbuf p(MAXTRANS, ENET_PACKET_FLAG_RELIABLE);
+            putint(p, N_RPG_CHARCREATE);
+            sendstring(name, p);
+            sendstring(archbuf, p);
+            sendstring(model ? model : "", p);
+            sendstring(rpg_clientid(), p);
+            sendclientpacket(p.finalize(), 1);
+            return;
+        }
+        // Offline: create in the local DB (name PRIMARY KEY refuses
+        // a taken name) and navigate synchronously.
+        int ok = rpg::charcreate(name, archbuf, model) ? 1 : 0;
         defformatstring(cmd)("alias rpg_createok %d", ok); execute(cmd);
+        if(ok) execute("rpg_charlist; showgui characters");
+        else
+        {
+            execute("alias rpg_createerror \"This name is not available, or all 3 character slots are full.\"");
+            execute("showgui charcreatefailed");
+        }
     });
     ICOMMAND(rpg_deletechar, "s", (char *name),
     {
-        // MMO phase 2 (Nov 27): delete is refused unless the character
-        // is owned by this account (or unclaimed and the caller is not
-        // logged in — the legacy path).
-        rpg::chardelete(name, rpg_accountid());
+        if(!name || !name[0]) return;
+        if(isconnected())
+        {
+            // Server-side delete: the server removes the character
+            // from its database, so the name becomes available again.
+            // Async: rpg_on_chardeleteres mirrors locally + refreshes.
+            // Direct packet (pre-N_CONNECT safe).
+            copystring(rpg_delete_pending_name, name, sizeof(rpg_delete_pending_name));
+            rpg_delete_pending = true;
+            packetbuf p(MAXTRANS, ENET_PACKET_FLAG_RELIABLE);
+            putint(p, N_RPG_CHARDELETE);
+            sendstring(name, p);
+            sendstring(rpg_clientid(), p);
+            sendclientpacket(p.finalize(), 1);
+            return;
+        }
+        rpg::chardelete(name);
     });
     // ENTER WORLD: set name to the character, connect (local or server alias), load rpg_01
     ICOMMAND(rpg_enterworld, "s", (char *name),
     {
         if(!name || !name[0]) return;
-        // MMO phase 2 (Nov 27): entering the world sends N_CONNECT,
-        // which the server refuses without a logged-in account. Send
-        // the player to the login window instead of connecting with a
-        // character that cannot load.
-        if(!rpg_isloggedin())
-        {
-            conoutf("rpg: log in first (rpg_login <account> <password>)");
-            execute("showgui login");
-            return;
-        }
+        // No-login (v0.1.162): entering the world no longer needs an
+        // account. The server checks the character name against the
+        // requesting client id at N_CONNECT (owned, claimable, or new)
+        // and refuses a name owned by another player.
         diaglog("rpg_enterworld(%s): entry", name);
         // Presentation-cache reset (Nov 15, Note 113 phantom cape): the
         // vwep/armor/cape maps survive a character switch, so the client
@@ -2516,9 +2480,9 @@ namespace game
         // was removed from the select screen; this replaces the local-only
         // connect that stood in its place.)
         if(!isconnected() && !rpg_tryautoconnect()) localconnect();
-        // MMO phase 2 (Nov 27): the SERVINFO handler deferred
-        // sendintro() until the login completed; send it now that a
-        // character is chosen.
+        // N_CONNECT (sendintro) was deferred at SERVINFO until a
+        // character was chosen; send it now. (No-login v0.1.162: the
+        // deferral is no longer about a login, just about the pick.)
         if(!rpg_introsent()) sendintro();
         diaglog("rpg_enterworld: connected, calling changemap(rpg_01)");
         // Stronger gate (Oct 26, Ed): ENTER WORLD always loads RPG play.
