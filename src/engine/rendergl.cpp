@@ -2955,8 +2955,40 @@ void gl_drawhud(int w, int h)
     glScalef(conscale, conscale, 1);
     if (mainmenu)
     {
-        draw_textf("\faversion %s", 10, conh-(FONTH*2), version::getVersionString());
-        draw_textf("\fadate %s", 10, conh-(FONTH), version::getVersionDate());
+        // Shattered Shield menu footer (Dec 3 mockup): the release
+        // version bottom-left, America server status bottom-right.
+        // This is NOT the engine version string (RR_VERSION_STRING
+        // "0.1.0-alpha-4-r-1"): the release tag lives in
+        // data/menus/main.cfg (rpg_releaseversion) and is mirrored here
+        // per release by the ship step. The date line is gone:
+        // RR_VERSION_DATE is empty, so it rendered a bare "DATE".
+        // The status is STATIC (no master-reachability check exists in
+        // the client): it hides while the news ticker is showing, so
+        // the two never overlap bottom-right. The green dot is a small
+        // filled square (no circle glyph exists in the Cinzel font).
+        draw_textf("\fav0.1.161-test - Shattered Shield", 10, conh-(FONTH*2));
+        if(!jsonNews::newsItems.length())
+        {
+            int ssw = 0, ssh = 0;
+            text_bounds("AMERICA - ONLINE", ssw, ssh);
+            int sdot = FONTH/3;
+            int sx = conw - ssw - 10;
+            int sy = conh-(FONTH*2);
+            int dx = sx - sdot - FONTH/2;
+            int dy = sy + (FONTH - sdot)/2;
+            notextureshader->set();
+            glDisable(GL_TEXTURE_2D);
+            glColor4f(0.25f, 1.0f, 0.25f, 1.0f);
+            glBegin(GL_QUADS);
+            glVertex2f(dx, dy);
+            glVertex2f(dx + sdot, dy);
+            glVertex2f(dx + sdot, dy + sdot);
+            glVertex2f(dx, dy + sdot);
+            glEnd();
+            glEnable(GL_TEXTURE_2D);
+            defaultshader->set();
+            draw_textf("\fwAMERICA - ONLINE", sx, sy);
+        }
 
         static int nextUpdate = 0;
         static int current = 0;
