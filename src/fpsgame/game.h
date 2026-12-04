@@ -787,30 +787,24 @@ enum
     N_RPG_SOCREQ, // c->s: social data request (kind int, arg string)
     N_RPG_SOCSYNC, // s->c: social data sync (kind int, payload string)
     // MMO phase 2 (Nov 27): account login, before character select.
-    // Appended last so no existing wire value moves. The exchange is
-    // salt-request -> salt -> login -> loginok/loginfail; see
-    // server.cpp (N_RPG_SALTREQ/N_RPG_LOGIN handlers) and client.cpp.
-    N_RPG_SALTREQ, // c->s: salt request (account name)
-    N_RPG_SALT,    // s->c: salt for the account (salt string, exists int: 1 = account exists, 0 = new, salt is pending until first login completes)
-    N_RPG_LOGIN,   // c->s: login attempt (account, answer hash, stored hash or "" when the account exists)
-    N_RPG_LOGINOK, // s->c: login accepted (account id, recovery code string: "" when already confirmed)
-    N_RPG_LOGINFAIL, // s->c: login refused (reason string)
-    // MMO phase 2 recovery code (Nov 28): appended last so no existing
-    // wire value moves. The code is shown once, at account creation or
-    // until confirmed; the ack marks it shown server-side.
-    N_RPG_RECOVERYACK, // c->s: player confirmed seeing the recovery code (no args)
-    // Password reset with recovery code (Nov 28): appended last so no
-    // existing wire value moves. The exchange reuses the salt flow:
-    // salt-request -> salt -> resetreq (account, code, new stored
-    // hash) -> resetok (account id, FRESH recovery code) or
-    // resetfail (reason). The fresh code rides the same recovery
-    // window + type-"confirm" gate as the creation code, and the
-    // reset also authenticates the session (server sets accountid),
-    // so the confirm ack lands. A wrong code fails WITHOUT minting
-    // anything, so the good code stays valid.
-    N_RPG_RESETREQ, // c->s: password reset (account, recovery code, new stored hash Tiger(salt + " " + new password))
-    N_RPG_RESETOK, // s->c: reset accepted (account id, fresh recovery code string)
-    N_RPG_RESETFAIL, // s->c: reset refused (reason string)
+    // REMOVED in v0.1.162 (Dec 3, Ed: remove the sign-in system). The
+    // enum values are KEPT so no later wire value moves; no code sends
+    // them and no handler reads them (server ignores them, client
+    // never sends them). See N_RPG_HELLO / N_RPG_CHARLIST /
+    // N_RPG_CHARCREATE / N_RPG_CHARDELETE for the replacement.
+    N_RPG_SALTREQ, // REMOVED v0.1.162: was c->s salt request (account name)
+    N_RPG_SALT,    // REMOVED v0.1.162: was s->c salt for the account
+    N_RPG_LOGIN,   // REMOVED v0.1.162: was c->s login attempt
+    N_RPG_LOGINOK, // REMOVED v0.1.162: was s->c login accepted
+    N_RPG_LOGINFAIL, // REMOVED v0.1.162: was s->c login refused
+    // MMO phase 2 recovery code (Nov 28): REMOVED v0.1.162 with the
+    // login system (see above). Enum value kept, no handler.
+    N_RPG_RECOVERYACK, // REMOVED v0.1.162: was c->s recovery-code confirm
+    // Password reset with recovery code (Nov 28): REMOVED v0.1.162
+    // with the login system (see above). Enum values kept, no handler.
+    N_RPG_RESETREQ, // REMOVED v0.1.162: was c->s password reset
+    N_RPG_RESETOK, // REMOVED v0.1.162: was s->c reset accepted
+    N_RPG_RESETFAIL, // REMOVED v0.1.162: was s->c reset refused
     // Magi AoE (Nov 29): appended last so no existing wire value moves.
     // CASTGROUND: client asks for a ground AoE (ability, x, y, z DMF ints).
     // AOE: server announces an AoE (aoeid, castercn, ability, x, y, z, delayms).
@@ -820,6 +814,23 @@ enum
     N_RPG_AOELAND, // s->c: delayed AoE burst lands (aoeid)
     N_RPG_AOEEND, // s->c: AoE ends (aoeid)
     N_RPG_INVMOVE, // c->s: move one inventory slot (from, to slot indices 0..47; fixed slots, Dec 1)
+    // No-login character registration (v0.1.162, Dec 3, Ed: remove the
+    // sign-in system). Appended last so no existing wire value moves.
+    // The client is identified by a persistent per-install client id
+    // (rpg_clientid, stored in the engine home dir, NOT a password):
+    // HELLO registers it before N_CONNECT; the character NAME is the
+    // unique key in the server's characters table (PRIMARY KEY), so
+    // creation enforces name uniqueness and deletion frees the name.
+    // CHARLIST carries the client's local character names so the server
+    // can claim pre-removal legacy rows (owner empty) for this client.
+    // CHARCREATE replies "not available" when the name is taken.
+    N_RPG_HELLO, // c->s: register client id (clientid string), before N_CONNECT
+    N_RPG_CHARLIST, // c->s: request my characters (clientid, local names \x1f-separated)
+    N_RPG_CHARLISTRES, // s->c: my characters (one "name|level|arch|model" per char, \x1f-separated; "" = none)
+    N_RPG_CHARCREATE, // c->s: create character (name, archetype, model, clientid)
+    N_RPG_CHARCREATERES, // s->c: create result (ok int, reason string: "" or "not available" / "slots full")
+    N_RPG_CHARDELETE, // c->s: delete character (name, clientid)
+    N_RPG_CHARDELETERES, // s->c: delete result (ok int)
     NUMSV
 };
 
@@ -873,6 +884,7 @@ static const int msgsizes[] =               // size inclusive message token, 0 f
     N_RPG_SALTREQ, 0, N_RPG_SALT, 0, N_RPG_LOGIN, 0, N_RPG_LOGINOK, 2, N_RPG_LOGINFAIL, 0,
     N_RPG_RECOVERYACK, 1, N_RPG_RESETREQ, 0, N_RPG_RESETOK, 0, N_RPG_RESETFAIL, 0,
     N_RPG_CASTGROUND, 5, N_RPG_AOE, 8, N_RPG_AOELAND, 2, N_RPG_AOEEND, 2, N_RPG_INVMOVE, 3,
+    N_RPG_HELLO, 0, N_RPG_CHARLIST, 0, N_RPG_CHARLISTRES, 0, N_RPG_CHARCREATE, 0, N_RPG_CHARCREATERES, 0, N_RPG_CHARDELETE, 0, N_RPG_CHARDELETERES, 0,
     -1
 };
 
@@ -888,7 +900,7 @@ static const int msgsizes[] =               // size inclusive message token, 0 f
 // defaults only: mastername / masterport remain user-overridable.
 #define RR_MASTER_HOST "100.99.77.23"
 
-#define PROTOCOL_VERSION 276            // bump when protocol changes (276: N_RPG_INV fixed 48-slot serialisation — 48 entries in slot order, ":0;" = empty — Dec 1; an old client refuses a login-expecting server at N_SERVINFO)
+#define PROTOCOL_VERSION 277            // bump when protocol changes (277: login removed, WoW-style server-side character name registration — N_RPG_HELLO/CHARLIST/CHARCREATE/CHARDELETE — Dec 3; an old client refuses a 277 server at N_SERVINFO, and the dedicated server must be rebuilt for it)
 #define DEMO_VERSION 1                  // bump when demo format changes
 #define DEMO_MAGIC "REVREV_DEMO"
 
@@ -1488,23 +1500,21 @@ namespace game
     extern int parseplayer(const char *arg);
     extern void addmsg(int type, const char *fmt = NULL, ...);
     extern void switchname(const char *name);
-    extern void sendintro(); // N_CONNECT sender (client.cpp); also called from rpg_enterworld after login, when the SERVINFO handler deferred it
+    extern void sendintro(); // N_CONNECT sender (client.cpp); sent from rpg_enterworld once a character is chosen, never at SERVINFO time
     extern void switchteam(const char *name);
-    // MMO phase 2 (Nov 27): client-side account login state (fps.cpp).
-    // The N_SERVINFO handler defers sendintro() until these say logged
-    // in; gamedisconnect clears them. rpg_introsent() reports whether
-    // sendintro() has run on the current connection.
-    extern bool rpg_isloggedin();
-    extern int rpg_accountid();
-    extern bool rpg_login_pending();
-    extern void rpg_send_saltreq();
-    extern void rpg_on_salt(const char *salt, int exists);
-    extern void rpg_on_loginok(int accountid, const char *code);
-    extern void rpg_on_loginfail(const char *reason);
-    extern bool rpg_reset_pending();
-    extern void rpg_on_resetok(int accountid, const char *code);
-    extern void rpg_on_resetfail(const char *reason);
-    extern void rpg_clearlogin();
+    // No-login character registration (v0.1.162, Dec 3): the client is
+    // identified by a persistent per-install client id, NOT an account.
+    // rpg_clientid() loads it (generating + saving it on first run);
+    // the SERVINFO handler sends it with rpg_send_hello() before
+    // N_CONNECT. rpg_on_charlistres / rpg_on_charcreateres /
+    // rpg_on_chardeleteres handle the server's character replies.
+    // rpg_introsent() reports whether sendintro() has run on the
+    // current connection.
+    extern const char *rpg_clientid();
+    extern void rpg_send_hello();
+    extern void rpg_on_charlistres(const char *payload);
+    extern void rpg_on_charcreateres(int ok, const char *reason);
+    extern void rpg_on_chardeleteres(int ok);
     extern bool rpg_introsent();
     extern void rpg_drawaoe(); // Magi AoE (Nov 29): draw live AoE discs + the placing ring (client.cpp); called from render.cpp's RPG block
     extern void sendmapinfo();

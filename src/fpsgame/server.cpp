@@ -299,7 +299,7 @@ namespace server
     struct clientinfo
     {
         int clientnum, ownernum, connectmillis, sessionid, overflow;
-        int accountid; // MMO phase 2 (Nov 27): account id from the login exchange, -1 until logged in; bots never log in (-1)
+        string clientid; // No-login (v0.1.162): persistent per-install client id from N_RPG_HELLO ("" until the hello arrives; bots never send one)
         int botgeneration; // MMO ambient fix (Nov 28): bot-slot generation, stamped fresh by aiman::getFreeSlot on every addai; ambient records match on (clientnum, generation) so a recycled slot never binds to a stale record
         string name, team, mapvote;
         int modevote;
@@ -420,7 +420,7 @@ namespace server
             name[0] = team[0] = 0;
             privilege = PRIV_NONE;
             connectionState = CONNECTION_STATE_NONE;
-            accountid = -1; // MMO phase 2 (Nov 27): no account until the login exchange completes
+            clientid[0] = '\0'; // No-login (v0.1.162): no client id until N_RPG_HELLO arrives
             local = false;
             position.setsize(0);
             messages.setsize(0);
@@ -8869,10 +8869,10 @@ namespace server
         if(smode) smode->entergame(ci);
 
         // --- RPG: Shattered Shield persistence (milestone steps 1+2, additive; see src/rpg) ---
-        // MMO phase 2 (Nov 27): the load is bound to the logged-in
-        // account (ci->accountid, set by the login exchange and gated
+        // No-login (v0.1.162): the load is bound to the client id
+        // (ci->clientid, set by the N_RPG_HELLO exchange and gated
         // at N_CONNECT). Bots never reach finishConnect.
-        rpg::onconnect(ci->name, ci->accountid);
+        rpg::onconnect(ci->name, ci->clientid);
         // RPG character connect (Nov 15, Note 116/117 Warrior model):
         // the server is the authority on appearance. On a FRESH launch the
         // client is not connected yet when rpg_enterworld calls switchname,
@@ -9048,6 +9048,81 @@ namespace server
         printf("\n");
     }
 
+    // No-login character registration (v0.1.162, Dec 3, Ed: remove the
+    // sign-in system). Server-side handlers shared by the pre-N_CONNECT
+    // branch (character select, before the player enters the world)
+    // and the connected branch (in-game Switch Character re-listing).
+    // The NAME is the unique key (characters.name PRIMARY KEY); the
+    // client id scopes "my characters" (3 max). One character online
+    // per name: a second session may not enter with a name that is
+    // already online (bots excluded — their pool names are not player
+    // names; the select screen never lists bot rows).
+    static bool rpg_name_online(const char *name, int except_cn)
+    {
+        if(!name || !name[0]) return false;
+        loopv(clients)
+        {
+            clientinfo *o = clients[i];
+            if(!o || o->clientnum == except_cn) continue;
+            if(o->state.ai.type != ai::AI_TYPE_NONE) continue;
+            if(!strcmp(o->name, name)) return true;
+        }
+        return false;
+    }
+    // One list payload entry per row: "name|level|arch|model", entries
+    // \x1f-separated (same precedent as N_RPG_RECIPES).
+    static void rpg_handle_charlist(clientinfo *ci, const char *clientid, const char *localnames)
+    {
+        if(!ci) return;
+        char names[3][64]; int levels[3]; char archs[3][32]; char models[3][64];
+        loopi(3) { names[i][0] = '\0'; levels[i] = 0; archs[i][0] = '\0'; models[i][0] = '\0'; }
+        // Split localnames (\x1f-separated) for the legacy claim.
+        const char *ln[3]; int nln = 0;
+        char localbuf[256];
+        if(localnames && localnames[0])
+        {
+            copystring(localbuf, localnames, sizeof(localbuf));
+            char *s = localbuf;
+            while(*s && nln < 3)
+            {
+                char *sep = strchr(s, '\x1f');
+                if(sep) *sep = '\0';
+                ln[nln++] = s;
+                if(!sep) break;
+                s = sep+1;
+            }
+        }
+        int n = 0;
+        if(rpg::connected()) n = rpg::charlist_owner(clientid, ln, nln, names, levels, archs, models, 3);
+        string payload; payload[0] = '\0';
+        loopi(n)
+        {
+            if(i) concatstring(payload, "\x1f");
+            defformatstring(entry)("%s|%d|%s|%s", names[i], levels[i], archs[i], models[i]);
+            concatstring(payload, entry);
+        }
+        sendf(ci->clientnum, 1, "ris", N_RPG_CHARLISTRES, payload);
+    }
+    static void rpg_handle_charcreate(clientinfo *ci, const char *name, const char *arch, const char *model, const char *clientid)
+    {
+        if(!ci) return;
+        int reason = 1;
+        int ok = 0;
+        if(rpg::connected()) ok = rpg::charcreate_owner(name, arch, model, clientid, reason) ? 1 : 0;
+        const char *rtext = "";
+        if(!ok) rtext = reason == 2 ? "slots full" : "not available";
+        sendf(ci->clientnum, 1, "riis", N_RPG_CHARCREATERES, ok, rtext);
+        if(ok) conoutf("rpg: character '%s' registered", name);
+        else conoutf("rpg: character create refused '%s' (%s)", name, rtext);
+    }
+    static void rpg_handle_chardelete(clientinfo *ci, const char *name, const char *clientid)
+    {
+        if(!ci) return;
+        int ok = 0;
+        if(rpg::connected()) ok = rpg::chardelete_owner(name, clientid) ? 1 : 0;
+        sendf(ci->clientnum, 1, "ri2", N_RPG_CHARDELETERES, ok);
+    }
+
     void parsepacket(int sender, int chan, packetbuf &p)     // has to parse exactly each byte of the packet
     {
         if(dbgnetwork) dumpReceivedPackage(sender, chan, p);
@@ -9084,16 +9159,25 @@ namespace server
                             disconnect_client(sender, disc);
                             return;
                         }
-                        // MMO phase 2 (Nov 27): a login must have completed
-                        // before N_CONNECT, and the named character must
-                        // load under that account (owned, claimable, or
-                        // new). Bots never send N_CONNECT. When the RPG
-                        // database is not open there is no account system
-                        // to enforce, so the legacy path stays open.
-                        if(rpg::connected() && (ci->accountid < 0 || !rpg::account_canenter(ci->accountid, ci->name)))
+                        // No-login (v0.1.162): no login is required
+                        // before N_CONNECT. The named character must
+                        // load under this client id (owned, claimable,
+                        // or new), and must not already be online under
+                        // another session. Bots never send N_CONNECT.
+                        // When the RPG database is not open there is no
+                        // ownership to enforce, so the legacy path stays
+                        // open.
+                        if(rpg::connected() && !rpg::char_canenter(ci->clientid, ci->name))
                         {
-                            sendservmsgf(sender, "Log in to your account first, or pick a character that belongs to it.");
-                            conoutf("rpg: client %d refused N_CONNECT: account %d cannot enter with '%s'", sender, ci->accountid, ci->name);
+                            sendservmsgf(sender, "That character belongs to another player.");
+                            conoutf("rpg: client %d refused N_CONNECT: '%s' belongs to another player", sender, ci->name);
+                            disconnect_client(sender, DISC_KICK);
+                            return;
+                        }
+                        if(rpg_name_online(ci->name, sender))
+                        {
+                            sendservmsgf(sender, "That character is already online.");
+                            conoutf("rpg: client %d refused N_CONNECT: '%s' is already online", sender, ci->name);
                             disconnect_client(sender, DISC_KICK);
                             return;
                         }
@@ -9103,103 +9187,71 @@ namespace server
                     }
                     break;
 
-                    case N_RPG_SALTREQ: // MMO phase 2 (Nov 27): account salt request, before N_CONNECT
+                    case N_RPG_HELLO: // No-login (v0.1.162): register this install's client id, before N_CONNECT
                     {
                         if(chan != 1) return;
                         getstring(text, p);
-                        filtertext(text, text, NAMEALLOWSPACES, MAXNAMELEN);
-                        if(!text[0])
+                        // Opaque install id (32 hex chars, or the tmp-
+                        // session form): accept alphanumerics + '-'/'_'
+                        // only, max 40 chars; anything else is ignored
+                        // (the client stays unidentified and its loads
+                        // take the legacy path).
+                        bool valid = text[0] != '\0' && strlen(text) <= 40;
+                        for(const char *c = text; valid && *c; c++)
                         {
-                            sendf(sender, 1, "risi", N_RPG_SALT, "", 0);
-                            break;
+                            char ch = *c;
+                            valid = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '-' || ch == '_';
                         }
-                        char salt[64]; salt[0] = '\0';
-                        bool exists = false;
-                        if(!rpg::account_salt(text, salt, sizeof(salt), exists))
-                        {
-                            sendf(sender, 1, "risi", N_RPG_SALT, "", 0);
-                            break;
-                        }
-                        sendf(sender, 1, "risi", N_RPG_SALT, salt, exists ? 1 : 0);
+                        if(valid) copystring(ci->clientid, text);
                     }
                     break;
 
-                    case N_RPG_LOGIN: // MMO phase 2 (Nov 27): account login, before N_CONNECT
+                    case N_RPG_CHARLIST: // No-login (v0.1.162): my characters, before N_CONNECT
                     {
                         if(chan != 1) return;
-                        char account[64]; account[0] = '\0';
-                        getstring(account, p);
-                        char answer[128]; answer[0] = '\0';
-                        getstring(answer, p);
-                        char stored[128]; stored[0] = '\0';
-                        getstring(stored, p);
-                        filtertext(account, account, NAMEALLOWSPACES, MAXNAMELEN);
-                        char recoverycode[32]; recoverycode[0] = '\0';
-                        int id = rpg::account_login(account, answer, stored, ci->clientnum, ci->sessionid, recoverycode, sizeof(recoverycode));
-                        if(id <= 0)
-                        {
-                            sendf(sender, 1, "ris", N_RPG_LOGINFAIL, id < 0 ? "Wrong password." : "Login failed. Request a salt first, then try again.");
-                            break;
-                        }
-                        // One character online per account (MaNGOS rule):
-                        // logging in elsewhere kicks the first session.
-                        // Find the victim first, then disconnect — the
-                        // disconnect removes the client from clients[]
-                        // while parsepacket is running, so never do it
-                        // inside the loop.
-                        int kickcn = -1;
-                        loopv(clients) if(clients[i] != ci && clients[i]->accountid == id) { kickcn = clients[i]->clientnum; break; }
-                        if(kickcn >= 0)
-                        {
-                            conoutf("rpg: account '%s' logged in elsewhere; kicking session %d", account, kickcn);
-                            disconnect_client(kickcn, DISC_KICK);
-                        }
-                        ci->accountid = id;
-                        conoutf("rpg: account '%s' (id %d) logged in on client %d", account, id, sender);
-                        // MMO phase 2 recovery code (Nov 28): the code
-                        // rides in LOGINOK ("" when already confirmed).
-                        // It is plaintext on the wire exactly once per
-                        // unconfirmed login, like the creation-time
-                        // stored hash — no TLS in this engine.
-                        sendf(sender, 1, "ri2s", N_RPG_LOGINOK, id, recoverycode);
+                        char cid[64]; cid[0] = '\0';
+                        getstring(cid, p);
+                        string localnames; getstring(localnames, p);
+                        rpg_handle_charlist(ci, cid, localnames);
                     }
                     break;
 
-                    case N_RPG_RECOVERYACK: // MMO phase 2 recovery code (Nov 28): client confirmed seeing the code
+                    case N_RPG_CHARCREATE: // No-login (v0.1.162): create + register a character, before N_CONNECT
                     {
                         if(chan != 1) return;
-                        if(ci->accountid > 0 && rpg::account_recoveryack(ci->accountid))
-                            conoutf("rpg: account %d recovery code confirmed", ci->accountid);
+                        char cname[64]; cname[0] = '\0';
+                        getstring(cname, p);
+                        char arch[32]; arch[0] = '\0';
+                        getstring(arch, p);
+                        char model[64]; model[0] = '\0';
+                        getstring(model, p);
+                        char cid[64]; cid[0] = '\0';
+                        getstring(cid, p);
+                        filtertext(cname, cname, NAMEALLOWSPACES, MAXNAMELEN);
+                        if(!cname[0]) { sendf(sender, 1, "riis", N_RPG_CHARCREATERES, 0, "not available"); break; }
+                        rpg_handle_charcreate(ci, cname, arch, model, cid);
                     }
                     break;
 
-                    case N_RPG_RESETREQ: // Password reset with recovery code (Nov 28): before N_CONNECT, like login
+                    case N_RPG_CHARDELETE: // No-login (v0.1.162): delete my character, before N_CONNECT
                     {
                         if(chan != 1) return;
-                        char account[64]; account[0] = '\0';
-                        getstring(account, p);
-                        char code[64]; code[0] = '\0';
-                        getstring(code, p);
-                        char stored[128]; stored[0] = '\0';
-                        getstring(stored, p);
-                        filtertext(account, account, NAMEALLOWSPACES, MAXNAMELEN);
-                        char freshcode[32]; freshcode[0] = '\0';
-                        int id = rpg::account_reset(account, code, stored, freshcode, sizeof(freshcode));
-                        if(id <= 0)
-                        {
-                            sendf(sender, 1, "ris", N_RPG_RESETFAIL, id < 0 ? "Wrong recovery code. Check the code and try again." : "Reset failed. Try again.");
-                            break;
-                        }
-                        // A correct code authenticates the session, the
-                        // same as a login: the confirm ack for the fresh
-                        // code needs accountid, and the client proceeds
-                        // to character select after confirming it.
-                        ci->accountid = id;
-                        conoutf("rpg: account '%s' (id %d) password reset on client %d", account, id, sender);
-                        sendf(sender, 1, "ri2s", N_RPG_RESETOK, id, freshcode);
+                        char cname[64]; cname[0] = '\0';
+                        getstring(cname, p);
+                        char cid[64]; cid[0] = '\0';
+                        getstring(cid, p);
+                        filtertext(cname, cname, NAMEALLOWSPACES, MAXNAMELEN);
+                        if(!cname[0]) { sendf(sender, 1, "ri2", N_RPG_CHARDELETERES, 0); break; }
+                        rpg_handle_chardelete(ci, cname, cid);
                     }
                     break;
 
+                    // (N_RPG_SALTREQ / N_RPG_LOGIN / N_RPG_RECOVERYACK /
+                    // N_RPG_RESETREQ were the removed login exchange —
+                    // no cases: an old client is refused at N_SERVINFO
+                    // by the protocol version check, so they cannot
+                    // arrive. An unknown type falls through to the
+                    // default below, which ignores it.)
                     case N_CLIENT_AUTH:
                         if(ci->connectionState != CONNECTION_STATE_SERVER_HELLO) return;
                         if(chan == 1)
@@ -9624,6 +9676,43 @@ namespace server
                 if(cq) rpg_social_sync(cq, kind, arg);
                 break;
             }
+            // No-login character registration (v0.1.162): same handlers
+            // as the pre-N_CONNECT branch — in-game Switch Character
+            // re-lists from here, after N_CONNECT.
+            case N_RPG_CHARLIST:
+            {
+                char cid[64]; cid[0] = '\0';
+                getstring(cid, p);
+                string localnames; getstring(localnames, p);
+                if(cq) rpg_handle_charlist(cq, cid, localnames);
+                break;
+            }
+            case N_RPG_CHARCREATE:
+            {
+                char cname[64]; cname[0] = '\0';
+                getstring(cname, p);
+                char arch[32]; arch[0] = '\0';
+                getstring(arch, p);
+                char model[64]; model[0] = '\0';
+                getstring(model, p);
+                char cid[64]; cid[0] = '\0';
+                getstring(cid, p);
+                filtertext(cname, cname, NAMEALLOWSPACES, MAXNAMELEN);
+                if(!cname[0]) { if(cq) sendf(cq->clientnum, 1, "riis", N_RPG_CHARCREATERES, 0, "not available"); break; }
+                if(cq) rpg_handle_charcreate(cq, cname, arch, model, cid);
+                break;
+            }
+            case N_RPG_CHARDELETE:
+            {
+                char cname[64]; cname[0] = '\0';
+                getstring(cname, p);
+                char cid[64]; cid[0] = '\0';
+                getstring(cid, p);
+                filtertext(cname, cname, NAMEALLOWSPACES, MAXNAMELEN);
+                if(!cname[0]) { if(cq) sendf(cq->clientnum, 1, "ri2", N_RPG_CHARDELETERES, 0); break; }
+                if(cq) rpg_handle_chardelete(cq, cname, cid);
+                break;
+            }
             case N_RPG_RESPOND: // quest engine v2: dialogue response button
             {
                 int idx = getint(p);
@@ -9837,16 +9926,25 @@ namespace server
                 getstring(text, p);
                 filtertext(text, text, NAMEALLOWSPACES, MAXNAMELEN);
                 if(!text[0]) copystring(text, "unnamed");
-                // MMO phase 2 (Nov 27): a switch may only load a
-                // character that belongs to this account (owned,
-                // claimable, or new). The GUI never offers another
-                // account's character, so a refusal here means a
-                // hand-crafted packet or a claim race — disconnect, as
-                // at N_CONNECT. Check before the name is committed.
-                if(rpg::connected() && cq->accountid >= 0 && !rpg::account_canenter(cq->accountid, text))
+                // No-login (v0.1.162): a switch may only load a
+                // character that belongs to this client id (owned,
+                // claimable, or new), and must not take a name that is
+                // already online under another session. The GUI never
+                // offers another player's character, so a refusal here
+                // means a hand-crafted packet or a claim race —
+                // disconnect, as at N_CONNECT. Check before the name
+                // is committed.
+                if(rpg::connected() && !rpg::char_canenter(cq->clientid, text))
                 {
-                    sendservmsgf(sender, "That character belongs to another account.");
-                    conoutf("rpg: client %d refused switch to '%s' (account %d)", sender, text, cq->accountid);
+                    sendservmsgf(sender, "That character belongs to another player.");
+                    conoutf("rpg: client %d refused switch to '%s' (another player's character)", sender, text);
+                    disconnect_client(sender, DISC_KICK);
+                    break;
+                }
+                if(rpg_name_online(text, sender))
+                {
+                    sendservmsgf(sender, "That character is already online.");
+                    conoutf("rpg: client %d refused switch to '%s' (already online)", sender, text);
                     disconnect_client(sender, DISC_KICK);
                     break;
                 }
@@ -9876,7 +9974,7 @@ namespace server
                 // keep rendering the old character's cape and armor.
                 // Idempotent: a same-name switch just reloads the same
                 // character and re-sends the same state.
-                rpg::onconnect(cq->name, cq->accountid);
+                rpg::onconnect(cq->name, cq->clientid);
                 // RPG character switch (Nov 15, Note 116 Warrior model):
                 // the server is the authority on appearance. Re-resolve
                 // the playermodel from the new character's stored model

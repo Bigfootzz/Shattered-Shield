@@ -4014,7 +4014,6 @@ namespace game
         player1->clientnum = -1;
         sessionid = 0;
         rpg_intro_sent = false;
-        rpg_clearlogin(); // MMO phase 2 (Nov 27): the session is gone; a reconnect logs in again with a fresh sessionid
         mastermode = MM_OPEN;
         messages.setsize(0);
         messagereliable = false;
@@ -4560,18 +4559,12 @@ namespace game
                 }
                 getstring(text, p);
                 copystring(servinfo, text);
-                // MMO phase 2 (Nov 27): N_CONNECT (sendintro) is deferred
-                // until the account login completes. A pending login (the
-                // player already typed credentials) drives the salt
-                // exchange now that the sessionid is known; otherwise the
-                // login window opens (remote console-connect case — the
-                // PLAY flow opens it before connecting).
-                if(!rpg_isloggedin())
-                {
-                    if(rpg_login_pending() || rpg_reset_pending()) rpg_send_saltreq();
-                    else execute("showgui login");
-                }
-                else sendintro();
+                // No-login (v0.1.162): N_CONNECT (sendintro) stays
+                // deferred until the player picks a character
+                // (rpg_enterworld sends it). Register this install's
+                // client id now, so the server knows it before
+                // N_CONNECT arrives.
+                rpg_send_hello();
                 break;
             }
 
@@ -5811,48 +5804,34 @@ namespace game
                 break;
             }
 
-            case N_RPG_SALT: // MMO phase 2 (Nov 27): account salt reply
+            case N_RPG_CHARLISTRES: // No-login character registration (v0.1.162): my characters from the server
             {
-                string salt;
-                getstring(salt, p);
-                int exists = getint(p);
-                rpg_on_salt(salt, exists);
+                string payload;
+                getstring(payload, p);
+                rpg_on_charlistres(payload);
                 break;
             }
 
-            case N_RPG_LOGINOK: // MMO phase 2 (Nov 27): login accepted; recovery code rides along (Nov 28)
+            case N_RPG_CHARCREATERES: // No-login (v0.1.162): server create result (ok, reason)
             {
-                int accountid = getint(p);
-                string code;
-                getstring(code, p);
-                rpg_on_loginok(accountid, code);
-                break;
-            }
-
-            case N_RPG_LOGINFAIL: // MMO phase 2 (Nov 27): login refused
-            {
+                int ok = getint(p);
                 string reason;
                 getstring(reason, p);
-                rpg_on_loginfail(reason);
+                rpg_on_charcreateres(ok, reason);
                 break;
             }
 
-            case N_RPG_RESETOK: // Password reset (Nov 28): fresh code rides along, like LOGINOK
+            case N_RPG_CHARDELETERES: // No-login (v0.1.162): server delete result (ok)
             {
-                int accountid = getint(p);
-                string code;
-                getstring(code, p);
-                rpg_on_resetok(accountid, code);
+                int ok = getint(p);
+                rpg_on_chardeleteres(ok);
                 break;
             }
-
-            case N_RPG_RESETFAIL: // Password reset (Nov 28): refused, hold on the reset screen
-            {
-                string reason;
-                getstring(reason, p);
-                rpg_on_resetfail(reason);
-                break;
-            }
+            // (N_RPG_SALT / N_RPG_LOGIN / N_RPG_LOGINOK / N_RPG_LOGINFAIL /
+            // N_RPG_RESETOK / N_RPG_RESETFAIL were the removed login
+            // exchange — no cases: the server never sends them and the
+            // client never asks. An old server is refused at N_SERVINFO
+            // by the protocol version check, so they cannot arrive.)
 
             case N_BUY:
             {

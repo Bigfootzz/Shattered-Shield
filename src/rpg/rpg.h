@@ -28,58 +28,44 @@ namespace rpg
 
     // Character lifecycle. Returns true when the character already existed
     // (row loaded), false when it was created fresh with defaults.
-    // MMO phase 2 (Nov 27): accountid >= 0 binds the load to that
-    // account — an unclaimed row is claimed (cap permitting), a row
-    // owned by another account refuses (false). accountid -1 is the
-    // legacy/bot path (bots are created by onconnect with no account).
-    bool onconnect(const char *name, int accountid = -1);
-    // --- accounts (MMO phase 2, Nov 27): identity moves from the bare
-    // character name to an account (auto-created on first login; see
-    // server.cpp login handlers). accounts(id, username UNIQUE, salt,
-    // hash, created); characters.account is NULL while unclaimed.
-    // Stored hash construction (from the engine's actual helpers):
-    // stored = Tiger(salt + " " + password) via hashstring; the wire
-    // answer is hashpassword(cn, sessionid, stored), the engine's
-    // existing challenge-response shape, so the password never crosses
-    // the wire and is stored only as the salted hash. The stored hash
-    // itself crosses the wire once, at account creation, inside the
-    // login message — a passive observer at creation time learns the
-    // verifier (no TLS in this engine); the cert auth path is the
-    // mitigation, out of scope.
-    // account_salt fills salt_out and sets exists (1 = account exists,
-    // 0 = new; the salt is held pending in memory until the first login
-    // completes, then stored with the account). Returns false on bad input.
-    bool account_salt(const char *username, char *salt, int max, bool &exists);
-    // account_login verifies the challenge answer; >0 = account id,
-    // -1 = wrong password, 0 = bad input or no salt was requested first.
-    // A new account is created (salt + stored hash) when the answer
-    // verifies against the provided stored hash. recoverycode is filled
-    // with the plaintext recovery code whenever the account's code has
-    // never been confirmed (just created, or recovery_shown = 0), and
-    // left "" otherwise; a fresh code is generated and its hash stored
-    // each time, since only the hash is ever persisted.
-    int account_login(const char *username, const char *answer, const char *stored, int clientnum, int sessionid, char *recoverycode, int maxcode);
-    // account_recoveryack marks the account's recovery code shown (the
-    // player confirmed it); true when a row was updated.
-    bool account_recoveryack(int accountid);
-    // account_reset (Nov 28): password reset with a recovery code.
-    // Verifies code against the stored Tiger(salt + " " + code) hash
-    // (same construction as creation); on success sets the password
-    // hash to stored (Tiger(salt + " " + new password), computed by
-    // the client from the salt exchange, so the new password never
-    // crosses the wire), mints a FRESH recovery code, stores only its
-    // hash, marks it unshown, and fills freshcode with the plaintext
-    // for the recovery window. Returns the account id on success,
-    // -1 on a wrong code or unknown account, 0 on bad input. On
-    // failure NOTHING is minted or changed, so a wrong code cannot
-    // consume the good one.
-    int account_reset(const char *username, const char *code, const char *stored, char *freshcode, int maxcode);
-    int account_charcount(int accountid); // owned non-bot characters
-    // account_canenter: the named character may load under this account
-    // (owned by it, unclaimed and under the cap, or not yet created).
-    bool account_canenter(int accountid, const char *name);
-    bool claimchar(int accountid, const char *name); // bind an unclaimed character (cap enforced)
-    bool characcount(const char *name, int &accountid); // false when no row; accountid -1 when unclaimed
+    // No-login registration (v0.1.162, Dec 3, Ed: remove the sign-in
+    // system): clientid is the persistent per-install client id sent
+    // with N_RPG_HELLO (NULL/"" = legacy/bot path, no owner). With a
+    // clientid, an unclaimed row (owner "") is claimed for it (cap
+    // permitting) and a row owned by another client refuses (false).
+    // Callers pre-check with char_canenter so a refusal never strands
+    // a connected client; this is the backstop.
+    bool onconnect(const char *name, const char *clientid = NULL);
+    // --- no-login ownership (v0.1.162, Dec 3): identity is the
+    // persistent per-install client id, NOT an account. The server
+    // stores it in characters.owner ("" = unclaimed, i.e. created
+    // before the login removal or by the legacy/bot path). The NAME is
+    // the unique key (characters.name PRIMARY KEY): a server-side
+    // create enforces name uniqueness, and a delete frees the name.
+    // charowner reads the owner ("" when unclaimed, false when no row).
+    // charcount_owner counts owned non-bot characters (cap 3).
+    // char_canenter: the named character may load under this clientid
+    // (owned by it, unclaimed, or not yet created; "" clientid is the
+    // legacy/bot path and always passes). claimchar_owner binds an
+    // unclaimed character (cap enforced).
+    bool charowner(const char *name, char *owner, int max);
+    int charcount_owner(const char *clientid);
+    bool char_canenter(const char *clientid, const char *name);
+    bool claimchar_owner(const char *clientid, const char *name);
+    // charcreate_owner: server-side character creation (WoW-style name
+    // check). reason 0 = created, 1 = name taken ("not available"),
+    // 2 = 3-character cap reached. An already-owned row is a no-op
+    // success (re-register is idempotent). chardelete_owner deletes
+    // only a row owned by this clientid (strict: legacy unclaimed rows
+    // are NOT deletable until claimed). charlist_owner lists this
+    // client's characters, claiming matching legacy rows named in
+    // localnames first (the one-time migration for pre-removal rows:
+    // the client's local DB names its own characters, so a matching
+    // unclaimed server row is claimed for this client, cap permitting).
+    // Returns the count; names/levels/archetypes/models filled to max.
+    int charcreate_owner(const char *name, const char *archetype, const char *model, const char *clientid, int &reason);
+    bool chardelete_owner(const char *name, const char *clientid);
+    int charlist_owner(const char *clientid, const char **localnames, int nlocal, char names[][64], int *levels, char archetypes[][32], char models[][64], int max);
     // Battlegrounds (v0.1.40, Slice 3): set a character's archetype row
     // (bots are created by onconnect with an empty archetype; the class
     // gate in rpg_cast reads this column). No-op when the row is missing.
@@ -694,11 +680,11 @@ namespace rpg
     // --- character select (ITEM 5): client-side direct rpg.db access ---
     // Lists up to max characters (name, level, archetype, model). Returns count.
     // Opens its own SQLite handle; safe to call from the main menu.
-    int charlist(char names[][64], int *levels, char archetypes[][32], char models[][64], int max, int accountid = -1, int *owned = NULL);
-    // MMO phase 2 (Nov 27): charlist with accountid >= 0 lists only that
-    // account's characters plus unclaimed ones (owned first, then
-    // unclaimed, each by last_seen DESC); owned[i] is 1 for owned rows.
-    // accountid -1 keeps the old behaviour (every non-bot character).
+    // This is the LOCAL (solo/offline) list: every non-bot character in
+    // the local DB. When the client is connected to a server the list
+    // comes from the server instead (charlist_owner via N_RPG_CHARLIST),
+    // so the server's registry is the authority there.
+    int charlist(char names[][64], int *levels, char archetypes[][32], char models[][64], int max);
     bool charexists(const char *name); // true if a character row with this name exists
     bool chararchetype(const char *name, char *out, int max); // archetype for one character ("" if unknown)
     bool charmodel(const char *name, char *out, int max); // model dir for one character ("" if unknown)
@@ -709,8 +695,8 @@ namespace rpg
     // swap cleanly and unequip reverts. Writes the new model dir to outmodel
     // and updates the DB; returns false when the character/model is unknown.
     bool applyoutfit(const char *name, const char *suffix, char *outmodel, int maxout);
-    bool charcreate(const char *name, const char *archetype, const char *model, int accountid = -1); // false if name taken or 3+ chars (per-account when accountid >= 0)
-    bool chardelete(const char *name, int accountid = -1); // refuses a character owned by another account
+    bool charcreate(const char *name, const char *archetype, const char *model); // local create: false if name taken or 3+ chars in the local DB
+    bool chardelete(const char *name); // local delete (solo/offline path; server deletes go through chardelete_owner)
     // Champion tracking (server-side session state; the champion is a real
     // monster client spawned by the quest system, not a test spawn).
     // Server stability step 2 (Nov 28): the champion binds by (clientnum,
