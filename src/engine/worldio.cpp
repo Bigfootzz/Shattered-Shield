@@ -159,6 +159,8 @@ bool loadents(const char *fname, vector<entity> &ents, uint *crc)
     return true;
 }
 
+enum { OCTSAV_CHILDREN = 0, OCTSAV_EMPTY, OCTSAV_SOLID, OCTSAV_NORMAL, OCTSAV_LODCUBE };
+
 #ifndef STANDALONE
 string ogzname, bakname, cfgname, picname, bgname;
 
@@ -204,8 +206,6 @@ void backup(char *name, char *backupname)
     remove(backupfile);
     rename(findfile(name, "wb"), backupfile);
 }
-
-enum { OCTSAV_CHILDREN = 0, OCTSAV_EMPTY, OCTSAV_SOLID, OCTSAV_NORMAL, OCTSAV_LODCUBE };
 
 static int savemapprogress = 0;
 
@@ -367,6 +367,10 @@ void savec(cube *c, const ivec &o, int size, stream *f, bool nolms)
     }
 }
 
+#endif // !STANDALONE
+
+// ---- shared with the dedicated server (worldio_server.cpp): octree cube loader ----
+// loadc/loadchildren must stay byte-identical between client and server.
 struct surfacecompat
 {
     uchar texcoords[8];
@@ -387,6 +391,7 @@ struct mergecompat
 
 cube *loadchildren(stream *f, const ivec &co, int size, bool &failed);
 
+#ifndef STANDALONE
 void convertoldsurfaces(cube &c, const ivec &co, int size, surfacecompat *srcsurfs, int hassurfs, normalscompat *normals, int hasnorms, mergecompat *merges, int hasmerges)
 {
     surfaceinfo dstsurfs[6];
@@ -486,6 +491,13 @@ void convertoldsurfaces(cube &c, const ivec &co, int size, surfacecompat *srcsur
     }
     setsurfaces(c, dstsurfs, verts, totalverts);
 }
+#else
+// server: pre-v33 maps only. Surface/lightmap info is render-only; edges, textures and
+// materials are already read by loadc before this call, so skipping it does not change geometry.
+void convertoldsurfaces(cube &c, const ivec &co, int size, surfacecompat *srcsurfs, int hassurfs, normalscompat *normals, int hasnorms, mergecompat *merges, int hasmerges)
+{
+}
+#endif
 
 static inline int convertoldmaterial(int mat)
 {
@@ -729,6 +741,8 @@ cube *loadchildren(stream *f, const ivec &co, int size, bool &failed)
     }
     return c;
 }
+
+#ifndef STANDALONE
 
 VAR(dbgvars, 0, 0, 1);
 
