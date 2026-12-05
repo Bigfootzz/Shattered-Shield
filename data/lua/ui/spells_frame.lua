@@ -33,6 +33,14 @@
 -- text column (21x3) share the item's top edge, so they form one row;
 -- the icon is top-aligned with the name line (a 2-FONTH icon inside a
 -- 3-FONTH row would fold the desc line under it).
+-- TEXT FIT (Dec 5 fix): the name/desc/stats frames fit to the
+-- 21-FONTW text column via SetFitWidth — the guitextfit equivalent
+-- (ui_frame.h). The descs run up to ~29.7 FONTW at full scale and the
+-- stats lines ~25-27, so without the fit they ran past the column and
+-- were clipped mid-text by the scroll viewport. With it, a long line
+-- scales down just enough to stay inside the column and draws at full
+-- scale when it fits; the descs, the panel size and the column width
+-- are unchanged.
 
 local ORANGE = 0xB34700 -- $rpg_mainbtn_orange (data/menus/rpg.cfg)
 local ITEM_H = 4.6
@@ -145,18 +153,21 @@ local function build_spells_panel()
 
         local nm = CreateFrame("Text", "LuaSpellsName" .. i, textcol)
         nm:SetText("")
+        nm:SetFitWidth(21) -- text column width (see TEXT FIT note above)
         nm:SetColor(0xDDDDDD)
         nm:SetPoint("TOPLEFT", textcol, "TOPLEFT", 0, 0)
         names[i] = nm
 
         local dc = CreateFrame("Text", "LuaSpellsDesc" .. i, textcol)
         dc:SetText("")
+        dc:SetFitWidth(21)
         dc:SetColor(0xCCCCCC)
         dc:SetPoint("TOPLEFT", nm, "BOTTOMLEFT", 0, 0)
         descs[i] = dc
 
         local st = CreateFrame("Text", "LuaSpellsStats" .. i, textcol)
         st:SetText("")
+        st:SetFitWidth(21)
         st:SetColor(0xCCCCCC)
         st:SetPoint("TOPLEFT", dc, "BOTTOMLEFT", 0, 0)
         stats[i] = st

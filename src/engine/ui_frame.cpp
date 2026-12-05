@@ -89,7 +89,7 @@ namespace ui_frame
 
     UIFrame::UIFrame(const char *n, UIFrame *p) :
         name(n ? n : ""), parent(p),
-        sizeW(0), sizeH(0), hasSize(false),
+        sizeW(0), sizeH(0), hasSize(false), fitWidth(0),
         strata(STRATA_MEDIUM), kind(FRAME_RECT),
         color(0xFFFFFF), fillColor(0x14141C), hasFillColor(false),
         textureCache(NULL),
@@ -292,7 +292,13 @@ namespace ui_frame
     {
         if(kind == FRAME_TEXT || kind == FRAME_TITLE)
         {
-            sizeW = text[0] ? float(text_width(text.c_str()))/float(FONTW) : 0;
+            // Phase 4 fix — text fit: the measured width is the FITTED
+            // width (min(natural, fitWidth)), so the solved rect is
+            // exactly what the emitter draws with g.textfit and the
+            // row math never sees a width past the fit bound. With no
+            // fit width set this is the natural width, unchanged.
+            float nat = text[0] ? float(text_width(text.c_str()))/float(FONTW) : 0;
+            sizeW = (fitWidth > 0 && nat > fitWidth) ? fitWidth : nat;
             sizeH = 1.0f;
             hasSize = true;
         }
@@ -1111,10 +1117,24 @@ namespace ui_frame
         switch(f->getKind())
         {
             case FRAME_TEXT:
-                g.text(f->getText(), f->getColor());
+                // Phase 4 fix — text fit (see ui_frame.h SetFitWidth):
+                // with a fit width the line draws through g.textfit, so
+                // it scales down to the bound instead of running past
+                // its frame and being clipped by a scroll viewport.
+                // Scale 0 keeps the current text scale: full scale when
+                // the text fits, reduced just enough when it does not.
+                // No fit width: the plain g.text path, unchanged.
+                if(f->getFitWidth() > 0) g.textfit(f->getText(), f->getColor(), f->getFitWidth(), 0);
+                else g.text(f->getText(), f->getColor());
                 break;
             case FRAME_TITLE:
-                g.title(f->getText(), f->getColor());
+                // Same fit path as FRAME_TEXT. A title's centering comes
+                // from its solved rect (the emitter always draws inside
+                // a horizontal row list, where button_'s center flag is
+                // inert), so textfit renders it identically modulo the
+                // fit. No fit width: the plain g.title path, unchanged.
+                if(f->getFitWidth() > 0) g.textfit(f->getText(), f->getColor(), f->getFitWidth(), 0);
+                else g.title(f->getText(), f->getColor());
                 break;
             case FRAME_BUTTON:
             {

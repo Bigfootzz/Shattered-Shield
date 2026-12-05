@@ -316,6 +316,16 @@ namespace lua_ui
         return 0;
     }
 
+    // Phase 4 fix (Dec 5) — text fit, the guitextfit equivalent:
+    // SetFitWidth(FONTW) caps how wide a TEXT/TITLE frame's text may
+    // draw; longer text scales down to the bound instead of clipping.
+    static int l_frame_setfitwidth(lua_State *L)
+    {
+        ui_frame::UIFrame *f = check_frame(L, 1);
+        f->setFitWidth((float)luaL_checknumber(L, 2));
+        return 0;
+    }
+
     static int l_frame_setpoint(lua_State *L)
     {
         ui_frame::UIFrame *f = check_frame(L, 1);
@@ -552,6 +562,7 @@ namespace lua_ui
     static const luaL_Reg frame_methods[] =
     {
         { "SetSize", l_frame_setsize },
+        { "SetFitWidth", l_frame_setfitwidth },
         { "SetPoint", l_frame_setpoint },
         { "ClearPoints", l_frame_clearpoints },
         { "SetText", l_frame_settext },

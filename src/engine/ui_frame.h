@@ -126,10 +126,39 @@ namespace ui_frame
         // units. Text/title/button frames ignore SetSize: their size is
         // measured from their text at solve time (see refreshContentSize),
         // so solver and renderer can never disagree about a widget's size.
+        // (SetFitWidth below is the one exception to "SetSize is ignored
+        // for text": it caps how wide the text may DRAW, not the frame.)
         void setSize(float w, float h) { sizeW = w; sizeH = h; hasSize = true; }
         bool hasSetSize() const { return hasSize; }
         float getSizeW() const { return sizeW; }
         float getSizeH() const { return sizeH; }
+
+        // Phase 4 fix (Dec 5) — text fit, the guitextfit equivalent.
+        // A TEXT or TITLE frame with a fit width scales its text down
+        // to fit inside that width when the text's natural width
+        // exceeds it, exactly like guitextfit(text, width, scale) in
+        // 3dgui: the preferred (full) scale is used unchanged when the
+        // text fits, and the scale drops just enough to stay inside
+        // the bound when it does not — never clipped, never a fixed
+        // shrink. The bound is in FONTW units (the UI units, so it
+        // scales with the UI at every resolution). 0 = no fit (the
+        // default): the frame draws at full scale exactly as before,
+        // so panels that never call SetFitWidth are unaffected.
+        // The solver measures the fitted width (min(natural, fit)),
+        // so solver and renderer can never disagree about a fitted
+        // frame's size; the emitter draws it with g.textfit at the
+        // current text scale (scale 0 = keep it). Why a separate bound
+        // instead of fit-to-SetSize: text frames measure their size
+        // from their text, so SetSize is ignored for them — overloading
+        // it would silently change what every existing SetSize call
+        // means. The explicit bound keeps the two ideas apart: SetSize
+        // sizes a frame, SetFitWidth caps how wide its text may draw.
+        // (The Spells panel regressed this: its descs are up to 29.7
+        // FONTW at full scale in a 21-FONTW column and were clipped
+        // mid-text by the scroll viewport. SetFitWidth(21) on the row
+        // text frames restores the CubeScript guitextfit behaviour.)
+        void setFitWidth(float w) { fitWidth = w > 0 ? w : 0; }
+        float getFitWidth() const { return fitWidth; }
 
         // WoW-style SetPoint. Multiple anchors per frame are allowed; two
         // anchors pinning opposite edges of one axis derive that axis's
@@ -278,6 +307,8 @@ namespace ui_frame
         std::vector<UIAnchor> anchors;
         float sizeW, sizeH;
         bool hasSize;
+        // Phase 4 fix: text-fit bound in FONTW units, 0 = no fit.
+        float fitWidth;
         UIStrata strata;
         UIFrameKind kind;
         std::string text;
