@@ -441,13 +441,13 @@ const char *findfile(const char *filename, const char *mode)
         {
             string dirs;
             copystring(dirs, s);
-            char *dir = strchr(dirs[0]==PATHDIV ? dirs+1 : dirs, PATHDIV);
+            char *dir = strpbrk(dirs[0]==PATHDIV || dirs[0]=='/' || dirs[0]=='\\' ? dirs+1 : dirs, "/\\");
             while(dir)
             {
                 *dir = '\0';
                 if(!fileexists(dirs, "d") && !createdir(dirs)) return s;
                 *dir = PATHDIV;
-                dir = strchr(dir+1, PATHDIV);
+                dir = strpbrk(dir+1, "/\\");
             }
             return s;
         }
