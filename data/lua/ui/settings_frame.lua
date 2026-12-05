@@ -1,0 +1,159 @@
+-- settings_frame.lua: Phase 2 retained-mode Settings panel (Ed, Dec 4).
+-- The panel is a REAL retained frame tree: CreateFrame builds it once,
+-- the C++ solver lays it out with anchors, the frames (and their state)
+-- survive close/reopen, and the widgets bind live to engine cvars.
+-- This is NOT the PoC panel (data/lua/ui/settings.lua): that one
+-- generates a CubeScript newgui definition through engine.execute and
+-- stays intact for comparison. This file uses CreateFrame directly and
+-- never generates CubeScript for layout.
+--
+-- Open with: lua_ui_frame_settings  (ICOMMAND, also the main-menu path
+-- once a button points at it). Close with the Back button (which calls
+-- CloseFramePanel) or: ui_frame_close
+--
+-- Layout notes (the row emitter is row-based — see ui_frame.cpp):
+--   * Every widget is alone on its row except Reset + Back, which share
+--     one row (same top edge, sibling anchors).
+--   * A slider spans the FULL panel width in the flow engine (its hit
+--     area is the list width), so its solved rect is set to x=0, w=40
+--     — the -1.0 x-offset on its anchor cancels the label's 1.0 margin.
+--     Solved and rendered geometry agree exactly.
+--   * Sliders and checkboxes read/write their cvar live every frame in
+--     the C++ emitter (the guislider/guicheckbox path), so no Lua
+--     refresh is needed: set fov 120 in the console, open the panel,
+--     and the slider sits at 120.
+
+-- Defaults, for Reset to Defaults (same table as the PoC panel):
+-- data/defaults.cfg overrides two VAR declaration defaults at startup:
+-- sensitivity is 6 (VAR default 3) and musicvol is 60 (VAR default 128).
+local defaults = {
+    fov = 100, sensitivity = 6, soundvol = 255,
+    musicvol = 60, fullscreen = 0, showfps = 1,
+}
+
+function frame_settings_reset()
+    for var, val in pairs(defaults) do
+        C_Engine.SetCVar(var, val)
+    end
+end
+
+-- Last widget event, kept in the panel's retained state (no console
+-- output — the gate reads it back with frame_settings_lastevent() after
+-- the screenshots, so the proof screenshots stay clean).
+local panel = nil
+local function record_event(name, value)
+    if panel then panel:SetState("lastEvent", name .. "=" .. tostring(value)) end
+end
+
+function frame_settings_lastevent()
+    if panel then
+        engine.execute('echo "FRAME-LASTEVENT ' .. panel:GetState("lastEvent", "none") .. '"')
+    end
+end
+
+local function build_settings_panel()
+    panel = CreateFrame("Frame", "LuaSettingsPanel", UIParent)
+    panel:SetSize(40, 20)
+    panel:SetPoint("TOPLEFT", UIParent, "TOPLEFT", 0, 0)
+    panel:SetStrata("medium")
+    panel:SetFillColor(0x14141C)
+
+    local title = CreateFrame("Title", "LuaSettingsTitle", panel)
+    title:SetText("SETTINGS")
+    title:SetColor(0xFFCC33)
+    title:SetPoint("TOP", panel, "TOP", 0, 1.0)
+
+    local count = CreateFrame("Text", "LuaSettingsCount", panel)
+    count:SetText("Opened 1 time - state retained")
+    count:SetColor(0xCCCCCC)
+    -- Left-aligned at the 1.0 margin (not centered): the rows below
+    -- chain off this frame's BOTTOMLEFT with x=0, so they inherit the
+    -- 1.0 left edge exactly instead of accumulating +1.0 per row.
+    count:SetPoint("TOPLEFT", panel, "TOPLEFT", 1.0, 2.4)
+
+    -- Chain bookkeeping: every content row anchors TOPLEFT to the row
+    -- above's BOTTOMLEFT. The x offset is the DIFFERENCE between this
+    -- row's target left edge and the previous row's left edge — labels
+    -- and checkboxes sit at the 1.0 margin, sliders at 0 (full width).
+    -- A fixed +1.0/-1.0 per row would accumulate down the chain (each
+    -- slider would shift every row below it 1.0 left); the running
+    -- prev_x below keeps every row exactly on its target edge.
+    local prev = count
+    local prev_x = 1.0
+    local function anchor_below(widget, target_x, yoff)
+        widget:SetPoint("TOPLEFT", prev, "BOTTOMLEFT", target_x - prev_x, yoff)
+        prev = widget
+        prev_x = target_x
+    end
+
+    local function slider_row(label, var, minv, maxv, scale)
+        local lab = CreateFrame("Text", "LuaSettingsLab_" .. var, panel)
+        lab:SetText(label)
+        lab:SetColor(0xDDDDDD)
+        anchor_below(lab, 1.0, 0.6)
+        local sl = CreateFrame("Slider", "LuaSettingsSlider_" .. var, panel)
+        sl:SetSize(40, 1)
+        sl:SetCVar(var)
+        sl:SetMinMax(minv, maxv)
+        sl:SetScale(scale)
+        sl:SetColor(0xFFFFFF)
+        -- Target x=0: the slider spans the full panel width, so its
+        -- solved rect is x=0, w=40 — exactly what the flow engine
+        -- renders (see header note).
+        anchor_below(sl, 0, 0.2)
+        sl:SetScript("OnValueChanged", function(self, value) record_event(var, value) end)
+        return sl
+    end
+
+    slider_row("Field of view", "fov", 10, 150, 1)
+    slider_row("Mouse sensitivity", "sensitivity", 10, 1000, 10)
+    slider_row("Sound volume", "soundvol", 0, 255, 1)
+    slider_row("Music volume", "musicvol", 0, 255, 1)
+
+    local function checkbox_row(label, var)
+        local cb = CreateFrame("CheckBox", "LuaSettingsCheck_" .. var, panel)
+        cb:SetText(label)
+        cb:SetColor(0xFFFFFF)
+        cb:SetCVar(var)
+        anchor_below(cb, 1.0, 0.5)
+        cb:SetScript("OnValueChanged", function(self, value) record_event(var, value) end)
+        return cb
+    end
+
+    checkbox_row("Fullscreen", "fullscreen")
+    checkbox_row("Show FPS", "showfps")
+
+    local reset = CreateFrame("Button", "LuaSettingsReset", panel)
+    reset:SetText("RESET TO DEFAULTS")
+    reset:SetColor(0xFFFFFF)
+    reset:SetPoint("BOTTOMLEFT", panel, "BOTTOMLEFT", 1.5, -1.2)
+    reset:SetScript("OnClick", function(self, value)
+        record_event("reset", value)
+        frame_settings_reset()
+    end)
+
+    local back = CreateFrame("Button", "LuaSettingsBack", panel)
+    back:SetText("BACK")
+    back:SetColor(0xFFFFFF)
+    back:SetPoint("LEFT", reset, "RIGHT", 1.0, 0)
+    back:SetScript("OnClick", function(self, value)
+        record_event("back", value)
+        CloseFramePanel()
+    end)
+end
+
+local built = false
+
+function open_frame_settings()
+    if not built then
+        build_settings_panel()
+        built = true
+    end
+    -- OpenFramePanel returns the retained open count (incremented by
+    -- the C++ host); the subtitle shows it, proving retained state.
+    local count = OpenFramePanel("LuaSettingsPanel")
+    local countText = CreateFrame("Text", "LuaSettingsCount", panel)
+    if countText and count then
+        countText:SetText("Opened " .. tostring(count) .. (count == 1 and " time" or " times") .. " - state retained")
+    end
+end

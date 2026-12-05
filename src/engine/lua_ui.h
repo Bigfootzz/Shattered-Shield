@@ -1,6 +1,9 @@
-// lua_ui.h: Lua UI proof-of-concept (Ed, Dec 4) — embeds LuaJIT in the
-// client so Lua scripts can drive the existing CubeScript GUI. See
-// src/engine/lua_ui.cpp and data/lua/ui/settings.lua.
+// lua_ui.h: Lua UI proof-of-concept (Ed, Dec 4) + Phase 2 Lua API for
+// the retained-mode UI framework — embeds LuaJIT in the client so Lua
+// scripts can drive the existing CubeScript GUI (PoC) and build retained
+// frame trees (Phase 2). See src/engine/lua_ui.cpp,
+// data/lua/ui/settings.lua (PoC) and data/lua/ui/settings_frame.lua
+// (Phase 2 retained Settings panel).
 
 #ifndef __LUA_UI_H__
 #define __LUA_UI_H__
@@ -19,6 +22,19 @@ namespace lua_ui
     // menuprocess() does, so gameplay-gated commands are not silently
     // blocked by the add-on sandbox.
     bool call(const char *func);
+
+    // Phase 2 — open the retained-mode Settings panel
+    // (data/lua/ui/settings_frame.lua: CreateFrame trees, no generated
+    // CubeScript). Same command shape as open_settings().
+    bool open_frame_settings();
+
+    // Phase 2 — drain the deferred frame-event queue (button clicks,
+    // slider/checkbox changes queued by the ui_frame emitter during the
+    // render pass). Called from menuprocess() inside its
+    // ScopedHardwareEvent, so a callback that calls a gameplay command
+    // runs in the same scope menu button actions do. Safe to call when
+    // Lua is not initialized (no-op).
+    void process_frame_events();
 
     // True once the Lua state exists.
     bool is_initialized();

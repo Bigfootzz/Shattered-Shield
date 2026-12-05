@@ -1,6 +1,7 @@
 // menus.cpp: ingame menu system (also used for scores and serverlist)
 
 #include "engine.h"
+#include "lua_ui.h" // Phase 2 Lua retained-mode UI: drains deferred frame events in menuprocess()
 
 VARP(guitextcolorr, 0, 180, 255);
 VARP(guitextcolorg, 0, 110, 255);
@@ -1066,6 +1067,7 @@ void menuprocess()
         // timer-driven code runs at depth 0 and is blocked.
         ScopedHardwareEvent hardware_event;
         loopv(updatelater) updatelater[i].run();
+        lua_ui::process_frame_events(); // Phase 2: deferred Lua widget callbacks, same scope
     }
     updatelater.shrink(0);
     if(wasmain > mainmenu || clearlater)

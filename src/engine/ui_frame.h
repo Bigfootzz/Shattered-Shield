@@ -55,14 +55,16 @@ namespace ui_frame
         STRATA_TOOLTIP
     };
 
-    // What a frame draws (Phase 1 kinds only).
+    // What a frame draws (Phase 1 kinds + Phase 2 interactive kinds).
     enum UIFrameKind
     {
         FRAME_PANEL = 0, // root container; textured background, children in rows
         FRAME_TEXT,      // one line of text, left-aligned at its rect
         FRAME_TITLE,     // one line of text, drawn via g3d_gui::title
-        FRAME_BUTTON,    // framed button (3dgui framed style), no action yet
-        FRAME_RECT       // flat color fill; may hold children
+        FRAME_BUTTON,    // framed button (3dgui framed style), OnClick callback
+        FRAME_RECT,      // flat color fill; may hold children
+        FRAME_SLIDER,    // 3dgui slider bound to a cvar (Phase 2)
+        FRAME_CHECKBOX   // button with checkbox_on/off icon, bound to a cvar (Phase 2)
     };
 
     struct UIAnchor
@@ -121,6 +123,38 @@ namespace ui_frame
         void setFillColor(int c) { fillColor = c; }
         int getFillColor() const { return fillColor; }
 
+        // Phase 2 — cvar binding for SLIDER / CHECKBOX frames. The
+        // emitter reads the cvar live every frame and writes it back
+        // when the widget changes, so the panel always shows the live
+        // value (the same read/write path as guislider/guicheckbox).
+        // scale maps the cvar to the slider's integer range: the slider
+        // value is round(cvar * scale), so a float cvar like
+        // sensitivity (default 3) uses scale 10 with range 10..1000
+        // (0.1 steps). Int cvars use scale 1.
+        void setBoundVar(const char *v) { boundVar = v ? v : ""; }
+        const char *getBoundVar() const { return boundVar.c_str(); }
+        void setMinMax(int mn, int mx) { minVal = mn; maxVal = mx; }
+        int getMinVal() const { return minVal; }
+        int getMaxVal() const { return maxVal; }
+        void setScale(float s) { scale = s > 0 ? s : 1; }
+        float getScale() const { return scale; }
+        // Last value the emitter wrote for this frame (slider position
+        // / checkbox state as the panel last showed it).
+        void setValue(int v) { value = v; }
+        int getValue() const { return value; }
+        void setChecked(bool b) { value = b ? 1 : 0; }
+        bool getChecked() const { return value != 0; }
+
+        // Phase 2 — Lua event callbacks, stored as Lua registry refs
+        // (LUA_REFNIL = none). The emitter never calls Lua directly:
+        // it queues a FrameEvent and lua_ui drains the queue from
+        // menuprocess() inside a ScopedHardwareEvent, the same deferred
+        // path menu button actions take (see lua_ui.h).
+        void setOnClickRef(int ref) { onClickRef = ref; }
+        int getOnClickRef() const { return onClickRef; }
+        void setOnChangeRef(int ref) { onChangeRef = ref; }
+        int getOnChangeRef() const { return onChangeRef; }
+
         // Retained per-frame state store (string-keyed; survives
         // close/reopen because the frame itself is retained).
         void setState(const char *key, const char *value);
@@ -171,6 +205,12 @@ namespace ui_frame
         UIFrameKind kind;
         std::string text;
         int color, fillColor;
+        // Phase 2: cvar binding + Lua callback refs (see setters above).
+        std::string boundVar;
+        int minVal, maxVal;
+        float scale;
+        int value;
+        int onClickRef, onChangeRef;
         std::map<std::string, std::string> state;
         float rx, ry, rw, rh;
         bool solved;
@@ -179,9 +219,45 @@ namespace ui_frame
     };
 
     // Renderer hook, called from g3d_render() once per frame. Solves the
-    // tree and registers the open test panel as a 2D gui through
+    // tree and registers the open panel as a 2D gui through
     // g3d_addgui — the same path menus take. No-op when no panel is open.
     void addgui();
+
+    // Phase 2 — generic panel host. Any retained PANEL frame can be
+    // opened as the active panel (Lua-built frame trees, not just the
+    // C++ test panel). Opening increments the root frame's "openCount"
+    // retained state (the proof the panel remembers across close/reopen)
+    // and returns the new count. Closing hides the panel; the frames
+    // stay retained, so reopening restores them and their state.
+    // UIParent decision (Phase 2, project lead): UIParent spans the
+    // open panel's content box, NOT the whole screen — the Settings
+    // panel IS a panel, and a panel-sized UIParent is the natural fit
+    // that matches how the Phase 1 test panel works. Full-screen
+    // UIParent is what HUD-style frames need, and those arrive in
+    // Phase 3/4 with the input work; gold-plating it now would mean
+    // building a second emission path for a panel that does not need
+    // it. If a later panel needs screen anchoring, the solver already
+    // supports it — only the UIParent sizing in solveTree changes.
+    bool open_panel(const char *name);
+    void close_panel();
+    bool panel_open();
+    const char *open_panel_name();
+    UIFrame *open_panel_frame();
+
+    // Phase 2 — deferred Lua event queue. The emitter queues one entry
+    // per widget activation (button click, slider change, checkbox
+    // toggle); lua_ui::process_frame_events() drains it from
+    // menuprocess() inside a ScopedHardwareEvent. callbackRef is the
+    // Lua registry ref stored on the frame; value is the widget's new
+    // value (button: 1; slider: new slider value; checkbox: 0/1).
+    struct FrameEvent
+    {
+        UIFrame *frame;
+        int callbackRef;
+        int value;
+    };
+    void queue_frame_event(UIFrame *f, int ref, int value);
+    bool poll_frame_event(FrameEvent &ev);
 
     // Test panel (the Phase 1 proof): a real panel laid out with anchors
     // and rendered through 3dgui. Toggle with the ui_testpanel ICOMMAND.

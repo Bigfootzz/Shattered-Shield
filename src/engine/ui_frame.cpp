@@ -1,7 +1,10 @@
-// ui_frame.cpp: Phase 1 of the Lua retained-mode UI framework (Ed, Dec 4) —
-// the C++ frame core: retained frame tree, WoW-style anchor solver,
-// rendering through the existing 3dgui primitives, and a C++-driven test
-// panel. No Lua bindings (Phase 2), no input/event dispatch (Phase 3).
+// ui_frame.cpp: Phase 1 + Phase 2 of the Lua retained-mode UI framework
+// (Ed, Dec 4) — the C++ frame core: retained frame tree, WoW-style anchor
+// solver, rendering through the existing 3dgui primitives, a C++-driven
+// test panel, and (Phase 2) SLIDER/CHECKBOX widget kinds with cvar
+// binding, a generic panel host for Lua-built frame trees, and a
+// deferred Lua event queue drained from menuprocess(). No input/event
+// dispatch or hit-testing beyond what 3dgui already does (Phase 3).
 //
 // Rendering path (the real engine path, no separate renderer): the test
 // panel is a g3d_callback registered once per frame from g3d_render()
@@ -33,8 +36,12 @@ namespace ui_frame
 {
     static std::map<std::string, UIFrame*> registry;
     static UIFrame *s_uiParent = NULL;
-    static UIFrame *s_panel = NULL;
+    static UIFrame *s_panel = NULL;      // the Phase 1 C++ test panel
+    static UIFrame *s_openPanel = NULL;  // Phase 2: the currently open panel (test or Lua-built)
     static bool s_cycleDetected = false;
+    // Phase 2: deferred Lua events, queued by the emitter during the
+    // render pass and drained by lua_ui from menuprocess().
+    static std::vector<FrameEvent> s_events;
 
     // ------------------------------------------------------------------
     // UIFrame
@@ -45,6 +52,8 @@ namespace ui_frame
         sizeW(0), sizeH(0), hasSize(false),
         strata(STRATA_MEDIUM), kind(FRAME_RECT),
         color(0xFFFFFF), fillColor(0x14141C),
+        minVal(0), maxVal(100), scale(1.0f), value(0),
+        onClickRef(-1), onChangeRef(-1),
         rx(0), ry(0), rw(0), rh(0),
         solved(false), solveState(0), cycleReported(false)
     {
@@ -114,6 +123,8 @@ namespace ui_frame
             case FRAME_TITLE: return "title";
             case FRAME_BUTTON: return "button";
             case FRAME_RECT: return "rect";
+            case FRAME_SLIDER: return "slider";
+            case FRAME_CHECKBOX: return "checkbox";
         }
         return "?";
     }
@@ -179,11 +190,21 @@ namespace ui_frame
             sizeH = 1.0f;
             hasSize = true;
         }
-        else if(kind == FRAME_BUTTON)
+        else if(kind == FRAME_BUTTON || kind == FRAME_CHECKBOX)
         {
-            sizeW = text[0] ? float(text_width(text.c_str()) + 2*FONTW)/float(FONTW) : 2.0f;
+            // Button width: text plus 2*FONTW padding each side (framed
+            // buttons); checkbox adds roughly one icon width.
+            float pad = kind == FRAME_CHECKBOX ? 3.0f*FONTW : 2.0f*FONTW;
+            sizeW = text[0] ? float(text_width(text.c_str()) + pad)/float(FONTW) : 2.0f;
             sizeH = 1.0f;
             hasSize = true;
+        }
+        else if(kind == FRAME_SLIDER)
+        {
+            // A slider spans the panel width in the flow engine, so its
+            // solved width only matters for the container-width strut and
+            // the row math: keep an explicit SetSize, default 36x1.
+            if(!hasSize) { sizeW = 36.0f; sizeH = 1.0f; hasSize = true; }
         }
     }
 
@@ -340,12 +361,13 @@ namespace ui_frame
             it->second->refreshContentSize();
             it->second->solveState = 0;
         }
-        // UIParent spans the active panel's content box, so frames that
-        // anchor to it see the panel box. (Full-screen UIParent is a
-        // Phase 2/3 design point: the flow engine sizes a gui by its
-        // content, so a screen-sized parent needs its own emission.)
+        // UIParent spans the open panel's content box, so frames that
+        // anchor to it see the panel box. (Phase 2 decision, see
+        // open_panel() in ui_frame.h: panel-sized UIParent, NOT
+        // full-screen — full-screen is what HUD-style frames need in
+        // Phase 3/4, not what a Settings panel needs.)
         float pw = 0, ph = 0;
-        if(s_panel && s_panel->hasSetSize()) { pw = s_panel->getSizeW()*FONTW; ph = s_panel->getSizeH()*FONTH; }
+        if(s_openPanel && s_openPanel->hasSetSize()) { pw = s_openPanel->getSizeW()*FONTW; ph = s_openPanel->getSizeH()*FONTH; }
         s_uiParent->setSolvedRect(0, 0, pw, ph);
         s_uiParent->solveState = 2;
         s_uiParent->solved = true;
@@ -446,7 +468,67 @@ namespace ui_frame
     static bool s_overlapWarned = false;
     static Texture *s_panelTex = NULL;
 
+    // Phase 2 — cvar access for bound widgets. Reads/writes the live
+    // cvar (ID_VAR as int, ID_FVAR as float), exactly like the
+    // engine.getvar/setvar Lua bindings. Returns false when the name is
+    // not a cvar, so a misbound widget reads 0 instead of crashing.
+    static bool get_cvar_float(const char *name, float &out)
+    {
+        if(!name || !name[0]) return false;
+        ident *id = getident(name);
+        if(!id) return false;
+        switch(id->type)
+        {
+            case ID_VAR: out = float(*id->storage.i); return true;
+            case ID_FVAR: out = *id->storage.f; return true;
+            default: return false;
+        }
+    }
+
+    static bool set_cvar_float(const char *name, float val)
+    {
+        if(!name || !name[0]) return false;
+        ident *id = getident(name);
+        if(!id) return false;
+        switch(id->type)
+        {
+            case ID_VAR: setvar(name, int(val)); return true;
+            case ID_FVAR: setfvar(name, val); return true;
+            default: return false;
+        }
+    }
+
     static void emitRows(g3d_gui &g, UIFrame *container);
+    // Phase 2: emit one slider in the container's vertical flow (NOT
+    // inside a horizontal row list — gui::slider is a horizontal
+    // widget when the current list is vertical, and a vertical one
+    // when it is horizontal). Reads the bound cvar live, draws the
+    // slider with the live value as its label, writes the cvar back
+    // when a drag changes it, and queues the Lua OnValueChanged event.
+    // The slider's line_ consumes exactly 1 FONTH of vertical flow,
+    // matching its solved height, so rows below it do not drift.
+    static void emitSlider(g3d_gui &g, UIFrame *f)
+    {
+        float cur = 0;
+        get_cvar_float(f->getBoundVar(), cur);
+        int val = int(cur * f->getScale() + 0.5f);
+        if(val < f->getMinVal()) val = f->getMinVal();
+        if(val > f->getMaxVal()) val = f->getMaxVal();
+        char label[32];
+        if(f->getScale() == 1.0f) snprintf(label, sizeof(label), "%d", int(cur + 0.5f));
+        else snprintf(label, sizeof(label), "%.1f", cur);
+        int oldval = val;
+        g.slider(val, f->getMinVal(), f->getMaxVal(), f->getColor(), label);
+        if(val != oldval)
+        {
+            float nv = float(val) / f->getScale();
+            set_cvar_float(f->getBoundVar(), nv);
+            f->setValue(val);
+            if(f->getOnChangeRef() >= 0) queue_frame_event(f, f->getOnChangeRef(), val);
+        }
+        else f->setValue(val);
+    }
+
     static void emitFrame(g3d_gui &g, UIFrame *f)
     {
         switch(f->getKind())
@@ -458,7 +540,49 @@ namespace ui_frame
                 g.title(f->getText(), f->getColor());
                 break;
             case FRAME_BUTTON:
-                g.button(f->getText(), f->getColor(), NULL, 0, true); // framed
+            {
+                // Phase 2: a click queues the Lua OnClick event (deferred
+                // to menuprocess, never called during the render pass).
+                // Rollover mirrors guibutton so the harness can confirm
+                // the cursor is over this widget (rpgtestguistate).
+                int ret = g.button(f->getText(), f->getColor(), NULL, 0, true); // framed
+                if(ret&G3D_UP)
+                {
+                    if(f->getOnClickRef() >= 0) queue_frame_event(f, f->getOnClickRef(), 1);
+                }
+                else if(ret&G3D_ROLLOVER) alias("guirollovername", f->getName());
+                break;
+            }
+            case FRAME_CHECKBOX:
+            {
+                // Phase 2: same shape as guicheckbox — a button with the
+                // checkbox_on/off icon, toggling the bound cvar on click
+                // (the cvar write happens here, in the render pass, exactly
+                // like guicheckbox's updateval; the Lua OnValueChanged
+                // callback is deferred like a button click).
+                float cur = 0;
+                get_cvar_float(f->getBoundVar(), cur);
+                bool enabled = cur != 0;
+                int ret = g.button(f->getText(), f->getColor(), enabled ? "checkbox_on" : "checkbox_off");
+                if(ret&G3D_UP)
+                {
+                    bool nv = !enabled;
+                    set_cvar_float(f->getBoundVar(), nv ? 1.0f : 0.0f);
+                    f->setChecked(nv);
+                    if(f->getOnChangeRef() >= 0) queue_frame_event(f, f->getOnChangeRef(), nv ? 1 : 0);
+                }
+                else
+                {
+                    f->setChecked(enabled);
+                    if(ret&G3D_ROLLOVER) alias("guirollovername", f->getName());
+                }
+                break;
+            }
+            case FRAME_SLIDER:
+                // Sliders are emitted by emitRows in vertical flow (see
+                // above); reaching here means one was nested where a row
+                // could not split it out — draw it inline as a fallback.
+                emitSlider(g, f);
                 break;
             case FRAME_RECT:
             case FRAME_PANEL:
@@ -511,6 +635,17 @@ namespace ui_frame
                 gap = 0;
             }
             if(gap > 0.5f) g.space(gap / FONTH);
+            // Phase 2: a row holding a single slider is emitted in the
+            // container's vertical flow, not inside a horizontal row
+            // list — gui::slider reads the current list direction and
+            // would draw a vertical slider inside a horizontal list.
+            if(j == i+1 && kids[i]->getKind() == FRAME_SLIDER)
+            {
+                emitSlider(g, kids[i]);
+                prevBottom = rowY + rowH;
+                i = j;
+                continue;
+            }
             g.pushlist();
             if(rowH > 0.5f) g.strut(rowH / FONTH); // force the row height
             float prevRight = 0;
@@ -535,27 +670,80 @@ namespace ui_frame
         if(container->rectW() > 0.5f) g.strut(container->rectW() / FONTW); // force the container width
     }
 
-    struct TestPanelCallback : g3d_callback
+    // Phase 2: one callback renders whatever panel is open (the Phase 1
+    // test panel or a Lua-built frame tree) — the same g3d_addgui path
+    // menus take, with the panel texture as the background.
+    struct PanelCallback : g3d_callback
     {
         void gui(g3d_gui &g, bool firstpass)
         {
             (void)firstpass; // identical emission in layout and render passes
-            if(!s_panel) return;
+            if(!s_openPanel) return;
             if(!s_panelTex) s_panelTex = textureload("packages/ui/rpg/windows/window_dark.png", 0, true, false);
             g.start(s_openTime, 0.03f);
             if(s_panelTex && s_panelTex != notexture) g.backgroundtex(s_panelTex);
-            emitRows(g, s_panel);
+            emitRows(g, s_openPanel);
             g.end();
         }
     };
-    static TestPanelCallback s_callback;
+    static PanelCallback s_callback;
 
     void addgui()
     {
-        if(!s_panelOpen || !s_panel) return;
+        if(!s_openPanel) return;
         UIFrame::solveTree(false);
         static vec origin(0.5f, 0.5f, 0);
         g3d_addgui(&s_callback, origin, GUI_2D | GUI_FOLLOW);
+    }
+
+    // ------------------------------------------------------------------
+    // Phase 2 — generic panel host + deferred event queue
+    // ------------------------------------------------------------------
+
+    bool open_panel(const char *name)
+    {
+        UIFrame *panel = UIFrame::find(name);
+        if(!panel) { conoutf(CON_ERROR, "ui_frame: no panel frame named '%s'", name ? name : ""); return false; }
+        // Opening a different panel replaces the test panel's slot; the
+        // test toggle tracks its own panel, not whichever panel is open.
+        if(panel != s_panel) s_panelOpen = false;
+        s_openPanel = panel;
+        s_openTime = totalmillis;
+        s_overlapWarned = false;
+        // Retained state: the root frame persists across close/reopen,
+        // so the open count survives.
+        int count = panel->getStateInt("openCount", 0) + 1;
+        panel->setStateInt("openCount", count);
+        UIFrame::solveTree(false);
+        conoutf("ui_frame: panel '%s' opened (count %d, state retained)", name, count);
+        return true;
+    }
+
+    void close_panel()
+    {
+        if(s_openPanel) conoutf("ui_frame: panel '%s' closed", s_openPanel->getName());
+        s_openPanel = NULL;
+        s_panelOpen = false;
+    }
+
+    bool panel_open() { return s_openPanel != NULL; }
+    const char *open_panel_name() { return s_openPanel ? s_openPanel->getName() : ""; }
+    UIFrame *open_panel_frame() { return s_openPanel; }
+
+    void queue_frame_event(UIFrame *f, int ref, int value)
+    {
+        if(!f || ref < 0) return;
+        FrameEvent ev;
+        ev.frame = f; ev.callbackRef = ref; ev.value = value;
+        s_events.push_back(ev);
+    }
+
+    bool poll_frame_event(FrameEvent &ev)
+    {
+        if(s_events.empty()) return false;
+        ev = s_events.front();
+        s_events.erase(s_events.begin());
+        return true;
     }
 
     // ------------------------------------------------------------------
@@ -641,21 +829,21 @@ namespace ui_frame
         {
             buildTestPanel();
             if(!s_selftestDone) { s_selftestDone = true; UIFrame::selftest(); }
-            // Retained state: the panel frame persists across toggles, so
-            // the open count survives close/reopen.
-            int count = s_panel->getStateInt("openCount", 0) + 1;
-            s_panel->setStateInt("openCount", count);
-            char buf[128];
-            snprintf(buf, sizeof(buf), "Opened %d time%s - state retained", count, count == 1 ? "" : "s");
-            UIFrame *sub = UIFrame::find("TestSubtitle");
-            if(sub) sub->setText(buf);
+            // Retained state lives on the panel frame (open_panel
+            // increments openCount); the subtitle reads it back.
             s_panelOpen = true;
-            s_openTime = totalmillis;
-            s_overlapWarned = false;
-            UIFrame::solveTree(false);
-            conoutf("ui_frame: test panel opened (count %d, state retained)", count);
+            open_panel("TestPanel");
+            UIFrame *sub = UIFrame::find("TestSubtitle");
+            if(sub)
+            {
+                int count = s_panel->getStateInt("openCount", 0);
+                char buf[128];
+                snprintf(buf, sizeof(buf), "Opened %d time%s - state retained", count, count == 1 ? "" : "s");
+                sub->setText(buf);
+            }
+            conoutf("ui_frame: test panel opened (count %d, state retained)", s_panel->getStateInt("openCount", 0));
         }
-        else s_panelOpen = false;
+        else { s_panelOpen = false; if(s_openPanel == s_panel) close_panel(); }
     }
 
     bool testpanel_open() { return s_panelOpen; }
@@ -695,3 +883,5 @@ namespace ui_frame
 
 ICOMMAND(ui_testpanel, "", (), ui_frame::testpanel_toggle());
 ICOMMAND(ui_frame_dump, "s", (char *path), ui_frame::testpanel_dump(path));
+ICOMMAND(ui_frame_panel, "s", (char *name), ui_frame::open_panel(name));
+ICOMMAND(ui_frame_close, "", (), ui_frame::close_panel());
