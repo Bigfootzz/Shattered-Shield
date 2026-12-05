@@ -31,9 +31,16 @@ local defaults = {
     musicvol = 60, fullscreen = 0, showfps = 1,
 }
 
+-- Only write a cvar when it actually differs from its default:
+-- setvar fires the VARF callback unconditionally (no change check),
+-- so writing an unchanged fullscreen=0 would still run
+-- setfullscreen -> initwarning("windowed") and pop the engine's
+-- stock apply-changes dialog for a change that never happened.
 function frame_settings_reset()
     for var, val in pairs(defaults) do
-        C_Engine.SetCVar(var, val)
+        if C_Engine.GetCVar(var) ~= val then
+            C_Engine.SetCVar(var, val)
+        end
     end
 end
 
