@@ -91,7 +91,8 @@ namespace ui_frame
         name(n ? n : ""), parent(p),
         sizeW(0), sizeH(0), hasSize(false),
         strata(STRATA_MEDIUM), kind(FRAME_RECT),
-        color(0xFFFFFF), fillColor(0x14141C),
+        color(0xFFFFFF), fillColor(0x14141C), hasFillColor(false),
+        textureCache(NULL),
         minVal(0), maxVal(100), scale(1.0f), value(0),
         onClickRef(-1), onChangeRef(-1),
         onHoverRef(-1), onDragRef(-1), onScrollRef(-1),
@@ -187,8 +188,41 @@ namespace ui_frame
             case FRAME_SLIDER: return "slider";
             case FRAME_CHECKBOX: return "checkbox";
             case FRAME_SCROLLLIST: return "scrolllist";
+            case FRAME_IMAGE: return "image";
         }
         return "?";
+    }
+
+    // Phase 4 — FRAME_IMAGE texture. A new path drops the cached
+    // Texture* so the next emission reloads it; texture() loads
+    // lazily with no console message on a missing file (a bad icon
+    // path must not spam the log every frame — the emitter skips a
+    // missing texture silently).
+    void UIFrame::setTexture(const char *t)
+    {
+        texturePath = t ? t : "";
+        textureCache = NULL;
+    }
+
+    Texture *UIFrame::texture()
+    {
+        if(!textureCache && texturePath[0])
+        {
+            textureCache = textureload(texturePath.c_str(), 0, true, false);
+            if(textureCache == notexture) textureCache = NULL;
+        }
+        return textureCache;
+    }
+
+    bool UIFrame::getFirstAnchor(UIAnchorPoint &point, UIFrame *&relativeTo, UIAnchorPoint &relPoint, float &x, float &y) const
+    {
+        if(anchors.empty()) return false;
+        point = anchors[0].point;
+        relativeTo = anchors[0].relativeTo ? anchors[0].relativeTo : parent;
+        relPoint = anchors[0].relativePoint;
+        x = anchors[0].x;
+        y = anchors[0].y;
+        return true;
     }
 
     // Shift every anchor's offsets by (dx, dy) FONTW/FONTH units. The
@@ -283,6 +317,14 @@ namespace ui_frame
             // A scroll list is a fixed viewport: keep an explicit
             // SetSize, default 18x6 (viewport 6 rows of 1 FONTH).
             if(!hasSize) { sizeW = 18.0f; sizeH = 6.0f; hasSize = true; }
+        }
+        else if(kind == FRAME_IMAGE)
+        {
+            // An image is square in the flow engine (g.image lays out
+            // size+SHADOW in both axes), so the solved rect must be
+            // square in gui px: width FONTW = 2x height FONTH.
+            // Default 4x2 (4 FONTW = 2 FONTH = 128 gui px at 720p).
+            if(!hasSize) { sizeW = 4.0f; sizeH = 2.0f; hasSize = true; }
         }
     }
 
@@ -639,7 +681,20 @@ namespace ui_frame
             // — the ModalClose press recorded the modal, so
             // click_delivers(button) never held and its OnClick never
             // fired (the engine button still showed pressed/red).
-            if(!best || is_in_subtree(c, best) || c->getStrata() >= best->getStrata()) best = c;
+            // Phase 4: label frames (Text/Title) never receive input —
+            // they are mouse-transparent, so a press on one falls
+            // through to the nearest input-bearing ancestor (WoW
+            // semantics: a label is not a mouse target). Without this,
+            // a press on a HUD frame's label recorded the label as the
+            // press frame, so the parent Rect's OnClick never fired
+            // (click_delivers requires press and release on the same
+            // frame) and no drag started (a drag only starts when the
+            // press frame itself is draggable) — the SampleHud drag
+            // and click both silently did nothing. Children of a label
+            // are still recursed into below, so a button nested under
+            // one still wins.
+            bool label = c->getKind() == FRAME_TEXT || c->getKind() == FRAME_TITLE;
+            if(!label && (!best || is_in_subtree(c, best) || c->getStrata() >= best->getStrata())) best = c;
             if(c->getKind() == FRAME_SCROLLLIST)
             {
                 // Clipped to the viewport (checked above: the point is
@@ -663,6 +718,26 @@ namespace ui_frame
 
     UIFrame *hover_frame() { return s_hoverFrame; }
     bool hud_input_armed() { return s_hudArmed; }
+
+    // Phase 4 — freed-OS-cursor HUD condition. hud_visible() is true
+    // while any UIScreen child is visible (a HUD frame exists on
+    // screen). hud_free_cursor() adds the panel/main-menu exclusions:
+    // the cursor stays virtual while a panel is open (panels own the
+    // virtual cursor, Phase 3) and at the main menu (the menu keeps
+    // its virtual cursor — freeing there would show the OS cursor
+    // alongside the menu's own).
+    bool hud_visible()
+    {
+        UIFrame *screen = UIFrame::ui_screen();
+        for(size_t i = 0; i < screen->getChildren().size(); i++)
+            if(screen->getChildren()[i]->isVisible()) return true;
+        return false;
+    }
+
+    bool hud_free_cursor()
+    {
+        return hud_visible() && !s_openPanel && !mainmenu;
+    }
 
     static bool modal_allows(UIFrame *f)
     {
@@ -1051,7 +1126,15 @@ namespace ui_frame
                 // says the click delivers (press began on this button,
                 // release over it, no modal blocking it) — a click on a
                 // lower frame, or outside an open modal, never fires.
-                int ret = g.button(f->getText(), f->getColor(), NULL, 0, true); // framed
+                // Phase 4: the button is also drawn non-clickable while
+                // a modal blocks it (modal_allows), so a button under an
+                // open modal no longer flashes pressed/red when pressed
+                // — the engine drew the pressed state before the frame
+                // layer could veto the event (carry-over (d)). The
+                // fill color is passed only when SetFillColor was
+                // called (orange main actions); otherwise the engine's
+                // default dark fill is kept.
+                int ret = g.button(f->getText(), f->getColor(), NULL, 0, true, f->getHasFillColor() ? f->getFillColor() : 0, modal_allows(f)); // framed
                 if(ret&G3D_UP)
                 {
                     if(f->getOnClickRef() >= 0 && click_delivers(f)) queue_frame_event(f, f->getOnClickRef(), 1);
@@ -1068,10 +1151,12 @@ namespace ui_frame
                 // callback is deferred like a button click).
                 // Phase 3: the toggle only happens when the click
                 // delivers (see FRAME_BUTTON above).
+                // Phase 4: drawn non-clickable while a modal blocks it,
+                // like FRAME_BUTTON (same pressed-flash fix).
                 float cur = 0;
                 get_cvar_float(f->getBoundVar(), cur);
                 bool enabled = cur != 0;
-                int ret = g.button(f->getText(), f->getColor(), enabled ? "checkbox_on" : "checkbox_off");
+                int ret = g.button(f->getText(), f->getColor(), enabled ? "checkbox_on" : "checkbox_off", 0, false, 0, modal_allows(f));
                 if(ret&G3D_UP)
                 {
                     if(click_delivers(f))
@@ -1107,6 +1192,24 @@ namespace ui_frame
                 g.scrollbegin(f->getName(), f->rectH()/FONTH, f->rectW()/FONTW);
                 emitRows(g, f);
                 g.scrollend();
+                break;
+            }
+            case FRAME_IMAGE:
+            {
+                // Phase 4: draw the texture at the frame's solved rect
+                // through the 3dgui image primitive. The scale is
+                // derived from the rect height (size = scale*2*FONTH -
+                // SHADOW, laid out as size+SHADOW = rectH), so the flow
+                // engine lays out exactly the solved box — solver and
+                // renderer agree. A missing texture draws nothing (the
+                // texture() load is silent); a zero-height rect is
+                // skipped, so an unsolved frame never divides by zero.
+                Texture *t = f->texture();
+                if(t && f->rectH() > 0.5f)
+                {
+                    float scale = f->rectH() / (2.0f * FONTH);
+                    g.image(t, scale, false, f->getColor());
+                }
                 break;
             }
             case FRAME_RECT:
@@ -1292,9 +1395,62 @@ namespace ui_frame
         // New frame: the input tick may run again (see s_inputTickDone).
         s_inputTickDone = false;
         UIFrame::solveTree(false);
+        // Phase 4 — freed-OS-cursor HUD (see hud_free_cursor() below):
+        // while a HUD frame is visible with no panel open, the OS
+        // cursor is freed every frame (the BG queue precedent) and
+        // re-grabbed the moment the condition ends (a panel opens, or
+        // the last HUD frame hides). The re-grab is explicit — nothing
+        // else re-grabs on panel open, and the focus-gain handler is
+        // held off by freezecursor() while the condition holds.
+        static bool s_hudCursorFreed = false;
+        if(hud_free_cursor())
+        {
+            if(grabinput)
+            {
+                grabinput = false; inputgrab(false);
+                // Warp the OS pointer onto the virtual cursor before it
+                // can generate a motion event: leaving relative mode
+                // drops the pointer at its last absolute position
+                // (screen centre on a real machine, (0,0) under Xvfb),
+                // and the motion handler's absolute sync would yank the
+                // virtual cursor there — the P2 regression's close/reopen
+                // Reset chain missed for exactly this reason (the cursor
+                // jumped to (0,0) on close). Warping to the virtual
+                // cursor keeps the two in agreement, so the next real
+                // motion continues from where the panel left it. Drain
+                // the synthetic motion events (the mode switch's, and
+                // the warp's) so they don't move the world cursor
+                // (game::cursormove) by the warp delta.
+                float cx = 0.5f, cy = 0.5f;
+                g3d_cursorpos(cx, cy);
+                if(screen) SDL_WarpMouseInWindow(screen, int(cx*scr_w), int(cy*scr_h));
+                SDL_Event e;
+                SDL_PumpEvents();
+                while(SDL_PeepEvents(&e, 1, SDL_GETEVENT, SDL_MOUSEMOTION, SDL_MOUSEMOTION) > 0);
+            }
+            s_hudCursorFreed = true;
+        }
+        else if(s_hudCursorFreed)
+        {
+            s_hudCursorFreed = false;
+            grabinput = true; inputgrab(true);
+        }
         if(s_openPanel)
         {
+            // Phase 4: the panel gui's origin is the camera (dist ~0),
+            // like the modal gui — so an open retained panel sorts
+            // above any CubeScript menu (the main menu, the character
+            // sheet) and wins windowhit over it. The origin is
+            // overwritten by adjustscale for 2D guis; only the distance
+            // (sort order) uses it. The +0.001 z offset keeps the panel
+            // a hair behind the modal gui (dist 0), so a modal still
+            // sorts above its panel. Before Phase 4 the origin was the
+            // fixed (0.5, 0.5, 0), whose distance from the main-menu
+            // camera exceeded the menu's own distance — the panel
+            // rendered behind the main menu and its clicks lost to it.
             static vec origin(0.5f, 0.5f, 0);
+            origin = camera1 ? camera1->o : vec(0.5f, 0.5f, 0);
+            origin.z += 0.001f;
             g3d_addgui(&s_callback, origin, GUI_2D | GUI_FOLLOW);
         }
         // Phase 3: the HUD gui is registered whenever a visible HUD

@@ -516,7 +516,7 @@ struct gui : g3d_gui
         gtextscale = oldscale;
         return ret;
     }
-    int button(const char *text, int color, const char *icon, int minwidth, bool framed, int fillcolor = 0) { autotab(); return button_(text, color, icon, true, false, minwidth, framed, fillcolor); }
+    int button(const char *text, int color, const char *icon, int minwidth, bool framed, int fillcolor = 0, bool clickable = true) { autotab(); return button_(text, color, icon, clickable, false, minwidth, framed, fillcolor); }
     int title (const char *text, int color, const char *icon, int minwidth) { autotab(); return button_(text, color, icon, false, true, minwidth); }
     ///RR
     void separator() { autotab(); line_(FONTH/3); }
@@ -1976,6 +1976,19 @@ bool g3d_movecursor(int dx, int dy)
     return true;
 }
 
+// Phase 4 — freed-OS-cursor HUD: drive the virtual GUI cursor from
+// the ABSOLUTE pointer position (fractions of the window), so the HUD
+// gui's windowhit/hit-test see the real OS cursor while it is free.
+// Called from the SDL motion handler while game::freezecursor() holds
+// (BG queue overlay or a HUD frame with no panel open). Clamped like
+// g3d_movecursor; unlike it, this works with no gui claiming the
+// cursor, because the position is absolute, not a delta.
+void g3d_setcursor(float x, float y)
+{
+    cursorx = max(0.0f, min(1.0f, x));
+    cursory = max(0.0f, min(1.0f, y));
+}
+
 VARNP(guifollow, useguifollow, 0, 1, 1);
 VARNP(gui2d, usegui2d, 0, 1, 1);
 
@@ -2204,6 +2217,14 @@ void consolebox(int x1, int y1, int x2, int y2)
 // scripted click takes the identical menukey -> g3d_windowhit -> GUI hit
 // test route as a physical click.
 ICOMMAND(rpgtestguimove, "ii", (int *dx, int *dy), { g3d_movecursor(*dx, *dy); });
+// Phase 4 — freed-OS-cursor HUD harness: warp the OS pointer to
+// absolute window pixels (the same SDL_WarpMouseInWindow the window
+// system uses). The warp generates a real SDL_MOUSEMOTION event,
+// which the freed-cursor branch of the event loop turns into a
+// g3d_setcursor absolute sync — so the gate can move the real OS
+// cursor onto a HUD frame with no panel open and click it, exactly
+// as a player would. Console-only, like rpgtestguimove.
+ICOMMAND(rpgtestosmove, "ii", (int *x, int *y), { if(screen) SDL_WarpMouseInWindow(screen, *x, *y); });
 ICOMMAND(rpgtestclick, "i", (int *down), { keypress(-1, *down != 0, 0); });
 // Phase 3: the wheel harness. Wheel codes are -4 (up) / -5 (down);
 // keypress() takes the identical menukey -> scroll route as a physical

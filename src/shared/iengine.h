@@ -584,7 +584,7 @@ struct g3d_gui
         defvformatstring(str, icon, fmt);
         return text(str, color, icon);
     }
-    virtual int button(const char *text, int color, const char *icon = NULL, int minwidth = 0, bool framed = false, int fillcolor = 0) = 0;
+    virtual int button(const char *text, int color, const char *icon = NULL, int minwidth = 0, bool framed = false, int fillcolor = 0, bool clickable = true) = 0;
     int buttonf(const char *fmt, int color, const char *icon = NULL, ...) PRINTFARGS(2, 5)
     {
         defvformatstring(str, icon, fmt);
@@ -689,4 +689,5 @@ extern void g3d_addgui(g3d_callback *cb, vec &origin, int flags = 0);
 extern bool g3d_movecursor(int dx, int dy);
 extern void g3d_cursorpos(float &x, float &y);
 extern void g3d_resetcursor();
+extern void g3d_setcursor(float x, float y);
 extern void g3d_limitscale(float scale);

@@ -67,9 +67,19 @@ namespace ui_frame
         FRAME_RECT,      // flat color fill; may hold children
         FRAME_SLIDER,    // 3dgui slider bound to a cvar (Phase 2)
         FRAME_CHECKBOX,  // button with checkbox_on/off icon, bound to a cvar (Phase 2)
-        FRAME_SCROLLLIST // scrollable viewport (Phase 3): children in rows,
+        FRAME_SCROLLLIST, // scrollable viewport (Phase 3): children in rows,
                          // clipped to the viewport, wheel scrolls it (the
                          // engine's named scrollstate, keyed by frame name)
+        FRAME_IMAGE      // Phase 4: a texture drawn at the frame's rect
+                         // through the 3dgui image primitive (g.image).
+                         // The texture path is set with SetTexture; the
+                         // emitter derives the image scale from the
+                         // solved rect height so the flow engine lays
+                         // out exactly the solved box. The solved rect
+                         // must be SQUARE in gui px (width FONTW =
+                         // 2x height FONTH, e.g. SetSize(4, 2)) or the
+                         // row's horizontal gaps will not match the
+                         // rendered image.
     };
 
     struct UIAnchor
@@ -139,8 +149,20 @@ namespace ui_frame
         const char *getText() const { return text.c_str(); }
         void setColor(int c) { color = c; }
         int getColor() const { return color; }
-        void setFillColor(int c) { fillColor = c; }
+        void setFillColor(int c) { fillColor = c; hasFillColor = true; }
         int getFillColor() const { return fillColor; }
+        // True once SetFillColor has been called. The emitter passes
+        // the fill color to framed buttons ONLY when set (Phase 4):
+        // the default fill must stay 0 (the engine's dark fill), or
+        // every existing button would change appearance.
+        bool getHasFillColor() const { return hasFillColor; }
+        // Phase 4 — texture path for FRAME_IMAGE frames. Setting a new
+        // path drops the cached Texture* so the next emission reloads
+        // it. texture() loads lazily (textureload, no console message
+        // on a missing file) and caches the result.
+        void setTexture(const char *t);
+        const char *getTexture() const { return texturePath.c_str(); }
+        Texture *texture();
 
         // Phase 2 — cvar binding for SLIDER / CHECKBOX frames. The
         // emitter reads the cvar live every frame and writes it back
@@ -204,6 +226,12 @@ namespace ui_frame
         // solver picks the new offsets up on the next frame.
         void nudge(float dx, float dy);
 
+        // Phase 4 — first anchor, for the Lua GetPoint binding (the
+        // SavedVariables position save reads the anchor offsets back
+        // exactly, instead of a one-frame-stale solved rect). Returns
+        // false when the frame has no anchors.
+        bool getFirstAnchor(UIAnchorPoint &point, UIFrame *&relativeTo, UIAnchorPoint &relPoint, float &x, float &y) const;
+
         // Retained per-frame state store (string-keyed; survives
         // close/reopen because the frame itself is retained).
         void setState(const char *key, const char *value);
@@ -254,6 +282,10 @@ namespace ui_frame
         UIFrameKind kind;
         std::string text;
         int color, fillColor;
+        bool hasFillColor;
+        // Phase 4: FRAME_IMAGE texture path + lazily loaded Texture*.
+        std::string texturePath;
+        Texture *textureCache;
         // Phase 2: cvar binding + Lua callback refs (see setters above).
         std::string boundVar;
         int minVal, maxVal;
@@ -339,7 +371,11 @@ namespace ui_frame
     // otherwise it is passthrough and motion/clicks flow to the game. A
     // real gameplay HUD (clickable with no panel open, virtual cursor
     // frozen) needs the freed-OS-cursor approach (BG queue precedent) —
-    // Phase 4 work, not Phase 3.
+    // Phase 4 work, not Phase 3. Phase 4 BUILT it: see hud_free_cursor()
+    // below — the OS cursor is freed while a HUD frame is visible with
+    // no panel open, the virtual cursor tracks the absolute pointer
+    // position, and the cursor is re-grabbed when a panel opens or the
+    // last HUD frame hides.
     //
     // Movement (Phase 3 default, flagged for Ed's final review before
     // any publish): menus do NOT block movement — the current behavior,
@@ -397,6 +433,25 @@ namespace ui_frame
     g3d_callback *panel_callback();
     g3d_callback *hud_callback();
     g3d_callback *modal_callback();
+
+    // Phase 4 — freed-OS-cursor HUD. hud_visible() is true while any
+    // UIScreen child is visible. hud_free_cursor() is the condition
+    // under which the OS cursor is freed so a HUD frame is clickable
+    // with no panel open: a HUD frame is visible, no panel is open,
+    // and the client is not at the main menu (the main menu keeps its
+    // virtual cursor). game::freezecursor() includes it, so the
+    // focus-gain handler does not re-grab; ui_frame::addgui() frees
+    // the cursor every frame while it holds and re-grabs when it ends
+    // (the BG queue precedent in fps.cpp). The SDL motion handler
+    // drives the virtual GUI cursor from the ABSOLUTE pointer position
+    // (g3d_setcursor) while the condition holds, so the HUD gui's
+    // windowhit/hit-test see the real cursor — and game::cursormove
+    // keeps the world cursor tracking the same deltas, so gameplay
+    // clicks still land where the OS cursor is. When a panel opens,
+    // the condition ends, the cursor is re-grabbed, and the virtual
+    // cursor takes over again exactly as in Phase 3.
+    bool hud_visible();
+    bool hud_free_cursor();
 }
 
 // 3dgui input accessors, defined in src/engine/3dgui.cpp (Phase 3).

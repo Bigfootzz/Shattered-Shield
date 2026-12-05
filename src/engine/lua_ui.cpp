@@ -55,6 +55,13 @@ namespace lua_ui
     static bool script_loaded = false;        // data/lua/ui/settings.lua (PoC)
     static bool frame_script_loaded = false;  // data/lua/ui/settings_frame.lua (Phase 2)
     static bool input_test_script_loaded = false; // data/lua/ui/input_test.lua (Phase 3)
+    static bool spells_script_loaded = false; // data/lua/ui/spells_frame.lua (Phase 4)
+    static bool addons_loaded = false;        // data/addons/*/ (Phase 4)
+
+    // Phase 4 — defined below init() (the loader section, before
+    // run_global); forward-declared so init() can call them.
+    static int l_savevariables(lua_State *L);
+    static void load_addons();
 
     // ------------------------------------------------------------------
     // Instruction budget: the plan's 5 ms budget, as an instruction
@@ -216,8 +223,26 @@ namespace lua_ui
         else if(!strcmp(s, "Slider")) out = ui_frame::FRAME_SLIDER;
         else if(!strcmp(s, "CheckBox")) out = ui_frame::FRAME_CHECKBOX;
         else if(!strcmp(s, "ScrollList")) out = ui_frame::FRAME_SCROLLLIST;
+        else if(!strcmp(s, "Image")) out = ui_frame::FRAME_IMAGE;
         else return false;
         return true;
+    }
+
+    // Reverse of parse_anchor, for the GetPoint binding (Phase 4).
+    static const char *anchor_name(ui_frame::UIAnchorPoint p)
+    {
+        switch(p)
+        {
+            case ui_frame::ANCHOR_TOPLEFT: return "TOPLEFT";
+            case ui_frame::ANCHOR_TOPRIGHT: return "TOPRIGHT";
+            case ui_frame::ANCHOR_BOTTOMLEFT: return "BOTTOMLEFT";
+            case ui_frame::ANCHOR_BOTTOMRIGHT: return "BOTTOMRIGHT";
+            case ui_frame::ANCHOR_TOP: return "TOP";
+            case ui_frame::ANCHOR_BOTTOM: return "BOTTOM";
+            case ui_frame::ANCHOR_LEFT: return "LEFT";
+            case ui_frame::ANCHOR_RIGHT: return "RIGHT";
+            case ui_frame::ANCHOR_CENTER: default: return "CENTER";
+        }
     }
 
     static bool parse_strata(const char *s, ui_frame::UIStrata &out)
@@ -491,6 +516,33 @@ namespace lua_ui
         return 1;
     }
 
+    // Phase 4 — first anchor (point, relative frame name, relative
+    // point, x, y offsets). The SavedVariables position save reads the
+    // anchor offsets back exactly, instead of a one-frame-stale solved
+    // rect. relativeTo is the frame's parent when the anchor is
+    // parent-relative (nil relativeTo in SetPoint), reported by name.
+    static int l_frame_getpoint(lua_State *L)
+    {
+        ui_frame::UIFrame *f = check_frame(L, 1);
+        ui_frame::UIAnchorPoint point, relPoint;
+        ui_frame::UIFrame *rel = NULL;
+        float x = 0, y = 0;
+        if(!f->getFirstAnchor(point, rel, relPoint, x, y)) { lua_pushnil(L); return 1; }
+        lua_pushstring(L, anchor_name(point));
+        lua_pushstring(L, rel ? rel->getName() : "");
+        lua_pushstring(L, anchor_name(relPoint));
+        lua_pushnumber(L, x);
+        lua_pushnumber(L, y);
+        return 5;
+    }
+
+    // Phase 4 — texture path for FRAME_IMAGE frames.
+    static int l_frame_settexture(lua_State *L)
+    {
+        check_frame(L, 1)->setTexture(luaL_checkstring(L, 2));
+        return 0;
+    }
+
     static int l_frame_getopencount(lua_State *L)
     {
         lua_pushinteger(L, check_frame(L, 1)->getStateInt("openCount", 0));
@@ -525,6 +577,8 @@ namespace lua_ui
         { "SetState", l_frame_setstate },
         { "GetState", l_frame_getstate },
         { "GetName", l_frame_getname },
+        { "GetPoint", l_frame_getpoint },
+        { "SetTexture", l_frame_settexture },
         { "GetOpenCount", l_frame_getopencount },
         { NULL, NULL }
     };
@@ -625,6 +679,84 @@ namespace lua_ui
         { NULL, NULL }
     };
 
+    // Phase 4 — C_Spells: thin wrappers over the existing client
+    // ICOMMANDs, same l_exec_int/l_exec_str pattern as C_Player /
+    // C_Inventory — NO new data accessors. GetSpellId maps a class-list
+    // slot (0..5) to an ability id, -1 when the slot is empty; the rest
+    // take an ability id. Actions (rpghotbarassign / rpghotbarunassign)
+    // are deliberately NOT wrapped here — they go through
+    // C_Engine.Execute from frame callbacks, which run inside the
+    // ScopedHardwareEvent that process_frame_events() provides (the
+    // Phase 2 Reset pattern); both ICOMMANDs are hardware-gated.
+    static int l_spells_id(lua_State *L)
+    {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "rpgspellid %d", (int)luaL_checkinteger(L, 1));
+        return l_exec_int(L, buf);
+    }
+
+    static int l_spells_name(lua_State *L)
+    {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "rpgabname %d", (int)luaL_checkinteger(L, 1));
+        return l_exec_str(L, buf);
+    }
+
+    static int l_spells_desc(lua_State *L)
+    {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "rpgabdesc %d", (int)luaL_checkinteger(L, 1));
+        return l_exec_str(L, buf);
+    }
+
+    static int l_spells_dmg(lua_State *L)
+    {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "rpgabdmg %d", (int)luaL_checkinteger(L, 1));
+        return l_exec_int(L, buf);
+    }
+
+    static int l_spells_mana(lua_State *L)
+    {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "rpgabmana %d", (int)luaL_checkinteger(L, 1));
+        return l_exec_int(L, buf);
+    }
+
+    static int l_spells_cd(lua_State *L)
+    {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "rpgabcdstr %d", (int)luaL_checkinteger(L, 1));
+        return l_exec_str(L, buf);
+    }
+
+    static int l_spells_icon(lua_State *L)
+    {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "rpgabicon %d", (int)luaL_checkinteger(L, 1));
+        return l_exec_str(L, buf);
+    }
+
+    static int l_spells_hotbarslot(lua_State *L)
+    {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "rpghotbarslot %d", (int)luaL_checkinteger(L, 1));
+        return l_exec_int(L, buf);
+    }
+
+    static const luaL_Reg spells_funcs[] =
+    {
+        { "GetSpellId", l_spells_id },
+        { "GetName", l_spells_name },
+        { "GetDesc", l_spells_desc },
+        { "GetDamage", l_spells_dmg },
+        { "GetMana", l_spells_mana },
+        { "GetCooldown", l_spells_cd },
+        { "GetIcon", l_spells_icon },
+        { "GetHotbarSlot", l_spells_hotbarslot },
+        { NULL, NULL }
+    };
+
     bool init()
     {
         if(L) return true;
@@ -658,6 +790,10 @@ namespace lua_ui
         lua_newtable(L);
         luaL_register(L, NULL, inventory_funcs);
         lua_setglobal(L, "C_Inventory");
+        // Phase 4 tables.
+        lua_newtable(L);
+        luaL_register(L, NULL, spells_funcs);
+        lua_setglobal(L, "C_Spells");
         // Phase 2 globals.
         lua_pushcfunction(L, l_createframe); lua_setglobal(L, "CreateFrame");
         lua_pushcfunction(L, l_openframepanel); lua_setglobal(L, "OpenFramePanel");
@@ -668,6 +804,11 @@ namespace lua_ui
         // UIParent equivalent — see ui_frame.h).
         push_frame(L, ui_frame::UIFrame::ui_screen());
         lua_setglobal(L, "UIScreen");
+        // Phase 4: the add-on save function, then the add-on loader
+        // (it needs every global above — CreateFrame, C_Spells, ... —
+        // registered first, and it runs under the same sandbox).
+        lua_pushcfunction(L, l_savevariables); lua_setglobal(L, "SaveVariables");
+        load_addons();
         conoutf("lua_ui: LuaJIT state created");
         return true;
     }
@@ -702,6 +843,243 @@ namespace lua_ui
         if(!load_script(file)) return false;
         loaded = true;
         return true;
+    }
+
+    // ------------------------------------------------------------------
+    // Phase 4 — add-on loader (data/addons/, .toc manifests,
+    // SavedVariables).
+    //
+    // .toc format (WoW-style, this loader's design — a file named
+    // <AddOn>/<AddOn>.toc inside data/addons/<AddOn>/):
+    //   ## Title: Sample HUD            (display name, optional)
+    //   ## Version: 1.0                 (optional)
+    //   ## SavedVariables: SampleHudDB  (one global table, optional)
+    //   main.lua                         (one Lua file per line, relative
+    //                                     to the add-on's folder)
+    // Lines starting with '#' other than the '## Key: Value' metadata
+    // are comments; blank lines are ignored.
+    //
+    // The loader scans data/addons/*/ for a .toc file at Lua init (see
+    // init(), after the API tables are registered), loads each add-on's
+    // SavedVariables file first, then its listed Lua files — all under
+    // the SAME Lua state and the SAME sandbox (JIT-off, instruction
+    // budget, stripped os/io/debug/ffi/loadfile/dofile/loadstring).
+    // Add-ons get no second state and no weaker sandbox; the sandbox
+    // test (data/lua/ui/sandbox_test.lua) also runs against an add-on
+    // script in the gate to prove it.
+    //
+    // SavedVariables: a per-add-on table persisted to disk in the home
+    // dir at config/addons/<AddOnName>.lua (the same place config.cfg
+    // lives, .shattered-shield/config/). The loader reads it before the
+    // add-on's files run, so the add-on reads its saved state at load
+    // (the file is a plain Lua chunk assigning the declared global).
+    // Saving is EXPLICIT, not automatic: an add-on calls the
+    // SaveVariables(name) Lua function when its state changes (the
+    // sample add-on saves on drag-drop). There is no auto-save on
+    // frame close or quit — one trigger, documented here, so a save is
+    // never a surprise write.
+    // ------------------------------------------------------------------
+    struct AddOnInfo
+    {
+        std::string name, title, version, savedVar;
+        std::vector<std::string> files;
+    };
+    static std::vector<AddOnInfo> s_addons;
+
+    static const AddOnInfo *find_addon(const char *name)
+    {
+        for(size_t i = 0; i < s_addons.size(); i++)
+            if(s_addons[i].name == name) return &s_addons[i];
+        return NULL;
+    }
+
+    // Like load_script, but silent when the file does not exist (a
+    // missing SavedVariables file just means a fresh add-on, not an
+    // error). Still budgeted and still sandboxed.
+    static bool load_script_quiet(const char *file)
+    {
+        size_t len = 0;
+        char *buf = loadfile(path(file, false), &len);
+        if(!buf) return false;
+        int err = luaL_loadbuffer(L, buf, len, file);
+        if(err == LUA_OK) err = pcall_budgeted(L, 0, 0);
+        if(err != LUA_OK)
+        {
+            conoutf(CON_ERROR, "lua_ui: %s: %s", file, lua_tostring(L, -1));
+            lua_pop(L, 1);
+            delete[] buf;
+            return false;
+        }
+        delete[] buf;
+        return true;
+    }
+
+    // Serialize one Lua value (at stack index idx) into a SavedVariables
+    // file. Tables recurse (depth-capped); functions, userdata and
+    // threads are skipped, not written. Strings are escaped.
+    static void save_write_value(stream *f, int idx, int depth)
+    {
+        int t = lua_type(L, idx);
+        switch(t)
+        {
+            case LUA_TNIL: f->printf("nil"); break;
+            case LUA_TBOOLEAN: f->printf(lua_toboolean(L, idx) ? "true" : "false"); break;
+            case LUA_TNUMBER: f->printf("%.17g", lua_tonumber(L, idx)); break;
+            case LUA_TSTRING:
+            {
+                const char *s = lua_tostring(L, idx);
+                f->printf("\"");
+                for(const char *c = s; *c; c++)
+                {
+                    if(*c == '"' || *c == '\\') f->printf("\\%c", *c);
+                    else if(*c == '\n') f->printf("\\n");
+                    else if(*c == '\r') f->printf("\\r");
+                    else if(*c == '\t') f->printf("\\t");
+                    else f->putchar(*c);
+                }
+                f->printf("\"");
+                break;
+            }
+            case LUA_TTABLE:
+            {
+                if(depth >= 4) { f->printf("{}"); break; }
+                f->printf("{");
+                lua_pushnil(L); // first key
+                bool first = true;
+                while(lua_next(L, idx < 0 ? idx - 1 : idx) != 0)
+                {
+                    // key at -2, value at -1. Only string/number keys
+                    // and serializable values are written.
+                    int kt = lua_type(L, -2), vt = lua_type(L, -1);
+                    if((kt == LUA_TSTRING || kt == LUA_TNUMBER) &&
+                       (vt == LUA_TSTRING || vt == LUA_TNUMBER || vt == LUA_TBOOLEAN || vt == LUA_TTABLE || vt == LUA_TNIL))
+                    {
+                        if(!first) f->printf(", ");
+                        first = false;
+                        f->printf("[");
+                        save_write_value(f, -2, depth + 1);
+                        f->printf("] = ");
+                        save_write_value(f, -1, depth + 1);
+                    }
+                    lua_pop(L, 1); // value; key stays for next()
+                }
+                f->printf("}");
+                break;
+            }
+            default: f->printf("nil"); break;
+        }
+    }
+
+    // SaveVariables(name): write the add-on's declared SavedVariables
+    // global to config/addons/<name>.lua in the home dir. Returns true
+    // when a table was written. No-op (false) when the add-on is
+    // unknown, declares no SavedVariables global, or the global is not
+    // a table yet.
+    static int l_savevariables(lua_State *L)
+    {
+        const char *name = luaL_checkstring(L, 1);
+        const AddOnInfo *info = find_addon(name);
+        if(!info || info->savedVar.empty()) { lua_pushboolean(L, 0); return 1; }
+        lua_getglobal(L, info->savedVar.c_str());
+        if(!lua_istable(L, -1)) { lua_pop(L, 1); lua_pushboolean(L, 0); return 1; }
+        char rel[256];
+        snprintf(rel, sizeof(rel), "config/addons/%s.lua", name);
+        // Pass the RELATIVE path straight to openutf8file: openrawfile
+        // calls findfile() again, so resolving it here first would
+        // prepend the home dir a second time (findfile always prepends
+        // homedir, even for an absolute path — and its result is a
+        // static buffer, so passing it back in aliases the format).
+        // The first save wrote to a doubled home path and the real
+        // config/addons/<name>.lua was never created (caught by the
+        // Phase 4 gate: the drag fired but no file appeared).
+        stream *f = openutf8file(rel, "w");
+        if(!f) { lua_pop(L, 1); lua_pushboolean(L, 0); return 1; }
+        f->printf("-- SavedVariables for %s (written by the Lua UI add-on loader; do not edit by hand)\n", name);
+        f->printf("%s = ", info->savedVar.c_str());
+        save_write_value(f, -1, 0);
+        f->printf("\n");
+        delete f;
+        lua_pop(L, 1);
+        lua_pushboolean(L, 1);
+        return 1;
+    }
+
+    static void load_addons()
+    {
+        if(addons_loaded) return;
+        addons_loaded = true;
+        vector<char *> entries;
+        listfiles("data/addons", NULL, entries);
+        loopv(entries)
+        {
+            const char *dir = entries[i];
+            if(!dir || !dir[0] || !strcmp(dir, ".") || !strcmp(dir, "..")) continue;
+            // The .toc is named after its folder: data/addons/<D>/<D>.toc.
+            char tocpath[512];
+            snprintf(tocpath, sizeof(tocpath), "data/addons/%s/%s.toc", dir, dir);
+            size_t len = 0;
+            char *buf = loadfile(path(tocpath, false), &len);
+            if(!buf) continue; // not an add-on folder (a stray file, or no .toc)
+            AddOnInfo info;
+            info.name = dir;
+            // Parse: '## Key: Value' metadata, then one Lua file per
+            // line. Manual line split (strtok_r is POSIX-only; the
+            // Windows build has no such symbol).
+            for(char *p = buf; p && *p; )
+            {
+                char *line = p;
+                char *nl = strchr(p, '\n');
+                if(nl) { *nl = '\0'; p = nl + 1; }
+                else p = NULL;
+                while(*line == ' ' || *line == '\t' || *line == '\r') line++;
+                char *end = line + strlen(line);
+                while(end > line && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r')) *--end = '\0';
+                if(!line[0] || line[0] == '#')
+                {
+                    if(line[0] == '#' && line[1] == '#')
+                    {
+                        char *kv = line + 2;
+                        while(*kv == ' ') kv++;
+                        char *colon = strchr(kv, ':');
+                        if(!colon) continue;
+                        *colon = '\0';
+                        char *val = colon + 1;
+                        while(*val == ' ') val++;
+                        if(!strcmp(kv, "Title")) info.title = val;
+                        else if(!strcmp(kv, "Version")) info.version = val;
+                        else if(!strcmp(kv, "SavedVariables")) info.savedVar = val;
+                    }
+                    continue;
+                }
+                info.files.push_back(line);
+            }
+            delete[] buf;
+            if(info.files.empty())
+            {
+                conoutf(CON_WARN, "lua_ui: add-on '%s' has a .toc but no Lua files", dir);
+                continue;
+            }
+            if(info.title.empty()) conoutf("lua_ui: loading add-on '%s'", dir);
+            else conoutf("lua_ui: loading add-on '%s' ('%s' version '%s')", dir, info.title.c_str(), info.version.c_str());
+            // SavedVariables first, so the add-on reads its saved state
+            // at load; a missing file is a fresh add-on (silent).
+            if(!info.savedVar.empty())
+            {
+                char svpath[512];
+                snprintf(svpath, sizeof(svpath), "config/addons/%s.lua", dir);
+                load_script_quiet(svpath);
+            }
+            s_addons.push_back(info);
+            const AddOnInfo &added = s_addons.back();
+            for(size_t fi = 0; fi < added.files.size(); fi++)
+            {
+                char fpath[512];
+                snprintf(fpath, sizeof(fpath), "data/addons/%s/%s", dir, added.files[fi].c_str());
+                if(!load_script(fpath))
+                    conoutf(CON_ERROR, "lua_ui: add-on '%s' failed to load '%s'", dir, added.files[fi].c_str());
+            }
+        }
+        loopv(entries) delete[] entries[i];
     }
 
     // Run one Lua global (no args, no results) under the budget hook and
@@ -768,6 +1146,39 @@ namespace lua_ui
         return true;
     }
 
+    // Phase 4 — the retained Spells panel (data/lua/ui/spells_frame.lua).
+    // Opened from the character sheet's Spells button via
+    // rpg_togglespells (data/menus/rpg.cfg); the CubeScript rpgspells
+    // definition stays intact — the retained panel replaces the entry
+    // point, not the definition.
+    bool open_frame_spells()
+    {
+        ScopedHardwareEvent hwe;
+        if(!init()) { conoutf(CON_ERROR, "lua_ui: could not create Lua state"); return false; }
+        if(!ensure_script("data/lua/ui/spells_frame.lua", spells_script_loaded)) return false;
+        if(!run_global("open_frame_spells"))
+        {
+            conoutf(CON_ERROR, "lua_ui: open_frame_spells not defined in spells_frame.lua");
+            return false;
+        }
+        return true;
+    }
+
+    // Phase 4 — list the loaded add-ons (name, title, version, files).
+    void list_addons()
+    {
+        if(!init()) return;
+        if(s_addons.empty()) { conoutf("lua_ui: no add-ons loaded"); return; }
+        for(size_t i = 0; i < s_addons.size(); i++)
+        {
+            const AddOnInfo &a = s_addons[i];
+            conoutf("lua_ui: add-on '%s' ('%s' version '%s', %d file%s%s%s)",
+                a.name.c_str(), a.title.c_str(), a.version.c_str(),
+                (int)a.files.size(), a.files.size() == 1 ? "" : "s",
+                a.savedVar.empty() ? "" : ", SavedVariables ", a.savedVar.empty() ? "" : a.savedVar.c_str());
+        }
+    }
+
     bool call(const char *func)
     {
         ScopedHardwareEvent hwe;
@@ -818,5 +1229,7 @@ namespace lua_ui
 ICOMMAND(lua_ui_settings, "", (), lua_ui::open_settings());
 ICOMMAND(lua_ui_frame_settings, "", (), lua_ui::open_frame_settings());
 ICOMMAND(lua_ui_frame_input_test, "", (), lua_ui::open_frame_input_test());
+ICOMMAND(lua_ui_frame_spells, "", (), lua_ui::open_frame_spells());
+ICOMMAND(lua_ui_addons, "", (), lua_ui::list_addons());
 ICOMMAND(lua_ui_call, "s", (char *name), lua_ui::call(name));
 ICOMMAND(lua_ui_sandbox, "s", (char *file), lua_ui::run_test_script(file));

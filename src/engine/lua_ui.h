@@ -34,6 +34,16 @@ namespace lua_ui
     // menu wiring is the Phase 4 migration (carry-over (a)).
     bool open_frame_input_test();
 
+    // Phase 4 — open the retained Spells panel
+    // (data/lua/ui/spells_frame.lua). Wired from rpg_togglespells
+    // (data/menus/rpg.cfg); the CubeScript rpgspells definition stays
+    // intact — the retained panel replaces the entry point, not the
+    // definition.
+    bool open_frame_spells();
+
+    // Phase 4 — list the loaded add-ons (lua_ui_addons).
+    void list_addons();
+
     // Phase 2 — drain the deferred frame-event queue (button clicks,
     // slider/checkbox changes queued by the ui_frame emitter during the
     // render pass). Called from menuprocess() inside its

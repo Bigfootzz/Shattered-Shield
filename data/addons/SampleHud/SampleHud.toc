@@ -1,0 +1,4 @@
+## Title: Sample HUD
+## Version: 1.0
+## SavedVariables: SampleHudDB
+main.lua

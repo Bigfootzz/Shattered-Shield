@@ -5,6 +5,7 @@
 #include "rpg/abilities.h"
 #include "rpg/items.h"
 #include "engine.h"
+#include "ui_frame.h"
 #include "version.h"
 
 extern float gtextscale;   // rendertext.cpp: current HUD text scale (save/restore in rpg_hudtext)
@@ -26,7 +27,13 @@ namespace game
     // active. The engine uses it to stop re-grabbing the mouse (and
     // re-enabling relative mode, which warps the cursor to center) on
     // window focus gain while the queue overlay has freed the cursor.
-    bool freezecursor() { return bgqueue_until > lastmillis; }
+    // Phase 4: also true while a Lua HUD frame is active with no panel
+    // open (ui_frame::hud_free_cursor) — the freed-OS-cursor HUD frees
+    // the cursor the same way, so the focus-gain handler must not
+    // re-grab it there either. The SDL motion handler drives the
+    // virtual cursor from the absolute pointer position while this
+    // holds (see main.cpp).
+    bool freezecursor() { return bgqueue_until > lastmillis || ui_frame::hud_free_cursor(); }
     string bgprevmap;
     int respawnent = -1;
     int lasthit = 0, lastspawnattempt = 0;

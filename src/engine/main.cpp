@@ -1067,6 +1067,24 @@ void checkinput()
                     if(!g3d_movecursor(dx, dy)) { game::cursormove(dx, dy); mousemove(dx, dy); }
                     mousemoved = true;
                 }
+                else if(game::freezecursor())
+                {
+                    // Phase 4 freed-OS-cursor HUD (see ui_frame.h:
+                    // hud_free_cursor): the OS cursor is free (BG queue
+                    // overlay, or a HUD frame with no panel open), so no
+                    // relative deltas drive the virtual cursor any more.
+                    // Drive it from the ABSOLUTE pointer position instead,
+                    // so the HUD gui's windowhit/hit-test see the real
+                    // cursor - and keep the world cursor tracking the same
+                    // motion, so gameplay clicks still land where the OS
+                    // cursor is. Mouse-look stays off here (allowmouselook
+                    // is false on RPG maps); on non-RPG maps freezecursor
+                    // only holds for the BG queue, whose overlay owns the
+                    // cursor and ignores the world cursor.
+                    g3d_setcursor(float(event.motion.x)/float(scr_w), float(event.motion.y)/float(scr_h));
+                    game::cursormove(event.motion.xrel, event.motion.yrel);
+                    mousemoved = true;
+                }
                 break;
 
             case SDL_MOUSEBUTTONDOWN:
