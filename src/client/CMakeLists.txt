@@ -9,6 +9,19 @@ if(${WITH_BULLET})
     set(BUILD_EXTRA_LIBS "${BUILD_EXTRA_LIBS};${BULLET_LIBRARIES}")
 endif()
 
+# Lua UI proof-of-concept (Ed, Dec 4): LuaJIT is embedded in the client
+# for the first time. The paths come from -DLUAJIT_INCLUDE_DIRS /
+# -DLUAJIT_LIBRARIES (Windows) or pkg-config (Linux, top-level CMakeLists).
+if(DEFINED LUAJIT_INCLUDE_DIRS AND LUAJIT_INCLUDE_DIRS)
+    include_directories(${LUAJIT_INCLUDE_DIRS})
+    message(STATUS "LuaJIT enabled (${LUAJIT_INCLUDE_DIRS})")
+endif()
+# On Linux pkg-config gives -lluajit, so the library dir must be on the
+# link path (the top-level CMakeLists only adds ENET/UV/YAJL dirs).
+if(DEFINED LUAJIT_LIBRARY_DIRS AND LUAJIT_LIBRARY_DIRS)
+    link_directories(${LUAJIT_LIBRARY_DIRS})
+endif()
+
 if(${BUILD_CC})
     add_definitions(-DRR_USE_CV=1)
 endif()
@@ -43,6 +56,7 @@ set(CLIENT_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/../engine/main
     ${CMAKE_CURRENT_SOURCE_DIR}/../engine/material
     ${CMAKE_CURRENT_SOURCE_DIR}/../engine/menus
+    ${CMAKE_CURRENT_SOURCE_DIR}/../engine/lua_ui
     ${CMAKE_CURRENT_SOURCE_DIR}/../engine/movie
     ${CMAKE_CURRENT_SOURCE_DIR}/../engine/normal
     ${CMAKE_CURRENT_SOURCE_DIR}/../engine/octa
@@ -130,6 +144,7 @@ target_link_libraries(${RR_CLIENT_BINARY}
     ${TOMCRYPT_LIBRARIES}
     ${HTTP_PARSER_LIBRARIES}
     ${YAJL_LIBRARIES}
+    ${LUAJIT_LIBRARIES}
     ${BUILD_EXTRA_LIBS}
     rpg
 )
