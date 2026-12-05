@@ -22,6 +22,7 @@
 #include <map>
 
 struct g3d_gui;
+struct g3d_callback;
 struct Texture;
 
 namespace ui_frame
@@ -55,7 +56,8 @@ namespace ui_frame
         STRATA_TOOLTIP
     };
 
-    // What a frame draws (Phase 1 kinds + Phase 2 interactive kinds).
+    // What a frame draws (Phase 1 kinds + Phase 2 interactive kinds +
+    // Phase 3 scroll kind).
     enum UIFrameKind
     {
         FRAME_PANEL = 0, // root container; textured background, children in rows
@@ -64,7 +66,10 @@ namespace ui_frame
         FRAME_BUTTON,    // framed button (3dgui framed style), OnClick callback
         FRAME_RECT,      // flat color fill; may hold children
         FRAME_SLIDER,    // 3dgui slider bound to a cvar (Phase 2)
-        FRAME_CHECKBOX   // button with checkbox_on/off icon, bound to a cvar (Phase 2)
+        FRAME_CHECKBOX,  // button with checkbox_on/off icon, bound to a cvar (Phase 2)
+        FRAME_SCROLLLIST // scrollable viewport (Phase 3): children in rows,
+                         // clipped to the viewport, wheel scrolls it (the
+                         // engine's named scrollstate, keyed by frame name)
     };
 
     struct UIAnchor
@@ -88,6 +93,20 @@ namespace ui_frame
         // box (set by the solver from the panel's SetSize); frames anchor
         // to it exactly like WoW frames anchor to UIParent.
         static UIFrame *ui_parent();
+        // Phase 3 — the screen root. HUD-style frames anchor to
+        // UIScreen, whose rect is the whole screen in gui px (see
+        // screen_size_gui). UIParent stays panel-sized (Phase 2
+        // decision); UIScreen is the separate root for screen-anchored
+        // frames, so a panel's anchors never move when HUD frames exist.
+        // A frame parented to UIScreen is rendered by the HUD gui (own
+        // 2D gui, noskin, full-screen), not by the panel gui.
+        static UIFrame *ui_screen();
+        // Screen size in gui px, from the HUD gui's scale: the HUD gui
+        // starts at 0.03f like the panel, so basescale is
+        // 0.03*0.025*hudscalefactor(scr_h); the screen is 1/scale gui px
+        // wide and high when the fit is 1 (the HUD content is sized to
+        // exactly the screen, so adjustscale never shrinks it).
+        static bool screen_size_gui(float &w, float &h);
 
         const char *getName() const { return name.c_str(); }
         UIFrame *getParent() const { return parent; }
@@ -155,6 +174,36 @@ namespace ui_frame
         void setOnChangeRef(int ref) { onChangeRef = ref; }
         int getOnChangeRef() const { return onChangeRef; }
 
+        // Phase 3 — more Lua event callbacks, same registry-ref pattern.
+        // OnHover fires with value 1 on enter, 0 on leave; OnDrag fires
+        // once on drop (value 1) after a live drag; OnScroll fires when
+        // a scroll list's offset changes (value = new offset, gui px).
+        void setOnHoverRef(int ref) { onHoverRef = ref; }
+        int getOnHoverRef() const { return onHoverRef; }
+        void setOnDragRef(int ref) { onDragRef = ref; }
+        int getOnDragRef() const { return onDragRef; }
+        void setOnScrollRef(int ref) { onScrollRef = ref; }
+        int getOnScrollRef() const { return onScrollRef; }
+
+        // Phase 3 — visibility, modality, draggability. Invisible frames
+        // are not emitted and never hit-tested (their subtrees either).
+        // A visible modal frame captures input: while one is open, only
+        // frames inside its subtree receive hover/click/drag/scroll.
+        // A draggable frame follows the cursor while held (press, move
+        // past the drag threshold, release); its new anchor offsets are
+        // retained, so the position persists across close/reopen.
+        void setVisible(bool v) { visible = v; }
+        bool isVisible() const { return visible; }
+        void setModal(bool m) { modal = m; }
+        bool isModal() const { return modal; }
+        void setDraggable(bool d) { draggable = d; }
+        bool isDraggable() const { return draggable; }
+
+        // Phase 3 — move the frame by shifting every anchor's offsets
+        // by (dx, dy) FONTW/FONTH units (the drag implementation). The
+        // solver picks the new offsets up on the next frame.
+        void nudge(float dx, float dy);
+
         // Retained per-frame state store (string-keyed; survives
         // close/reopen because the frame itself is retained).
         void setState(const char *key, const char *value);
@@ -211,6 +260,9 @@ namespace ui_frame
         float scale;
         int value;
         int onClickRef, onChangeRef;
+        // Phase 3: more callback refs + input state (see setters above).
+        int onHoverRef, onDragRef, onScrollRef;
+        bool visible, modal, draggable;
         std::map<std::string, std::string> state;
         float rx, ry, rw, rh;
         bool solved;
@@ -267,6 +319,103 @@ namespace ui_frame
     // px and in FONTW/FONTH units). Used by the headless gate; the rects
     // go to a file, not the console, so the proof screenshot stays clean.
     bool testpanel_dump(const char *path);
+
+    // Phase 3 — frame-level input dispatch. The emitter drives the real
+    // gui object, so 3dgui already routes clicks to SLIDER/CHECKBOX/
+    // BUTTON widgets; the dispatcher adds the FRAME layer on top: given
+    // the cursor, find the topmost UIFrame (highest strata, then emitter
+    // draw order) and route hover/click/drag/scroll to it, queuing
+    // FrameEvents the same way Phase 2 does (deferred, drained from
+    // menuprocess() inside a ScopedHardwareEvent).
+    //
+    // Cursor model (project-lead decision, Phase 3): the VIRTUAL GUI
+    // cursor (current menus), NOT a freed OS cursor. On RPG maps the
+    // mouse is already a free cursor (allowmouselook() false), so
+    // camera-spinning is moot where Ed plays, and every menu in the game
+    // already runs on the virtual cursor — freeing the OS cursor would
+    // diverge from all of them and need the focus-gain re-grab extension
+    // (main.cpp:1026) the BG queue overlay needed. The HUD gui only
+    // claims the cursor while it is over a HUD frame (hud_input_armed);
+    // otherwise it is passthrough and motion/clicks flow to the game. A
+    // real gameplay HUD (clickable with no panel open, virtual cursor
+    // frozen) needs the freed-OS-cursor approach (BG queue precedent) —
+    // Phase 4 work, not Phase 3.
+    //
+    // Movement (Phase 3 default, flagged for Ed's final review before
+    // any publish): menus do NOT block movement — the current behavior,
+    // kept unchanged. There is no resetmovement() in this fork (zero
+    // hits in src/), so a movement-blocking mechanism would have to be
+    // built; it is NOT built here. A held movement key keeps moving the
+    // character while a panel (or modal) is open, exactly as with every
+    // CubeScript menu today.
+    //
+    // input_tick() runs once per render pass from each frame gui's
+    // callback (panel / modal / HUD — the first one to run does the
+    // work; re-running in the same frame is idempotent, so no time
+    // guard). It reads the cursor from the winning gui's coords (see
+    // g3d_gui_cursor) and the HUD position from the raw cursor
+    // fractions, updates hover/press/drag/scroll state, and queues
+    // FrameEvents. The emitter consults click_delivers() before it
+    // queues a widget event or writes a bound cvar, so a click that
+    // lands on a lower frame (or outside a modal) never fires.
+    void input_tick();
+    // The frame under the cursor right now (topmost hit), or NULL.
+    UIFrame *hover_frame();
+    // The visible modal frame (highest strata when several), or NULL.
+    UIFrame *modal_frame();
+    // True when the cursor is over a HUD frame and no modal is open —
+    // the HUD gui's allowinput for the next frame. False means the HUD
+    // gui is passthrough: it draws, but claims no cursor and no clicks.
+    bool hud_input_armed();
+    // True when a widget event for f may fire: the press began on f,
+    // the release is over f, and no modal blocks f. Also true when no
+    // press is in progress and f is the hover frame (hover-only use).
+    bool click_delivers(UIFrame *f);
+    // Topmost frame under (x, y) in root's own space (relative to
+    // root's top-left), root included. Strata first, then emitter draw
+    // order (later-drawn wins ties). Invisible frames and modal frames
+    // (rendered by the modal gui, not their parent) are skipped;
+    // scroll-list children are tested with the list's scroll offset
+    // applied and clipped to the viewport.
+    UIFrame *hit_test(UIFrame *root, float x, float y);
+    // Engine scroll offset (gui px) for a scroll-list frame, 0 when the
+    // list has no scrollstate yet. Read through the 3dgui accessor so
+    // the frame layer never touches scrollstate internals.
+    int scroll_offset(UIFrame *f);
+    // Clear press/drag/hover state (close_panel calls this so a press
+    // held across a close cannot deliver to a reopened panel).
+    void reset_input_state();
+    // Write the dispatcher's state to a file (hover/press/drag/modal/
+    // HUD-armed/scroll offsets). Headless-gate diagnostic, like the
+    // rect dump — not console output.
+    bool input_dump(const char *path);
+
+    // The panel / HUD / modal gui callbacks (for the 3dgui noskin check
+    // and the input tick's coordinate-space test: those guis draw no
+    // engine skin — the HUD gui is full-screen, the modal gui is a
+    // centered dialog drawn by the frame layer).
+    g3d_callback *panel_callback();
+    g3d_callback *hud_callback();
+    g3d_callback *modal_callback();
 }
+
+// 3dgui input accessors, defined in src/engine/3dgui.cpp (Phase 3).
+// g3d_gui_cursor: the cursor in the winning gui's coords (hitx/hity,
+// set in that gui's layout pass) plus the winning gui's callback, so
+// the frame layer knows which coordinate space the coords are in
+// (panel / modal / HUD). False when no gui won windowhit. The winning
+// gui's content size is the solver's rect for that gui's frame, so no
+// size is returned here. g3d_gui_buttons: the mousebuttons bitmask
+// (G3D_DOWN/G3D_UP/G3D_PRESSED, iengine.h). g3d_scroll_offset: a named
+// scrollstate's scroll (gui px); 0 when the list has never been laid
+// out, -1 for an empty name. g3d_gui_hud_frame: the HUD gui's
+// adjustscale result (origin + scale); false when the HUD gui is not
+// in guis2d. The HUD cursor mapping must use it, not the raw
+// fractions — the HUD gui's fit is capped by maxscale (0.833 at
+// 720p), so its content renders scaled-down and centered.
+bool g3d_gui_cursor(float &hx, float &hy, void *&cb);
+bool g3d_gui_hud_frame(float &ox, float &oy, float &sx, float &sy);
+int g3d_gui_buttons();
+int g3d_scroll_offset(const char *name);
 
 #endif

@@ -32,16 +32,56 @@
 #include <cmath>
 #include <algorithm>
 
+// The HUD gui's scale: the HUD gui starts at 0.03f like the panel (see
+// HudCallback), so basescale is 0.03*0.025*hudscalefactor. Declared at
+// global scope like 3dgui.cpp:16 does for the same function.
+namespace game { float hudscalefactor(int h); }
+
 namespace ui_frame
 {
     static std::map<std::string, UIFrame*> registry;
     static UIFrame *s_uiParent = NULL;
+    static UIFrame *s_uiScreen = NULL;   // Phase 3: the screen root (full-screen UIParent equivalent)
     static UIFrame *s_panel = NULL;      // the Phase 1 C++ test panel
     static UIFrame *s_openPanel = NULL;  // Phase 2: the currently open panel (test or Lua-built)
     static bool s_cycleDetected = false;
     // Phase 2: deferred Lua events, queued by the emitter during the
     // render pass and drained by lua_ui from menuprocess().
     static std::vector<FrameEvent> s_events;
+    // Phase 3: frame-level input dispatch state (see input_tick()).
+    // The hover frame is the topmost frame under the cursor after modal
+    // gating; the press frame is where the current press began; the
+    // release topmost is the topmost frame at release (this frame only,
+    // read by the emitter's click_delivers() before it is cleared).
+    static UIFrame *s_hoverFrame = NULL;
+    static UIFrame *s_pressFrame = NULL;
+    static UIFrame *s_releaseTopmost = NULL;
+    static int s_pressSpace = 0; // 0 panel, 1 modal, 2 HUD (which root space the press is in)
+    static float s_pressX = 0, s_pressY = 0; // press point, in the press space
+    static bool s_dragLive = false;
+    static UIFrame *s_dragFrame = NULL;
+    static float s_dragGrabOffX = 0, s_dragGrabOffY = 0; // cursor minus frame top-left at press, gui px
+    static bool s_hudArmed = false; // cursor over a HUD frame last tick (and no modal): the HUD gui claims input
+    // input_tick() runs once per render pass, not once per callback.
+    // The tick is called from all three guis' gui() (panel, HUD,
+    // modal), and the drag's nudge reads the solved rect — which
+    // solveTree only refreshes once per frame (in addgui, before the
+    // layout pass). Without this guard the drag nudged once per
+    // callback per frame (2x with no modal open: panel + HUD ticks),
+    // so a dragged frame moved twice the cursor displacement.
+    // addgui() resets it each frame (it runs once per frame, before
+    // the layout pass); the first callback's tick sets it and the
+    // other two skip. The tick already computes all three spaces in
+    // one call, so once per frame is sufficient.
+    static bool s_inputTickDone = false;
+    // The HUD gui's scale: the HUD gui starts at 0.03f like the panel
+    // (see HudCallback), so basescale is 0.03*0.025*hudscalefactor.
+    // (Declared at global scope, above namespace ui_frame, like
+    // 3dgui.cpp:16 does for the same function.)
+    static std::map<std::string, int> s_lastScroll; // scroll-list name -> last seen engine offset
+    // Drag threshold, gui px (the engine's inventory drag uses 12 screen
+    // px; at the panel's scale 12 gui px is the same order).
+    static const float DRAG_THRESHOLD = 12.0f;
 
     // ------------------------------------------------------------------
     // UIFrame
@@ -54,6 +94,8 @@ namespace ui_frame
         color(0xFFFFFF), fillColor(0x14141C),
         minVal(0), maxVal(100), scale(1.0f), value(0),
         onClickRef(-1), onChangeRef(-1),
+        onHoverRef(-1), onDragRef(-1), onScrollRef(-1),
+        visible(true), modal(false), draggable(false),
         rx(0), ry(0), rw(0), rh(0),
         solved(false), solveState(0), cycleReported(false)
     {
@@ -80,6 +122,25 @@ namespace ui_frame
     {
         if(!s_uiParent) s_uiParent = new UIFrame("UIParent", NULL);
         return s_uiParent;
+    }
+
+    UIFrame *UIFrame::ui_screen()
+    {
+        if(!s_uiScreen) s_uiScreen = new UIFrame("UIScreen", NULL);
+        return s_uiScreen;
+    }
+
+    bool UIFrame::screen_size_gui(float &w, float &h)
+    {
+        if(scr_w <= 0 || scr_h <= 0) return false;
+        float aspect = forceaspect ? 1.0f/forceaspect : float(scr_h)/float(scr_w);
+        float basescale = 0.03f * 0.025f * game::hudscalefactor(scr_h);
+        if(basescale <= 0 || aspect <= 0) return false;
+        // The HUD gui's content is sized to exactly the screen, so the
+        // adjustscale fit is 1 and the screen is 1/scale gui px across.
+        w = 1.0f/(aspect*basescale);
+        h = 1.0f/basescale;
+        return true;
     }
 
     void UIFrame::setPoint(UIAnchorPoint point, UIFrame *relativeTo, UIAnchorPoint relPoint, float x, float y)
@@ -125,8 +186,19 @@ namespace ui_frame
             case FRAME_RECT: return "rect";
             case FRAME_SLIDER: return "slider";
             case FRAME_CHECKBOX: return "checkbox";
+            case FRAME_SCROLLLIST: return "scrolllist";
         }
         return "?";
+    }
+
+    // Shift every anchor's offsets by (dx, dy) FONTW/FONTH units. The
+    // drag implementation moves a frame by shifting its anchors, so a
+    // single TOPLEFT anchor moves exactly and a multi-anchor frame keeps
+    // its shape. Called from the input tick (render pass); the solver
+    // picks the new offsets up on the next frame.
+    void UIFrame::nudge(float dx, float dy)
+    {
+        for(size_t i = 0; i < anchors.size(); i++) { anchors[i].x += dx; anchors[i].y += dy; }
     }
 
     void UIFrame::setState(const char *key, const char *value)
@@ -205,6 +277,12 @@ namespace ui_frame
             // solved width only matters for the container-width strut and
             // the row math: keep an explicit SetSize, default 36x1.
             if(!hasSize) { sizeW = 36.0f; sizeH = 1.0f; hasSize = true; }
+        }
+        else if(kind == FRAME_SCROLLLIST)
+        {
+            // A scroll list is a fixed viewport: keep an explicit
+            // SetSize, default 18x6 (viewport 6 rows of 1 FONTH).
+            if(!hasSize) { sizeW = 18.0f; sizeH = 6.0f; hasSize = true; }
         }
     }
 
@@ -342,19 +420,22 @@ namespace ui_frame
         return true;
     }
 
-    static bool reachesUIParent(UIFrame *f)
+    static bool reachesRoot(UIFrame *f, UIFrame *root)
     {
         for(int guard = 0; f && guard < 1024; guard++)
         {
-            if(f == s_uiParent) return true;
+            if(f == root) return true;
             f = f->getParent();
         }
         return false;
     }
 
+    static bool reachesUIParent(UIFrame *f) { return reachesRoot(f, s_uiParent); }
+
     bool UIFrame::solveTree(bool log)
     {
         if(!s_uiParent) ui_parent();
+        if(!s_uiScreen) ui_screen();
         // Content sizes first (font-dependent), then a clean DFS.
         for(std::map<std::string, UIFrame*>::iterator it = registry.begin(); it != registry.end(); ++it)
         {
@@ -371,11 +452,21 @@ namespace ui_frame
         s_uiParent->setSolvedRect(0, 0, pw, ph);
         s_uiParent->solveState = 2;
         s_uiParent->solved = true;
+        // Phase 3: UIScreen spans the whole screen in gui px, so frames
+        // that anchor to it see the screen (HUD-style frames). It is
+        // solved even with no panel open — a HUD must not depend on a
+        // panel being up. UIParent is untouched by this: panel anchors
+        // still see the panel box.
+        float sw = 0, sh = 0;
+        if(screen_size_gui(sw, sh)) s_uiScreen->setSolvedRect(0, 0, sw, sh);
+        else s_uiScreen->setSolvedRect(0, 0, 0, 0);
+        s_uiScreen->solveState = 2;
+        s_uiScreen->solved = true;
         bool ok = true;
         for(std::map<std::string, UIFrame*>::iterator it = registry.begin(); it != registry.end(); ++it)
         {
             UIFrame *f = it->second;
-            if(f == s_uiParent || !reachesUIParent(f)) continue;
+            if(f == s_uiParent || f == s_uiScreen || (!reachesUIParent(f) && !reachesRoot(f, s_uiScreen))) continue;
             if(!solveFrame(f, log)) ok = false;
         }
         if(log) conoutf("ui_frame: solved tree (%s)", ok ? "no cycles" : "CYCLE DETECTED");
@@ -458,6 +549,397 @@ namespace ui_frame
     }
 
     // ------------------------------------------------------------------
+    // Phase 3 — frame-level input dispatch (hit-testing, modal capture,
+    // drag, scroll). See ui_frame.h for the cursor/movement decisions.
+    // The callbacks (below) call input_tick() once per render pass, in
+    // the first callback to run; re-running in the same frame is
+    // idempotent (every transition is edge-triggered), so no time guard.
+    // ------------------------------------------------------------------
+
+    // Emitter order within a container: rows sorted by (rectY, rectX),
+    // children drawn in that order; a parent draws before its children.
+    static void sort_emitter_order(std::vector<UIFrame*> &kids)
+    {
+        std::sort(kids.begin(), kids.end(), [](UIFrame *a, UIFrame *b)
+        {
+            if(fabsf(a->rectY() - b->rectY()) > 0.5f) return a->rectY() < b->rectY();
+            return a->rectX() < b->rectX();
+        });
+    }
+
+    int scroll_offset(UIFrame *f)
+    {
+        if(!f) return 0;
+        int off = g3d_scroll_offset(f->getName());
+        return off > 0 ? off : 0;
+    }
+
+    static bool effectively_visible(UIFrame *f)
+    {
+        for(int guard = 0; f && guard < 1024; guard++)
+        {
+            if(!f->isVisible()) return false;
+            f = f->getParent();
+        }
+        return true;
+    }
+
+    UIFrame *modal_frame()
+    {
+        UIFrame *best = NULL;
+        for(std::map<std::string, UIFrame*>::iterator it = registry.begin(); it != registry.end(); ++it)
+        {
+            UIFrame *f = it->second;
+            if(!f->isModal() || !effectively_visible(f)) continue;
+            if(!best || f->getStrata() > best->getStrata()) best = f;
+        }
+        return best;
+    }
+
+    static bool is_in_subtree(UIFrame *f, UIFrame *root)
+    {
+        for(int guard = 0; f && guard < 1024; guard++)
+        {
+            if(f == root) return true;
+            f = f->getParent();
+        }
+        return false;
+    }
+
+    // Recursive topmost search. (x, y) are in `container`'s own space
+    // (relative to container's top-left). `best` is updated in place: a
+    // candidate replaces it on strictly higher strata, or on equal
+    // strata when visited later (later-drawn wins ties, matching the
+    // emitter, which draws parents before children and rows top-down).
+    // NOTE: every frame's rect is ABSOLUTE (the solver accumulates the
+    // parent chain — see solveOne), so a child's rect relative to the
+    // container is (child.rx - container.rx, child.ry - container.ry);
+    // using the raw rect as parent-relative would misplace every nested
+    // frame (UpperBox, scroll rows, modal children).
+    static void hit_test_into(UIFrame *container, float x, float y, UIFrame *&best)
+    {
+        std::vector<UIFrame*> kids = container->getChildren();
+        sort_emitter_order(kids);
+        float cx = container->rectX(), cy = container->rectY();
+        for(size_t i = 0; i < kids.size(); i++)
+        {
+            UIFrame *c = kids[i];
+            // Modal frames are hit-tested in modal space, not their
+            // parent's — and invisible frames (and their subtrees) never.
+            if(!c->isVisible() || c->isModal()) continue;
+            float relX = c->rectX() - cx, relY = c->rectY() - cy;
+            if(x < relX || x >= relX+c->rectW() || y < relY || y >= relY+c->rectH()) continue;
+            // A child under the cursor is drawn on top of its parent,
+            // so it beats an ancestor as `best` regardless of strata
+            // (is_in_subtree(c, best): best is c or an ancestor of c);
+            // strata only decides among non-ancestors (siblings). The
+            // old `>=` alone broke modal children: the modal root is
+            // DIALOG while its children are MEDIUM, so no child could
+            // ever replace it and modalHit was always the modal itself
+            // — the ModalClose press recorded the modal, so
+            // click_delivers(button) never held and its OnClick never
+            // fired (the engine button still showed pressed/red).
+            if(!best || is_in_subtree(c, best) || c->getStrata() >= best->getStrata()) best = c;
+            if(c->getKind() == FRAME_SCROLLLIST)
+            {
+                // Clipped to the viewport (checked above: the point is
+                // inside c's rect) and scrolled: children are shifted
+                // up by the engine scroll offset, so test them at y +
+                // scroll (the cursor is further down the content).
+                hit_test_into(c, x - relX, y - relY + scroll_offset(c), best);
+            }
+            else hit_test_into(c, x - relX, y - relY, best);
+        }
+    }
+
+    UIFrame *hit_test(UIFrame *root, float x, float y)
+    {
+        if(!root || !root->isVisible()) return NULL;
+        if(x < 0 || x >= root->rectW() || y < 0 || y >= root->rectH()) return NULL;
+        UIFrame *best = root;
+        hit_test_into(root, x, y, best);
+        return best;
+    }
+
+    UIFrame *hover_frame() { return s_hoverFrame; }
+    bool hud_input_armed() { return s_hudArmed; }
+
+    static bool modal_allows(UIFrame *f)
+    {
+        UIFrame *m = modal_frame();
+        return !m || is_in_subtree(f, m);
+    }
+
+    // True while the current press began on f (used for slider drags,
+    // which write continuously while held, not just on release).
+    static bool press_began_on(UIFrame *f)
+    {
+        return f && s_pressFrame == f && modal_allows(f);
+    }
+
+    bool click_delivers(UIFrame *f)
+    {
+        return f && s_pressFrame == f && s_releaseTopmost == f && modal_allows(f);
+    }
+
+    void reset_input_state()
+    {
+        s_hoverFrame = NULL;
+        s_pressFrame = NULL;
+        s_releaseTopmost = NULL;
+        s_dragLive = false;
+        s_dragFrame = NULL;
+        s_hudArmed = false;
+    }
+
+    // Rendered position of f relative to `root`'s top-left. Every
+    // frame's rect is ABSOLUTE (the solver accumulates the parent
+    // chain), so the position relative to `root` is just the difference
+    // — except scroll-list ancestors, whose children render shifted up
+    // by the engine scroll offset. Used for the drag grab offset, so a
+    // dragged frame follows the cursor rigidly.
+    static void absolute_rect(UIFrame *f, UIFrame *root, float &ax, float &ay)
+    {
+        ax = f->rectX() - root->rectX();
+        ay = f->rectY() - root->rectY();
+        for(int guard = 0; f && f != root && guard < 1024; guard++)
+        {
+            UIFrame *p = f->getParent();
+            if(p && p->getKind() == FRAME_SCROLLLIST) ay -= scroll_offset(p);
+            f = p;
+        }
+    }
+
+    // Cursor position in one of the three root spaces. Panel/modal come
+    // from the winning gui's coords (only valid when that gui won
+    // windowhit — the cursor is over it); HUD comes from the raw cursor
+    // fractions converted with the HUD gui's own origin/scale (see the
+    // space-2 branch: the fraction mapping alone is wrong when the
+    // HUD gui's fit is capped by maxscale). space: 0 panel, 1 modal,
+    // 2 HUD.
+    static bool cursor_in_space(int space, float hx, float hy, void *winnerCb, float &x, float &y)
+    {
+        if(space == 0)
+        {
+            if(winnerCb != (void*)panel_callback() || !s_openPanel) return false;
+            x = hx + s_openPanel->rectW()/2; y = hy + s_openPanel->rectH();
+            return true;
+        }
+        if(space == 1)
+        {
+            UIFrame *m = modal_frame();
+            if(winnerCb != (void*)modal_callback() || !m) return false;
+            x = hx + m->rectW()/2; y = hy + m->rectH();
+            return true;
+        }
+        // HUD: convert the raw cursor fractions with the HUD gui's own
+        // adjustscale result (origin + scale), NOT the fraction mapping
+        // (cursor*screen) — that is only exact when the HUD gui's fit
+        // is 1, but maxscale caps it (0.833 at 720p), so the content
+        // renders scaled-down and centered. The fraction mapping put
+        // the cursor ~160 gui px off in HUD space and the HUD frame
+        // never hit-tested. Falls back to the fraction mapping when
+        // the HUD gui is not in guis2d (no HUD frames visible).
+        float cx = 0.5f, cy = 0.5f;
+        g3d_cursorpos(cx, cy);
+        float sw = 0, sh = 0;
+        if(!UIFrame::screen_size_gui(sw, sh)) return false;
+        float ox = 0, oy = 0, sx = 0, sy = 0;
+        if(g3d_gui_hud_frame(ox, oy, sx, sy) && sx > 0 && sy > 0)
+        {
+            x = (cx - ox)/sx + sw/2; y = (cy - oy)/sy + sh;
+        }
+        else { x = cx*sw; y = cy*sh; }
+        return true;
+    }
+
+    void input_tick()
+    {
+        // Once per render pass (see s_inputTickDone above).
+        if(s_inputTickDone) return;
+        s_inputTickDone = true;
+        // Cursor, per space. The winning gui's coords (hitx/hity) are
+        // from this frame's layout pass; the HUD position is from the
+        // raw cursor fractions.
+        float hx = 0, hy = 0; void *winnerCb = NULL;
+        bool haveGuiCursor = g3d_gui_cursor(hx, hy, winnerCb);
+        int buttons = g3d_gui_buttons();
+        bool down = (buttons & G3D_DOWN) != 0;
+        bool up = (buttons & G3D_UP) != 0;
+        bool pressed = (buttons & G3D_PRESSED) != 0;
+
+        UIFrame *modal = modal_frame();
+        UIFrame *screen = UIFrame::ui_screen();
+
+        // Hit-test each space the cursor could be in.
+        UIFrame *panelHit = NULL, *modalHit = NULL, *hudHit = NULL;
+        float panelX = 0, panelY = 0, modalX = 0, modalY = 0, hudX = 0, hudY = 0;
+        if(cursor_in_space(0, hx, hy, winnerCb, panelX, panelY) && s_openPanel)
+            panelHit = hit_test(s_openPanel, panelX, panelY);
+        if(cursor_in_space(1, hx, hy, winnerCb, modalX, modalY) && modal)
+            modalHit = hit_test(modal, modalX, modalY);
+        if(cursor_in_space(2, hx, hy, winnerCb, hudX, hudY))
+            hudHit = hit_test(screen, hudX, hudY);
+
+        // Effective hover: the modal captures everything when open; the
+        // panel occludes the HUD when it won windowhit; otherwise the
+        // HUD (winner is the HUD gui, or none — cursor over empty space
+        // or a HUD frame).
+        UIFrame *hover = NULL;
+        if(modal) hover = modalHit;
+        else if(haveGuiCursor && winnerCb == (void*)panel_callback()) hover = panelHit;
+        else hover = hudHit;
+
+        // HUD arming for the next frame: the cursor is over a real HUD
+        // frame (a child of UIScreen — NOT UIScreen itself, whose rect
+        // is the whole screen: arming on the root would let the
+        // full-screen HUD gui win windowhit over empty space and eat
+        // game clicks) and neither the panel nor a modal claims it.
+        s_hudArmed = !modal && hudHit != NULL && hudHit != UIFrame::ui_screen() && winnerCb != (void*)panel_callback() && winnerCb != (void*)modal_callback();
+
+        // Hover change -> OnHover leave/enter (deferred, like all events).
+        if(hover != s_hoverFrame)
+        {
+            if(s_hoverFrame && s_hoverFrame->getOnHoverRef() >= 0)
+                queue_frame_event(s_hoverFrame, s_hoverFrame->getOnHoverRef(), 0);
+            s_hoverFrame = hover;
+            if(s_hoverFrame && s_hoverFrame->getOnHoverRef() >= 0)
+                queue_frame_event(s_hoverFrame, s_hoverFrame->getOnHoverRef(), 1);
+        }
+
+        // A release from the previous tick clears the press state now
+        // that the emitter has read it (the emitter runs after the tick
+        // in the same render pass, so the state must survive until then;
+        // the frame after the release, no button is held and no edge is
+        // pending, so this clears it).
+        if(!pressed && !down && !up && s_pressFrame)
+        {
+            s_pressFrame = NULL; s_releaseTopmost = NULL;
+            s_dragLive = false; s_dragFrame = NULL;
+        }
+
+        // Press: record the frame + the space + the grab offset.
+        if(down && !s_pressFrame && hover)
+        {
+            s_pressFrame = hover;
+            // Which space is the press frame in? The modal subtree is
+            // modal space; a UIScreen descendant is HUD space; else
+            // panel space.
+            if(modal && is_in_subtree(hover, modal)) s_pressSpace = 1;
+            else if(is_in_subtree(hover, screen)) s_pressSpace = 2;
+            else s_pressSpace = 0;
+            float px = 0, py = 0;
+            if(cursor_in_space(s_pressSpace, hx, hy, winnerCb, px, py))
+            {
+                s_pressX = px; s_pressY = py;
+                UIFrame *root = s_pressSpace == 1 ? modal : (s_pressSpace == 2 ? screen : s_openPanel);
+                float ax = 0, ay = 0;
+                absolute_rect(hover, root, ax, ay);
+                s_dragGrabOffX = px - ax; s_dragGrabOffY = py - ay;
+            }
+            else { s_pressX = 0; s_pressY = 0; s_dragGrabOffX = 0; s_dragGrabOffY = 0; }
+            s_dragLive = false; s_dragFrame = NULL;
+        }
+
+        // Drag: past the threshold, the press frame (if draggable) goes
+        // live and follows the cursor; its new anchor offsets are
+        // retained, so the position persists.
+        if(pressed && s_pressFrame && !s_dragLive && s_pressFrame->isDraggable())
+        {
+            float cx = 0, cy = 0;
+            if(cursor_in_space(s_pressSpace, hx, hy, winnerCb, cx, cy))
+            {
+                float dx = cx - s_pressX, dy = cy - s_pressY;
+                if(dx*dx + dy*dy > DRAG_THRESHOLD*DRAG_THRESHOLD)
+                {
+                    s_dragLive = true;
+                    s_dragFrame = s_pressFrame;
+                }
+            }
+        }
+        if(s_dragLive && s_dragFrame && pressed)
+        {
+            float cx = 0, cy = 0;
+            if(cursor_in_space(s_pressSpace, hx, hy, winnerCb, cx, cy))
+            {
+                UIFrame *root = s_pressSpace == 1 ? modal_frame() : (s_pressSpace == 2 ? UIFrame::ui_screen() : s_openPanel);
+                if(root)
+                {
+                    float ax = 0, ay = 0;
+                    absolute_rect(s_dragFrame, root, ax, ay);
+                    float wantX = cx - s_dragGrabOffX, wantY = cy - s_dragGrabOffY;
+                    s_dragFrame->nudge((wantX - ax)/FONTW, (wantY - ay)/FONTH);
+                }
+            }
+        }
+
+        // Release: a live drag drops (OnDrag, no click); otherwise a
+        // click on the press frame — for non-widget frames queued here,
+        // for BUTTON/CHECKBOX/SLIDER queued by the emitter, which
+        // consults click_delivers() (the press state survives until the
+        // next tick, so the emitter still sees it).
+        if(up && s_pressFrame)
+        {
+            s_releaseTopmost = hover;
+            if(s_dragLive)
+            {
+                if(s_dragFrame && s_dragFrame->getOnDragRef() >= 0)
+                    queue_frame_event(s_dragFrame, s_dragFrame->getOnDragRef(), 1);
+            }
+            else if(s_releaseTopmost == s_pressFrame)
+            {
+                UIFrameKind k = s_pressFrame->getKind();
+                if(k != FRAME_BUTTON && k != FRAME_CHECKBOX && k != FRAME_SLIDER && s_pressFrame->getOnClickRef() >= 0)
+                    queue_frame_event(s_pressFrame, s_pressFrame->getOnClickRef(), 1);
+            }
+        }
+
+        // Scroll: a scroll list's engine offset changed -> OnScroll
+        // with the new offset. (The wheel handler in menukey updates
+        // the offset at keypress time; the tick sees it on the next
+        // render pass.)
+        for(std::map<std::string, UIFrame*>::iterator it = registry.begin(); it != registry.end(); ++it)
+        {
+            UIFrame *f = it->second;
+            if(f->getKind() != FRAME_SCROLLLIST || !effectively_visible(f)) continue;
+            int off = scroll_offset(f);
+            std::map<std::string, int>::iterator lit = s_lastScroll.find(f->getName());
+            int last = lit == s_lastScroll.end() ? 0 : lit->second;
+            if(off != last)
+            {
+                s_lastScroll[f->getName()] = off;
+                if(f->getOnScrollRef() >= 0) queue_frame_event(f, f->getOnScrollRef(), off);
+            }
+        }
+    }
+
+    bool input_dump(const char *path)
+    {
+        if(!path || !path[0]) return false;
+        FILE *fp = fopen(path, "w");
+        if(!fp)
+        {
+            conoutf(CON_ERROR, "ui_frame: could not write %s", path);
+            return false;
+        }
+        UIFrame *modal = modal_frame();
+        fprintf(fp, "hover=%s\n", s_hoverFrame ? s_hoverFrame->getName() : "(none)");
+        fprintf(fp, "press=%s\n", s_pressFrame ? s_pressFrame->getName() : "(none)");
+        fprintf(fp, "releaseTopmost=%s\n", s_releaseTopmost ? s_releaseTopmost->getName() : "(none)");
+        fprintf(fp, "dragLive=%d dragFrame=%s\n", s_dragLive ? 1 : 0, s_dragFrame ? s_dragFrame->getName() : "(none)");
+        fprintf(fp, "modal=%s\n", modal ? modal->getName() : "(none)");
+        fprintf(fp, "hudArmed=%d\n", s_hudArmed ? 1 : 0);
+        for(std::map<std::string, UIFrame*>::iterator it = registry.begin(); it != registry.end(); ++it)
+        {
+            UIFrame *f = it->second;
+            if(f->getKind() != FRAME_SCROLLLIST) continue;
+            fprintf(fp, "scroll %s=%d\n", f->getName(), scroll_offset(f));
+        }
+        fclose(fp);
+        return true;
+    }
+
+    // ------------------------------------------------------------------
     // Renderer: g3d_callback driving the real `gui` object
     // ------------------------------------------------------------------
 
@@ -521,12 +1003,32 @@ namespace ui_frame
         g.slider(val, f->getMinVal(), f->getMaxVal(), f->getColor(), label);
         if(val != oldval)
         {
-            float nv = float(val) / f->getScale();
-            set_cvar_float(f->getBoundVar(), nv);
-            f->setValue(val);
-            if(f->getOnChangeRef() >= 0) queue_frame_event(f, f->getOnChangeRef(), val);
+            // Phase 3: the value only writes back when the press began
+            // on this slider (topmost frame at press time, modal
+            // allowing). A press on a higher frame overlapping the
+            // slider, or outside an open modal, moves the thumb for one
+            // frame but never writes the cvar — the next frame the
+            // slider re-reads the live value. This keeps the engine's
+            // click-to-jump-on-press behavior (carry-over (b), Ed's
+            // review) for real presses.
+            if(press_began_on(f))
+            {
+                float nv = float(val) / f->getScale();
+                set_cvar_float(f->getBoundVar(), nv);
+                f->setValue(val);
+                if(f->getOnChangeRef() >= 0) queue_frame_event(f, f->getOnChangeRef(), val);
+            }
+            else f->setValue(oldval);
         }
         else f->setValue(val);
+    }
+
+    // Lighten a 0xRRGGBB fill 35% toward white (hover highlight).
+    static int lighten_fill(int color)
+    {
+        int r = (color >> 16) & 0xFF, g = (color >> 8) & 0xFF, b = color & 0xFF;
+        r += (255 - r) * 35 / 100; g += (255 - g) * 35 / 100; b += (255 - b) * 35 / 100;
+        return (r << 16) | (g << 8) | b;
     }
 
     static void emitFrame(g3d_gui &g, UIFrame *f)
@@ -545,10 +1047,14 @@ namespace ui_frame
                 // to menuprocess, never called during the render pass).
                 // Rollover mirrors guibutton so the harness can confirm
                 // the cursor is over this widget (rpgtestguistate).
+                // Phase 3: the event only queues when the frame layer
+                // says the click delivers (press began on this button,
+                // release over it, no modal blocking it) — a click on a
+                // lower frame, or outside an open modal, never fires.
                 int ret = g.button(f->getText(), f->getColor(), NULL, 0, true); // framed
                 if(ret&G3D_UP)
                 {
-                    if(f->getOnClickRef() >= 0) queue_frame_event(f, f->getOnClickRef(), 1);
+                    if(f->getOnClickRef() >= 0 && click_delivers(f)) queue_frame_event(f, f->getOnClickRef(), 1);
                 }
                 else if(ret&G3D_ROLLOVER) alias("guirollovername", f->getName());
                 break;
@@ -560,16 +1066,21 @@ namespace ui_frame
                 // (the cvar write happens here, in the render pass, exactly
                 // like guicheckbox's updateval; the Lua OnValueChanged
                 // callback is deferred like a button click).
+                // Phase 3: the toggle only happens when the click
+                // delivers (see FRAME_BUTTON above).
                 float cur = 0;
                 get_cvar_float(f->getBoundVar(), cur);
                 bool enabled = cur != 0;
                 int ret = g.button(f->getText(), f->getColor(), enabled ? "checkbox_on" : "checkbox_off");
                 if(ret&G3D_UP)
                 {
-                    bool nv = !enabled;
-                    set_cvar_float(f->getBoundVar(), nv ? 1.0f : 0.0f);
-                    f->setChecked(nv);
-                    if(f->getOnChangeRef() >= 0) queue_frame_event(f, f->getOnChangeRef(), nv ? 1 : 0);
+                    if(click_delivers(f))
+                    {
+                        bool nv = !enabled;
+                        set_cvar_float(f->getBoundVar(), nv ? 1.0f : 0.0f);
+                        f->setChecked(nv);
+                        if(f->getOnChangeRef() >= 0) queue_frame_event(f, f->getOnChangeRef(), nv ? 1 : 0);
+                    }
                 }
                 else
                 {
@@ -584,13 +1095,30 @@ namespace ui_frame
                 // could not split it out — draw it inline as a fallback.
                 emitSlider(g, f);
                 break;
+            case FRAME_SCROLLLIST:
+            {
+                // Phase 3: a real engine scroll region (guiscroll),
+                // keyed by the frame name. The viewport is the frame's
+                // solved size; the wheel handler in menukey scrolls it
+                // when the cursor is over the viewport (the same path as
+                // the Spells panel). The scroll offset is engine state,
+                // retained across close/reopen; OnScroll fires from the
+                // input tick when it changes.
+                g.scrollbegin(f->getName(), f->rectH()/FONTH, f->rectW()/FONTW);
+                emitRows(g, f);
+                g.scrollend();
+                break;
+            }
             case FRAME_RECT:
             case FRAME_PANEL:
             default:
                 // Flat fill over this list's box (recorded in the layout
-                // pass), then children in rows over it.
+                // pass), then children in rows over it. Phase 3: a
+                // hovered frame that opted into OnHover gets a lightened
+                // fill, so the hover is visible (the proof panel's status
+                // text records it too).
                 g.pushlist();
-                g.background(f->getFillColor());
+                g.background(f == hover_frame() && f->getOnHoverRef() >= 0 ? lighten_fill(f->getFillColor()) : f->getFillColor());
                 emitRows(g, f);
                 g.poplist();
                 break;
@@ -605,12 +1133,26 @@ namespace ui_frame
     static void emitRows(g3d_gui &g, UIFrame *container)
     {
         std::vector<UIFrame *> kids = container->getChildren();
+        // Phase 3: invisible frames are not part of the flow, and modal
+        // frames are rendered by the modal gui, not their parent — so
+        // neither contributes rows (or negative gaps) here.
+        std::vector<UIFrame *> vis;
+        for(size_t i = 0; i < kids.size(); i++)
+            if(kids[i]->isVisible() && !kids[i]->isModal()) vis.push_back(kids[i]);
+        kids.swap(vis);
         std::sort(kids.begin(), kids.end(), [](UIFrame *a, UIFrame *b)
         {
             if(fabsf(a->rectY() - b->rectY()) > 0.5f) return a->rectY() < b->rectY();
             return a->rectX() < b->rectX();
         });
-        float prevBottom = 0;
+        // NOTE: every frame's rect is ABSOLUTE (the solver accumulates
+        // the parent chain), so the row bookkeeping starts at the
+        // container's own absolute top-left — starting at 0 would
+        // inflate the first row's gap by the container's offset and
+        // misplace every nested frame (Phase 2 had no nested
+        // containers, so 0 was correct there; the input-test panel is
+        // the first to nest them).
+        float prevBottom = container->rectY();
         size_t i = 0;
         while(i < kids.size())
         {
@@ -648,7 +1190,7 @@ namespace ui_frame
             }
             g.pushlist();
             if(rowH > 0.5f) g.strut(rowH / FONTH); // force the row height
-            float prevRight = 0;
+            float prevRight = container->rectX();
             for(size_t k = i; k < j; k++)
             {
                 float gapx = kids[k]->rectX() - prevRight;
@@ -665,7 +1207,10 @@ namespace ui_frame
             prevBottom = rowY + rowH;
             i = j;
         }
-        float tail = container->rectH() - prevBottom;
+        // Tail: the container's absolute bottom minus the content's
+        // absolute bottom (same absolute-rect note as above — using the
+        // bare rectH would under-fill every nested container).
+        float tail = (container->rectY() + container->rectH()) - prevBottom;
         if(tail > 0.5f) g.space(tail / FONTH);
         if(container->rectW() > 0.5f) g.strut(container->rectW() / FONTW); // force the container width
     }
@@ -677,7 +1222,7 @@ namespace ui_frame
     {
         void gui(g3d_gui &g, bool firstpass)
         {
-            (void)firstpass; // identical emission in layout and render passes
+            if(!firstpass) input_tick();
             if(!s_openPanel) return;
             if(!s_panelTex) s_panelTex = textureload("packages/ui/rpg/windows/window_dark.png", 0, true, false);
             g.start(s_openTime, 0.03f);
@@ -688,12 +1233,98 @@ namespace ui_frame
     };
     static PanelCallback s_callback;
 
+    // Phase 3 — the HUD gui: screen-anchored frames (children of
+    // UIScreen), rendered as their own 2D gui so they have their own
+    // scale/origin/windowhit and render with no panel open. Noskin (the
+    // 3dgui noskin check, via hud_callback): a full-screen skin would
+    // frame the whole screen and its margins would break the exact
+    // full-screen fit. starttime 0: no fade-in (a HUD must not scale
+    // in over 300 ms — during the fade passthrough is true and the gui
+    // could not win windowhit). allowinput is the HUD arming from the
+    // last input tick: true only while the cursor is over a HUD frame,
+    // so otherwise this gui is passthrough and motion/clicks flow to
+    // the game.
+    struct HudCallback : g3d_callback
+    {
+        void gui(g3d_gui &g, bool firstpass)
+        {
+            if(!firstpass) input_tick();
+            UIFrame *screen = UIFrame::ui_screen();
+            bool any = false;
+            for(size_t i = 0; i < screen->getChildren().size(); i++)
+                if(screen->getChildren()[i]->isVisible()) { any = true; break; }
+            if(!any) return;
+            g.start(0, 0.03f, NULL, hud_input_armed());
+            emitRows(g, screen);
+            g.end();
+        }
+    };
+    static HudCallback s_hudCallback;
+
+    // Phase 3 — the modal gui: the visible modal frame, rendered as its
+    // own 2D gui so it centers on the screen and layers above the
+    // panel (its g3d_addgui origin is the camera, distance 0, so it
+    // sorts first for windowhit and draws last). Noskin, no fade, and
+    // it always claims input while open — it is a modal. The panel
+    // texture is its background, like the panel gui.
+    struct ModalCallback : g3d_callback
+    {
+        void gui(g3d_gui &g, bool firstpass)
+        {
+            if(!firstpass) input_tick();
+            UIFrame *modal = modal_frame();
+            if(!modal) return;
+            if(!s_panelTex) s_panelTex = textureload("packages/ui/rpg/windows/window_dark.png", 0, true, false);
+            g.start(0, 0.03f);
+            if(s_panelTex && s_panelTex != notexture) g.backgroundtex(s_panelTex);
+            emitRows(g, modal);
+            g.end();
+        }
+    };
+    static ModalCallback s_modalCallback;
+
+    g3d_callback *panel_callback() { return &s_callback; }
+    g3d_callback *hud_callback() { return &s_hudCallback; }
+    g3d_callback *modal_callback() { return &s_modalCallback; }
+
     void addgui()
     {
-        if(!s_openPanel) return;
+        // New frame: the input tick may run again (see s_inputTickDone).
+        s_inputTickDone = false;
         UIFrame::solveTree(false);
-        static vec origin(0.5f, 0.5f, 0);
-        g3d_addgui(&s_callback, origin, GUI_2D | GUI_FOLLOW);
+        if(s_openPanel)
+        {
+            static vec origin(0.5f, 0.5f, 0);
+            g3d_addgui(&s_callback, origin, GUI_2D | GUI_FOLLOW);
+        }
+        // Phase 3: the HUD gui is registered whenever a visible HUD
+        // frame exists (even with no panel open — a HUD must not depend
+        // on a panel being up). GUI_BOTTOM gives it distance 1e16, so
+        // it sorts last for windowhit (the panel/modal win over their
+        // own areas first) and draws first (behind them). The origin is
+        // overwritten by adjustscale for 2D guis; only the distance
+        // (sort order) uses it.
+        UIFrame *screen = UIFrame::ui_screen();
+        bool hudVisible = false;
+        for(size_t i = 0; i < screen->getChildren().size(); i++)
+            if(screen->getChildren()[i]->isVisible()) { hudVisible = true; break; }
+        if(hudVisible)
+        {
+            static vec hudOrigin(0.5f, 0.5f, 0);
+            g3d_addgui(&s_hudCallback, hudOrigin, GUI_2D | GUI_FOLLOW | GUI_BOTTOM);
+        }
+        // Phase 3: the modal gui is registered whenever a modal frame
+        // is visible. Its origin is the camera (distance 0), so it
+        // sorts first for windowhit (the topmost layer) and draws last
+        // (on top). The origin is overwritten by adjustscale for 2D
+        // guis; only the distance uses it.
+        UIFrame *modal = modal_frame();
+        if(modal)
+        {
+            static vec modalOrigin(0, 0, 0);
+            modalOrigin = camera1 ? camera1->o : vec(0, 0, 0);
+            g3d_addgui(&s_modalCallback, modalOrigin, GUI_2D | GUI_FOLLOW);
+        }
     }
 
     // ------------------------------------------------------------------
@@ -722,8 +1353,16 @@ namespace ui_frame
     void close_panel()
     {
         if(s_openPanel) conoutf("ui_frame: panel '%s' closed", s_openPanel->getName());
+        // Phase 3: a modal is part of the panel it belongs to — closing
+        // the panel hides it too, so a modal cannot outlive its panel
+        // (and a reopened panel starts with no modal open).
+        for(std::map<std::string, UIFrame*>::iterator it = registry.begin(); it != registry.end(); ++it)
+            if(it->second->isModal()) it->second->setVisible(false);
         s_openPanel = NULL;
         s_panelOpen = false;
+        // Phase 3: drop any press/drag/hover state so a press held
+        // across a close cannot deliver to a reopened panel.
+        reset_input_state();
     }
 
     bool panel_open() { return s_openPanel != NULL; }
@@ -864,7 +1503,7 @@ namespace ui_frame
         for(std::map<std::string, UIFrame*>::iterator it = registry.begin(); it != registry.end(); ++it)
         {
             UIFrame *f = it->second;
-            if(f == s_uiParent || !reachesUIParent(f)) continue;
+            if(f == s_uiParent || f == s_uiScreen || (!reachesUIParent(f) && !reachesRoot(f, s_uiScreen))) continue;
             fprintf(fp, "%-16s %-6s %-10s x=%7.1f y=%7.1f w=%7.1f h=%7.1f  wFONTW=%.2f hFONTH=%.2f\n",
                 f->getName(), f->kindName(), f->strataName(),
                 f->rectX(), f->rectY(), f->rectW(), f->rectH(),
@@ -875,6 +1514,11 @@ namespace ui_frame
             up->getName(), up->kindName(), up->strataName(),
             up->rectX(), up->rectY(), up->rectW(), up->rectH(),
             FONTW ? up->rectW()/FONTW : 0, FONTH ? up->rectH()/FONTH : 0);
+        UIFrame *us = UIFrame::ui_screen();
+        fprintf(fp, "%-16s %-6s %-10s x=%7.1f y=%7.1f w=%7.1f h=%7.1f  wFONTW=%.2f hFONTH=%.2f\n",
+            us->getName(), us->kindName(), us->strataName(),
+            us->rectX(), us->rectY(), us->rectW(), us->rectH(),
+            FONTW ? us->rectW()/FONTW : 0, FONTH ? us->rectH()/FONTH : 0);
         fclose(fp);
         conoutf("ui_frame: rects dumped to %s", path);
         return true;
@@ -883,5 +1527,6 @@ namespace ui_frame
 
 ICOMMAND(ui_testpanel, "", (), ui_frame::testpanel_toggle());
 ICOMMAND(ui_frame_dump, "s", (char *path), ui_frame::testpanel_dump(path));
+ICOMMAND(ui_frame_input, "s", (char *path), ui_frame::input_dump(path));
 ICOMMAND(ui_frame_panel, "s", (char *name), ui_frame::open_panel(name));
 ICOMMAND(ui_frame_close, "", (), ui_frame::close_panel());

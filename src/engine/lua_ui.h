@@ -28,6 +28,12 @@ namespace lua_ui
     // CubeScript). Same command shape as open_settings().
     bool open_frame_settings();
 
+    // Phase 3 — open the input/event proof panel
+    // (data/lua/ui/input_test.lua). Console-only entry, like
+    // open_frame_settings: no main-menu button is wired in Phase 3 —
+    // menu wiring is the Phase 4 migration (carry-over (a)).
+    bool open_frame_input_test();
+
     // Phase 2 — drain the deferred frame-event queue (button clicks,
     // slider/checkbox changes queued by the ui_frame emitter during the
     // render pass). Called from menuprocess() inside its

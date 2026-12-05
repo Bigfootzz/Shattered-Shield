@@ -54,6 +54,7 @@ namespace lua_ui
     static lua_State *L = NULL;
     static bool script_loaded = false;        // data/lua/ui/settings.lua (PoC)
     static bool frame_script_loaded = false;  // data/lua/ui/settings_frame.lua (Phase 2)
+    static bool input_test_script_loaded = false; // data/lua/ui/input_test.lua (Phase 3)
 
     // ------------------------------------------------------------------
     // Instruction budget: the plan's 5 ms budget, as an instruction
@@ -214,6 +215,7 @@ namespace lua_ui
         else if(!strcmp(s, "Rect")) out = ui_frame::FRAME_RECT;
         else if(!strcmp(s, "Slider")) out = ui_frame::FRAME_SLIDER;
         else if(!strcmp(s, "CheckBox")) out = ui_frame::FRAME_CHECKBOX;
+        else if(!strcmp(s, "ScrollList")) out = ui_frame::FRAME_SCROLLLIST;
         else return false;
         return true;
     }
@@ -237,7 +239,10 @@ namespace lua_ui
         if(lua_isstring(L, idx))
         {
             const char *n = lua_tostring(L, idx);
-            ui_frame::UIFrame *f = !strcmp(n, "UIParent") ? ui_frame::UIFrame::ui_parent() : ui_frame::UIFrame::find(n);
+            ui_frame::UIFrame *f = NULL;
+            if(!strcmp(n, "UIParent")) f = ui_frame::UIFrame::ui_parent();
+            else if(!strcmp(n, "UIScreen")) f = ui_frame::UIFrame::ui_screen();
+            else f = ui_frame::UIFrame::find(n);
             if(!f) luaL_argerror(L, idx, "unknown frame");
             return f;
         }
@@ -383,11 +388,20 @@ namespace lua_ui
     {
         ui_frame::UIFrame *f = check_frame(L, 1);
         const char *ev = luaL_checkstring(L, 2);
-        bool onclick;
-        if(!strcmp(ev, "OnClick")) onclick = true;
-        else if(!strcmp(ev, "OnValueChanged")) onclick = false;
-        else return luaL_argerror(L, 2, "unknown event (want OnClick or OnValueChanged)");
-        int old = onclick ? f->getOnClickRef() : f->getOnChangeRef();
+        // Phase 2 events + Phase 3 events (OnHover/OnDrag/OnScroll).
+        // OnHover fires with value 1 on enter, 0 on leave; OnDrag fires
+        // once on drop (value 1); OnScroll fires with the new scroll
+        // offset (gui px). The ref pattern is the same as Phase 2:
+        // the old ref is released, the function is stored in the
+        // registry, and the frame layer queues a deferred FrameEvent.
+        int old = -1;
+        int which = -1; // 0 OnClick, 1 OnValueChanged, 2 OnHover, 3 OnDrag, 4 OnScroll
+        if(!strcmp(ev, "OnClick")) { old = f->getOnClickRef(); which = 0; }
+        else if(!strcmp(ev, "OnValueChanged")) { old = f->getOnChangeRef(); which = 1; }
+        else if(!strcmp(ev, "OnHover")) { old = f->getOnHoverRef(); which = 2; }
+        else if(!strcmp(ev, "OnDrag")) { old = f->getOnDragRef(); which = 3; }
+        else if(!strcmp(ev, "OnScroll")) { old = f->getOnScrollRef(); which = 4; }
+        else return luaL_argerror(L, 2, "unknown event (want OnClick, OnValueChanged, OnHover, OnDrag or OnScroll)");
         if(old >= 0) luaL_unref(L, LUA_REGISTRYINDEX, old);
         int ref = -1;
         if(lua_isfunction(L, 3))
@@ -395,9 +409,66 @@ namespace lua_ui
             lua_pushvalue(L, 3);
             ref = luaL_ref(L, LUA_REGISTRYINDEX);
         }
-        if(onclick) f->setOnClickRef(ref); else f->setOnChangeRef(ref);
+        switch(which)
+        {
+            case 0: f->setOnClickRef(ref); break;
+            case 1: f->setOnChangeRef(ref); break;
+            case 2: f->setOnHoverRef(ref); break;
+            case 3: f->setOnDragRef(ref); break;
+            case 4: f->setOnScrollRef(ref); break;
+        }
         lua_pushboolean(L, 1);
         return 1;
+    }
+
+    // Phase 3 — visibility / modality / draggability + rect access.
+    static int l_frame_setvisible(lua_State *L)
+    {
+        check_frame(L, 1)->setVisible(lua_toboolean(L, 2) != 0);
+        return 0;
+    }
+
+    static int l_frame_isvisible(lua_State *L)
+    {
+        lua_pushboolean(L, check_frame(L, 1)->isVisible());
+        return 1;
+    }
+
+    static int l_frame_setmodal(lua_State *L)
+    {
+        check_frame(L, 1)->setModal(lua_toboolean(L, 2) != 0);
+        return 0;
+    }
+
+    static int l_frame_ismodal(lua_State *L)
+    {
+        lua_pushboolean(L, check_frame(L, 1)->isModal());
+        return 1;
+    }
+
+    static int l_frame_setdraggable(lua_State *L)
+    {
+        check_frame(L, 1)->setDraggable(lua_toboolean(L, 2) != 0);
+        return 0;
+    }
+
+    static int l_frame_isdraggable(lua_State *L)
+    {
+        lua_pushboolean(L, check_frame(L, 1)->isDraggable());
+        return 1;
+    }
+
+    // Solved rect, gui px, relative to the frame's parent (GetRect
+    // mirrors the rect dump's x/y/w/h; the headless gate reads it for
+    // the drag-persistence check).
+    static int l_frame_getrect(lua_State *L)
+    {
+        ui_frame::UIFrame *f = check_frame(L, 1);
+        lua_pushnumber(L, f->rectX());
+        lua_pushnumber(L, f->rectY());
+        lua_pushnumber(L, f->rectW());
+        lua_pushnumber(L, f->rectH());
+        return 4;
     }
 
     static int l_frame_setstate(lua_State *L)
@@ -444,6 +515,13 @@ namespace lua_ui
         { "GetChecked", l_frame_getchecked },
         { "SetChecked", l_frame_setchecked },
         { "SetScript", l_frame_setscript },
+        { "SetVisible", l_frame_setvisible },
+        { "IsVisible", l_frame_isvisible },
+        { "SetModal", l_frame_setmodal },
+        { "IsModal", l_frame_ismodal },
+        { "SetDraggable", l_frame_setdraggable },
+        { "IsDraggable", l_frame_isdraggable },
+        { "GetRect", l_frame_getrect },
         { "SetState", l_frame_setstate },
         { "GetState", l_frame_getstate },
         { "GetName", l_frame_getname },
@@ -586,6 +664,10 @@ namespace lua_ui
         lua_pushcfunction(L, l_closeframepanel); lua_setglobal(L, "CloseFramePanel");
         push_frame(L, ui_frame::UIFrame::ui_parent());
         lua_setglobal(L, "UIParent");
+        // Phase 3: the screen root for HUD-style frames (full-screen
+        // UIParent equivalent — see ui_frame.h).
+        push_frame(L, ui_frame::UIFrame::ui_screen());
+        lua_setglobal(L, "UIScreen");
         conoutf("lua_ui: LuaJIT state created");
         return true;
     }
@@ -669,14 +751,34 @@ namespace lua_ui
         return true;
     }
 
+    // Phase 3 — the input/event proof panel (data/lua/ui/input_test.lua).
+    // Console-only entry (lua_ui_frame_input_test), like
+    // lua_ui_frame_settings: no main-menu button is wired in Phase 3 —
+    // menu wiring is the Phase 4 migration (carry-over (a)).
+    bool open_frame_input_test()
+    {
+        ScopedHardwareEvent hwe;
+        if(!init()) { conoutf(CON_ERROR, "lua_ui: could not create Lua state"); return false; }
+        if(!ensure_script("data/lua/ui/input_test.lua", input_test_script_loaded)) return false;
+        if(!run_global("open_frame_input_test"))
+        {
+            conoutf(CON_ERROR, "lua_ui: open_frame_input_test not defined in input_test.lua");
+            return false;
+        }
+        return true;
+    }
+
     bool call(const char *func)
     {
         ScopedHardwareEvent hwe;
         if(!init()) return false;
         // Either panel's globals are reachable: the PoC script and the
-        // Phase 2 frame script both load on first use.
+        // Phase 2 frame script both load on first use, and the Phase 3
+        // input-test script (so input_test_lastevent is reachable even
+        // when the panel is closed).
         if(!ensure_script("data/lua/ui/settings.lua", script_loaded)) return false;
         if(!ensure_script("data/lua/ui/settings_frame.lua", frame_script_loaded)) return false;
+        if(!ensure_script("data/lua/ui/input_test.lua", input_test_script_loaded)) return false;
         return run_global(func);
     }
 
@@ -715,5 +817,6 @@ namespace lua_ui
 
 ICOMMAND(lua_ui_settings, "", (), lua_ui::open_settings());
 ICOMMAND(lua_ui_frame_settings, "", (), lua_ui::open_frame_settings());
+ICOMMAND(lua_ui_frame_input_test, "", (), lua_ui::open_frame_input_test());
 ICOMMAND(lua_ui_call, "s", (char *name), lua_ui::call(name));
 ICOMMAND(lua_ui_sandbox, "s", (char *file), lua_ui::run_test_script(file));

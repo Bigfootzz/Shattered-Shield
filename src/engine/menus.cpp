@@ -1079,7 +1079,7 @@ void menuprocess()
     processingmenu = false;
 }
 
-VAR(mainmenu, 1, 1, 0);
+VAR(mainmenu, 0, 1, 1); // Phase 3: was (1, 1, 0) - min 1, max 0, so setvar clamped every write back to 1 and "mainmenu 0" was a no-op (the retained panel hid the main menu behind it).
 
 void clearmainmenu()
 {

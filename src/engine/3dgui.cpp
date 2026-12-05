@@ -1467,6 +1467,14 @@ struct gui : g3d_gui
     // so clicking a cell doesn't flash/shift the dark pressed ghost.
     static bool shouldnopressed;
 
+    // Phase 3: the Lua frame layer's HUD/modal guis are skinless. Their
+    // backgrounds are drawn by the frame layer (the panel texture), and
+    // the HUD gui is full-screen — an engine skin would frame the whole
+    // screen and its margins would break the exact full-screen fit.
+    // guimenuskindisabled() covers the CubeScript noskin menus; this is
+    // the frame layer's equivalent, by callback.
+    bool noskinframe() { return cb == ui_frame::hud_callback() || cb == ui_frame::modal_callback(); }
+
     void adjustscale()
     {
         // Skinless menus (guinoskin, e.g. all RPG windows) draw no engine
@@ -1475,7 +1483,7 @@ struct gui : g3d_gui
         // noskin menus, so w/h (and the origin derived from them) were
         // computed for a larger box than the one actually drawn, shifting
         // the window left/up. (Nov 13, Gemini-verified UI fix.)
-        bool noskin = guimenuskindisabled();
+        bool noskin = guimenuskindisabled() || noskinframe();
         int skinw = noskin ? 0 : (skinx[2]-skinx[1])*SKIN_SCALE + (skinx[10]-skinx[9])*SKIN_SCALE;
         int skinh = noskin ? 0 : (skiny[9]-skiny[7])*SKIN_SCALE;
         int skinhead = noskin ? 0 : (skiny[6]-skiny[3])*SKIN_SCALE;
@@ -1591,7 +1599,7 @@ struct gui : g3d_gui
                 light.mul(1.0f + max(intensity, 0.0f));
             }
 
-            if(!guimenuskindisabled())
+            if(!guimenuskindisabled() && !noskinframe())
             {
                 drawskin(curx-skinx[2]*SKIN_SCALE, cury-skiny[6]*SKIN_SCALE, xsize, ysize, 0, 9, gui2d ? 1 : 2, light, alpha);
                 if(!tcurrent) drawskin(curx-skinx[5]*SKIN_SCALE, cury-skiny[6]*SKIN_SCALE, xsize, 0, 9, 1, gui2d ? 1 : 2, light, alpha);
@@ -1900,6 +1908,58 @@ void g3d_cursorpos(float &x, float &y)
     else x = y = 0.5f;
 }
 
+// Phase 3 — frame-layer input accessors (declared in ui_frame.h).
+// g3d_gui_cursor: the cursor in the winning gui's coords (hitx/hity,
+// set in that gui's layout pass) plus the winning gui's callback, so
+// the frame layer knows which coordinate space the coords are in
+// (panel / modal / HUD). False when no gui won windowhit. The winning
+// gui's content size is the solver's rect for that gui's frame, so no
+// size is returned here. g3d_gui_buttons: the mousebuttons bitmask
+// (G3D_DOWN/G3D_UP/G3D_PRESSED). g3d_scroll_offset: a named
+// scrollstate's scroll (gui px), -1 when there is none.
+bool g3d_gui_cursor(float &hx, float &hy, void *&cb)
+{
+    if(!windowhit) return false;
+    hx = windowhit->hitx; hy = windowhit->hity;
+    cb = (void*)windowhit->cb;
+    return true;
+}
+
+// g3d_gui_hud_frame: the HUD gui's adjustscale result (origin +
+// scale) from guis2d, so the frame layer can convert the raw cursor
+// fractions to HUD space. The naive fraction mapping (cursor*screen)
+// is only exact when the HUD gui's fit is 1 — but its content is the
+// whole screen (h*basescale = 1.0) while maxscale is capped by the
+// gameplay HUD (0.833 at 720p), so the fit is 0.833 and the content
+// renders scaled-down and centered, not filling the screen. Using the
+// fraction mapping put the cursor ~160 gui px off in HUD space, so
+// the HUD frame never hit-tested (hover stayed UIScreen, its click
+// never fired). False when the HUD gui is not in guis2d.
+bool g3d_gui_hud_frame(float &ox, float &oy, float &sx, float &sy)
+{
+    loopv(guis2d)
+    {
+        gui &g = guis2d[i];
+        if(g.cb == ui_frame::hud_callback())
+        {
+            ox = g.origin.x; oy = g.origin.y; sx = g.scale.x; sy = g.scale.y;
+            return true;
+        }
+    }
+    return false;
+}
+
+int g3d_gui_buttons() { return mousebuttons; }
+
+int g3d_scroll_offset(const char *name)
+{
+    if(!name || !name[0]) return -1;
+    // getscrollstate() creates the entry (scroll 0) when there is none
+    // yet — a list that has never been laid out reads as offset 0.
+    scrollstate *st = getscrollstate(name);
+    return st ? st->scroll : -1;
+}
+
 void g3d_resetcursor()
 {
     cursorx = cursory = 0.5f;
@@ -2145,6 +2205,39 @@ void consolebox(int x1, int y1, int x2, int y2)
 // test route as a physical click.
 ICOMMAND(rpgtestguimove, "ii", (int *dx, int *dy), { g3d_movecursor(*dx, *dy); });
 ICOMMAND(rpgtestclick, "i", (int *down), { keypress(-1, *down != 0, 0); });
+// Phase 3: the wheel harness. Wheel codes are -4 (up) / -5 (down);
+// keypress() takes the identical menukey -> scroll route as a physical
+// wheel notch. A value of 0 does nothing (the caller passes -1/+1
+// notches, or any count — each notch is one menukey wheel event).
+ICOMMAND(rpgtestwheel, "i", (int *notches), { int n = *notches; while(n > 0) { keypress(-5, true, 0); keypress(-5, false, 0); n--; } while(n < 0) { keypress(-4, true, 0); keypress(-4, false, 0); n++; } });
+// rpgtestguiscale: TEST-ONLY dump of each 2D gui's actual adjustscale
+// result (origin + scale) and the global maxscale. The clickplan needs
+// the ENGINE's scale, not an analytic one: adjustscale()'s fit is
+// capped by maxscale, which rendergl.cpp sets per frame from the
+// gameplay-HUD layout via g3d_limitscale((2*limitgui-conh)/conh)
+// (limitgui = the top of the hotbar strip), so the fit depends on
+// runtime state (conscale, mainmenu, HUD) that the gate cannot derive
+// statically. The panel's fit is ~0.87 at 720p, not the 0.939 the
+// static formula (maxscale=1) gives — that 8% error is ~29 screen px
+// at the panel bottom, enough to miss a 1-FONTH button. Run A writes
+// this file; the clickplan reads the measured origin/scale per gui.
+ICOMMAND(rpgtestguiscale, "s", (char *f),
+{
+    FILE *fp = fopen(f, "w");
+    if(!fp) return;
+    fprintf(fp, "maxscale=%.6f basescale=%.6f\n", gui::maxscale, gui::basescale);
+    loopv(guis2d)
+    {
+        gui &g = guis2d[i];
+        const char *who = "unknown";
+        if(g.cb == ui_frame::panel_callback()) who = "panel";
+        else if(g.cb == ui_frame::hud_callback()) who = "hud";
+        else if(g.cb == ui_frame::modal_callback()) who = "modal";
+        fprintf(fp, "%s origin=%.6f,%.6f scale=%.6f,%.6f\n", who, g.origin.x, g.origin.y, g.scale.x, g.scale.y);
+    }
+    fclose(fp);
+});
+
 ICOMMAND(rpgtestguistate, "s", (char *f),
 {
     FILE *fp = fopen(f, "w");
