@@ -57,6 +57,7 @@ set(CLIENT_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/../engine/material
     ${CMAKE_CURRENT_SOURCE_DIR}/../engine/menus
     ${CMAKE_CURRENT_SOURCE_DIR}/../engine/lua_ui
+    ${CMAKE_CURRENT_SOURCE_DIR}/../engine/ui_frame
     ${CMAKE_CURRENT_SOURCE_DIR}/../engine/movie
     ${CMAKE_CURRENT_SOURCE_DIR}/../engine/normal
     ${CMAKE_CURRENT_SOURCE_DIR}/../engine/octa

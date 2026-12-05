@@ -7,6 +7,7 @@
 
 #include "textedit.h"
 #include "translate.h" //RR -> translatable guis
+#include "ui_frame.h"  // Phase 1 Lua retained-mode UI framework (Ed, Dec 4): the test panel registers here
 
 // Shared HUD scale factor (Video tab slider), defined in fpsgame/fps.cpp
 // inside namespace game: the same factor the HUD pass uses, so menus and
@@ -1976,6 +1977,10 @@ void g3d_render()
     if(!mainmenu) g3d_texturemenu();
     g3d_mainmenu();
     if(!mainmenu) game::g3d_gamemenus();
+    // Phase 1 Lua retained-mode UI framework (Ed, Dec 4): registers the
+    // open test panel (if any) through the same g3d_addgui path as menus.
+    // No-op when no panel is open; existing menus are untouched.
+    ui_frame::addgui();
 
     guis2d.sort(g3d_sort);
     guis3d.sort(g3d_sort);
