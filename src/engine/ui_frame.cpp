@@ -37,6 +37,11 @@
 // global scope like 3dgui.cpp:16 does for the same function.
 namespace game { float hudscalefactor(int h); }
 
+// lua_uidebug (defined in lua_ui.cpp): the framework's informational
+// chatter prints only when it is 1 — see the note at the VARP. Default
+// 0 keeps Ed's screen clean; errors/warnings always print.
+extern int lua_uidebug;
+
 namespace ui_frame
 {
     static std::map<std::string, UIFrame*> registry;
@@ -517,7 +522,7 @@ namespace ui_frame
             if(f == s_uiParent || f == s_uiScreen || (!reachesUIParent(f) && !reachesRoot(f, s_uiScreen))) continue;
             if(!solveFrame(f, log)) ok = false;
         }
-        if(log) conoutf("ui_frame: solved tree (%s)", ok ? "no cycles" : "CYCLE DETECTED");
+        if(log && lua_uidebug) conoutf("ui_frame: solved tree (%s)", ok ? "no cycles" : "CYCLE DETECTED");
         return ok;
     }
 
@@ -592,7 +597,7 @@ namespace ui_frame
         pass = pass && ok3;
         s_cycleDetected = false; // do not taint the real panel solve
         selftestLog("UIFRAME-SELFTEST %s", pass ? "ALL PASS" : "FAILURES ABOVE");
-        conoutf("ui_frame: solver self-test %s", pass ? "ALL PASS" : "FAILURES (see dump)");
+        if(lua_uidebug) conoutf("ui_frame: solver self-test %s", pass ? "ALL PASS" : "FAILURES (see dump)");
         return pass;
     }
 
@@ -1522,13 +1527,13 @@ namespace ui_frame
         int count = panel->getStateInt("openCount", 0) + 1;
         panel->setStateInt("openCount", count);
         UIFrame::solveTree(false);
-        conoutf("ui_frame: panel '%s' opened (count %d, state retained)", name, count);
+        if(lua_uidebug) conoutf("ui_frame: panel '%s' opened (count %d, state retained)", name, count);
         return true;
     }
 
     void close_panel()
     {
-        if(s_openPanel) conoutf("ui_frame: panel '%s' closed", s_openPanel->getName());
+        if(s_openPanel && lua_uidebug) conoutf("ui_frame: panel '%s' closed", s_openPanel->getName());
         // Phase 3: a modal is part of the panel it belongs to — closing
         // the panel hides it too, so a modal cannot outlive its panel
         // (and a reopened panel starts with no modal open).
@@ -1656,7 +1661,7 @@ namespace ui_frame
                 snprintf(buf, sizeof(buf), "Opened %d time%s - state retained", count, count == 1 ? "" : "s");
                 sub->setText(buf);
             }
-            conoutf("ui_frame: test panel opened (count %d, state retained)", s_panel->getStateInt("openCount", 0));
+            if(lua_uidebug) conoutf("ui_frame: test panel opened (count %d, state retained)", s_panel->getStateInt("openCount", 0));
         }
         else { s_panelOpen = false; if(s_openPanel == s_panel) close_panel(); }
     }
@@ -1696,7 +1701,7 @@ namespace ui_frame
             us->rectX(), us->rectY(), us->rectW(), us->rectH(),
             FONTW ? us->rectW()/FONTW : 0, FONTH ? us->rectH()/FONTH : 0);
         fclose(fp);
-        conoutf("ui_frame: rects dumped to %s", path);
+        if(lua_uidebug) conoutf("ui_frame: rects dumped to %s", path);
         return true;
     }
 }

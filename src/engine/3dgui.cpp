@@ -1473,7 +1473,21 @@ struct gui : g3d_gui
     // screen and its margins would break the exact full-screen fit.
     // guimenuskindisabled() covers the CubeScript noskin menus; this is
     // the frame layer's equivalent, by callback.
-    bool noskinframe() { return cb == ui_frame::hud_callback() || cb == ui_frame::modal_callback(); }
+    // Playtest cleanup (Dec 5): the PANEL gui belongs here too. Its
+    // background is also drawn by the frame layer (window_dark.png via
+    // backgroundtex in PanelCallback), but it was left out of this list,
+    // so in-game -- where no CubeScript noskin menu is open to cover it
+    // via guimenuskindisabled() -- adjustscale() treated the panel as
+    // skinned and its asymmetric skin margins shifted the drawn panel
+    // 5 px left and 8 px down of screen centre at 720p (origin
+    // 0.49626,0.881978 instead of 0.5), failing the UI standards gate's
+    // panel-centred rule. The main-menu Settings run was unaffected
+    // (the main menu is noskin, origin 0.5 exactly). With the panel in
+    // this list the origin is 0.5 and the panel centres exactly; the
+    // visible border is the panel texture's own, not the engine skin
+    // (the main-menu screenshots prove it -- same corners, no engine
+    // skin drawn there).
+    bool noskinframe() { return cb == ui_frame::hud_callback() || cb == ui_frame::modal_callback() || cb == ui_frame::panel_callback(); }
 
     void adjustscale()
     {

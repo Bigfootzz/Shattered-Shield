@@ -40,7 +40,11 @@
 -- were clipped mid-text by the scroll viewport. With it, a long line
 -- scales down just enough to stay inside the column and draws at full
 -- scale when it fits; the descs, the panel size and the column width
--- are unchanged.
+-- are unchanged. FIT BOUND (Dec 5 playtest cleanup): the bound is 20.8,
+-- not 21 — a fitted line used to end exactly at the column edge, ~1 px
+-- from the scroll thumb/track (720p: glyphs ended x≈836-839, thumb at
+-- 840-841). The 0.2 FONTW shave leaves clear space, the CubeScript
+-- panel's 1.5 FONTW trailing-pad fix for the same overlap, in fit form.
 
 local ORANGE = 0xB34700 -- $rpg_mainbtn_orange (data/menus/rpg.cfg)
 local ITEM_H = 4.6
@@ -153,21 +157,21 @@ local function build_spells_panel()
 
         local nm = CreateFrame("Text", "LuaSpellsName" .. i, textcol)
         nm:SetText("")
-        nm:SetFitWidth(21) -- text column width (see TEXT FIT note above)
+        nm:SetFitWidth(20.8) -- text column width minus scrollbar clearance (see TEXT FIT note above)
         nm:SetColor(0xDDDDDD)
         nm:SetPoint("TOPLEFT", textcol, "TOPLEFT", 0, 0)
         names[i] = nm
 
         local dc = CreateFrame("Text", "LuaSpellsDesc" .. i, textcol)
         dc:SetText("")
-        dc:SetFitWidth(21)
+        dc:SetFitWidth(20.8)
         dc:SetColor(0xCCCCCC)
         dc:SetPoint("TOPLEFT", nm, "BOTTOMLEFT", 0, 0)
         descs[i] = dc
 
         local st = CreateFrame("Text", "LuaSpellsStats" .. i, textcol)
         st:SetText("")
-        st:SetFitWidth(21)
+        st:SetFitWidth(20.8)
         st:SetColor(0xCCCCCC)
         st:SetPoint("TOPLEFT", dc, "BOTTOMLEFT", 0, 0)
         stats[i] = st

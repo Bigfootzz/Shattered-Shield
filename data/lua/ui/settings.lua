@@ -87,9 +87,14 @@ function open_settings()
     engine.execute("showgui lua_settings")
     -- PoC diagnostic: prove engine.getvar reads live cvar values.
     -- (One console line per open; proves the read path end to end.)
-    engine.execute('echo "lua_ui: fov=' .. engine.getvar("fov")
-        .. ' sensitivity=' .. engine.getvar("sensitivity")
-        .. ' soundvol=' .. engine.getvar("soundvol")
-        .. ' fullscreen=' .. engine.getvar("fullscreen")
-        .. ' showfps=' .. engine.getvar("showfps") .. '"')
+    -- Pre-playtest cleanup (Dec 5): gated behind lua_uidebug like the
+    -- C++ framework chatter — the screen stays clean for Ed unless
+    -- the flag is set (console: lua_uidebug 1).
+    if C_Engine and C_Engine.GetCVar("lua_uidebug") == 1 then
+        engine.execute('echo "lua_ui: fov=' .. engine.getvar("fov")
+            .. ' sensitivity=' .. engine.getvar("sensitivity")
+            .. ' soundvol=' .. engine.getvar("soundvol")
+            .. ' fullscreen=' .. engine.getvar("fullscreen")
+            .. ' showfps=' .. engine.getvar("showfps") .. '"')
+    end
 end

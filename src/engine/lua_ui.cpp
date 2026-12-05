@@ -38,6 +38,17 @@
 #include "engine.h"
 #include "ui_frame.h"
 
+// Pre-playtest cleanup (Dec 5): the framework's informational chatter
+// ("LuaJIT state created", panel opened/closed, add-on load lines,
+// rect dumps) used to print with plain conoutf (CON_INFO), which leaks
+// onto the top-left console feed and into screenshots while Ed plays.
+// It now prints only when lua_uidebug is 1 (console: lua_uidebug 1) —
+// the full console and the stdout log still carry every line, and real
+// failures still print unconditionally as CON_ERROR/CON_WARN. Default
+// 0: Ed's screen stays clean. Defined here (the Lua host); ui_frame.cpp
+// shares it via extern.
+VARP(lua_uidebug, 0, 0, 1);
+
 #include <cstdio>
 #include <cstring>
 
@@ -820,7 +831,7 @@ namespace lua_ui
         // registered first, and it runs under the same sandbox).
         lua_pushcfunction(L, l_savevariables); lua_setglobal(L, "SaveVariables");
         load_addons();
-        conoutf("lua_ui: LuaJIT state created");
+        if(lua_uidebug) conoutf("lua_ui: LuaJIT state created");
         return true;
     }
 
@@ -1070,8 +1081,8 @@ namespace lua_ui
                 conoutf(CON_WARN, "lua_ui: add-on '%s' has a .toc but no Lua files", dir);
                 continue;
             }
-            if(info.title.empty()) conoutf("lua_ui: loading add-on '%s'", dir);
-            else conoutf("lua_ui: loading add-on '%s' ('%s' version '%s')", dir, info.title.c_str(), info.version.c_str());
+            if(info.title.empty()) { if(lua_uidebug) conoutf("lua_ui: loading add-on '%s'", dir); }
+            else if(lua_uidebug) conoutf("lua_ui: loading add-on '%s' ('%s' version '%s')", dir, info.title.c_str(), info.version.c_str());
             // SavedVariables first, so the add-on reads its saved state
             // at load; a missing file is a fresh add-on (silent).
             if(!info.savedVar.empty())
@@ -1179,11 +1190,11 @@ namespace lua_ui
     void list_addons()
     {
         if(!init()) return;
-        if(s_addons.empty()) { conoutf("lua_ui: no add-ons loaded"); return; }
+        if(s_addons.empty()) { if(lua_uidebug) conoutf("lua_ui: no add-ons loaded"); return; }
         for(size_t i = 0; i < s_addons.size(); i++)
         {
             const AddOnInfo &a = s_addons[i];
-            conoutf("lua_ui: add-on '%s' ('%s' version '%s', %d file%s%s%s)",
+            if(lua_uidebug) conoutf("lua_ui: add-on '%s' ('%s' version '%s', %d file%s%s%s)",
                 a.name.c_str(), a.title.c_str(), a.version.c_str(),
                 (int)a.files.size(), a.files.size() == 1 ? "" : "s",
                 a.savedVar.empty() ? "" : ", SavedVariables ", a.savedVar.empty() ? "" : a.savedVar.c_str());
