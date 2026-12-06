@@ -2972,7 +2972,11 @@ void gl_drawhud(int w, int h)
             int ssw = 0, ssh = 0;
             text_bounds("AMERICA - ONLINE", ssw, ssh);
             int sdot = FONTH/3;
-            int sx = conw - ssw - 10;
+            // (Ed, Dec 6: the final "E" was clipped at the right edge.
+            // text_bounds sums advances, but the Cinzel "E" ink
+            // overhangs its advance, so the text runs wider than ssw.
+            // One FONTH of extra margin covers the overhang.)
+            int sx = conw - ssw - 10 - FONTH;
             int sy = conh-(FONTH*2);
             int dx = sx - sdot - FONTH/2;
             int dy = sy + (FONTH - sdot)/2;
