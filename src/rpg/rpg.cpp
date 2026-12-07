@@ -2335,16 +2335,19 @@ namespace rpg
         { "imp"   , 2000.0f, 3000.0f, 2124.0f, "northwest field" }, // Nov 18: was 2116, feet 4u embedded (lived, but on the edge)
         // Forest Giants (Nov 17, Ed): 4 in the clearing just outside the
         // village, reached by a cave path. GPS from Ed's playtest (Notes
-        // 168-171), all z 2191 in his GPS = eye position; ground is 2176
-        // (flat, measured from rpg_01.ogz). z = ground + eyeheight (50) so
-        // the feet land on the ground: 2176 + 50 = 2226. Level 14, so the
+        // 168-171) put his eye at z 2191, but the ground AT THE SPAWN
+        // POINTS is 2128, not 2176 (Dec 7 fix: the giants settled at
+        // o.z 2178 = ground + eyeheight 50, and the old 2226 anchor was
+        // 48u high, so the Z safety net teleported them home every 5s
+        // - 2,516 lines in diaglog.txt). z = 2176, so the spawn (z + 2)
+        // lands at the settled eye position 2178. Level 14, so the
         // stock AI hunts on sight (AGGRESSIVE, Ed's call) - rpgthink only
         // runs for level <= 10. They respawn on the 60s ambient timer like
         // the other mobs; quest 12 (Corvin) needs 3 giant kills.
-        { "forest giant", 1419.0f, 3554.0f, 2226.0f, "giant clearing 1" },
-        { "forest giant", 1568.0f, 3764.0f, 2226.0f, "giant clearing 2" },
-        { "forest giant", 1715.0f, 3765.0f, 2226.0f, "giant clearing 3" },
-        { "forest giant", 1719.0f, 3634.0f, 2226.0f, "giant clearing 4" },
+        { "forest giant", 1419.0f, 3554.0f, 2176.0f, "giant clearing 1" },
+        { "forest giant", 1568.0f, 3764.0f, 2176.0f, "giant clearing 2" },
+        { "forest giant", 1715.0f, 3765.0f, 2176.0f, "giant clearing 3" },
+        { "forest giant", 1719.0f, 3634.0f, 2176.0f, "giant clearing 4" },
     };
     static const int FALLBACK_SPAWN_COUNT = sizeof(FALLBACK_SPAWNS)/sizeof(FALLBACK_SPAWNS[0]);
 

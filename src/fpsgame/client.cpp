@@ -5667,7 +5667,10 @@ namespace game
                         // Nov 18 (.140, Note 208): the anchor z is the EYE
                         // position, not feet level (the server sends the
                         // spawn-table z, ground + eyeheight; the giant's
-                        // anchor is 2226 = ground 2176 + eyeheight 50).
+                        // anchor is 2176 = ground 2128 at the spawn points
+                        // + eyeheight 50, less the +2 nudge below - Dec 7
+                        // fix: the old 2226 anchor was 48u high and the Z
+                        // safety net teleported giants home every 5s).
                         // The old code added eyeheight again, so the mob
                         // floated eyeheight above the ground (the giant
                         // floated ~52u). Same double-eyeheight bug as the
