@@ -618,12 +618,23 @@ namespace game
         startmodelbatches();
 
         fpsent *exclude = isthirdperson() ? NULL : followingplayer();
+        // Solo-world filter (Dec 7, Ed): the RPG world is solo -
+        // other players are visible only in dungeons or
+        // battlegrounds. True on the open world map (RPG mode, RPG
+        // map, not a battleground map). No dungeon map exists yet -
+        // rpg_01 is the only non-BG RPG map today - so when a
+        // dungeon map lands it must exempt itself here (e.g. an
+        // rpg::dungeonmap() check) or its party will be invisible.
+        bool soloworld = m_check(gamemode, M_RPG) && rpg::mapactive(getclientmap()) && !rpg::bgmap(getclientmap());
         loopv(players)
         {
             fpsent *d = players[i];
             if(d == player1 || d->state==CS_SPECTATOR || d->state==CS_SPAWNING || d->lifesequence < 0 || d == exclude || (d->state==CS_DEAD && hidedead)) continue;
             // Step 4: Spawners layer off hides mobs in edit mode (MMO tab).
             if(editmode && !layerspawners && d->ai.type == ai::AI_TYPE_MONSTER) continue;
+            // Solo-world filter (Dec 7, Ed): skip other real players
+            // in the open world. Mobs (AI_TYPE_MONSTER) still render.
+            if(soloworld && d->ai.type != ai::AI_TYPE_MONSTER) continue;
             int team = 0;
             if((teamskins || m_teammode) && !(m_infection && d->isInfected())) team = !strcmp(d->team, TEAM_0) ? 1 : 2; // player1->team experimental
             renderplayer(d, getplayermodelinfo(d), team, 1, mainpass);
@@ -653,6 +664,11 @@ namespace game
         loopv(ragdolls)
         {
             fpsent *d = ragdolls[i];
+            // Solo-world filter (Dec 7, Ed): a dead other player's
+            // ragdoll is still that player - hide it in the open
+            // world. Mob ragdolls still render (ragdoll copies keep
+            // ai.type).
+            if(soloworld && d->ai.type != ai::AI_TYPE_MONSTER) continue;
             int team = 0;
             if(teamskins || m_teammode) team = d->isInfected() ? 0 : !strcmp(hudplayer()->team, TEAM_0) ? 1 : 2;
             float fade = 1.0f;

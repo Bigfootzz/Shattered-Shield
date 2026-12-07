@@ -2196,7 +2196,25 @@ namespace game
         // is skipped (it would otherwise fight the turn). Mouse-look
         // needs no guard: it writes camera1->yaw and player->yaw together,
         // so the two are already aligned after a mouse move.
-        if(rpg_camfollow > 0 && !turndir && player1->state == CS_ALIVE)
+        // Dec 7, Note 7: the .170 fix was incomplete — the camera STILL
+        // followed the target until engage, then stopped. The direct
+        // steer is gone, but the recentring below followed the target
+        // INDIRECTLY: while a target is selected the character faces
+        // the target (the face-target steer above), so easing the camera
+        // toward the character's facing eased it toward the target. With
+        // the default Only-when-moving it ran while Ed walked up to the
+        // mob and stopped the moment he planted his feet to attack —
+        // exactly the reported "follows until engage, then stops".
+        // So the recentring is skipped whenever the character's facing
+        // is target-driven rather than the player's own: while a target
+        // is selected (!sel) and while a cast face-hold is live
+        // (rpg_facetill — rpg_facetarget/rpg_facepoint turn the character
+        // to the target, nearest mob, or ground point on a cast). The
+        // camera still recentres behind the player per rpg_camfollow
+        // whenever no target is driving the facing; targeting is now
+        // truly selection-only and the camera never follows the target
+        // before engage, during, or after.
+        if(rpg_camfollow > 0 && !turndir && !sel && totalmillis >= rpg_facetill && player1->state == CS_ALIVE)
         {
             bool recentre = rpg_camfollow == 2;
             if(!recentre && rpg_camfollow == 1)
