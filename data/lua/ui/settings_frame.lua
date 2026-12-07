@@ -29,6 +29,7 @@
 local defaults = {
     fov = 100, sensitivity = 6, soundvol = 255,
     musicvol = 60, fullscreen = 0, showfps = 1,
+    rpg_camfollow = 1,
 }
 
 -- Only write a cvar when it actually differs from its default:
@@ -114,6 +115,15 @@ local function build_settings_panel()
 
     slider_row("Field of view", "fov", 10, 150, 1)
     slider_row("Mouse sensitivity", "sensitivity", 10, 1000, 10)
+    -- Camera Following Style (Ed, Dec 7, Note 5): how the follow camera
+    -- recentres behind the player. 0 Never, 1 Only when moving
+    -- (default, the WoW default), 2 Always. The slider snaps to whole
+    -- numbers (min 0, max 2, scale 1); the line below names the values.
+    slider_row("Camera following", "rpg_camfollow", 0, 2, 1)
+    local camhelp = CreateFrame("Text", "LuaSettingsCamHelp", panel)
+    camhelp:SetText("0 Never, 1 Moving, 2 Always")
+    camhelp:SetColor(0xAAAAAA)
+    anchor_below(camhelp, 1.0, 0.2)
     slider_row("Sound volume", "soundvol", 0, 255, 1)
     slider_row("Music volume", "musicvol", 0, 255, 1)
 

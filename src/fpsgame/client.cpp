@@ -1136,6 +1136,12 @@ namespace game
     static float rpg_campitch = 0.0f; // deg, 0 = level follow view
     #define RPG_CAM_PITCH_MIN -60.0f // looking down: camera high above, not top-down
     #define RPG_CAM_PITCH_MAX 35.0f  // looking up: camera low, not under the floor
+    // Camera Following Style (Ed, Dec 7, Note 5): how the follow camera
+    // recentres behind the player. 0 = Never, 1 = Only when moving
+    // (default, the WoW default), 2 = Always. Persistent VARP so it
+    // survives restarts and is settable from the console and the
+    // Settings panel (data/lua/ui/settings_frame.lua).
+    VARP(rpg_camfollow, 0, 1, 2);
     bool rpg_rmbsteering() { return rpg_rmbdrag; } // fps.cpp hides the cursor while steering
     static void rpg_rmbpress()
     {
@@ -2155,27 +2161,15 @@ namespace game
                     float fyaw, fpitch;
                     vectoyawpitch(delta, fyaw, fpitch);
                     player1->yaw = rpg_steeryaw(player1->yaw, fyaw, rpg_faceturn * (curtime/1000.0f));
-                    // Combat camera (Nov 18): keep the camera behind the
-                    // player while a target is selected. The player turns
-                    // to face the target, but the camera yaw does not move
-                    // on its own, so without this the camera ends up beside
-                    // (or in front of) the player once the player has
-                    // turned. Steering the camera yaw to the same target
-                    // yaw, at the same rate, swings it around behind the
-                    // player so the fight plays out over the shoulder.
-                    // Nov 18 (.139, Note 202): A/D turning BREAKS the lock.
-                    // The old code steered the camera back to the target
-                    // every frame, so A/D could not look away — the steer
-                    // fought the turn and the player felt stuck on the
-                    // target. While the player holds A/D (turndir != 0),
-                    // skip the pull-back; the camera follows the turn.
-                    // Releasing A/D lets the lock re-engage.
-                    if(!turndir)
-                    {
-                        camera1->yaw = rpg_steeryaw(camera1->yaw, fyaw, rpg_faceturn * (curtime/1000.0f));
-                        while(camera1->yaw < 0.0f) camera1->yaw += 360.0f;
-                        while(camera1->yaw >= 360.0f) camera1->yaw -= 360.0f;
-                    }
+                    // Camera (Dec 7, Note 5): targeting is SELECTION-ONLY.
+                    // The old code steered camera1->yaw to the target yaw
+                    // every frame while a target was selected, so the
+                    // camera spun to follow a mob or player running
+                    // around. The camera is never steered to the target
+                    // now; it follows the PLAYER instead, per the Camera
+                    // Following Style (rpg_camfollow) below. The character
+                    // still faces the target, so strikes play out toward
+                    // the mob on screen.
                 }
             }
             // Nov 18 (.142, Note 238): rpg_facetill is the 1s face hold
@@ -2184,6 +2178,38 @@ namespace game
             // next frame. While the hold is live, skip the camera-yaw
             // steer and keep the facing the cast set (nearest mob).
             else if(totalmillis >= rpg_facetill) player1->yaw = rpg_steeryaw(player1->yaw, camera1->yaw, rpg_faceturn * (curtime/1000.0f));
+        }
+
+        // Camera Following Style (Ed, Dec 7, Note 5; WoW cameraSmoothStyle):
+        // the camera follows the PLAYER, never the target. It eases toward
+        // the character's facing at the combat turn rate, gated by
+        // rpg_camfollow: 0 Never (no recentring, the camera stays exactly
+        // where the player left it until they move it with the mouse or
+        // A/D), 1 Only when moving (default, the WoW default: recentre
+        // only while the player is actually moving, by horizontal
+        // velocity, so falling or jumping does not count), 2 Always
+        // (recentre whenever the camera is off the character's facing).
+        // Standing still and turning to face a target never moves the
+        // camera, so a target running around the player can no longer
+        // spin the view. A/D turning always wins: while A/D is held the
+        // player is deliberately turning the camera, so the recentring
+        // is skipped (it would otherwise fight the turn). Mouse-look
+        // needs no guard: it writes camera1->yaw and player->yaw together,
+        // so the two are already aligned after a mouse move.
+        if(rpg_camfollow > 0 && !turndir && player1->state == CS_ALIVE)
+        {
+            bool recentre = rpg_camfollow == 2;
+            if(!recentre && rpg_camfollow == 1)
+            {
+                float hspeed = sqrtf(player1->vel.x*player1->vel.x + player1->vel.y*player1->vel.y);
+                recentre = hspeed > 1.0f;
+            }
+            if(recentre)
+            {
+                camera1->yaw = rpg_steeryaw(camera1->yaw, player1->yaw, rpg_faceturn * (curtime/1000.0f));
+                while(camera1->yaw < 0.0f) camera1->yaw += 360.0f;
+                while(camera1->yaw >= 360.0f) camera1->yaw -= 360.0f;
+            }
         }
 
         // Zone music (Nov 18): switch the music when the player crosses
