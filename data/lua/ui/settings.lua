@@ -51,7 +51,7 @@ function open_settings()
     local out = {}
     out[#out + 1] = "newgui lua_settings ["
     out[#out + 1] = "    guistayopen ["
-    out[#out + 1] = "        guibackgroundtex \"packages/ui/rpg/windows/window_dark.png\""
+    out[#out + 1] = "        guibackgroundtex \"packages/ui/rpg/windows/window_dark_noframe.png\""
     out[#out + 1] = "        guiminbox $ssmenu_frame_w $ssmenu_frame_h ["
     out[#out + 1] = "            guistrut $ssmenu_pad 0"
     out[#out + 1] = "            guilist ["
