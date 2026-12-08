@@ -314,10 +314,10 @@ inline const GameMode *getGameModeS(const char *shortName)
     return NULL;
 }
 
-#ifdef CLIENT
-
 #define DEFAULT_MAP "rpg_01"
 #define DEFAULT_MODE 16
+
+#ifdef CLIENT
 
 /**
  * Paths to the models

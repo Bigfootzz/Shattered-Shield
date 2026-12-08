@@ -699,7 +699,10 @@ namespace recorder
     extern void cleanup();
 }
 
-#endif
+#else // STANDALONE (dedicated server)
+
+#include "octa_server.h"
 
 #endif
 
+#endif

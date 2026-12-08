@@ -3,6 +3,20 @@
 #include "engine/engine.h"
 #include "shared/version.h"
 
+// Option B runtime: LuaJIT 2.1 + luv (libuv binding) + luvit-compat shim.
+// If server/lua.h still includes the removed luvit header ("luvit.h" or
+// similar), delete that include there; everything needed is included here.
+extern "C"
+{
+#include <lua.h>
+#include <lualib.h>
+#include <lauxlib.h>
+#include <uv.h>
+#include <luv.h>
+    int luaopen_env(lua_State *L);   // src/server/lenv_compat.c
+    int luaopen_luvi(lua_State *L);  // src/server/lenv_compat.c
+}
+
 namespace server
 {
     extern bool checkpassword(server::clientinfo *ci, const char *wanted, const char *given);
@@ -73,48 +87,66 @@ namespace lua
         }
     }
     
+    /**
+     * Makes require "<name>" call \p loader (package.preload).
+     * \internal
+     */
+    static void preloadModule(lua_State *L, const char *name, lua_CFunction loader)
+    {
+        lua_getglobal(L, "package");
+        lua_getfield(L, -1, "preload");
+        lua_pushcfunction(L, loader);
+        lua_setfield(L, -2, name);
+        lua_pop(L, 2);
+    }
+
     bool init(int argc, const char **argv)
     {
         L = luaL_newstate();
+        if(!L) { fprintf(stderr, "luaL_newstate has failed\n"); return false; }
 
         luaL_openlibs(L);
 
         createArgumentsTable(L, argc, argv);
-        
-        uv_loop_t *loop = uv_default_loop();
-        
-        #ifdef USE_OPENSSL
-        luvit_init_ssl();
-        #endif
-        
+
+        // luv must use the loop the C++ main loop pumps (uv_run in server.cpp).
+        // luv_set_loop has to run before luaopen_luv; luaopen_luv itself runs
+        // lazily on the first require "uv", which happens after this.
+        luv_set_loop(L, uv_default_loop());
+        preloadModule(L, "uv", luaopen_luv);
+        preloadModule(L, "env", luaopen_env);
+        preloadModule(L, "luvi", luaopen_luvi);
+
+        lua_pushcfunction(L, LUACOMMAND::setCallback);
+        lua_setglobal(L, "setCallback");
+
         lua_newtable(L);
         lua_setfield(L, LUA_REGISTRYINDEX, "__pinstrs");
 
-        if (luvit_init(L, loop))
+        // game tree (unchanged); the luvit-compat shim lives in resources/lua/luvit/
+        // and adds its own deps directory when `require "luvit"` runs.
+        if(luaL_dostring(L, "package.path = package.path .. \";resources/lua/?.lua;resources/lua/?/init.lua\""))
         {
-            fprintf(stderr, "luvit_init has failed\n");
+            fprintf(stderr, "package.path setup failed: %s\n", lua_tostring(L, -1));
+            lua_close(L); L = NULL;
             return false;
         }
-        
-        lua_pushcfunction(L, LUACOMMAND::setCallback);
-        lua_setglobal(L, "setCallback");
-        
-        ASSERT(0 == luaL_dostring(L, "package.path = package.path .. \";resources/lua/?.lua;resources/lua/?/init.lua\""));
 
         if(luaL_dostring(L, "require \"server\""))
         {
             printf("x %s\n", lua_tostring(L, -1));
             lua_pop(L, 1);
             lua_close(L);
+            L = NULL;
             return false;
         }
-        
+
         return true;
     }
-    
+
     void close()
     {
-        lua_close(L);
+        if(L) lua_close(L);
         L = NULL;
     }
 

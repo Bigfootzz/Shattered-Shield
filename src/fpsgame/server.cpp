@@ -893,6 +893,7 @@ namespace server
     }
 
 // --- RPG: Shattered Shield persistence (milestone steps 1+2, additive; see src/rpg) ---
+    #ifdef CLIENT
     void rpgstats_cmd(tagval *args, int numargs)
     {
         if(numargs < 1 || !args[0].getstr()[0]) { conoutf("usage: rpgstats <name>"); return; }
@@ -902,6 +903,7 @@ namespace server
         else conoutf("rpgstats: %s -- level %d, xp %d", args[0].getstr(), level, xp);
     }
     COMMANDN(rpgstats, rpgstats_cmd, "sV");
+    #endif
 
     static void rpg_syncinv(clientinfo *cq); // defined with the inventory ops below
     static void rpg_qmsg(clientinfo *cq, const char *line); // quest engine v2, defined below
@@ -1261,6 +1263,7 @@ namespace server
     static void rpg_spawnchampion(clientinfo *cq); // defined with the mob spawns below
     void rpg_respond(clientinfo *cq, int idx); // quest engine v2, defined below
     void rpg_talk(clientinfo *cq, int npcidx); // quest engine v2, defined below
+    #ifdef CLIENT
     void rpggrantxp_cmd(tagval *args, int numargs)
     {
         if(numargs < 2) { conoutf("usage: rpggrantxp <name> <amount>"); return; }
@@ -1287,11 +1290,13 @@ namespace server
         }
     }
     COMMANDN(rpggrantxp, rpggrantxp_cmd, "siV");
+    #endif
 
     // --- RPG: Shattered Shield ability layer (milestone step 3, additive; see src/rpg) ---
     // TEST-ONLY helpers for the scripted harness. Harmless in production: they
     // use the same spawn path as the game modes. Not part of the shipped design.
     void makeInfected(clientinfo *victim, int infectionType, bool forceNetworking); // defined below
+    #ifdef CLIENT
     void rpgmana_cmd(tagval *args, int numargs)
     {
         if(numargs < 1) { conoutf("usage: rpgmana_sv <name>"); return; }
@@ -1300,6 +1305,7 @@ namespace server
         conoutf("rpgmana: %s -- %d/%d", args[0].getstr(), mana, maxmana);
     }
     COMMANDN(rpgmana_sv, rpgmana_cmd, "sV");
+    #endif
 
     // TEST-ONLY HP pin for rpgspawnmonster <hp>: applied inside sendspawn
     // (after spawnstate resets health to the monster-type default), so the
@@ -1312,6 +1318,7 @@ namespace server
     // override for deterministic tests). Uses the mode spawn path
     // (aiman::addai + makeInfected); the normal reinitai/spawn pipeline
     // broadcasts it on the next serverupdate.
+    #ifdef CLIENT
     void rpgspawnmonster_cmd(tagval *args, int numargs)
     {
         if(!rpg::connected()) { conoutf("rpgspawnmonster: character database is not open"); return; }
@@ -1350,9 +1357,11 @@ namespace server
         conoutf("rpgspawnmonster: '%s' (hp %d) at caster '%s'", mi->name, mi->state.health, caster->name);
     }
     COMMANDN(rpgspawnmonster, rpgspawnmonster_cmd, "iV");
+    #endif
     // TEST-ONLY godmode for targeting proofs (server console only). When on,
     // monsters cannot damage players. Does not affect monster-vs-monster or PvP.
     static bool rpg_testgod = false;
+    #ifdef CLIENT
     void rpgtestgod_cmd(tagval *args, int numargs)
     {
         rpg_testgod = numargs >= 1 ? args[0].getint() != 0 : !rpg_testgod;
@@ -1372,9 +1381,11 @@ namespace server
         }
     });
     COMMANDN(rpgtestgod, rpgtestgod_cmd, "iV");
+    #endif
     // TEST-ONLY LoS diagnostic (Oct 21): reports the old single-ray vs new
     // multi-ray LoS check against the nearest live monster. Proves the
     // terrain-bump fix: old ray (eye+12 -> feet+4) vs new (any of +4/+14/+24).
+    #ifdef CLIENT
     void rpgtestlos_cmd(tagval *args, int numargs)
     {
         if(!rpg::connected()) { conoutf("rpgtestlos: character database is not open"); return; }
@@ -1426,9 +1437,11 @@ namespace server
                 best->state.o.x, best->state.o.y, best->state.o.z);
     }
     COMMANDN(rpgtestlos, rpgtestlos_cmd, "V");
+    #endif
     // --- RPG: Shattered Shield inventory (milestone step 4, additive; see src/rpg) ---
     static void rpg_syncinv(clientinfo *cq); // defined with the other inventory ops below
     // TEST-ONLY debug commands (server console only, like rpgspawnmonster).
+    #ifdef CLIENT
     void rpggive_cmd(tagval *args, int numargs)
     {
         if(numargs < 2 || !rpg::connected()) { conoutf("usage: rpggive <name> <itemid> [count]"); return; }
@@ -1442,9 +1455,11 @@ namespace server
         else conoutf("rpggive: failed (unknown item or character)");
     }
     COMMANDN(rpggive, rpggive_cmd, "ssiV");
+    #endif
     // TEST-ONLY (fixed slots, Dec 1): print the server-side inventory
     // slots for a character, exactly as getinventory emits them (slot
     // order, occupied slots only). No gameplay effect.
+    #ifdef CLIENT
     void rpgtestinvdump_cmd(tagval *args, int numargs)
     {
         if(numargs < 1 || !rpg::connected()) { conoutf("usage: rpgtestinvdump <name>"); return; }
@@ -1464,6 +1479,8 @@ namespace server
         conoutf("%s", line);
     }
     COMMANDN(rpgtestinvdump, rpgtestinvdump_cmd, "sV");
+    #endif
+    #ifdef CLIENT
     void rpgforceloot_cmd(tagval *args, int numargs)
     {
         if(numargs < 1 || !rpg::connected()) { conoutf("usage: rpgforceloot <itemid> [dist_ahead]"); return; }
@@ -1488,15 +1505,19 @@ namespace server
         conoutf("rpgforceloot: drop #%d (%s) at '%s' (%.1f ahead)", idx, rpg::itemname(id), caster->name, dist);
     }
     COMMANDN(rpgforceloot, rpgforceloot_cmd, "sfV");
+    #endif
     // TEST-ONLY (fenced): force the next melee ability cast to crit, so the
     // crit multiplier is harness-observable without hundreds of casts at 5.5%.
     // Never game code: the server roll is the real path; this just pins it.
     static bool rpg_forcecrit = false;
+    #ifdef CLIENT
     void rpgforcecrit_cmd() { rpg_forcecrit = true; conoutf("rpgforcecrit: next melee cast will crit"); }
     COMMANDN(rpgforcecrit, rpgforcecrit_cmd, "");
+    #endif
     // Drives the REAL server dodamage() with a monster as the attacker, so the armor
     // hook is exercised through the genuine code path (only the monster's decision
     // to attack is scripted; the damage math, armor absorption and sync are real).
+    #ifdef CLIENT
     void rpgmonsterdmg_cmd(tagval *args, int numargs)
     {
         if(numargs < 2 || !rpg::connected()) { conoutf("usage: rpgmonsterdmg <name> <amount>"); return; }
@@ -1523,7 +1544,9 @@ namespace server
         conoutf("rpgmonsterdmg: '%s' %d -> %d hp (raw %d)", name, hpbefore, victim->state.health, amount);
     }
     COMMANDN(rpgmonsterdmg, rpgmonsterdmg_cmd, "siV");
+    #endif
     // TEST-ONLY: dump player + loot positions for the walk-over diagnostic.
+    #ifdef CLIENT
     void rpgwhere_cmd(tagval *args, int numargs)
     {
         loopv(clients)
@@ -1538,6 +1561,7 @@ namespace server
         if(game::player1) conoutf("rpgwhere: client player1 at (%.1f, %.1f, %.1f) yaw %.1f", game::player1->o.x, game::player1->o.y, game::player1->o.z, game::player1->yaw);
     }
     COMMANDN(rpgwhere, rpgwhere_cmd, "V");
+    #endif
 
     void resetitems()
     {
@@ -2808,12 +2832,14 @@ namespace server
         if(m_edit || !loadents(smapname, ments, &mcrc))
         {
             sendservmsg("Requesting entities from clients.");
+            freeworldoctree(); // Octree load (Dec 3): no entities means no map - drop the previous map's tree so raycubelos never tests LOS against stale geometry.
             return;
         }
         else
         {
             sendservmsgf("Loaded %i entities from map file.", ments.length());
         }
+        loadworldoctree(smapname); // Octree load (Dec 3): (re)load the octree for server-side spell LOS; frees the old tree first.
         loopv(ments) if(canspawnitem(ments[i].type))
         {
             server_entity se = { NOTUSED, 0, false };
@@ -3001,7 +3027,7 @@ namespace server
     {
         if(!maprotations.inrange(curmaprotation))
         {
-            changemap("", 1);
+            changemap(smapname[0] ? smapname : DEFAULT_MAP, gamemode);
             return;
         }
         if(next) 
@@ -7428,17 +7454,61 @@ namespace server
     }
 
     // Outfit appearance (Nov 10, Warrior equip test): resolve a model dir to
-    // its playermodel index by scanning the game_fps.cfg playermodeldir
-    // aliases, mirroring the client's rpg_modelidx. Returns -1 when the dir
-    // is not registered.
+    // its playermodel index. The mapping lives in data/game_fps.cfg
+    // (playermodeldir<N> = "<dir>") — the same file the client reads via
+    // CubeScript aliases, so the indices match the client's by
+    // construction. The server has no console alias system (see
+    // command_server.h), so it parses the file directly instead of
+    // getalias(). New archetypes only need a playermodeldir entry in
+    // game_fps.cfg. Returns -1 when the dir is not registered.
     static int rpg_modelidx(const char *model)
     {
         if(!model || !model[0]) return -1;
+        // Playermodel dirs, loaded once from data/game_fps.cfg and cached.
+        // A missing or unreadable file leaves the table empty, so lookups
+        // return -1 (the callers already handle that by keeping the
+        // current playermodel).
+        static char dirs[16][64];
+        static bool loaded = false;
+        if(!loaded)
+        {
+            loaded = true;
+            loopi(16) dirs[i][0] = '\0';
+            stream *f = openfile("data/game_fps.cfg", "r");
+            if(f)
+            {
+                char line[512];
+                while(f->getline(line, sizeof(line)))
+                {
+                    const char *p = line;
+                    while(*p == ' ' || *p == '\t') p++;
+                    if(strncmp(p, "playermodeldir", 14) || !isdigit(p[14])) continue;
+                    const char *d = p + 14;
+                    while(isdigit(*d)) d++;
+                    if(*d != ' ' && *d != '\t' && *d != '=') continue;
+                    int idx = atoi(p + 14);
+                    if(idx < 0 || idx >= 16) continue;
+                    const char *eq = strchr(p, '=');
+                    if(!eq) continue;
+                    const char *q1 = strchr(eq, '"');
+                    if(!q1) continue;
+                    const char *q2 = strchr(q1 + 1, '"');
+                    if(!q2 || q2 == q1 + 1) continue;
+                    size_t n = (size_t)(q2 - q1 - 1);
+                    if(n >= sizeof(dirs[0])) n = sizeof(dirs[0]) - 1;
+                    memcpy(dirs[idx], q1 + 1, n);
+                    dirs[idx][n] = '\0';
+                }
+                delete f;
+            }
+            else conoutf("rpg: could not open data/game_fps.cfg, playermodel lookup disabled");
+        }
+        // Match the client's rpg_modelidx: stop at the first unregistered
+        // index, so a gap in the file cannot resolve a later entry.
         loopi(16)
         {
-            defformatstring(alias)("playermodeldir%d", i);
-            const char *dir = getalias(alias);
-            if(dir && dir[0] && !strcmp(dir, model)) return i;
+            if(!dirs[i][0]) break;
+            if(!strcmp(dirs[i], model)) return i;
         }
         return -1;
     }
