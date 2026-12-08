@@ -5095,6 +5095,18 @@ namespace server
         // as the kill reward and bot casting (game time only — not the
         // 10s start countdown, not the 30s scoreboard window).
         if(bg_match_active && !bg_start_active && interm <= 0 && (m_koth || m_tff)) bg_points_tick();
+        // TEMP DIAG (Blocker 2, Dec 8): periodic match-clock state, every
+        // 5s while a match is starting/running. Remove once the timelimit
+        // fault is found.
+        {
+            static int bg_diag_last = 0;
+            if((bg_match_active || bg_start_active || bg_match_starting) && totalmillis - bg_diag_last >= 5000)
+            {
+                bg_diag_last = totalmillis;
+                conoutf("[BGDIAG] total=%d game=%d limit=%d paused=%d start_active=%d start_until=%d shouldstep=%d m_timed=%d active=%d interm=%d",
+                    totalmillis, gamemillis, gamelimit, gamepaused ? 1 : 0, bg_start_active ? 1 : 0, bg_start_until, shouldstep ? 1 : 0, m_timed ? 1 : 0, bg_match_active ? 1 : 0, interm);
+            }
+        }
     }
 
     // --- dialogue sessions ---
@@ -9103,7 +9115,21 @@ namespace server
                 // count; a still-connecting client must not block the
                 // bot-row cleanup when the last real human leaves.
                 loopv(clients) if(clients[i] && clients[i]->connectionState == CONNECTION_STATE_CONNECTED && clients[i]->state.ai.type == ai::AI_TYPE_NONE && clients[i]->state.state != CS_SPECTATOR) { humansleft = true; break; }
-                if(!humansleft) bg_deletebots();
+                if(!humansleft)
+                {
+                    // Blocker 2 (Dec 8): a crash/close disconnect is not
+                    // a clean bg_leave, so the last-human match-end never
+                    // ran: the bots were deleted here but bg_match_active
+                    // stayed true and, with no clients left, shouldstep
+                    // went false and gamemillis froze, so checkintermission
+                    // could never fire and the match never ended (rounds
+                    // 1-2 stuck in_progress for 80+ min). End the match
+                    // the same way bg_leave does for the last human.
+                    // bg_reset_match clears bg_match_active, points and
+                    // pending Embers, and deletes the bots itself.
+                    if(bg_match_active && bg_isinstance()) bg_reset_match();
+                    else bg_deletebots();
+                }
             }
             if(!numclients(-1, false, true)) noclients(); // bans clear when server empties
             if(ci->local) checkpausegame();
