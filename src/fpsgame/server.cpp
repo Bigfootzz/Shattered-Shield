@@ -4904,6 +4904,26 @@ namespace server
         return true;
     }
 
+    // Test-only hook (Step D, Dec 8): join a named client to the BG queue
+    // from Lua. The live test cannot drive Lady Abbott's dialogue from a
+    // scripted client (rpgrespond requires a hardware event, and addmsg
+    // is not scriptable), so the test-only bgtest module calls this.
+    // Returns 1 if the client was queued, 0 if not found / refused.
+    // NOT a gameplay path: production clients can only join via Abbott.
+    // Server build only (EXPORT does not exist on the client build).
+#ifndef CLIENT
+    EXPORT(int bg_test_queue_join(const char *name, const char *modestr))
+    {
+        loopv(clients)
+        {
+            clientinfo *ci = clients[i];
+            if(ci && ci->connectionState == CONNECTION_STATE_CONNECTED && ci->state.ai.type == ai::AI_TYPE_NONE && !strcmp(ci->name, name))
+                return bg_queue_join(ci, modestr) ? 1 : 0;
+        }
+        return 0;
+    }
+#endif
+
     // Leave the queue (N_BG_CANCEL, v0.1.41). Removes the member and
     // acks with N_BG_QUEUE 0,0 so the client clears its overlay; the
     // ack is sent even if the client was not in the list, so a

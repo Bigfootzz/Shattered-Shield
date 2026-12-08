@@ -83,6 +83,11 @@ ffi.cdef [[
     int         get_bg_world_port();
     int         get_bg_match_active();
     int         get_bg_match_starting();
+
+    // Battleground instances (Step D test-only, Dec 8, 2026): join a
+    // named client to the BG queue from Lua (the bgtest module). The live
+    // test cannot drive Lady Abbott's dialogue from a scripted client.
+    int         bg_test_queue_join(const char *name, const char *modestr);
     
     void        set_quakemillis(int quakemillis);
     int         get_quakemillis();
