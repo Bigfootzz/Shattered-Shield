@@ -45,6 +45,15 @@ ffi.cdef [[
     
     void        set_serverport(int serverport);
     int         get_serverport();
+
+    // Battleground instances (Dec 7, 2026): startup map/mode from server.lua.
+    // Auto-generated FFI accessors for the startmap/startmode VARs
+    // (shared/command_server.h). Set before the server starts; read by
+    // serverinit() to load the instance onto its battleground.
+    void        set_startmap(const char *map);
+    const char *get_startmap();
+    void        set_startmode(int mode);
+    int         get_startmode();
     
     void        set_quakemillis(int quakemillis);
     int         get_quakemillis();

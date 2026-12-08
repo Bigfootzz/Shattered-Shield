@@ -63,6 +63,7 @@ namespace server
     static bool bg_match_active = false; // a match is running
     static std::map<std::string, int> bg_pending; // pending Embers per character name; declared here because changemap() clears it (defined here, used below)
     static void bg_deletebots(); // defined with bg_fillbots below; changemap() calls it
+    void changemap(const char *s, int mode); // defined below; serverinit() calls it for the startup map
     static void rpg_clearambients(); // defined with the ambient spawner below; changemap() calls it
     static void rpg_aoetick(); // Magi AoE (Nov 29): tick live AoEs (delayed bursts + zones); defined before rpg_cast
     static void rpg_purgeaoes(); // Magi AoE (Nov 29): end + clear all AoEs (changemap / intermission); defined before rpg_cast
@@ -487,6 +488,15 @@ namespace server
     bool gamepaused = false, shouldstep = true, waitingForMapLoad = false;
 
     string smapname = "";
+    // Battleground instances (Dec 7, 2026): startup map/mode from server.lua.
+    // A dedicated BG instance sets map/mode in its server.lua (e.g. map =
+    // "ctf_twinkeeps_b1", mode = 7); serverinit() loads it before the first
+    // client connects. Empty startmap = default behaviour (first connect
+    // rotates to DEFAULT_MAP), so the RPG world server is untouched.
+    // On the server build these get FFI get_/set_ accessors for free
+    // (shared/command_server.h); on the client build they are plain vars.
+    SVAR(startmap, "");
+    VAR(startmode, MIN_GAMEMODE, 0, MAX_GAMEMODE);
     int interm = 0;
     enet_uint32 lastsend = 0;
     int mastermode = MM_OPEN, mastermask = MM_PRIVSERV;
@@ -1594,6 +1604,27 @@ namespace server
         rpg::init();
         // --- RPG: content data layer (crafting build step 0): items + loot from data/rpg ---
         rpg::loadcontent();
+        // --- Battleground instances (Dec 7, 2026): startup map/mode ---
+        // A dedicated BG instance sets map/mode in its server.lua; load it
+        // now so the instance is on its battleground in its mode before the
+        // first client connects (finishConnect only rotates when no map is
+        // loaded, and the default would be rpg_01). Without a startup map
+        // this does nothing, so the RPG world server behaves exactly as
+        // before. If the mode is not a battleground mode, infer it from
+        // the map name so a BG map never starts in a non-BG mode.
+        if(startmap[0])
+        {
+            int mode = startmode;
+            if(!bg_isbgmode(mode))
+            {
+                if(!strcmp(startmap, "ctf_twinkeeps_b1")) mode = BG_MODE_CTF;
+                else if(!strcmp(startmap, "koth_riverbend_b1")) mode = BG_MODE_KOTH;
+                else if(!strcmp(startmap, "tff_craterbattlefield_b1")) mode = BG_MODE_TFF;
+                else if(!m_valid(mode)) mode = DEFAULT_MODE;
+            }
+            conoutf("startup map: %s mode %d", startmap, mode);
+            changemap(startmap, mode);
+        }
         // Quest load fix (Oct 26, 2026): quests are NOT loaded here. At init
         // the NPC table is still empty, so ss_quest_giver lookups always
         // failed and the old done guard then blocked every retry. Quests
