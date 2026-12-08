@@ -4049,6 +4049,13 @@ namespace game
     // gamedisconnect clears it.
     static bool rpg_intro_sent = false;
     bool rpg_introsent() { return rpg_intro_sent; }
+    // Battleground instances (Step D, Dec 8): true while a redirect is in
+    // flight. Set by the N_BG_REDIRECT handler before disconnecting, and
+    // read by the N_SERVINFO handler on the new server to re-enter with
+    // the remembered character name. Deliberately NOT cleared by
+    // gamedisconnect: the disconnect in the middle is part of the flow.
+    // It is cleared in the SERVINFO handler once the re-enter fires.
+    static bool bgredirect_pending = false;
 
     void gamedisconnect(bool cleanup)
     {
@@ -4609,6 +4616,21 @@ namespace game
                 // client id now, so the server knows it before
                 // N_CONNECT arrives.
                 rpg_send_hello();
+                // Battleground instances (Step D, Dec 8): a redirect is
+                // in flight, so re-enter at once with the remembered
+                // character name instead of waiting for character
+                // select. player1->name, playerclass and playermodel
+                // all survive gamedisconnect, and sendintro() is the
+                // pre-.162 SERVINFO path (it just builds N_CONNECT).
+                // The server then sends N_MAPCHANGE for the BG map (or
+                // rpg_01 on the way home). cleargui drops any leftover
+                // queue overlay.
+                if(bgredirect_pending)
+                {
+                    bgredirect_pending = false;
+                    sendintro();
+                    cleargui();
+                }
                 break;
             }
 
@@ -5582,6 +5604,32 @@ namespace game
                 conoutf("You left the battleground.");
                 disconnect();
                 localdisconnect();
+                break;
+            }
+            case N_BG_REDIRECT:
+            {
+                // Battleground instances (Step D, Dec 8): the server is
+                // moving us to another server (world -> instance at queue
+                // end, instance -> world at match end). Drop the queue
+                // overlay, disconnect, and connect to the new address.
+                // bgredirect_pending survives the disconnect: the
+                // SERVINFO handler on the new server re-enters with the
+                // remembered character name (player1->name persists
+                // through gamedisconnect). instance_id 0 = the world
+                // server (no instance). The getstring/getint order must
+                // match the server's sendf("risii"): ip, port, id. The
+                // ip is copied to a local first: disconnect() runs
+                // before connectserv() and must not be able to clobber
+                // the handler's static text buffer.
+                getstring(text, p);
+                int port = getint(p), instance_id = getint(p);
+                string redir_ip; copystring(redir_ip, text);
+                bgqueue_until = 0; bgqueue_mode = 0;
+                bgredirect_pending = true;
+                conoutf("Redirecting to battleground server %s:%d (instance %d)...", redir_ip, port, instance_id);
+                disconnect();
+                localdisconnect();
+                connectserv(redir_ip, port, "");
                 break;
             }
             case N_BG_POINT:

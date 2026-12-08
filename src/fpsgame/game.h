@@ -831,6 +831,13 @@ enum
     N_RPG_CHARCREATERES, // s->c: create result (ok int, reason string: "" or "not available" / "slots full")
     N_RPG_CHARDELETE, // c->s: delete character (name, clientid)
     N_RPG_CHARDELETERES, // s->c: delete result (ok int)
+    // Battleground instances (Step D, Dec 8): appended last so no
+    // existing wire value moves. s->c: redirect to a battleground
+    // instance (ip string, port int, instance_id int; instance_id 0
+    // = return to the world server). The client disconnects and
+    // connects to the given address, re-entering as the same
+    // character (see N_BG_REDIRECT in client.cpp).
+    N_BG_REDIRECT,
     NUMSV
 };
 
@@ -885,6 +892,7 @@ static const int msgsizes[] =               // size inclusive message token, 0 f
     N_RPG_RECOVERYACK, 1, N_RPG_RESETREQ, 0, N_RPG_RESETOK, 0, N_RPG_RESETFAIL, 0,
     N_RPG_CASTGROUND, 5, N_RPG_AOE, 8, N_RPG_AOELAND, 2, N_RPG_AOEEND, 2, N_RPG_INVMOVE, 3,
     N_RPG_HELLO, 0, N_RPG_CHARLIST, 0, N_RPG_CHARLISTRES, 0, N_RPG_CHARCREATE, 0, N_RPG_CHARCREATERES, 0, N_RPG_CHARDELETE, 0, N_RPG_CHARDELETERES, 0,
+    N_BG_REDIRECT, 3,
     -1
 };
 
@@ -900,7 +908,7 @@ static const int msgsizes[] =               // size inclusive message token, 0 f
 // defaults only: mastername / masterport remain user-overridable.
 #define RR_MASTER_HOST "100.99.77.23"
 
-#define PROTOCOL_VERSION 277            // bump when protocol changes (277: login removed, WoW-style server-side character name registration — N_RPG_HELLO/CHARLIST/CHARCREATE/CHARDELETE — Dec 3; an old client refuses a 277 server at N_SERVINFO, and the dedicated server must be rebuilt for it)
+#define PROTOCOL_VERSION 278            // bump when protocol changes (278: battleground instances — N_BG_REDIRECT queue->instance redirect + return, Dec 8; an old client refuses a 278 server at N_SERVINFO, and the dedicated server must be rebuilt for it)
 #define DEMO_VERSION 1                  // bump when demo format changes
 #define DEMO_MAGIC "REVREV_DEMO"
 

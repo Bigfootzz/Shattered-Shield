@@ -54,6 +54,35 @@ ffi.cdef [[
     const char *get_startmap();
     void        set_startmode(int mode);
     int         get_startmode();
+
+    // Battleground instances (Step D, Dec 8, 2026): queue -> redirect.
+    // Auto-generated FFI accessors for the redirect VARs (server.cpp).
+    // The Lua bginstances module polls/sets these: the world answers a
+    // queue end with an instance address (go/ip/port/id) or a failure,
+    // and an instance arms its match start when the master says it is
+    // queueing. get_bg_match_active / get_bg_match_starting are custom
+    // EXPORTs (server.cpp) so the instance module can flip the master
+    // status idle -> in_progress -> idle without a gap.
+    int         get_bg_redirect_state();
+    int         get_bg_redirect_count();
+    void        set_bg_redirect_go(int go);
+    int         get_bg_redirect_go();
+    void        set_bg_redirect_ip(const char *ip);
+    const char *get_bg_redirect_ip();
+    void        set_bg_redirect_port(int port);
+    int         get_bg_redirect_port();
+    void        set_bg_redirect_id(int id);
+    int         get_bg_redirect_id();
+    void        set_bg_redirect_failed(int failed);
+    int         get_bg_redirect_failed();
+    void        set_bg_redirect_armed(int armed);
+    int         get_bg_redirect_armed();
+    void        set_bg_world_ip(const char *ip);
+    const char *get_bg_world_ip();
+    void        set_bg_world_port(int port);
+    int         get_bg_world_port();
+    int         get_bg_match_active();
+    int         get_bg_match_starting();
     
     void        set_quakemillis(int quakemillis);
     int         get_quakemillis();

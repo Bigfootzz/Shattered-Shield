@@ -497,6 +497,47 @@ namespace server
     // (shared/command_server.h); on the client build they are plain vars.
     SVAR(startmap, "");
     VAR(startmode, MIN_GAMEMODE, 0, MAX_GAMEMODE);
+    // --- Battleground instances (Step D, Dec 8): queue -> redirect ---
+    // The world server's queue no longer changemaps into a BG. At queue
+    // end bg_tick snapshots the members and raises bg_redirect_state;
+    // the Lua bginstances module polls it, picks the oldest idle
+    // instance of that type from the master, and answers with the
+    // instance address (bg_redirect_go) or a no-instance failure
+    // (bg_redirect_failed). The instance arms its match start when its
+    // Lua module sees the master list it as queueing, and starts the
+    // match once the redirected players arrive (grace window, then the
+    // normal changemap load-completion path). All of these are VARs so
+    // the Lua side gets FFI get_/set_ accessors for free.
+    static bool bg_isinstance() { return startmap[0] != 0; } // only instances start on a BG map
+    VAR(bg_redirect_state, 0, 0, 18);   // 0 idle, else queued mode awaiting assignment (world)
+    VAR(bg_redirect_count, 0, 0, 128);  // queued members at queue end (world)
+    VAR(bg_redirect_go, 0, 0, 1);       // Lua sets 1 when the instance address is ready
+    SVAR(bg_redirect_ip, "");           // instance ip (Lua)
+    VAR(bg_redirect_port, 0, 0, 65535);  // instance port (Lua)
+    VAR(bg_redirect_id, 0, 0, 1000000);  // instance id (Lua)
+    VAR(bg_redirect_failed, 0, 0, 1);    // Lua sets 1 when no instance is available
+    VAR(bg_redirect_armed, 0, 0, 1);     // Lua sets 1 on assignment (instance); C++ clears on start/expire
+    SVAR(bg_world_ip, "");              // world return address (Lua, from master)
+    VAR(bg_world_port, 0, 0, 65535);     // world return port (Lua)
+    static vector<int> bg_redirect_members;        // clientnums at queue end (world)
+    static vector<std::string> bg_redirect_names;  // character names at queue end (world)
+    static int bg_redirect_until = 0;      // totalmillis deadline for the Lua answer
+    static int bg_redirect_arm_time = 0;   // totalmillis when the instance was armed
+    static int bg_redirect_first_seen = 0; // totalmillis first human connected after arming
+    // Lua-visible match state (the Lua bginstances module polls this to
+    // flip the master status idle -> in_progress -> idle). match_starting
+    // is true from the instance's match-start changemap until load
+    // completion, when it clears and match_active sets in the same
+    // breath, so there is no gap: the module can tell "starting" apart
+    // from "assignment expired". Server build only: on the client build
+    // VAR is a plain console var and EXPORT does not exist, and the
+    // listen-server path never runs the Lua module.
+#ifndef CLIENT
+    EXPORT(int get_bg_match_active()) { return bg_match_active ? 1 : 0; }
+    EXPORT(int get_bg_match_starting()) { return bg_match_starting ? 1 : 0; }
+#endif
+    // The redirect helpers live below, after the `clients` declaration
+    // (they loop over clients); all callers are below that point too.
     int interm = 0;
     enet_uint32 lastsend = 0;
     int mastermode = MM_OPEN, mastermask = MM_PRIVSERV;
@@ -515,6 +556,43 @@ namespace server
         bannedips.add(b);
     }
     vector<clientinfo *> connects, clients, bots;
+    // Send every connected human back to the world server. Falls back to
+    // N_BG_LEFT (disconnect to the menu) when the world address was never
+    // learned from the master.
+    static void bg_redirect_to_world()
+    {
+        loopv(clients)
+        {
+            clientinfo *ci = clients[i];
+            if(!ci || ci->connectionState != CONNECTION_STATE_CONNECTED || ci->state.ai.type != ai::AI_TYPE_NONE) continue;
+            if(bg_world_ip[0] && bg_world_port > 0)
+            {
+                sendf(ci->clientnum, 1, "risii", N_BG_REDIRECT, bg_world_ip, bg_world_port, 0);
+                conoutf("bg: returning '%s' to the world (%s:%d)", ci->name, (const char *)bg_world_ip, bg_world_port);
+            }
+            else
+            {
+                sendf(ci->clientnum, 1, "ri", N_BG_LEFT);
+                conoutf("bg: world address unknown, disconnecting '%s' to the menu", ci->name);
+            }
+        }
+    }
+    // Reset match state on an instance without a changemap (the changemap
+    // path clears these itself; the redirect path must do it explicitly so
+    // the next assignment starts clean). Pending Embers were already banked
+    // by checkintermission before the scoreboard, so the clear is a no-op
+    // there; it covers the last-human-leave path, where they are forfeited.
+    static void bg_reset_match()
+    {
+        bg_match_active = false;
+        bg_points_reset(0, smapname);
+        bg_deletebots();
+        bg_pending.clear();
+        bg_winner = 0;
+        bg_pending_winner = 0;
+        bg_hold_ms[0] = bg_hold_ms[1] = 0;
+        bg_score[0] = bg_score[1] = 0;
+    }
     void kickclients(uint ip, clientinfo *actor = NULL, int priv = PRIV_NONE)
     {
         loopvrev(clients)
@@ -2863,14 +2941,18 @@ namespace server
         if(m_edit || !loadents(smapname, ments, &mcrc))
         {
             sendservmsg("Requesting entities from clients.");
-            freeworldoctree(); // Octree load (Dec 3): no entities means no map - drop the previous map's tree so raycubelos never tests LOS against stale geometry.
+#ifdef STANDALONE
+            freeworldoctree(); // Octree load (Dec 3): no entities means no map - drop the previous map's tree so raycubelos never tests LOS against stale geometry. Dedicated server only: worldio_server.cpp is STANDALONE-only, and the client build has no octree loader (its world octree comes from the client's own map load).
+#endif
             return;
         }
         else
         {
             sendservmsgf("Loaded %i entities from map file.", ments.length());
         }
-        loadworldoctree(smapname); // Octree load (Dec 3): (re)load the octree for server-side spell LOS; frees the old tree first.
+#ifdef STANDALONE
+        loadworldoctree(smapname); // Octree load (Dec 3): (re)load the octree for server-side spell LOS; frees the old tree first. Dedicated server only (see above).
+#endif
         loopv(ments) if(canspawnitem(ments[i].type))
         {
             server_entity se = { NOTUSED, 0, false };
@@ -2917,7 +2999,11 @@ namespace server
         loopv(clients)
         {
             clientinfo *ci = clients[i];
-            if(!bg_return && ci->connectionState == CONNECTION_STATE_CONNECTED && ci->state.ai.type == ai::AI_TYPE_NONE)
+            // Battleground instances (Step D): an instance never writes
+            // world position data. Its match-start changemap stays on the
+            // BG map, so bg_return is false there and this save would
+            // otherwise persist BG positions as the character's world spot.
+            if(!bg_return && !bg_isinstance() && ci->connectionState == CONNECTION_STATE_CONNECTED && ci->state.ai.type == ai::AI_TYPE_NONE)
                 rpg::savepos(ci->name, smapname, ci->state.o.x, ci->state.o.y, ci->state.o.z, 0.0f /* yaw: not on gamestate; reserved for later */);
         }
         stopdemo();
@@ -4446,6 +4532,23 @@ namespace server
         // last-human match-end path.
         loopv(clients) if(clients[i] && clients[i] != cq && clients[i]->connectionState == CONNECTION_STATE_CONNECTED && clients[i]->state.ai.type == ai::AI_TYPE_NONE && clients[i]->state.state != CS_SPECTATOR) humansleft++;
         bg_pending.erase(cq->name);
+        if(bg_isinstance())
+        {
+            // Battleground instances (Step D): the world server is still
+            // running, so a leaver goes home instead of to the menu.
+            // Pending Embers are forfeited, as before.
+            if(humansleft == 0)
+            {
+                conoutf("bg: '%s' left the battleground (last human, match ends; pending Embers forfeited)", cq->name);
+                bg_redirect_to_world();
+                bg_reset_match();
+                return;
+            }
+            if(bg_world_ip[0] && bg_world_port > 0) sendf(cq->clientnum, 1, "risii", N_BG_REDIRECT, bg_world_ip, bg_world_port, 0);
+            else sendf(cq->clientnum, 1, "ri", N_BG_LEFT);
+            conoutf("bg: '%s' left the battleground (pending Embers forfeited)", cq->name);
+            return;
+        }
         if(humansleft == 0)
         {
             conoutf("bg: '%s' left the battleground (last human, match ends; pending Embers forfeited)", cq->name);
@@ -4838,13 +4941,106 @@ namespace server
                 if(totalmillis >= bg_queue_until)
                 {
                     bg_queue_active = false;
-                    bg_match_starting = true;
                     bg_botfilled = false; // fresh fill guard for this match; the fill now runs after the BG map loads, not in the queue
-                    // Queue mode picks the map: CTF Twin Keeps, KOTH
-                    // Riverbend, TFF Crater Battlefield.
-                    if(bg_queue_mode == BG_MODE_KOTH) changemap("koth_riverbend_b1", BG_MODE_KOTH);
-                    else if(bg_queue_mode == BG_MODE_TFF) changemap("tff_craterbattlefield_b1", BG_MODE_TFF);
-                    else changemap("ctf_twinkeeps_b1", BG_MODE_CTF);
+                    // Battleground instances (Step D): the world no longer
+                    // changemaps into the BG. Snapshot the queue and wait
+                    // for the Lua bginstances module to pick a registered
+                    // instance from the master. The module answers with
+                    // bg_redirect_go (address ready) or bg_redirect_failed
+                    // (no instance); a 15s silence auto-fails so players
+                    // are never stuck in a dead queue. Names are snapped
+                    // alongside clientnums so a reused clientnum cannot
+                    // redirect the wrong player.
+                    bg_redirect_members.shrink(0);
+                    bg_redirect_names.shrink(0);
+                    loopv(bg_queue_members)
+                    {
+                        clientinfo *ci = getinfo(bg_queue_members[i]);
+                        if(ci && ci->name[0])
+                        {
+                            bg_redirect_members.add(bg_queue_members[i]);
+                            bg_redirect_names.add(ci->name);
+                        }
+                    }
+                    bg_redirect_count = bg_redirect_members.length();
+                    bg_redirect_state = bg_queue_mode;
+                    bg_redirect_until = totalmillis + 15000;
+                }
+            }
+        }
+        // Battleground instances (Step D): answer the pending assignment.
+        if(bg_redirect_state)
+        {
+            if(bg_redirect_go)
+            {
+                // Lua handed back an instance: redirect every queued member.
+                loopv(bg_redirect_members)
+                {
+                    clientinfo *ci = getinfo(bg_redirect_members[i]);
+                    if(!ci || !ci->name[0] || ci->connectionState != CONNECTION_STATE_CONNECTED) continue;
+                    if(strcmp(ci->name, bg_redirect_names[i].c_str())) continue; // clientnum reused: not our queuer
+                    sendf(ci->clientnum, 1, "risii", N_BG_REDIRECT, bg_redirect_ip, bg_redirect_port, bg_redirect_id);
+                    conoutf("bg: redirecting '%s' to instance %d (%s:%d)", ci->name, bg_redirect_id, (const char *)bg_redirect_ip, bg_redirect_port);
+                }
+                bg_redirect_state = 0;
+                bg_redirect_go = 0;
+                bg_redirect_members.shrink(0);
+                bg_redirect_names.shrink(0);
+            }
+            else if(bg_redirect_failed || totalmillis >= bg_redirect_until)
+            {
+                // No instance (or the Lua module never answered): dissolve
+                // the queue and tell the players. Never changemap the world.
+                loopv(bg_redirect_members)
+                {
+                    clientinfo *ci = getinfo(bg_redirect_members[i]);
+                    if(!ci || !ci->name[0] || ci->connectionState != CONNECTION_STATE_CONNECTED) continue;
+                    if(strcmp(ci->name, bg_redirect_names[i].c_str())) continue;
+                    sendf(ci->clientnum, 1, "ri3", N_BG_QUEUE, 0, 0);
+                    sendf(ci->clientnum, 1, "ris", N_SERVMSG, "No battleground instance is available right now. Please try again in a moment.");
+                }
+                conoutf("bg: queue dissolved, no instance available for mode %d", bg_redirect_state);
+                bg_redirect_state = 0;
+                bg_redirect_failed = 0;
+                bg_redirect_members.shrink(0);
+                bg_redirect_names.shrink(0);
+            }
+        }
+        // Battleground instances (Step D): instance match start. The
+        // instance arms when its Lua module sees the master list it as
+        // queueing. Once armed, the match starts when the redirected
+        // players arrive: the first human connect starts a 15s grace
+        // window (late joiners trickle in), then the match starts with
+        // whoever is here and bots fill the rest. The changemap reuses
+        // the whole existing load-completion path (bot fill, 10s
+        // countdown, N_BG_START); the only new piece is setting
+        // bg_match_starting before it. No humans within 60s of arming
+        // = an expired assignment.
+        if(bg_isinstance() && bg_redirect_armed)
+        {
+            if(!bg_redirect_arm_time) bg_redirect_arm_time = totalmillis;
+            int humans = 0;
+            loopv(clients) if(clients[i] && clients[i]->connectionState == CONNECTION_STATE_CONNECTED && clients[i]->state.ai.type == ai::AI_TYPE_NONE && clients[i]->state.state != CS_SPECTATOR) humans++;
+            if(humans <= 0)
+            {
+                if(totalmillis >= bg_redirect_arm_time + 60000)
+                {
+                    bg_redirect_armed = 0;
+                    bg_redirect_arm_time = 0;
+                    conoutf("bg: redirect assignment expired, no players arrived");
+                }
+            }
+            else
+            {
+                if(!bg_redirect_first_seen) bg_redirect_first_seen = totalmillis;
+                if(totalmillis >= bg_redirect_first_seen + 15000)
+                {
+                    bg_redirect_armed = 0;
+                    bg_redirect_arm_time = 0;
+                    bg_redirect_first_seen = 0;
+                    bg_match_starting = true;
+                    conoutf("bg: starting match on instance (%d players arrived)", humans);
+                    changemap(smapname, gamemode);
                 }
             }
         }
@@ -8587,7 +8783,19 @@ namespace server
                 if(bg_match_active)
                 {
                     bg_match_active = false;
-                    changemap("rpg_01", 16);
+                    if(bg_isinstance())
+                    {
+                        // Battleground instances (Step D): the match ends
+                        // here, but the players go home. Redirect them back
+                        // to the world server instead of changemapping this
+                        // instance onto rpg_01. Embers were already banked
+                        // by checkintermission before the scoreboard. The
+                        // instance stays on its BG map, idle, ready for
+                        // the next assignment.
+                        bg_redirect_to_world();
+                        bg_reset_match();
+                    }
+                    else changemap("rpg_01", 16);
                 }
                 else checkvotes(true);
             }
