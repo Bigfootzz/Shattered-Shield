@@ -5255,18 +5255,6 @@ namespace server
         // as the kill reward and bot casting (game time only — not the
         // 10s start countdown, not the 30s scoreboard window).
         if(bg_match_active && !bg_start_active && interm <= 0 && (m_koth || m_tff)) bg_points_tick();
-        // TEMP DIAG (Blocker 2, Dec 8): periodic match-clock state, every
-        // 5s while a match is starting/running. Remove once the timelimit
-        // fault is found.
-        {
-            static int bg_diag_last = 0;
-            if((bg_match_active || bg_start_active || bg_match_starting) && totalmillis - bg_diag_last >= 5000)
-            {
-                bg_diag_last = totalmillis;
-                conoutf("[BGDIAG] total=%d game=%d limit=%d paused=%d start_active=%d start_until=%d shouldstep=%d m_timed=%d active=%d interm=%d",
-                    totalmillis, gamemillis, gamelimit, gamepaused ? 1 : 0, bg_start_active ? 1 : 0, bg_start_until, shouldstep ? 1 : 0, m_timed ? 1 : 0, bg_match_active ? 1 : 0, interm);
-            }
-        }
     }
 
     // --- dialogue sessions ---
