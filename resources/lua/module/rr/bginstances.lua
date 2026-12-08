@@ -27,6 +27,7 @@
 -- Config (server.lua module block): instanceId (0 = world), masterHost
 -- (default localhost), masterPort (default 16963).
 
+local ffi = require "ffi"
 local http = require "luvit.http"
 local timer = require "luvit.timer"
 local json = require "luvit.json"
@@ -136,8 +137,11 @@ end
 -- in-flight POST so ticks do not stack duplicate posts.
 function Module:reportResults()
     if self._reporting then return end
-    local raw = native.bg_results_json()
-    if not raw or raw == "" then return end
+    -- bg_results_json returns a const char* (cdata); ffi.string()
+    -- converts it to a Lua string (the handle.lua pattern). A bare
+    -- cdata never equals "" so the empty check must run on the string.
+    local raw = ffi.string(native.bg_results_json())
+    if raw == "" then return end
     local ok, result = pcall(json.parse, raw)
     if not ok or type(result) ~= "table" then
         self.serverHandle:printError(("[bginstances] bad match result json: %s"):format(tostring(result)))
