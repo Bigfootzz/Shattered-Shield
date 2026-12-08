@@ -94,6 +94,18 @@ ffi.cdef [[
     // side). Proves the instance -> world return redirect without
     // waiting out a full 10-minute match.
     int         bg_test_leave(const char *name);
+
+    // Battleground match results (Step E, Dec 8, 2026): the instance
+    // reports its match result to the master; the world banks Embers.
+    // bg_results_json returns "" when no result is ready, else a JSON
+    // object {winner, score1, score2, ended_at, map, bg_type,
+    // players:[{name, team, embers, won}]}. bg_results_clear drops it
+    // after a successful master POST. bg_bank_embers banks `amount`
+    // Embers for `name` into the world's rpg.db and returns the new
+    // total (or -1); it refuses on an instance.
+    const char *bg_results_json();
+    void        bg_results_clear();
+    int         bg_bank_embers(const char *name, int amount);
     
     void        set_quakemillis(int quakemillis);
     int         get_quakemillis();

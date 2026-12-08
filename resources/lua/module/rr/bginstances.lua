@@ -127,8 +127,142 @@ function Module:setStatusLogged(entry, status, msg)
     end)
 end
 
+-- INSTANCE: report a finished match result to the master (Step E).
+-- C++ finalises the result at intermission (winner, scores, per-player
+-- Embers); this posts it to POST /bg_results and clears it on success
+-- (native.bg_results_clear). The master is idempotent on the result id,
+-- so a retry after a dropped response can never double-bank. Called on
+-- every instance tick while a result is ready; _reporting guards the
+-- in-flight POST so ticks do not stack duplicate posts.
+function Module:reportResults()
+    if self._reporting then return end
+    local raw = native.bg_results_json()
+    if not raw or raw == "" then return end
+    local ok, result = pcall(json.parse, raw)
+    if not ok or type(result) ~= "table" then
+        self.serverHandle:printError(("[bginstances] bad match result json: %s"):format(tostring(result)))
+        return
+    end
+    result.instance_id = self._instanceId
+    local body = json.stringify(result)
+    self._reporting = true
+    local req = http.request({
+        host = self.masterHost,
+        port = self.masterPort,
+        path = "/bg_results",
+        method = "POST",
+    }, function(res)
+        local chunks = {}
+        res:on("data", function(chunk) chunks[#chunks + 1] = chunk end)
+        res:on("end", function()
+            self._reporting = false
+            if res.statusCode == 200 or res.statusCode == 201 then
+                native.bg_results_clear()
+                self.serverHandle:print(("[bginstances] match result reported to master (id bg-%d-%s)"):format(self._instanceId, tostring(result.ended_at)))
+            else
+                self.serverHandle:printError(("[bginstances] match result POST failed: HTTP %s %s"):format(tostring(res.statusCode), table.concat(chunks)))
+            end
+        end)
+    end)
+    req:on("error", function(err)
+        self._reporting = false
+        self.serverHandle:printError(("[bginstances] match result POST error: %s"):format(tostring(err)))
+    end)
+    req:setHeader("Content-Type", "application/json")
+    if self._token ~= "" then req:setHeader("X-Register-Token", self._token) end
+    req:setHeader("Content-Length", #body)
+    req:setTimeout(5000, function() req:destroy() end)
+    req:done(body)
+end
+
+-- WORLD: claim pending match results and bank their Embers (Step E).
+-- GET /bg_results?status=pending, bank every player's Embers into this
+-- world's rpg.db via native.bg_bank_embers, then POST the result
+-- applied. A bank failure (-1, character row missing) leaves the
+-- result pending for the next poll instead of marking it applied.
+function Module:claimResults()
+    local chunks = {}
+    local req = http.request({
+        host = self.masterHost,
+        port = self.masterPort,
+        path = "/bg_results?status=pending",
+        method = "GET",
+    }, function(res)
+        res:on("data", function(chunk) chunks[#chunks + 1] = chunk end)
+        res:on("end", function()
+            if res.statusCode ~= 200 then
+                self.serverHandle:printError(("[bginstances] pending results GET failed: HTTP %s"):format(tostring(res.statusCode)))
+                return
+            end
+            local ok, results = pcall(json.parse, table.concat(chunks))
+            if not ok or type(results) ~= "table" then
+                self.serverHandle:printError("[bginstances] pending results bad json")
+                return
+            end
+            for _, result in ipairs(results) do
+                self:applyResult(result)
+            end
+        end)
+    end)
+    req:on("error", function(err)
+        self.serverHandle:printError(("[bginstances] pending results GET error: %s"):format(tostring(err)))
+    end)
+    req:setTimeout(5000, function() req:destroy() end)
+    req:done()
+end
+
+function Module:applyResult(result)
+    local id = tostring(result.id or "")
+    if id == "" then return end
+    local players = result.players
+    if type(players) ~= "table" then return end
+    for _, p in ipairs(players) do
+        local embers = tonumber(p.embers) or 0
+        if embers > 0 then
+            local total = native.bg_bank_embers(tostring(p.name), embers)
+            if total < 0 then
+                self.serverHandle:printError(("[bginstances] bank failed for '%s' (+%d Embers, result %s); leaving pending"):format(tostring(p.name), embers, id))
+                return
+            end
+        end
+    end
+    -- All players banked: mark the result applied on the master.
+    local body = json.stringify({})
+    local req = http.request({
+        host = self.masterHost,
+        port = self.masterPort,
+        path = "/bg_results/" .. id .. "/applied",
+        method = "POST",
+    }, function(res)
+        local chunks = {}
+        res:on("data", function(chunk) chunks[#chunks + 1] = chunk end)
+        res:on("end", function()
+            if res.statusCode == 200 then
+                self.serverHandle:print(("[bginstances] match result %s banked and applied"):format(id))
+            else
+                self.serverHandle:printError(("[bginstances] mark applied failed for %s: HTTP %s"):format(id, tostring(res.statusCode)))
+            end
+        end)
+    end)
+    req:on("error", function(err)
+        self.serverHandle:printError(("[bginstances] mark applied error for %s: %s"):format(id, tostring(err)))
+    end)
+    req:setHeader("Content-Type", "application/json")
+    if self._token ~= "" then req:setHeader("X-Register-Token", self._token) end
+    req:setHeader("Content-Length", #body)
+    req:setTimeout(5000, function() req:destroy() end)
+    req:done(body)
+end
+
 -- WORLD: answer a queue end (state = queued mode) with an instance.
 function Module:worldTick()
+    -- Step E: claim pending match results every 15s (independent of
+    -- the queue state, so banking is not gated on a queue forming).
+    self._resultTicks = (self._resultTicks or 0) + 1
+    if self._resultTicks >= 15 then
+        self._resultTicks = 0
+        self:claimResults()
+    end
     local state = native.get_bg_redirect_state()
     if state == 0 then self._assigning = false; return end
     if self._assigning then return end
@@ -185,6 +319,10 @@ end
 
 -- INSTANCE: arm on queueing, flip status on match start/end/expire.
 function Module:instanceTick()
+    -- Step E: report a finished match result as soon as C++ has one.
+    -- This runs on every tick (not just during a match) because the
+    -- result is finalised at intermission, during the 30s scoreboard.
+    self:reportResults()
     self:getList(function(list, err)
         if not list then return end -- retry on the next poll; the master being down is not fatal here
         local me = nil

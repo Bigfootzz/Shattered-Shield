@@ -62,6 +62,21 @@ namespace server
     VAR(bg_bot_teamsize, 1, 10, 10);      // players per team a full game targets (10v10 standard, Ed Nov 6)
     static bool bg_match_active = false; // a match is running
     static std::map<std::string, int> bg_pending; // pending Embers per character name; declared here because changemap() clears it (defined here, used below)
+    // Step E (Dec 8): match results for the master. On an instance the
+    // Embers are NOT banked locally: the instance's rpg.db is a stale
+    // copy of the world's, and the instance must never write RPG world
+    // state. Instead the per-player earnings are recorded here at match
+    // end (bg_pending_bank / bg_grantwin), checkintermission finalises
+    // winner/scores, and the instance's Lua reports the JSON to the
+    // master; the WORLD then banks the Embers into its authoritative
+    // rpg.db (bg_bank_embers) and marks the result applied.
+    struct bg_result_player { string name; int team; int embers; bool won; };
+    static vector<bg_result_player> bg_match_results;
+    static int bg_match_winner = 0;
+    static int bg_match_score1 = 0, bg_match_score2 = 0;
+    static int bg_match_ended_at = 0; // unix time, set once at match end
+    static bool bg_match_results_ready = false;
+    static void bg_result_add(const char *name, int team, int embers, bool won);
     static void bg_deletebots(); // defined with bg_fillbots below; changemap() calls it
     void changemap(const char *s, int mode); // defined below; serverinit() calls it for the startup map
     static void rpg_clearambients(); // defined with the ambient spawner below; changemap() calls it
@@ -2986,6 +3001,16 @@ namespace server
             // there, and disconnected players' entries are forfeited
             // either way (banking applies only to connected players).
             bg_pending.clear();
+            // Step E: a map change away from a battleground drops any
+            // unreported match result (same forfeiture as pending
+            // Embers above). The normal path reports first (Lua polls
+            // during the scoreboard); this only covers a manual move.
+            bg_match_results.shrink(0);
+            bg_match_winner = 0;
+            bg_match_score1 = 0;
+            bg_match_score2 = 0;
+            bg_match_ended_at = 0;
+            bg_match_results_ready = false;
         }
         // --- RPG: Shattered Shield persistence (milestone steps 1+2, additive; see src/rpg) ---
         // Server stability (Nov 28): leaving a battleground for the RPG
@@ -3265,6 +3290,27 @@ namespace server
     // bg_grantwin); leaving or disconnecting forfeits them, because
     // banking applies only to connected players at that point.
     // bg_pending is declared with the battleground state above (changemap clears it).
+    // Step E (Dec 8): record one player's match Embers into the
+    // pending master result (instance) instead of banking locally.
+    // Accumulates across kill earnings (bg_pending_bank) and the win
+    // bonus (bg_grantwin); the team/won flags come from the latest call.
+    static void bg_result_add(const char *name, int team, int embers, bool won)
+    {
+        loopv(bg_match_results)
+        {
+            if(!strcmp(bg_match_results[i].name, name))
+            {
+                bg_match_results[i].embers += embers;
+                bg_match_results[i].team = team;
+                if(won) bg_match_results[i].won = true;
+                return;
+            }
+        }
+        bg_result_player rp;
+        copystring(rp.name, name); rp.team = team; rp.embers = embers; rp.won = won;
+        bg_match_results.add(rp);
+    }
+
     static void bg_pending_bank()
     {
         loopv(clients)
@@ -3273,6 +3319,15 @@ namespace server
             if(!ci || ci->state.ai.type != ai::AI_TYPE_NONE || !ci->name[0]) continue;
             std::map<std::string, int>::iterator it = bg_pending.find(ci->name);
             if(it == bg_pending.end() || it->second <= 0) continue;
+            if(bg_isinstance())
+            {
+                // Step E: do NOT bank into this instance's rpg.db (a
+                // stale copy). Record the kill earnings for the master
+                // result; the world banks them into its own rpg.db.
+                bg_result_add(ci->name, ctfteamflag(ci->team), it->second, false);
+                conoutf("rpg: battleground pending record: +%d Embers to '%s' (for master result)", it->second, ci->name);
+                continue;
+            }
             int newtotal = rpg::addembers(ci->name, it->second);
             if(newtotal >= 0)
             {
@@ -3307,6 +3362,17 @@ namespace server
             if(!ci || ci->state.ai.type != ai::AI_TYPE_NONE) continue; // bots bank nothing
             if(ctfteamflag(ci->team) != winnerteam) continue; // winning team only
             if(!ci->name[0]) continue;
+            if(bg_isinstance())
+            {
+                // Step E: do NOT bank into this instance's rpg.db (a
+                // stale copy) and do NOT record the Call to Arms win
+                // here (it writes quest progress to the local DB, which
+                // is lost). Record the +100 win bonus for the master
+                // result; the world banks it and applies the win.
+                bg_result_add(ci->name, winnerteam, 100, true);
+                conoutf("rpg: battleground win record: +100 Embers to '%s' (team %d, for master result)", ci->name, winnerteam);
+                continue;
+            }
             int newtotal = rpg::addembers(ci->name, 100);
             if(newtotal >= 0)
             {
@@ -3397,6 +3463,20 @@ namespace server
                 }
                 if(rpg::connected()) bg_pending_bank();
                 if(rpg::connected()) bg_grantwin(winner);
+                if(bg_isinstance())
+                {
+                    // Step E: the match result is ready for the master.
+                    // Winner/scores are set here (single funnel); the
+                    // per-player Embers were recorded by bg_pending_bank
+                    // / bg_grantwin above. The instance Lua reports it
+                    // and the world banks the Embers.
+                    bg_match_winner = winner;
+                    bg_match_score1 = s1;
+                    bg_match_score2 = s2;
+                    bg_match_ended_at = int(time(NULL));
+                    bg_match_results_ready = true;
+                    conoutf("[bgresults] match result ready: winner %d, %d-%d, %d players", winner, s1, s2, bg_match_results.length());
+                }
             }
 
             if(intermissionstats)
@@ -4943,6 +5023,86 @@ namespace server
             }
         }
         return 0;
+    }
+#endif
+
+#ifndef CLIENT
+    // Step E (Dec 8): match results for the master. The instance Lua
+    // polls bg_results_json() after a match ends; when it is non-empty
+    // it POSTs the result to the master and calls bg_results_clear().
+    // The world Lua polls the master for pending results and banks
+    // each player's Embers with bg_bank_embers(). Server build only.
+    static std::string bg_results_jsonbuf;
+    static void bg_json_escape(std::string &out, const char *s)
+    {
+        for(const char *p = s; *p; p++)
+        {
+            if(*p == '"' || *p == '\\') { out += '\\'; out += *p; }
+            else if((unsigned char)*p < 0x20) { defformatstring(esc)("\\u%04x", (unsigned char)*p); out += esc; }
+            else out += *p;
+        }
+    }
+
+    EXPORT(const char *bg_results_json())
+    {
+        if(!bg_match_results_ready) return "";
+        const char *bgtype = gamemode == BG_MODE_CTF ? "ctf"
+                           : gamemode == BG_MODE_KOTH ? "koth"
+                           : gamemode == BG_MODE_TFF ? "tff" : "";
+        bg_results_jsonbuf.clear();
+        defformatstring(head)("{\"winner\":%d,\"score1\":%d,\"score2\":%d,\"ended_at\":%d,\"map\":\"%s\",\"bg_type\":\"%s\",\"players\":[",
+            bg_match_winner, bg_match_score1, bg_match_score2, bg_match_ended_at, smapname, bgtype);
+        bg_results_jsonbuf += head;
+        loopv(bg_match_results)
+        {
+            bg_result_player &rp = bg_match_results[i];
+            if(i) bg_results_jsonbuf += ',';
+            std::string escname;
+            bg_json_escape(escname, rp.name);
+            defformatstring(pj)("{\"name\":\"%s\",\"team\":%d,\"embers\":%d,\"won\":%s}",
+                escname.c_str(), rp.team, rp.embers, rp.won ? "true" : "false");
+            bg_results_jsonbuf += pj;
+        }
+        bg_results_jsonbuf += "]}";
+        return bg_results_jsonbuf.c_str();
+    }
+
+    EXPORT(void bg_results_clear())
+    {
+        bg_match_results.shrink(0);
+        bg_match_winner = 0;
+        bg_match_score1 = 0;
+        bg_match_score2 = 0;
+        bg_match_ended_at = 0;
+        bg_match_results_ready = false;
+    }
+
+    // Step E (Dec 8): world-side Embers banking for a match result.
+    // Banks `amount` Embers into the WORLD's authoritative rpg.db
+    // (rpg::addembers) and, when the player is currently connected,
+    // sends the new total (N_RPG_EMBERS) plus a System-tab line.
+    // Returns the new total, or -1 when the character row is missing.
+    // Only the world may call this: an instance must report to the
+    // master instead of banking locally.
+    EXPORT(int bg_bank_embers(const char *name, int amount))
+    {
+        if(!name || !name[0] || amount < 0) return -1;
+        if(bg_isinstance()) return -1;
+        int newtotal = rpg::addembers(name, amount);
+        if(newtotal < 0) return -1;
+        loopv(clients)
+        {
+            clientinfo *ci = clients[i];
+            if(ci && ci->state.ai.type == ai::AI_TYPE_NONE && !strcmp(ci->name, name))
+            {
+                sendf(ci->clientnum, 1, "ri2", N_RPG_EMBERS, newtotal);
+                defformatstring(bankmsg)("+%d Embers banked.", amount);
+                rpg_qmsg(ci, bankmsg);
+                break;
+            }
+        }
+        conoutf("rpg: battleground result bank: +%d Embers to '%s' (total %d)", amount, name, newtotal);
+        return newtotal;
     }
 #endif
 
@@ -8750,6 +8910,18 @@ namespace server
                     if(bg_isbgmode(gamemode) && rpg::mapactive(smapname))
                     {
                         bg_match_active = true;
+                        // Step E: a new match starts clean. Any result
+                        // from the previous match was reported to the
+                        // master by Lua during the scoreboard (and
+                        // cleared there); if it was not reported (master
+                        // down), it is dropped here rather than leaking
+                        // its Embers into this match's result.
+                        bg_match_results.shrink(0);
+                        bg_match_winner = 0;
+                        bg_match_score1 = 0;
+                        bg_match_score2 = 0;
+                        bg_match_ended_at = 0;
+                        bg_match_results_ready = false;
                         // Bots fill in the battleground, not the RPG world
                         // (Ed, Nov 8): the old queue-end fill created bots
                         // on rpg_01 and carried them over via resetai(),
