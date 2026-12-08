@@ -93,6 +93,7 @@ end
 
 -- POST a status change for one master entry (refresh path: only the
 -- provided fields change). cb(true) on HTTP 200/201, cb(false, err) on failure.
+-- Logs failures; callers log success in their callback.
 function Module:setStatus(entry, status, cb)
     local body = json.stringify({ ip = tostring(entry.ip), port = tonumber(entry.port), status = status })
     local req = http.request({
@@ -114,6 +115,16 @@ function Module:setStatus(entry, status, cb)
     req:setHeader("Content-Length", #body)
     req:setTimeout(5000, function() req:destroy() end)
     req:done(body)
+end
+
+-- POST a status change and log the outcome (success or failure) once.
+-- The plain setStatus leaves logging to the caller; this is the
+-- instance side's single place for it, so a refused POST is never silent.
+function Module:setStatusLogged(entry, status, msg)
+    self:setStatus(entry, status, function(ok, err)
+        if ok then self.serverHandle:print(("[bginstances] %s"):format(msg))
+        else self.serverHandle:printError(("[bginstances] status %s failed: %s"):format(status, tostring(err))) end
+    end)
 end
 
 -- WORLD: answer a queue end (state = queued mode) with an instance.
@@ -184,15 +195,19 @@ function Module:instanceTick()
         local active = native.get_bg_match_active() == 1
         local starting = native.get_bg_match_starting() == 1
         local armed = native.get_bg_redirect_armed() == 1
-        if active and not self._inMatch then
-            self._inMatch = true
-            self._armed = false
-            self:setStatus(me, "in_progress", function() end)
-            self.serverHandle:print("[bginstances] match started, status in_progress")
-        elseif not active and self._inMatch then
+        if active then
+            -- Match running: the master must say in_progress. This posts
+            -- on the start transition AND repairs a clobbered status
+            -- (e.g. a registrar heartbeat that reset it to idle), so the
+            -- world can never pick a busy instance.
+            if not self._inMatch then self._inMatch = true self._armed = false end
+            if me.status ~= "in_progress" then
+                self:setStatusLogged(me, "in_progress", "match started, status in_progress")
+            end
+        elseif self._inMatch then
+            -- Match just ended: back to idle.
             self._inMatch = false
-            self:setStatus(me, "idle", function() end)
-            self.serverHandle:print("[bginstances] match ended, status idle")
+            self:setStatusLogged(me, "idle", "match ended, status idle")
         elseif me.status == "queueing" and not self._armed and not active and not starting then
             local world = nil
             for _, e in ipairs(list) do
@@ -211,8 +226,11 @@ function Module:instanceTick()
             -- C++ cleared the arm with no match starting: the assignment
             -- expired (no players arrived in 60s). Give the slot back.
             self._armed = false
-            self:setStatus(me, "idle", function() end)
-            self.serverHandle:print("[bginstances] assignment expired, status idle")
+            self:setStatusLogged(me, "idle", "assignment expired, status idle")
+        elseif me.status == "in_progress" and not active and not starting then
+            -- Stale in_progress with no match running (e.g. the server
+            -- restarted mid-match and the transition was missed). Repair it.
+            self:setStatusLogged(me, "idle", "stale in_progress repaired, status idle")
         end
     end)
 end

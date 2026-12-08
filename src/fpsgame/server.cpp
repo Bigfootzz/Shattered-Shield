@@ -4922,6 +4922,28 @@ namespace server
         }
         return 0;
     }
+
+    // Test-only hook (Step D, Dec 8): leave the BG match for a named
+    // client from Lua. Lets the live test prove the instance -> world
+    // return redirect (N_BG_REDIRECT) without waiting out a full
+    // 10-minute match. Returns 1 if the client was found and left,
+    // 0 if not found / not in a match. NOT a gameplay path:
+    // production clients leave via the in-game leave button.
+    // Server build only (EXPORT does not exist on the client build).
+    EXPORT(int bg_test_leave(const char *name))
+    {
+        loopv(clients)
+        {
+            clientinfo *ci = clients[i];
+            if(ci && ci->connectionState == CONNECTION_STATE_CONNECTED && ci->state.ai.type == ai::AI_TYPE_NONE && !strcmp(ci->name, name))
+            {
+                if(!bg_match_active) return 0;
+                bg_leave(ci);
+                return 1;
+            }
+        }
+        return 0;
+    }
 #endif
 
     // Leave the queue (N_BG_CANCEL, v0.1.41). Removes the member and

@@ -88,6 +88,12 @@ ffi.cdef [[
     // named client to the BG queue from Lua (the bgtest module). The live
     // test cannot drive Lady Abbott's dialogue from a scripted client.
     int         bg_test_queue_join(const char *name, const char *modestr);
+
+    // Battleground instances (Step D test-only, Dec 8, 2026): leave the
+    // BG match for a named client from Lua (the bgtest module, instance
+    // side). Proves the instance -> world return redirect without
+    // waiting out a full 10-minute match.
+    int         bg_test_leave(const char *name);
     
     void        set_quakemillis(int quakemillis);
     int         get_quakemillis();
