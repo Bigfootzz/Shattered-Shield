@@ -2330,9 +2330,11 @@ namespace rpg
         // v0.1.24: the five southern spawns were on high ground (z 2277-2383)
         // that players cannot reach on foot (Ed: "most of the imps are on
         // top of a mountain"). They are relocated to flat outskirts ground
-        // (z 2116, the village ground level) in the east/north fields, clear
-        // of the player spawn, NPCs, and existing spawn points.
-        { "imp"   , 2800.0f, 2400.0f, 2116.0f, "east field" },
+        // in the east/north fields, clear of the player spawn, NPCs, and
+        // existing spawn points. (Dec 8: the old "village ground level"
+        // 2116 was wrong for the east-field imp at (2800,2400) — the real
+        // ground there is 2051, so its anchor is 2063 = 2051 + eyeheight 12.)
+        { "imp"   , 2800.0f, 2400.0f, 2063.0f, "east field" }, // Dec 8: was 2116, 65u above the real ground (2051) — the imp fell and the Z safety net rescued it forever, and Flamestrike aimed at its feetpos() spawned 53u in the sky
         { "imp"   , 1300.0f, 2050.0f, 2192.0f, "west forest edge" }, // Nov 18: was 2180, feet 8u inside terrain -> fell through and died every ~64s
         { "puglin", 1120.0f, 2420.0f, 2191.0f, "west forest" }, // Nov 18: was 2181, feet 6u embedded (lived, but on the edge)
         { "imp"   , 1480.0f, 2520.0f, 2192.0f, "west forest edge north" }, // Nov 18: was 2180, feet 8u embedded

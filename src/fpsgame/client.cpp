@@ -1,6 +1,9 @@
 #include "game.h"
 #include "diaglog.h"
 #include "engine.h"
+#ifdef WITH_EFFEKSEER
+#include "effekseer_hook.h"
+#endif
 #include <vector>
 #include "rpg/rpg.h"
 #include "rpg/abilities.h"
@@ -585,8 +588,40 @@ namespace game
         int landat;
         int endat;
         int nextemit; // next zone particle emission (lastmillis)
+        int efkhandle; // Effekseer handle, Flamestrike proof (Dec 8): -1 = none.
+                       // Stored as int on purpose so this file never needs an
+                       // Effekseer type; see effekseer_play_zup/stop.
     };
     static vector<rpg_aoefx> rpg_aoefxs;
+
+    // Effekseer handles whose AoE entry ended but whose effect must play
+    // to its natural end (Flamestrike proof, Dec 8): for a one-shot burst
+    // the server sends AOELAND and AOEEND in the same tick, so stopping
+    // the handle at AOEEND kills the burst in the instant it spawns
+    // (effect frame 72). The handle is parked here with a hard fallback
+    // stop time; updateaoefx stops it the moment the manager reports it
+    // finished, or at the fallback, whichever comes first. The ground
+    // disc / AoE entry is still dropped at AOEEND — only the handle's
+    // stop is deferred. Only abilities with an efk path ever have a
+    // handle (Flamestrike 11, Arcane Nova 10).
+    struct rpg_efkparked { int handle; int stopat; };
+    static vector<rpg_efkparked> rpg_efkpending;
+
+    // Effekseer (Flamestrike proof, Dec 8): stop every live effect handle
+    // and drop the entries. Called on map change (changemapserv) and on
+    // disconnect (gamedisconnect) so a map change cannot leave an effect
+    // playing. The manager/renderer stay alive (per-process, not per-map).
+    static void rpg_clear_aoefxs()
+    {
+#ifdef WITH_EFFEKSEER
+        loopv(rpg_aoefxs) if(rpg_aoefxs[i].efkhandle >= 0) effekseer_stop(rpg_aoefxs[i].efkhandle);
+        // Flamestrike proof (Dec 8): also stop parked handles — a map
+        // change mid-burst must not leave fire drawing on the new map.
+        loopv(rpg_efkpending) effekseer_stop(rpg_efkpending[i].handle);
+        rpg_efkpending.setsize(0);
+#endif
+        rpg_aoefxs.setsize(0);
+    }
 
     // AoE visual theme per ability (Nov 29): arcane violet, fire orange,
     // ice pale blue. The texture is the circle PNG built for the theme.
@@ -854,6 +889,23 @@ namespace game
     // in 3D, not just as paint on the ground; zone light radius 160.
     static void updateaoefx()
     {
+#ifdef WITH_EFFEKSEER
+        // Flamestrike proof (Dec 8): stop parked Effekseer handles once
+        // the effect has played to its natural end, or at the fallback
+        // time. The manager garbage-collects finished instances, so
+        // Exists goes false at natural end; the fallback covers a handle
+        // that never reports finished. Runs before the empty check: a
+        // parked handle can outlive its AoE entry.
+        loopvrev(rpg_efkpending)
+        {
+            rpg_efkparked &pend = rpg_efkpending[i];
+            if(!effekseer_is_playing(pend.handle) || lastmillis > pend.stopat)
+            {
+                effekseer_stop(pend.handle);
+                rpg_efkpending.remove(i);
+            }
+        }
+#endif
         if(rpg_aoefxs.empty()) return;
         loopvrev(rpg_aoefxs)
         {
@@ -3477,6 +3529,10 @@ namespace game
     void changemapserv(const char *name, int mode)        // forced map change from the server
     {
         diaglog("changemapserv: entry name='%s' mode=%d", name ? name : "", mode);
+        // Effekseer (Flamestrike proof, Dec 8): stop any live effect and
+        // drop the AoE entries so a map change cannot leave an effect
+        // playing.
+        rpg_clear_aoefxs();
         // Battlegrounds (v0.1.40): remember the previous map/mode for
         // the Abbott return spawn, and clear the queue display (the
         // match map load replaces it with the start countdown).
@@ -4060,6 +4116,9 @@ namespace game
     void gamedisconnect(bool cleanup)
     {
         if(remote) stopfollowing();
+        // Effekseer (Flamestrike proof, Dec 8): stop any live effect and
+        // drop the AoE entries on disconnect.
+        rpg_clear_aoefxs();
         connectionState = CONNECTION_STATE_NONE;
         remote = false;
         player1->clientnum = -1;
@@ -5541,9 +5600,32 @@ namespace game
                 int dur = ae ? ae->durationms : 0;
                 fx.endat = fx.landat + dur + 2000; // fallback timeout (delay + duration + 2s)
                 fx.nextemit = lastmillis;
+                fx.efkhandle = -1;
+#ifdef WITH_EFFEKSEER
+                // Effekseer (Dec 8 Flamestrike proof, Dec 9 Arcane Nova):
+                // play the ability's effect at the target point when it
+                // has an efk path (see abilities.cpp). Flamestrike (11)
+                // plays through its 1.2s telegraph and bursts on AOELAND;
+                // Arcane Nova (10) is a self burst (delayms 0), so its
+                // pulses start at frame 0, with the damage. Every other
+                // ability stays effect-free until it gets a path.
+                // (Blizzard 12 and Volley 14 later — this check does not
+                // hardcode ability ids, so they need only the efk path.)
+                if(rpg::validability(fx.ability))
+                {
+                    const char *efk = rpg::ability(fx.ability).efk;
+                    if(efk && efk[0]) fx.efkhandle = effekseer_play_zup(efk, fx.pos.x, fx.pos.y, fx.pos.z);
+                }
+#endif
                 // Replace a stale entry with the same id (should not happen;
                 // the server never reuses an id, but a duplicate is harmless).
-                loopvrev(rpg_aoefxs) if(rpg_aoefxs[i].id == fx.id) rpg_aoefxs.remove(i);
+                loopvrev(rpg_aoefxs) if(rpg_aoefxs[i].id == fx.id)
+                {
+#ifdef WITH_EFFEKSEER
+                    if(rpg_aoefxs[i].efkhandle >= 0) effekseer_stop(rpg_aoefxs[i].efkhandle);
+#endif
+                    rpg_aoefxs.remove(i);
+                }
                 rpg_aoefxs.add(fx);
                 break;
             }
@@ -5568,7 +5650,38 @@ namespace game
             case N_RPG_AOEEND:
             {
                 int id = getint(p);
-                loopvrev(rpg_aoefxs) if(rpg_aoefxs[i].id == id) { rpg_aoefxs.remove(i); break; }
+                loopvrev(rpg_aoefxs) if(rpg_aoefxs[i].id == id)
+                {
+#ifdef WITH_EFFEKSEER
+                    // Do NOT stop the effect here — for a one-shot burst
+                    // AOEEND arrives in the same tick as AOELAND, so
+                    // stopping now kills the burst before its first frame.
+                    // Park the handle to play to its natural end
+                    // (Flamestrike EndFrame 170, Arcane Nova EndFrame 180);
+                    // updateaoefx stops it once finished, or at the 12s
+                    // fallback. The entry / ground disc still drop now, so
+                    // gameplay state is unchanged.
+                    if(rpg_aoefxs[i].efkhandle >= 0)
+                    {
+                        rpg_efkparked pend;
+                        pend.handle = rpg_aoefxs[i].efkhandle;
+                        // Fallback stop, 12s: a leak guard only — the
+                        // primary stop is Exists going false at the
+                        // effect's natural end (Flamestrike EndFrame 170,
+                        // 2.83s after Play at 60fps; Arcane Nova EndFrame
+                        // 180, 3.0s). 12s covers the slow-clock case too: headless renders at ~5fps, so the effect
+                        // clock runs ~20fps and natural end lands ~8.5s
+                        // after Play; a 5s fallback cut the burst tail
+                        // there (measured Dec 8). Never shorten this
+                        // below the effect's natural length at the
+                        // slowest supported frame rate.
+                        pend.stopat = lastmillis + 12000;
+                        rpg_efkpending.add(pend);
+                    }
+#endif
+                    rpg_aoefxs.remove(i);
+                    break;
+                }
                 break;
             }
             // Battlegrounds (v0.1.40): queue/start countdowns + floating

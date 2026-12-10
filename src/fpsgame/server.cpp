@@ -7256,7 +7256,17 @@ namespace server
         int damage = rpg_aoedamage(cq, ab, level);
         vec center(cq->state.o);
         int aoeid = rpg_aoenextid++;
-        sendfnear(center, RPG_NEAR_RADIUS, 1, -1, "ri8", N_RPG_AOE, aoeid, cq->clientnum, ability, int(center.x*DMF), int(center.y*DMF), int(center.z*DMF), 0);
+        // Self burst (Dec 9, round 25): the effect position the client plays
+        // at is the caster's FEET, not the eye. The eye origin put
+        // torso-height nodes 32-40u above the ground and the low camera read
+        // them as sky orbs (see sky-orb probe report). Damage still resolves
+        // from `center` (the eye); only the broadcast position moves to the
+        // feet. Ground-targeted AoEs are untouched (rpg_castground).
+        // gamestate has no eyeheight field (see line ~4163), so the feet are
+        // o.z minus the physent default eyeheight 14 (probe-measured:
+        // player o.z 2076, feet 2062).
+        vec fxpos(cq->state.o.x, cq->state.o.y, cq->state.o.z - 14.0f);
+        sendfnear(center, RPG_NEAR_RADIUS, 1, -1, "ri8", N_RPG_AOE, aoeid, cq->clientnum, ability, int(fxpos.x*DMF), int(fxpos.y*DMF), int(fxpos.z*DMF), 0);
         int hits = rpg_aoeresolve(cq, ability, center, damage, level);
         sendfnear(center, RPG_NEAR_RADIUS, 1, -1, "ri2", N_RPG_AOELAND, aoeid);
         sendfnear(center, RPG_NEAR_RADIUS, 1, -1, "ri2", N_RPG_AOEEND, aoeid);
@@ -7375,6 +7385,22 @@ namespace server
             delta.mul(ab.range / dist);
             clamped.x = cq->state.o.x + delta.x;
             clamped.y = cq->state.o.y + delta.y;
+        }
+        // Snap the point down to the terrain (Dec 8, Flamestrike sky fix):
+        // the point may come from a target's feetpos() while the target
+        // is airborne (falling, jumping, or on a bad anchor — the
+        // east-field imp anchor was 65u high, so Flamestrike spawned 53u
+        // in the sky). A downward raycubepos from just above the point
+        // finds the ground the spell actually lands on; on a miss the
+        // point is left alone. Snapping before the LOS check means the
+        // check tests the real landing point. This covers every ground
+        // AoE (Arcane Nova, Flamestrike, Blizzard, Volley) since they
+        // all pass through here.
+        {
+            vec from(clamped.x, clamped.y, clamped.z + 12.0f);
+            vec hit;
+            float d = raycubepos(from, vec(0, 0, -1), hit, 0, RAY_CLIPMAT|RAY_SKIPFIRST);
+            if(d >= 0) clamped.z = hit.z;
         }
         // Line-of-sight from the caster's eye to the point (raycubelos).
         // Test to the point raised +4: a ray to the ground itself clips

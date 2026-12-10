@@ -1,6 +1,9 @@
 // rendergl.cpp: core opengl rendering stuff
 
 #include "engine.h"
+#ifdef WITH_EFFEKSEER
+#include "effekseer_hook.h"
+#endif
 #include "rpg/rpg.h"
 #include "version.h"
 #include "jsonNews.h"
@@ -2280,6 +2283,12 @@ static void gl_drawframe_real(int w, int h)
 
     renderparticles(true);
 
+    // Effekseer particle effects (Flamestrike proof, Dec 8): main pass
+    // only. The hook itself returns early while reflecting/refracting.
+#ifdef WITH_EFFEKSEER
+    effekseer_render_frame(fovy, aspect, farplane);
+#endif
+
     glDisable(GL_FOG);
     glDisable(GL_CULL_FACE);
     glDisable(GL_DEPTH_TEST);
@@ -2966,7 +2975,7 @@ void gl_drawhud(int w, int h)
         // the client): it hides while the news ticker is showing, so
         // the two never overlap bottom-right. The green dot is a small
         // filled square (no circle glyph exists in the Cinzel font).
-        draw_textf("\fav0.1.172 - Shattered Shield", 10, conh-(FONTH*2));
+        draw_textf("\fav0.1.173-test - Shattered Shield", 10, conh-(FONTH*2));
         if(!jsonNews::newsItems.length())
         {
             int ssw = 0, ssh = 0;

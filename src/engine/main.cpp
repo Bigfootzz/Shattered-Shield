@@ -1,6 +1,9 @@
 // main.cpp: initialisation & main loop
 
 #include "engine.h"
+#ifdef WITH_EFFEKSEER
+#include "effekseer_hook.h"
+#endif
 #include "version.h"
 #include "joystick.h"
 
@@ -26,6 +29,9 @@ void cleanup()
     extern void clear_console(); clear_console();
     extern void clear_mdls();    clear_mdls();
     extern void clear_sound();   clear_sound();
+#ifdef WITH_EFFEKSEER
+    effekseer_shutdown();
+#endif
     SDL_Quit();
 }
 

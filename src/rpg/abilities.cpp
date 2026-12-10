@@ -27,18 +27,18 @@ namespace rpg
         // covers real fighting distance with margin and stays clearly melee
         // next to Spark Bolt's 45. (Playtest bug, Oct 20: "weapons do nothing"
         // — every prior proof had masked this with the test range bypasses.)
-        { "powerstrike",  "Power Strike", 2000,     8,    15.0f, 35,   true,  "slash", DELIVERY_INSTANT,    NULL, "Warrior", "A powerful melee slash." },
+        { "powerstrike",  "Power Strike", 2000,     8,    15.0f, 35,   true,  "slash", DELIVERY_INSTANT,    NULL, "Warrior", "A powerful melee slash.", NULL },
         // MANA RETUNE Oct 22 (v0.1.8 fix 8): 25 -> 12. Level-1 pool is 80
         // (stat_maxmana base 40 -> 60): ~6.7 raw casts; the 3.5s Spark weave
         // (3.4 mana/s) sits under the 6/s regen, so steady casting is
         // sustainable while Ice dumps still drain the pool.
-        { "sparkbolt",    "Spark Bolt",   3500,     12,   120.0f, 50,   false, "spark", DELIVERY_INSTANT,    NULL, "Magi", "A crackling spark bolt." },
+        { "sparkbolt",    "Spark Bolt",   3500,     12,   120.0f, 50,   false, "spark", DELIVERY_INSTANT,    NULL, "Magi", "A crackling spark bolt.", NULL },
         // CLEANUP item 8: the basic weapon swing behind right-click
         // auto-attack. damage 7 = flat base: the server melee formula
         // (base + weapon + Strength) yields 7 + weapon + Strength.
         // TUNING Oct 21 (user-approved): a weaponless level-1 fists
         // (0 + 0 + 1 = 1/tick) could never win starter hunts.
-        { "basicattack",  "Basic Attack", 800,      2,    15.0f, 7,    true,  "slash", DELIVERY_INSTANT,    NULL, NULL, "A basic weapon swing." },
+        { "basicattack",  "Basic Attack", 800,      2,    15.0f, 7,    true,  "slash", DELIVERY_INSTANT,    NULL, NULL, "A basic weapon swing.", NULL },
         // PROJECTILE SPELLS (Oct 21, Ed's request for wizard testing): the
         // first implementation of the RANGED DELIVERY DESIGN. Range + LoS are
         // checked at release exactly like Spark Bolt; the bolt then tracks
@@ -48,24 +48,24 @@ namespace rpg
         // workhorse (cheaper, faster, slightly softer, travel time is the
         // tradeoff); Ice is the heavy nuke (longer cooldown, bigger hit).
         // No slow/freeze v1 — damage + visuals only, keep it testable.
-        { "arcanebolt",   "Arcane Bolt",  3000,     8,    120.0f, 45,   false, "arcane", DELIVERY_PROJECTILE, "arcane", "Magi", "An arcane bolt that tracks." },
-        { "icebolt",      "Ice Bolt",     6000,     15,   120.0f, 65,   false, "ice",   DELIVERY_PROJECTILE, "ice", "Magi", "A heavy ice bolt that tracks." },
+        { "arcanebolt",   "Arcane Bolt",  3000,     8,    120.0f, 45,   false, "arcane", DELIVERY_PROJECTILE, "arcane", "Magi", "An arcane bolt that tracks.", NULL },
+        { "icebolt",      "Ice Bolt",     6000,     15,   120.0f, 65,   false, "ice",   DELIVERY_PROJECTILE, "ice", "Magi", "A heavy ice bolt that tracks.", NULL },
         // ARROW SHOT (Oct 21, Ed's "perfect world"): the ranger's ranged
         // attack. Uses the same DELIVERY_PROJECTILE system as the spells
         // (range + LoS at release, tracks target, fizzles if target dies) —
         // proving the delivery works for non-spell projectiles. Physical
         // damage: 40 + 2xDexterity (mirrors the spell formula's 2xKnowledge).
         // 8 mana, tiered like Arcane Bolt (40 dmg), 2.5s cooldown. Ranger-only.
-        { "arrowshot",    "Arrow Shot",   2500,     8,    120.0f, 40,   false, "pierce", DELIVERY_PROJECTILE, "arrow", "Ranger", "A piercing arrow shot at range." },
+        { "arrowshot",    "Arrow Shot",   2500,     8,    120.0f, 40,   false, "pierce", DELIVERY_PROJECTILE, "arrow", "Ranger", "A piercing arrow shot at range.", NULL },
         // VENOM SHOT (v0.1.8 fix 10): the ranger's second starting attack.
         // Poison arrow: upfront physical hit (Dex-scaled like Arrow Shot)
         // plus a 10s poison DoT (see abilitydot() below). 12 mana
         // (20 upfront + 60 DoT), 8s cooldown — an opener, not a spam button.
-        { "poisonshot",   "Venom Shot",   8000,     12,   120.0f, 20,   false, "poison", DELIVERY_PROJECTILE, "arrow", "Ranger", "A poisoned arrow that wounds." },
+        { "poisonshot",   "Venom Shot",   8000,     12,   120.0f, 20,   false, "poison", DELIVERY_PROJECTILE, "arrow", "Ranger", "A poisoned arrow that wounds.", NULL },
         // REND (v0.1.8 fix 15): the warrior's second starting attack. Bleed
         // flavor of the same design: upfront melee hit (Strength-scaled)
         // plus a 10s bleed DoT. 12 mana (15 upfront + 60 DoT), 8s cooldown, melee range.
-        { "rend",         "Rend",         8000,     12,   15.0f, 15,   true,  "bleed", DELIVERY_INSTANT,    NULL, "Warrior", "A slash that causes bleeding." },
+        { "rend",         "Rend",         8000,     12,   15.0f, 15,   true,  "bleed", DELIVERY_INSTANT,    NULL, "Warrior", "A slash that causes bleeding.", NULL },
         // QUICK SHOT / QUICK SLASH (v0.1.146): the fast filler attacks, one
         // per class, in hotbar slot 1 and tied to auto-attack. They fill the
         // rotation gap between the two slower specials. damagetype "quick":
@@ -77,8 +77,8 @@ namespace rpg
         // (0.83s), which also gives the Ranger a ranged auto-attack
         // (range 120); before this, auto-attack was melee-only (Basic
         // Attack, range 15) so right-click at bow range did nothing.
-        { "quickshot",    "Quick Shot",   1200,     3,    120.0f, 12,  false, "quick", DELIVERY_PROJECTILE, "arrow", "Ranger", "A fast arrow shot." },
-        { "quickslash",   "Quick Slash",  1200,     2,    15.0f, 10,   true,  "quick", DELIVERY_INSTANT,    NULL, "Warrior", "A fast weapon slash." },
+        { "quickshot",    "Quick Shot",   1200,     3,    120.0f, 12,  false, "quick", DELIVERY_PROJECTILE, "arrow", "Ranger", "A fast arrow shot.", NULL },
+        { "quickslash",   "Quick Slash",  1200,     2,    15.0f, 10,   true,  "quick", DELIVERY_INSTANT,    NULL, "Warrior", "A fast weapon slash.", NULL },
         // MAGI AoE (Nov 29, Ed): additive — the 3 existing Magi spells stay,
         // these 3 bring Magi to 6. Arcane Nova is the redesign of the doc's
         // Frost Nova (same numbers, arcane theme, purple); Flamestrike is
@@ -86,13 +86,13 @@ namespace rpg
         // 80 pool at level 1, so all three back-to-back is impossible —
         // consistent with specials draining the pool.
         // Arcane Nova (id 10): self burst, radius 60, no aiming (DELIVERY_AOE_SELF).
-        { "arcanenova",   "Arcane Nova",  12000,    20,   0.0f,   40,   false, "arcane", DELIVERY_AOE_SELF,   NULL, "Magi", "An arcane burst around you." },
+        { "arcanenova",   "Arcane Nova",  12000,    20,   0.0f,   40,   false, "arcane", DELIVERY_AOE_SELF,   NULL, "Magi", "An arcane burst around you.", "packages/effects/magi/arcanenova.efkefc" },
         // Flamestrike (id 11): ground delayed burst, 1200ms telegraph, radius 40.
         // Plus a burn DoT (see abilitydot() below), same system as Rend's bleed.
-        { "flamestrike",  "Flamestrike",  10000,    25,   120.0f, 70,   false, "fire",   DELIVERY_AOE_GROUND, NULL, "Magi", "A fiery blast at a chosen point." },
+        { "flamestrike",  "Flamestrike",  10000,    25,   120.0f, 70,   false, "fire",   DELIVERY_AOE_GROUND, NULL, "Magi", "A fiery blast at a chosen point.", "packages/effects/magi/flamestrike.efkefc" },
         // Blizzard (id 12): lingering zone, 20/tick for 8s, radius 50.
         // Plus a movement slow (see the server slow debuff), ~3% for 5s.
-        { "blizzard",     "Blizzard",     20000,    30,   120.0f, 20,   false, "ice",    DELIVERY_AOE_GROUND, NULL, "Magi", "A freezing storm that lingers." },
+        { "blizzard",     "Blizzard",     20000,    30,   120.0f, 20,   false, "ice",    DELIVERY_AOE_GROUND, NULL, "Magi", "A freezing storm that lingers.", "packages/effects/magi/blizzard.efkefc" },
         // RANGER TRIO (Nov 29, Ed): additive — the 3 existing Ranger
         // shots stay, these 3 bring Ranger to 6 (5 single + 1 true AoE),
         // matching Magi's 6. Crippling Shot is the Ranger's ONE true AoE
@@ -106,16 +106,16 @@ namespace rpg
         // Crippling Shot (id 13): rope-net ground zone, 8s, radius 40.
         // Ticks small damage + a ~5% slow (see the server slow debuff;
         // stronger than Blizzard's ~3%, same marginal scale).
-        { "cripplingshot", "Crippling Shot", 15000,   18,   120.0f, 10,   false, "pierce", DELIVERY_AOE_GROUND, NULL, "Ranger", "A rope net that snares and slows." },
+        { "cripplingshot", "Crippling Shot", 15000,   18,   120.0f, 10,   false, "pierce", DELIVERY_AOE_GROUND, NULL, "Ranger", "A rope net that snares and slows.", NULL },
         // Volley (id 14): single-target damage with an AoE visual. Ground
         // placed like the Magi spells (ring cursor; selected target drops
         // it on them), 1000ms of arrows raining in, then the hit lands on
         // the ONE nearest target in the ring (maxtargets 1 in abilityaoe).
-        { "volley",       "Volley",       18000,    22,   120.0f, 60,   false, "pierce", DELIVERY_AOE_GROUND, NULL, "Ranger", "Arrows rain down on one target." },
+        { "volley",       "Volley",       18000,    22,   120.0f, 60,   false, "pierce", DELIVERY_AOE_GROUND, NULL, "Ranger", "Arrows rain down on one target.", NULL },
         // Heartseeker (id 15): big single-target finisher. Projectile
         // delivery (arrow, like Arrow Shot), 90 base — the hardest
         // single hit in the Ranger kit, 12s cooldown, 20 mana.
-        { "heartseeker",  "Heartseeker",  12000,    20,   120.0f, 90,   false, "pierce", DELIVERY_PROJECTILE, "arrow", "Ranger", "A perfect shot that finds the heart." },
+        { "heartseeker",  "Heartseeker",  12000,    20,   120.0f, 90,   false, "pierce", DELIVERY_PROJECTILE, "arrow", "Ranger", "A perfect shot that finds the heart.", NULL },
         // WARRIOR TRIO (Nov 29, Ed): additive — the 3 existing Warrior
         // attacks stay, these 3 bring Warrior to 6 on the hotbar
         // (Quick Slash, Power Strike, Rend + the trio; Basic Attack is
@@ -130,14 +130,14 @@ namespace rpg
         // the Kevin 117-bone rig, so the Melee pack's AttackShield01
         // needs its own retarget job — it plays the existing sword
         // swing for now (flagged, not silently replaced).
-        { "shieldsmash",  "Shield Smash", 12000,    20,   15.0f, 45,   true,  "slash", DELIVERY_INSTANT,    NULL, "Warrior", "A heavy bash with your shield." },
+        { "shieldsmash",  "Shield Smash", 12000,    20,   15.0f, 45,   true,  "slash", DELIVERY_INSTANT,    NULL, "Warrior", "A heavy bash with your shield.", NULL },
         // Concussive Blow (id 17): a stunning blow that leaves the
         // target dizzy and walking slow. MECHANIC (Ed): "just the slow
         // itself because they are dizzy" — NO hard stop, NO freeze;
         // the slow IS the effect, the dizziness is the flavor. 5%
         // for 5s (see abilityslow() below), the same strong bit as
         // Crippling Shot, so it never stacks with Blizzard's 3%.
-        { "concussiveblow", "Concussive Blow", 15000, 22,   15.0f, 40,   true,  "slash", DELIVERY_INSTANT,    NULL, "Warrior", "Leaves foes dizzy and slow." },
+        { "concussiveblow", "Concussive Blow", 15000, 22,   15.0f, 40,   true,  "slash", DELIVERY_INSTANT,    NULL, "Warrior", "Leaves foes dizzy and slow.", NULL },
         // Sweeping Blow (id 18): a wide sweeping attack with cone
         // damage — hits anything in front of the Warrior within range.
         // DELIVERY_CONE: 60-degree half-angle (120-degree arc, the
@@ -145,7 +145,7 @@ namespace rpg
         // max 6 targets nearest first (see rpg_castcone, server.cpp).
         // Same animation flag as Shield Smash: plays the existing
         // sword swing until the Melee pack clips are retargeted.
-        { "sweepingblow", "Sweeping Blow", 18000,    24,   20.0f, 55,   true,  "slash", DELIVERY_CONE,      NULL, "Warrior", "Hits all foes ahead of you." },
+        { "sweepingblow", "Sweeping Blow", 18000,    24,   20.0f, 55,   true,  "slash", DELIVERY_CONE,      NULL, "Warrior", "Hits all foes ahead of you.", NULL },
     };
 
     // DoT definitions for the two v0.1.8 DoT attacks. 1s ticks x 10 = 10s.

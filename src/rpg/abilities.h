@@ -28,6 +28,10 @@ namespace rpg
                                 // (Nov 13): plain wording from the real ability data,
                                 // no numbers (damage/mana/cooldown are shown as
                                 // separate tooltip lines, so they cannot drift).
+        const char *efk;        // Effekseer effect file, game-relative path
+                                // (Flamestrike proof, Dec 8; Arcane Nova, Dec 9):
+                                // NULL = no effect. Flamestrike (id 11) and
+                                // Arcane Nova (id 10) set one for now.
     };
 
     const int DELIVERY_INSTANT = 0;    // damage applied at cast (existing)

@@ -66,6 +66,7 @@ set(CLIENT_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/../engine/physics
     ${CMAKE_CURRENT_SOURCE_DIR}/../engine/pvs
     ${CMAKE_CURRENT_SOURCE_DIR}/../engine/rendergl
+    ${CMAKE_CURRENT_SOURCE_DIR}/../engine/effekseer_hook
     ${CMAKE_CURRENT_SOURCE_DIR}/../engine/rendermodel
     ${CMAKE_CURRENT_SOURCE_DIR}/../engine/renderparticles
     ${CMAKE_CURRENT_SOURCE_DIR}/../engine/rendersky
@@ -149,6 +150,26 @@ target_link_libraries(${RR_CLIENT_BINARY}
     ${BUILD_EXTRA_LIBS}
     rpg
 )
+
+# Effekseer particle effects (Flamestrike proof, Dec 8). The hook TU is the
+# only one that includes Effekseer headers, so it alone gets C++17 (the
+# hook header itself is plain C and leaks no Effekseer types). Include dirs
+# cover both styles: Dev/Cpp for the "Effekseer/..." nested includes inside
+# the umbrella headers, and the two lib dirs for <Effekseer.h> /
+# <EffekseerRendererGL.h> themselves.
+if(WITH_EFFEKSEER)
+    add_definitions(-DWITH_EFFEKSEER)
+    include_directories(${EFFEKSEER_DIR}/Dev/Cpp ${EFFEKSEER_DIR}/Dev/Cpp/Effekseer ${EFFEKSEER_DIR}/Dev/Cpp/EffekseerRendererGL)
+    set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/../engine/effekseer_hook.cpp PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+    target_link_libraries(${RR_CLIENT_BINARY} EffekseerRendererGL Effekseer)
+    # EffekseerRendererGL includes <GL/gl.h> itself. On Linux the system
+    # mesa dev headers are gone (VM replacement); the only GL/gl.h is the
+    # one shipped with the workspace SDL2 copy (build-deps/sdl2/include),
+    # which the game already gets via SDL_INCLUDE_DIRS. Give the renderer
+    # target the same dir so it finds GL/gl.h. Harmless on Windows (the
+    # llvm-mingw headers already provide GL/gl.h there).
+    target_include_directories(EffekseerRendererGL PRIVATE ${SDL_INCLUDE_DIRS})
+endif()
 
 # SDL 1.2 built without x11-shared needs X11 at final link.
 if(NOT ${BUILD_TARGET_WINDOWS} AND NOT ${BUILD_TARGET_OSX})
