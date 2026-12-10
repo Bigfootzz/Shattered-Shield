@@ -1,0 +1,6 @@
+Shattered Shield v0.1.174 is out!
+- New launcher: it checks for updates, downloads just the patch, installs it and starts the game.
+- Discord and website links plus patch notes are right in the launcher.
+- The game itself is the same as v0.1.173-test: rebuilt Flamestrike, lowered Arcane Nova columns, Blizzard falling for the full 8 seconds.
+- AoE spells snap to the ground and imps no longer float in the air.
+- Run ShatteredShieldLauncher.exe instead of the game exe and it will keep you up to date.

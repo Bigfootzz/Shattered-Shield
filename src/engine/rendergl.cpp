@@ -2975,7 +2975,7 @@ void gl_drawhud(int w, int h)
         // the client): it hides while the news ticker is showing, so
         // the two never overlap bottom-right. The green dot is a small
         // filled square (no circle glyph exists in the Cinzel font).
-        draw_textf("\fav0.1.173-test - Shattered Shield", 10, conh-(FONTH*2));
+        draw_textf("\fav0.1.174 - Shattered Shield", 10, conh-(FONTH*2));
         if(!jsonNews::newsItems.length())
         {
             int ssw = 0, ssh = 0;
