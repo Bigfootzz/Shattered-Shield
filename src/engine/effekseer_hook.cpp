@@ -38,10 +38,20 @@ namespace
 {
     Effekseer::ManagerRef g_manager;
     EffekseerRendererGL::RendererRef g_renderer;
+    Effekseer::Backend::GraphicsDeviceRef g_device;
     bool g_tried = false;      // init attempted (success or permanent failure)
     bool g_available = false;  // init succeeded
     int g_lastmillis = 0;      // last frame time, for the update delta
     std::unordered_map<std::string, Effekseer::EffectRef> g_effects;
+
+    // Soft particles (Godot item 3, Dec 10 2026): a depth texture holding a
+    // copy of the frame's depth buffer, handed to Effekseer via SetDepth
+    // so particles fade where they meet geometry instead of clipping hard.
+    // The engine's depthfxtex is eye-space, blurred and low-res and is NOT
+    // usable here; this is a separate full-res copy of the real depth buffer.
+    GLuint g_depthTex = 0;
+    int g_depthTexW = 0, g_depthTexH = 0;
+    Effekseer::Backend::TextureRef g_depthTexRef;
 
     // Proper UTF-8 -> UTF-16 conversion. Effect paths are ASCII in practice,
     // but a reinterpret_cast would be wrong for any non-ASCII byte.
@@ -96,6 +106,7 @@ void effekseer_init()
         g_manager.Reset();
         return;
     }
+    g_device = device;
     // Mandatory: the engine leaves blend/depth/texture/shader state in
     // arbitrary shape after renderparticles, so Effekseer must save/restore
     // GL state around its draw or the rest of the frame corrupts.
@@ -120,6 +131,10 @@ void effekseer_shutdown()
 {
     if(g_manager) g_manager->StopAllEffects();
     g_effects.clear();
+    g_depthTexRef.Reset();
+    if(g_depthTex) { glDeleteTextures(1, &g_depthTex); g_depthTex = 0; }
+    g_depthTexW = g_depthTexH = 0;
+    g_device.Reset();
     g_renderer.Reset();
     g_manager.Reset();
     g_available = false;
@@ -195,6 +210,64 @@ bool effekseer_is_playing(int handle)
     return g_manager->Exists((Effekseer::Handle)handle);
 }
 
+// Soft particles (Godot item 3, Dec 10 2026): copy the current frame's
+// depth buffer into a full-res depth texture and hand it to Effekseer via
+// SetDepth, so particles fade where they meet geometry instead of
+// clipping hard. Called once per frame, just before the effects are
+// drawn, while the depth buffer still holds the world's depth (after
+// renderparticles, before motion blur / glare / postfx). The texture is
+// recreated when the screen size changes.
+// Reconstruction params come from the projection matrix built in
+// effekseer_render_frame. The Effekseer soft-particle shader expects
+// zs.x to be the D3D-style NDC z in [0,1] (its PerspectiveFovRH
+// projection maps near->0, far->1). An OpenGL depth buffer value is
+// already exactly that: depth = (NDC_gl + 1) / 2, and the D3D NDC for
+// the same view depth equals the GL depth value, so the rescale is
+// identity: DepthBufferScale = 1, DepthBufferOffset = 0. (The earlier
+// 2 / -1 converted to GL NDC in [-1,1], which the shader mis-read as
+// D3D NDC and faded the whole effect out.) The P33/P34/P43/P44
+// entries are read straight off the same projection matrix Effekseer
+// is given via SetProjectionMatrix.
+void effekseer_update_depth_texture(const Effekseer::Matrix44 &projection)
+{
+    if(!g_device || scr_w <= 0 || scr_h <= 0) return;
+
+    if(!g_depthTex || g_depthTexW != scr_w || g_depthTexH != scr_h)
+    {
+        g_depthTexRef.Reset();
+        if(g_depthTex) { glDeleteTextures(1, &g_depthTex); g_depthTex = 0; }
+        glGenTextures(1, &g_depthTex);
+        glBindTexture(GL_TEXTURE_2D, g_depthTex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, scr_w, scr_h, 0, GL_DEPTH_COMPONENT, GL_FLOAT, NULL);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        g_depthTexW = scr_w;
+        g_depthTexH = scr_h;
+        g_depthTexRef = EffekseerRendererGL::CreateTexture(g_device, g_depthTex, false, nullptr);
+        if(!g_depthTexRef) conoutf("effekseer: soft particles: CreateTexture failed");
+    }
+
+    if(!g_depthTexRef) return;
+
+    // Copy the frame's depth buffer into the texture. The read
+    // framebuffer is the default framebuffer here (main pass); the copy
+    // reads its depth buffer as-is.
+    glBindTexture(GL_TEXTURE_2D, g_depthTex);
+    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, scr_w, scr_h);
+    glBindTexture(GL_TEXTURE_2D, 0);
+
+    EffekseerRenderer::DepthReconstructionParameter param;
+    param.DepthBufferScale = 1.0f;
+    param.DepthBufferOffset = 0.0f;
+    param.ProjectionMatrix33 = projection.Values[2][2];
+    param.ProjectionMatrix34 = projection.Values[3][2];
+    param.ProjectionMatrix43 = projection.Values[2][3];
+    param.ProjectionMatrix44 = projection.Values[3][3];
+    g_renderer->SetDepth(g_depthTexRef, param);
+}
+
 void effekseer_render_frame(float fovy, float aspect, int farplane)
 {
     // Main pass only: the reflection/refraction passes render the world
@@ -229,6 +302,10 @@ void effekseer_render_frame(float fovy, float aspect, int farplane)
     g_renderer->SetTime(totalmillis / 1000.0f);
     g_renderer->SetProjectionMatrix(projection);
     g_renderer->SetCameraMatrix(camera);
+    // Soft particles: hand Effekseer the frame's depth buffer (copied
+    // into a texture) with the reconstruction params for this projection.
+    // Nodes with a soft-particle distance set will fade at ground contact.
+    effekseer_update_depth_texture(projection);
     g_renderer->BeginRendering();
     Effekseer::Manager::DrawParameter draw;
     draw.ZNear = 0.0f;

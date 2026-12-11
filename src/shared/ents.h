@@ -63,6 +63,10 @@ struct physent                                  // base entity type, can be affe
 
     int inwater, quake;
     bool jumping;
+    int jumpbuffer;   // ms remaining of a buffered jump press (coyote/jump-buffer)
+    bool jumpheld;    // jump key currently held (for variable jump height)
+    bool jumpcut;     // this jump ascent may be cut short by releasing jump early
+    bool jumped;      // a jump fired since last landing; blocks coyote until landing
     char move, strafe;
 
     uchar physstate;                            // one of PHYS_* above
@@ -94,6 +98,10 @@ struct physent                                  // base entity type, can be affe
         vel = falling = vec(0, 0, 0);
         floor = vec(0, 0, 1);
         quake = 0;
+        jumpbuffer = 0;
+        jumpheld = true;   // default true so AI/bots (which never set it) get full-height jumps
+        jumpcut = false;
+        jumped = false;
     }
 
     vec feetpos(float offset = 0) const { return vec(o).add(vec(0, 0, offset - eyeheight)); }

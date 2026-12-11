@@ -985,6 +985,12 @@ const float WALLZ = 0.2f;
 extern const float JUMPVEL = 125.0f;
 extern const float GRAVITY = 200.0f;
 
+// Coyote time / jump buffering (Godot CharacterBody3D pattern).
+// Grace windows for forgiving jumps, in milliseconds.
+const int COYOTETIME = 120;      // remember the floor this long after walking off a ledge
+const int JUMPBUFFERTIME = 120;  // remember a jump press this long before landing
+const float JUMPCUT = 0.5f;      // velocity multiplier when jump is released early
+
 bool ellipseboxcollide(physent *d, const vec &dir, const vec &o, const vec &center, float yaw, float xr, float yr, float hi, float lo)
 {
     float below = (o.z+center.z-lo) - (d->o.z+d->aboveeye),
@@ -2081,20 +2087,45 @@ VAR(floatspeed, 1, 100, 10000);
 
 void modifyvelocity(physent *pl, bool local, bool water, bool floating, int curtime)
 {
+    // Coyote time + jump buffering + variable jump height (Godot
+    // CharacterBody3D pattern). Both grace windows are driven purely by
+    // the simulated physent state (jumping / timeinair / physstate), so
+    // local and remote prediction stay identical. Both timers are cleared
+    // on fire so this can never become a double jump.
+    //
+    // jumpbuffer: a jump press is remembered for JUMPBUFFERTIME after the
+    // key is released, so a press just before landing fires on landing.
+    // coyote: timeinair is the time since leaving the ground, so a press
+    // within COYOTETIME of walking off a ledge still jumps. `jumped`
+    // blocks coyote until the next landing so a jump can never chain into
+    // a second jump. `jumpcut` arms the variable-height cut only when the
+    // key is still held at the moment the jump fires, so a buffered tap
+    // (released before landing) still gives a full-height jump.
+    if(pl->physstate >= PHYS_SLOPE) { pl->jumped = false; pl->jumpcut = false; } // landed: re-arm coyote/cut for the next jump
+    if(pl->jumping) pl->jumpbuffer = JUMPBUFFERTIME; // press active: keep the buffer fresh
+    bool wantjump = pl->jumping || pl->jumpbuffer > 0;
+    bool coyote = !floating && pl->physstate == PHYS_FALL && !pl->jumped && pl->timeinair <= COYOTETIME;
+
     if(floating)
     {
-        if(pl->jumping)
+        if(wantjump)
         {
+            pl->jumpcut = pl->jumpheld;
+            pl->jumped = true;
             pl->jumping = false;
+            pl->jumpbuffer = 0;
             pl->vel.z = max(pl->vel.z, JUMPVEL);
         }
     }
     else if(pl->physstate >= PHYS_SLOPE || water)
     {
         if(water && !pl->inwater) pl->vel.div(8);
-        if(pl->jumping)
+        if(wantjump)
         {
+            pl->jumpcut = pl->jumpheld;
+            pl->jumped = true;
             pl->jumping = false;
+            pl->jumpbuffer = 0;
 
             pl->vel.z = max(pl->vel.z, JUMPVEL); // physics impulse upwards
             if(water) { pl->vel.x /= 8.0f; pl->vel.y /= 8.0f; } // dampen velocity change even harder, gives correct water feel
@@ -2102,6 +2133,27 @@ void modifyvelocity(physent *pl, bool local, bool water, bool floating, int curt
             game::physicstrigger(pl, local, 1, 0);
         }
     }
+    else if(coyote && wantjump)
+    {
+        // Jump pressed just after walking off a ledge: fire it anyway.
+        pl->jumpcut = pl->jumpheld;
+        pl->jumped = true;
+        pl->jumping = false;
+        pl->jumpbuffer = 0;
+        pl->vel.z = max(pl->vel.z, JUMPVEL);
+        game::physicstrigger(pl, local, 1, 0);
+    }
+
+    // Variable jump height: releasing jump early, while still ascending,
+    // cuts the jump short. Only once per jump (jumpcut clears on cut).
+    if(pl->jumpcut && !pl->jumpheld && pl->vel.z > 0)
+    {
+        pl->vel.z *= JUMPCUT;
+        pl->jumpcut = false;
+    }
+
+    // A buffered press counts down once the key is released (and no jump fired).
+    if(!pl->jumping && pl->jumpbuffer > 0) pl->jumpbuffer = max(pl->jumpbuffer - curtime, 0);
     if(!floating && pl->physstate == PHYS_FALL) pl->timeinair += curtime;
 
     vec m(0.0f, 0.0f, 0.0f);
@@ -2522,7 +2574,7 @@ dir(forward,  move,    1, k_up,    k_down);
 dir(left,     strafe,  1, k_left,  k_right);
 dir(right,    strafe, -1, k_right, k_left);
 
-ICOMMAND(jump,   "D", (int *down), { if(!*down || game::canjump()) player->jumping = *down!=0; });
+ICOMMAND(jump,   "D", (int *down), { player->jumpheld = *down!=0; if(!*down || game::canjump()) player->jumping = *down!=0; });
 ICOMMAND(attack, "Di", (int *altfire, int *down), {
     game::doattack(*down!=0, *altfire!=0);
 });
