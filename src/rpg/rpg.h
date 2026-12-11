@@ -526,6 +526,43 @@ namespace rpg
     // bgwin -> wins/1; bgwinmodes -> distinct modes won/modes required;
     // fetch -> min(have,amount)/amount; talk/none -> 0/0.
     void questprogress(const char *name, int qid, int &have, int &need);
+    // --- quest pools (Dec 11, quest-system checklist): available /
+    // active / completed as a query, derived from quest state +
+    // dialogue conditions, server-side where the authority lives.
+    // A quest is AVAILABLE when stage is 0 and some dialogue response
+    // would accept it right now: a response whose actions setstage it
+    // above 0, with that node's when-clauses and the response's own
+    // conditions all met for this character (level gates, questdone
+    // chains, repeatable cooldowns all fall out of the dialogue data).
+    // Reachability/entry shadowing is NOT modelled: if the offer
+    // response exists and its conditions hold, the quest counts as
+    // takeable, which is the semantics ! markers and a quest board
+    // want. ACTIVE is 0 < stage < finalstage, COMPLETED is
+    // stage == finalstage, NONE is everything else (unknown quest,
+    // or stage 0 but not currently offerable, e.g. repeatable on
+    // cooldown or a chain prerequisite unmet). The pool rides the
+    // N_RPG_QUEST sync so the client cache can answer marker/board
+    // queries without evaluating conditions itself.
+    enum { QUESTPOOL_NONE = 0, QUESTPOOL_AVAILABLE, QUESTPOOL_ACTIVE,
+           QUESTPOOL_COMPLETED };
+    struct questpoolentry
+    {
+        int qid, pool, stage, have, need, giver; // giver = npc index
+    };
+    bool questavailable(const char *name, int qid);
+    int questpoolof(const char *name, int qid); // QUESTPOOL_*
+    // Fill up to max entries of one pool, quest-definition order.
+    // Returns how many were filled.
+    int questpool(const char *name, int pool, questpoolentry *out, int max);
+    // Abandon an active quest (Dec 11): stage/progress reset to 0 so
+    // the quest is offerable again. Completed and never-started
+    // quests refuse (false). Unlike a repeatable turn-in this does
+    // NOT stamp the repeatable cooldown, and the rolled fetch item
+    // is kept, so abandon + re-accept cannot re-roll for a better
+    // fetch (repeatableroll keeps an un-turned-in roll). Quest items
+    // already granted stay in the bag. BGWINALL mode rows clear,
+    // same as a stage-0 reset.
+    bool questabandon(const char *name, int qid);
     // Battleground mode wins (Call to Arms quest 9): one row per (character,
     // mode) won while the quest is active. INSERT OR IGNORE (a repeat win in
     // the same mode adds nothing). Rows are cleared when the quest's stage
@@ -650,6 +687,7 @@ namespace rpg
     // Filled by N_RPG_SOCSYNC; the GUI reads it through the accessors below.
     void rpg_social_sync(int kind, const char *payload);
     int rpg_social_tab(); void rpg_social_settab(int tab); // 0 Friends, 1 Clan, 2 Who
+    bool rpg_social_inclan(); // client clan cache OR synced roster header
     int rpg_social_mode(); void rpg_social_setmode(int mode); // 0 Player Status, 1 Guild Status
     bool rpg_social_showoff(); void rpg_social_setshowoff(bool on);
     bool rpg_social_control(); void rpg_social_setcontrol(bool on);
@@ -727,7 +765,7 @@ namespace rpg
     // Per-quest sync from the server (N_RPG_QUEST + N_RPG_QTEXT). Drives the
     // on-screen quest tracker, the radar's quest-mob highlight, and the J-key
     // quest log (a derived view - no new table).
-    void setclientquest(int qid, int state, int kills, int need);
+    void setclientquest(int qid, int state, int kills, int need, int pool);
     void setclientquesttext(int qid, const char *text); // objective display text
     // Bundle (Oct 28): HUD buff display, client presentation cache (never
     // authoritative). One entry per active buff type the server has told
@@ -742,6 +780,7 @@ namespace rpg
     int getclientquests(int *qids, int *states, int *kills, int *needs, int max); // up to max in-progress quests, lowest-id first (multi-quest tracker)
     bool getclientquesttext(int qid, char *buf, int buflen);
     int clientqueststate(int qid); // -1 when the client has no row for qid
+    int clientquestpool(int qid);  // QUESTPOOL_* from the last sync, NONE when unknown
     // True when a monster with this display name is a current quest target.
     bool isquestmobtarget(const char *monname);
     // --- radar combat tracking (Oct 21): client-side "in combat with" set ---
@@ -756,4 +795,8 @@ namespace rpg
     void rpg_buildjournal(); // rebuild the J-key log from the quest caches
     int rpg_journal_lines();
     void rpg_journal_line(int i, char *buf, int buflen);
+    // Active quests as structured rows (journal Abandon buttons):
+    // recorded by rpg_buildjournal, definition order.
+    int rpg_journal_active();          // count
+    int rpg_journal_active_qid(int i); // qid, -1 out of range
 }

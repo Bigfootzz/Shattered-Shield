@@ -1577,10 +1577,22 @@ namespace game
     ICOMMAND(rpg_closerdlg, "", (), { if(rpg_dlg_open) { addmsg(N_RPG_RESPOND, "ri", -1); rpg_dlg_open = false; cleargui(1); } });
     // J-key quest log: a derived view (no new table). rpgjournal rebuilds the
     // lines from the client quest caches and opens the panel.
-    ICOMMAND(rpgjournal, "", (), { rpg::rpg_buildjournal(); showgui("rpgjournal"); });
+    ICOMMAND(rpgjournal, "", (), { addmsg(N_RPG_INVL, "r"); rpg::rpg_buildjournal(); showgui("rpgjournal"); });
     ICOMMAND(rpg_journal_lines, "", (), intret(rpg::rpg_journal_lines()));
     ICOMMAND(rpg_journal_line, "i", (int *i),
         { char b[256]; rpg::rpg_journal_line(*i, b, sizeof(b)); result(b); });
+    // Quest pools + abandon (Dec 11): pool is server-derived and
+    // cached from N_RPG_QUEST (0 none, 1 available, 2 active,
+    // 3 completed) for ! markers / quest board later. Abandon is a
+    // journal button click (user action, rpgsocialcmd precedent: no
+    // hardware gate); the server validates and re-syncs.
+    ICOMMAND(rpgquestpool, "i", (int *qid), intret(rpg::clientquestpool(*qid)));
+    ICOMMAND(rpgquestabandon, "i", (int *qid), { addmsg(N_RPG_QABANDON, "ri", *qid); });
+    ICOMMAND(rpg_journal_active, "", (), intret(rpg::rpg_journal_active()));
+    ICOMMAND(rpg_journal_active_qid, "i", (int *i), intret(rpg::rpg_journal_active_qid(*i)));
+    ICOMMAND(rpg_journal_active_name, "i", (int *i),
+        { const rpg::questdef *qd = rpg::questdefbyid(rpg::rpg_journal_active_qid(*i));
+          result(qd ? qd->name : ""); });
     // --- social window v1 (.148, Nov 25) ---
     // Open: request fresh data for every tab, then show the GUI. Buttons
     // call rpgsocialcmd, a raw N_TEXT slash send with no chat throttle or
@@ -1606,7 +1618,7 @@ namespace game
     ICOMMAND(rpgsocial_setsel, "i", (int *v), { rpg::rpg_social_setsel(*v); });
     ICOMMAND(rpgsocial_setranksel, "i", (int *v), { rpg::rpg_social_setrank_sel(*v); });
     // GUI state accessors (called as functions from rpg.cfg).
-    ICOMMAND(rpgsocial_inclan, "", (), { int id; int rank; string n; string t; intret(rpg::getclientclan(id, rank, n, t) ? 1 : 0); });
+    ICOMMAND(rpgsocial_inclan, "", (), { intret(rpg::rpg_social_inclan() ? 1 : 0); });
     ICOMMAND(rpgsocial_tab, "", (), { intret(rpg::rpg_social_tab()); });
     ICOMMAND(rpgsocial_mode, "", (), { intret(rpg::rpg_social_mode()); });
     ICOMMAND(rpgsocial_showoff, "", (), { intret(rpg::rpg_social_showoff() ? 1 : 0); });
@@ -3619,9 +3631,10 @@ namespace game
         // fps-header warning, READ MAP, GAME MODE, RECORDING DEMO) is off
         // the screen. clearconsole pops only the visible conlines buffer:
         // log-file/stdout history is intact, and demo recording itself is
-        // NOT disabled. Gated on M_RPG so battleground/FPS loads keep their
-        // existing console behavior.
-        if(m_check(mode, M_RPG)) execute("clearconsole");
+        // NOT disabled. Gated on map identity (Dec 11, Ed), not mode:
+        // a wrong mode (FFA on rpg_01) used to skip the clear and leave
+        // load chatter over the spawn fade. FPS maps keep their console.
+        if(rpg::mapactive(name)) execute("clearconsole");
         // Battleground music: entering a battleground starts the battle
         // theme at once; leaving one resumes the normal playlist.
         // bgprevmode holds the mode we came from (set above, before
@@ -5877,7 +5890,8 @@ namespace game
             case N_RPG_QUEST:
             {
                 int qid = getint(p), st = getint(p), kills = getint(p), need = getint(p);
-                rpg::setclientquest(qid, st, kills, need);
+                int pool = getint(p); // protocol 279: server-derived quest pool
+                rpg::setclientquest(qid, st, kills, need, pool);
                 break;
             }
             case N_RPG_BUFFS: // bundle (Oct 28): active buff sync (attr, expires, mag; -1 = clear all). v0.1.37 adds mag; clear-all stays 2 ints so only read mag for real buffs.

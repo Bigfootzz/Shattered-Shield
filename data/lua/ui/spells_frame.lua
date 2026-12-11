@@ -46,7 +46,8 @@
 -- 840-841). The 0.2 FONTW shave leaves clear space, the CubeScript
 -- panel's 1.5 FONTW trailing-pad fix for the same overlap, in fit form.
 
-local ORANGE = 0xB34700 -- $rpg_mainbtn_orange (data/menus/rpg.cfg)
+-- Colors/spacing come from UITheme (data/lua/ui/theme.lua,
+-- loaded before this script by lua_ui.cpp).
 local ITEM_H = 4.6
 local MAX_ROWS = 6
 
@@ -106,17 +107,17 @@ local function build_spells_panel()
     panel:SetSize(29, 17.4)
     panel:SetPoint("TOPLEFT", UIParent, "TOPLEFT", 0, 0)
     panel:SetStrata("medium")
-    panel:SetFillColor(0x14141C)
+    panel:SetFillColor(UITheme.color.panel)
 
     local title = CreateFrame("Title", "LuaSpellsTitle", panel)
     title:SetText("SPELLS")
-    title:SetColor(0xFFCC33)
-    title:SetPoint("TOP", panel, "TOP", 0, 1.0)
+    title:SetColor(UITheme.color.title)
+    title:SetPoint("TOP", panel, "TOP", 0, UITheme.spacing.titleY)
 
     local xbtn = CreateFrame("Button", "LuaSpellsClose", panel)
     xbtn:SetText("X")
-    xbtn:SetColor(0xFFFFFF)
-    xbtn:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -1.0, 1.0)
+    xbtn:SetColor(UITheme.color.white)
+    xbtn:SetPoint("TOPRIGHT", panel, "TOPRIGHT", UITheme.spacing.closeX, UITheme.spacing.titleY)
     xbtn:SetScript("OnClick", function(self, value)
         record_event("close", value)
         C_Engine.Execute("rpgshowspells = 0")
@@ -134,14 +135,14 @@ local function build_spells_panel()
         row:SetSize(27, ITEM_H)
         row:SetPoint("TOPLEFT", list, "TOPLEFT", 0, (i - 1) * ITEM_H)
         row:SetStrata("medium")
-        row:SetFillColor(0x14141C)
+        row:SetFillColor(UITheme.color.panel)
         rows[i] = row
 
         local iconbox = CreateFrame("Rect", "LuaSpellsIconBox" .. i, row)
         iconbox:SetSize(4, 2)
         iconbox:SetPoint("TOPLEFT", row, "TOPLEFT", 1.0, 0)
         iconbox:SetStrata("medium")
-        iconbox:SetFillColor(0x14141C)
+        iconbox:SetFillColor(UITheme.color.panel)
 
         local icon = CreateFrame("Image", "LuaSpellsIcon" .. i, iconbox)
         icon:SetSize(4, 2)
@@ -153,33 +154,39 @@ local function build_spells_panel()
         textcol:SetSize(21, 3)
         textcol:SetPoint("TOPLEFT", row, "TOPLEFT", 6.0, 0)
         textcol:SetStrata("medium")
-        textcol:SetFillColor(0x14141C)
+        textcol:SetFillColor(UITheme.color.panel)
 
         local nm = CreateFrame("Text", "LuaSpellsName" .. i, textcol)
         nm:SetText("")
         nm:SetFitWidth(20.8) -- text column width minus scrollbar clearance (see TEXT FIT note above)
-        nm:SetColor(0xDDDDDD)
-        nm:SetPoint("TOPLEFT", textcol, "TOPLEFT", 0, 0)
+        nm:SetColor(UITheme.color.text)
         names[i] = nm
 
         local dc = CreateFrame("Text", "LuaSpellsDesc" .. i, textcol)
         dc:SetText("")
         dc:SetFitWidth(20.8)
-        dc:SetColor(0xCCCCCC)
-        dc:SetPoint("TOPLEFT", nm, "BOTTOMLEFT", 0, 0)
+        dc:SetColor(UITheme.color.muted)
         descs[i] = dc
 
         local st = CreateFrame("Text", "LuaSpellsStats" .. i, textcol)
         st:SetText("")
         st:SetFitWidth(20.8)
-        st:SetColor(0xCCCCCC)
-        st:SetPoint("TOPLEFT", dc, "BOTTOMLEFT", 0, 0)
+        st:SetColor(UITheme.color.muted)
         stats[i] = st
+
+        -- Name/desc/stats column via the container helper: same
+        -- anchor chain as before (TOPLEFT to column, then each
+        -- BOTTOMLEFT of the line above, zero spacing).
+        UIContainer.vstack(textcol, {
+            { frame = nm, h = 1 },
+            { frame = dc, h = 1 },
+            { frame = st, h = 1 },
+        })
 
         local btn = CreateFrame("Button", "LuaSpellsBtn" .. i, row)
         btn:SetText("ADD TO BAR")
-        btn:SetColor(0xFFFFFF)
-        btn:SetFillColor(ORANGE)
+        btn:SetColor(UITheme.button.mainText)
+        btn:SetFillColor(UITheme.button.mainFill)
         btn:SetPoint("TOP", row, "TOP", 0, 3.6)
         btn:SetState("abilityId", "-1")
         btn:SetScript("OnClick", function(self, value)

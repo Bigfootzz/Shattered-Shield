@@ -1043,20 +1043,26 @@ struct skelmodel : animmodel
         #define INTERPBONE(bone) \
             const animstate &s = as[partmask[bone]]; \
             const framedata &f = partframes[partmask[bone]]; \
+            const float bw = s.blendweight, cw = 1-bw; \
             dualquat d; \
-            (d = f.fr1[bone]).mul((1-s.cur.t)*s.interp); \
-            d.accumulate(f.fr2[bone], s.cur.t*s.interp); \
+            (d = f.fr1[bone]).mul((1-s.cur.t)*s.interp*cw); \
+            d.accumulate(f.fr2[bone], s.cur.t*s.interp*cw); \
             if(s.interp<1) \
             { \
-                d.accumulate(f.pfr1[bone], (1-s.prev.t)*(1-s.interp)); \
-                d.accumulate(f.pfr2[bone], s.prev.t*(1-s.interp)); \
+                d.accumulate(f.pfr1[bone], (1-s.prev.t)*(1-s.interp)*cw); \
+                d.accumulate(f.pfr2[bone], s.prev.t*(1-s.interp)*cw); \
+            } \
+            if(bw>0) \
+            { \
+                d.accumulate(f.bfr1[bone], (1-s.blend.t)*bw); \
+                d.accumulate(f.bfr2[bone], s.blend.t*bw); \
             }
 
         #define INTERPBONES(outbody, rotbody) \
             sc.nextversion(); \
             struct framedata \
             { \
-                const dualquat *fr1, *fr2, *pfr1, *pfr2; \
+                const dualquat *fr1, *fr2, *pfr1, *pfr2, *bfr1, *bfr2; \
             } partframes[MAXANIMPARTS]; \
             loopi(numanimparts) \
             { \
@@ -1066,6 +1072,11 @@ struct skelmodel : animmodel
                 { \
                     partframes[i].pfr1 = &framebones[as[i].prev.fr1*numbones]; \
                     partframes[i].pfr2 = &framebones[as[i].prev.fr2*numbones]; \
+                } \
+                if(as[i].blendweight>0) \
+                { \
+                    partframes[i].bfr1 = &framebones[as[i].blend.fr1*numbones]; \
+                    partframes[i].bfr2 = &framebones[as[i].blend.fr2*numbones]; \
                 } \
             } \
             loopv(pitchdeps) \

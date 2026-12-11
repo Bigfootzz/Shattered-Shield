@@ -197,6 +197,17 @@ struct dynent : physent                         // animated characters, or chara
 
     entitylight light;
     animinterpinfo animinterp[MAXANIMPARTS];
+    // Godot item 8 (Dec 11): continuous two-clip blend on the same bones.
+    // Game code drives these per frame; weight 0 = feature unused and the
+    // pose is exactly the old single-clip pose. Client-side only.
+    int animblendanim, animblendbasetime;
+    float animblendweight;
+    void setanimblend(int anim, int basetime, float weight)
+    {
+        animblendanim = anim;
+        animblendbasetime = basetime;
+        animblendweight = weight<0 ? 0 : weight>1 ? 1 : weight;
+    }
     ragdolldata *ragdoll;
     occludequery *query;
     int occluded, lastrendered;
@@ -227,6 +238,8 @@ struct dynent : physent                         // animated characters, or chara
         physent::reset();
         stopmoving();
         loopi(MAXANIMPARTS) animinterp[i].reset();
+        animblendanim = animblendbasetime = 0;
+        animblendweight = 0;
         burnmillis = 0;
     }
 

@@ -1260,6 +1260,10 @@ void loadskin(const char *dir, const char *altdir, Texture *&skin, Texture *&mas
 // convenient function that covers the usual anims for players/monsters/npcs
 
 VAR(animoverride, -1, 0, NUMANIMS-1);
+// Godot item 8 proof hook: blend testanimblend (anim index) over the
+// player's current clip at testanimblendweight 0..1. -1 = off.
+VAR(testanimblend, -1, -1, NUMANIMS-1);
+FVAR(testanimblendweight, 0, 0.5f, 1);
 VAR(testanims, 0, 0, 1);
 VAR(testpitch, -90, 0, 90);
 VAR(dumpanims, 0, 0, 1);
@@ -1328,6 +1332,9 @@ void renderclient(dynent *d, const char *mdlname, modelattach *attachments, int 
     if(d->state==CS_LAGGED) fade = min(fade, 0.3f);
     else flags |= MDL_DYNSHADOW;
     if(modelpreviewing) flags &= ~(MDL_LIGHT | MDL_FULLBRIGHT | MDL_CULL_VFC | MDL_CULL_OCCLUDED | MDL_CULL_QUERY | MDL_CULL_DIST | MDL_DYNSHADOW);
+    static bool testblendactive = false;
+    if(testanimblend>=0 && d==player) { d->setanimblend(testanimblend|ANIM_LOOP, 0, testanimblendweight); testblendactive = true; }
+    else if(testblendactive && d==player) { d->setanimblend(0, 0, 0); testblendactive = false; }
     rendermodel(NULL, mdlname, anim, o, yaw, pitch, flags, d, attachments, basetime, 0, fade);
     if (player->irsm) rendermodel(NULL, mdlname, anim, o, yaw, pitch, MDL_GHOST | MDL_CULL_VFC | MDL_LIGHT, d, attachments, basetime, 0, fade <= 1.f ? fade*0.6f*min((float)player->irsm/800.f, 1.f) : 1.f);
 

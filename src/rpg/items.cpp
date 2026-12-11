@@ -12,6 +12,7 @@
 // The server loads its own copy and is the only side whose numbers mean
 // anything; the client loads the same files for display.
 #include "items.h"
+#include "abilities.h" // loadabilities (Godot list item 6)
 #include "crafting.h"
 #include "stats.h"
 #include "cube.h"
@@ -153,15 +154,66 @@ namespace rpg
         std::string attach; // armor attach model path, "" = no visual model
         std::string attach_male; // male-variant attach path, "" = use attach
         bool stack = false;
+        bool istemplate = false; // ss_item_template block: stored for inheritance, never an item
+        std::string templatename;
     };
     static itembuild curitem;
     static std::vector<itembuild> builtitems;
+    // Item templates (Pandora gap, Dec 11): ss_item_template defines shared
+    // setters once; ss_item "id" "template" inherits them, then its own
+    // setters override. Templates must be defined before use (no forward
+    // references), may themselves inherit from an earlier template, and are
+    // cleared with each content load so they never leak across sets.
+    static std::map<std::string, itembuild> itemtemplates;
 
     static void commitpendingitem()
     {
         if(!curitem.active) return;
-        builtitems.push_back(curitem);
+        if(curitem.istemplate) itemtemplates[curitem.templatename] = curitem;
+        else builtitems.push_back(curitem);
         curitem = itembuild();
+    }
+
+    // Start a new item/template block, optionally inheriting a template.
+    // The display name never inherits: every item must name itself, so a
+    // forgotten ss_item_name stays a validation error instead of silently
+    // cloning the template's name.
+    static bool startitembuild(const char *cmd, int argc, const char *argv[], bool istemplate, std::string &err)
+    {
+        if(argc < 1 || argc > 2)
+        {
+            err = std::string(cmd) + ": expected <id> [template]";
+            return false;
+        }
+        commitpendingitem();
+        curitem = itembuild();
+        if(argc == 2)
+        {
+            auto it = itemtemplates.find(argv[1]);
+            if(it == itemtemplates.end())
+            {
+                err = std::string(cmd) + " '" + argv[0] + "' inherits unknown template '" + argv[1] +
+                      "' (templates must be defined before use)";
+                return false;
+            }
+            curitem = it->second;
+            curitem.name.clear();
+        }
+        curitem.active = true;
+        curitem.istemplate = istemplate;
+        if(istemplate)
+        {
+            if(itemtemplates.count(argv[0]))
+            {
+                err = std::string("duplicate item template '") + argv[0] + "'";
+                curitem = itembuild();
+                return false;
+            }
+            curitem.templatename = argv[0];
+            curitem.id.clear();
+        }
+        else curitem.id = argv[0];
+        return true;
     }
 
     static std::string curlootkey;
@@ -185,18 +237,12 @@ namespace rpg
     static bool itemsethandler(const char *cmd, int argc, const char *argv[], std::string &err)
     {
         std::string c = cmd ? cmd : "";
-        if(c == "ss_item")
-        {
-            if(argc != 1) { err = "ss_item: expected exactly 1 argument (item id)"; return false; }
-            commitpendingitem();
-            curitem = itembuild();
-            curitem.active = true;
-            curitem.id = argv[0];
-            return true;
-        }
+        if(c == "ss_item") return startitembuild(cmd, argc, argv, false, err);
+        if(c == "ss_item_template") return startitembuild(cmd, argc, argv, true, err);
         if(c == "ss_loot")
         {
             if(argc != 1) { err = "ss_loot: expected exactly 1 argument (monster class key)"; return false; }
+            commitpendingitem();
             curlootkey = argv[0];
             havecurloot = true;
             builtloot[curlootkey]; // ensure the table exists even if left empty
@@ -211,8 +257,8 @@ namespace rpg
             builtloot[curlootkey].push_back(std::make_pair(std::string(argv[0]), w));
             return true;
         }
-        // everything below sets a field on the item being defined
-        if(!curitem.active) { err = c + " with no preceding ss_item"; return false; }
+        // everything below sets a field on the item/template being defined
+        if(!curitem.active) { err = c + " with no preceding ss_item or ss_item_template"; return false; }
         if(c == "ss_item_name") { if(argc != 1) { err = "ss_item_name: expected 1 argument"; return false; } curitem.name = argv[0]; return true; }
         if(c == "ss_item_type") { if(argc != 1) { err = "ss_item_type: expected 1 argument"; return false; } curitem.type = argv[0]; return true; }
         if(c == "ss_item_slot") { if(argc != 1) { err = "ss_item_slot: expected 1 argument"; return false; } curitem.slot = argv[0]; return true; }
@@ -540,13 +586,73 @@ namespace rpg
             d.attach = b.attach.empty() ? NULL : poolstr(b.attach);
             d.attach_male = b.attach_male.empty() ? NULL : poolstr(b.attach_male);
             dataitems.push_back(d);
-            // a missing icon must not stop a server (design §1.3): warn only
-            // findfile "e" alone misses package files when no -k package dir is given (packagedirs empty); also try a direct existence check, like the path check above
-            if(!findfile(d.icon, "e") && !fileexists(d.icon, "r"))
-                conoutf("rpg: content: warning: icon '%s' for item '%s' not found", d.icon, d.id);
         }
         builtitems.clear();
+        itemtemplates.clear();
         curitem = itembuild();
+    }
+
+    // ---------- asset-path check (Pandora gap, Dec 11) ----------
+    // Icon/vwep/attach paths are strings nothing verified: a typo meant a
+    // silently invisible item. Report-only by design (missing art must not
+    // stop a server, design §1.3): every missing path logs with the item id
+    // that references it, plus a count summary. findfile "e" alone misses
+    // package files when no -k package dir is given, so also try a direct
+    // existence check, like contentfileexists above.
+    static bool assetfileexists(const std::string &path)
+    {
+        return findfile(path.c_str(), "e") != NULL || fileexists(path.c_str(), "r");
+    }
+
+    // Model paths are directories under packages/models/; the loader keys
+    // off a per-format cfg inside (iqm.cfg today, others for legacy types).
+    static bool modelassetexists(const char *path)
+    {
+        static const char *cfgs[] = { "iqm.cfg", "md5.cfg", "gltf.cfg", "obj.cfg", "md2.cfg", NULL };
+        for(int i = 0; cfgs[i]; i++)
+            if(assetfileexists(std::string("packages/models/") + path + "/" + cfgs[i])) return true;
+        return false;
+    }
+
+    static void checkitemassets()
+    {
+        int refs = 0, missing = 0;
+        for(size_t i = 0; i < dataitems.size(); i++)
+        {
+            const itemdef &d = dataitems[i];
+            refs++;
+            if(!assetfileexists(d.icon))
+            { missing++; conoutf(CON_WARN, "rpg: content: asset check: icon '%s' for item '%s' not found", d.icon, d.id); }
+            struct { const char *path; const char *what; } models[3] =
+            {
+                { d.vwep, "vwep" }, { d.attach, "attach" }, { d.attach_male, "attach_male" }
+            };
+            for(int k = 0; k < 3; k++)
+            {
+                if(!models[k].path) continue;
+                refs++;
+                // Feet attaches render as <path>_l / <path>_r boot pair
+                // (render.cpp), so both variants must exist, not the base.
+                if(d.slot == SLOT_FEET && k > 0)
+                {
+                    std::string left = std::string(models[k].path) + "_l";
+                    std::string right = std::string(models[k].path) + "_r";
+                    if(!modelassetexists(left.c_str()) || !modelassetexists(right.c_str()))
+                    {
+                        missing++;
+                        conoutf(CON_WARN, "rpg: content: asset check: %s '%s' for item '%s' not found (needs %s and %s model dirs)",
+                                models[k].what, models[k].path, d.id, left.c_str(), right.c_str());
+                    }
+                }
+                else if(!modelassetexists(models[k].path))
+                {
+                    missing++;
+                    conoutf(CON_WARN, "rpg: content: asset check: %s '%s' for item '%s' not found",
+                            models[k].what, models[k].path, d.id);
+                }
+            }
+        }
+        conoutf("rpg: content: asset check: %d item asset references, %d missing", refs, missing);
     }
 
     static bool validateloot(std::string &err)
@@ -588,6 +694,7 @@ namespace rpg
         dataitems.clear();
         dataloot.clear();
         builtitems.clear();
+        itemtemplates.clear();
         builtloot.clear();
     }
 
@@ -630,7 +737,9 @@ namespace rpg
     {
         if(contentloaded) return usingdata;
         contentloaded = true;
+        loadabilities(); // independent of items: a bad items.cfg must not block ability data
         builtitems.clear();
+        itemtemplates.clear();
         builtloot.clear();
         curitem = itembuild();
         havecurloot = false;
@@ -646,6 +755,7 @@ namespace rpg
         {
             conoutf(CON_ERROR, "rpg: content: items.cfg rejected (%s) - compiled-in fallback content stays active", err.c_str());
             builtitems.clear();
+            itemtemplates.clear();
             return false;
         }
         commitpendingitem();
@@ -653,6 +763,7 @@ namespace rpg
         {
             conoutf(CON_ERROR, "rpg: content: items.cfg rejected (%s) - compiled-in fallback content stays active", err.c_str());
             builtitems.clear();
+            itemtemplates.clear();
             return false;
         }
         commititems();
@@ -665,6 +776,8 @@ namespace rpg
             commitloot();
         }
         else conoutf("rpg: content: warning: data/rpg/loot.cfg missing - no per-type loot tables (global fallback applies)");
+
+        checkitemassets(); // report-only: missing art never rejects the set
 
         // Crafting recipes (Phase 1): additive - a missing or rejected
         // crafting.cfg leaves the game running with no recipes, and the

@@ -5,6 +5,7 @@
 #include "stats.h"
 #include "abilities.h"
 #include "items.h"
+#include "events.h"
 #include "sqlite3.h"
 #include "cube.h"
 #include "diaglog.h"
@@ -1294,6 +1295,22 @@ namespace rpg
         }
         cc->inv[id] += count;
         saveinv(name);
+        // Fetch objectives progress on item gain (Dec 11): emit for
+        // every active fetch quest whose rolled item just arrived.
+        // (Losses do not emit; the tracker resyncs on the next sync.)
+        loopi(questdefcount())
+        {
+            const questdef *qd = questdefbyindex(i);
+            const queststage *qs = queststageof(qd, queststate(name, qd->qid));
+            if(!qs || qs->objtype != QOBJ_FETCH) continue;
+            char rolled[64]; int amount = 0;
+            if(!repeatableget(name, qd->qid, rolled, sizeof(rolled), &amount)) continue;
+            if(strcmp(rolled, itemid)) continue;
+            int have = itemcount(name, rolled);
+            if(have > amount) have = amount;
+            events::emit(events::EV_QUEST_OBJECTIVE_UPDATED, name, qd->name,
+                         qd->qid, have, float(amount));
+        }
         return true;
     }
 
@@ -2569,6 +2586,7 @@ namespace rpg
         if(!name || !name[0] || !validquest(qid)) return;
         const questdef *qd = questdefbyid(qid);
         if(!qd || stage < 0 || stage > qd->finalstage) return;
+        int oldstage = queststate(name, qid);
         qrow r; r.state = stage; r.kills = 0;
         questcache[std::string(name)][qid] = r;
         questsave(name, qid);
@@ -2585,6 +2603,20 @@ namespace rpg
                 bgclearmodewins(name);
                 break;
             }
+        }
+        // Quest lifecycle events (Dec 11), beside EV_QUEST_COMPLETED:
+        // 0 -> stage is the accept (every accept path funnels through
+        // here); a mid-quest stage advance is an objective change.
+        // Turn-in (stage == finalstage) and resets to 0 emit neither:
+        // completion has its own event, abandon/reset is silent here.
+        if(oldstage == 0 && stage > 0 && stage < qd->finalstage)
+            events::emit(events::EV_QUEST_ACCEPTED, name, qd->name, qid, stage);
+        else if(oldstage > 0 && stage > oldstage && stage < qd->finalstage)
+        {
+            int have = 0, need = 0;
+            questprogress(name, qid, have, need);
+            events::emit(events::EV_QUEST_OBJECTIVE_UPDATED, name, qd->name,
+                         qid, have, float(need));
         }
     }
 
@@ -2641,6 +2673,8 @@ namespace rpg
         if(!qs || (qs->objtype != QOBJ_KILL && qs->objtype != QOBJ_BGKILL && qs->objtype != QOBJ_BGWIN)) return;
         it->second.kills += n;
         questsave(name, qid);
+        events::emit(events::EV_QUEST_OBJECTIVE_UPDATED, name, qd->name,
+                     qid, it->second.kills, float(qs->objcount));
     }
 
     bool questiscomplete(const char *name, int qid)
@@ -2671,6 +2705,27 @@ namespace rpg
                 need = amount;
             }
         }
+    }
+
+    bool questabandon(const char *name, int qid)
+    {
+        if(!name || !name[0] || !validquest(qid)) return false;
+        const questdef *qd = questdefbyid(qid);
+        int st = queststate(name, qid);
+        if(!qd || st <= 0 || st == qd->finalstage) return false;
+        // Deliberately NOT questsetstage(name, qid, 0): that stamps
+        // the repeatable cooldown (turn-in semantics). Abandon keeps
+        // the cooldown clock and the rolled fetch item untouched, so
+        // the quest is re-offerable at once but cannot be re-rolled.
+        qrow r; r.state = 0; r.kills = 0;
+        questcache[std::string(name)][qid] = r;
+        questsave(name, qid);
+        loopi(qd->nstages) if(qd->stages[i].objtype == QOBJ_BGWINALL)
+        {
+            bgclearmodewins(name);
+            break;
+        }
+        return true;
     }
 
     // --- crafting recipes (Phase 1): discovered-recipe rows, direct SQL
@@ -2804,6 +2859,16 @@ namespace rpg
         diaglog("rpg: dlgdiag: repeatableroll qid %d qd %s npool %d poolmin %d poolmax %d",
                 qid, qd ? "ok" : "NULL", qd ? qd->npool : -1, qd ? qd->poolmin : -1, qd ? qd->poolmax : -1);
         if(!qd || qd->npool <= 0 || qd->poolmax < qd->poolmin) return false;
+        // Abandon + re-accept must not re-roll the fetch (Dec 11): a
+        // roll that was never turned in (readyat still 0) is kept.
+        // Turn-in stamps readyat via repeatablesetcooldown, so the
+        // first accept after a completed cooldown rolls fresh.
+        {
+            std::map<int, rprow> &m = rpcache[std::string(name)];
+            std::map<int, rprow>::iterator it = m.find(qid);
+            if(it != m.end() && it->second.readyat == 0 && it->second.item[0])
+                return true;
+        }
         rprow r;
         copystring(r.item, qd->pool[rnd(qd->npool)], sizeof(r.item));
         r.amount = qd->poolmin + rnd(qd->poolmax - qd->poolmin + 1);
@@ -2912,6 +2977,9 @@ namespace rpg
                 bgrecordmodewin(name, mode);
                 if(bgmodewincount(name) > before)
                 {
+                    events::emit(events::EV_QUEST_OBJECTIVE_UPDATED, name,
+                                 qd->name, qd->qid, bgmodewincount(name),
+                                 float(qs->objcount));
                     if(n < maxcounted) counted[n] = qd->qid;
                     n++;
                 }
@@ -4276,17 +4344,20 @@ namespace rpg
     // --- quest engine v2: client presentation caches (never authoritative) ---
     // One entry per quest the server has told us about. The tracker shows the
     // lowest-id active quest; the journal (J key) lists all of them.
-    struct clquest { int state; int kills; int need; char objtext[160]; };
+    struct clquest { int state; int kills; int need; int pool; char objtext[160]; };
     static std::map<int, clquest> clquests;
-    void setclientquest(int qid, int state, int kills, int need)
+    void rpg_buildjournal(); // defined with the journal view below
+    void setclientquest(int qid, int state, int kills, int need, int pool)
     {
         clquest &c = clquests[qid];
-        c.state = state; c.kills = kills; c.need = need;
+        c.state = state; c.kills = kills; c.need = need; c.pool = pool;
+        rpg_buildjournal(); // keep an open journal live (abandon result)
     }
     void setclientquesttext(int qid, const char *text)
     {
         if(!text) return;
         copystring(clquests[qid].objtext, text, sizeof(clquests[qid].objtext));
+        rpg_buildjournal();
     }
     // --- bundle (Oct 28): HUD buff display, client presentation cache ---
     // One entry per active buff type the server has told us about (attr ->
@@ -4363,6 +4434,11 @@ namespace rpg
         std::map<int, clquest>::iterator it = clquests.find(qid);
         return it == clquests.end() ? -1 : it->second.state;
     }
+    int clientquestpool(int qid)
+    {
+        std::map<int, clquest>::iterator it = clquests.find(qid);
+        return it == clquests.end() ? QUESTPOOL_NONE : it->second.pool;
+    }
     bool isquestmobtarget(const char *monname)
     {
         if(!monname || !monname[0]) return false;
@@ -4407,7 +4483,10 @@ namespace rpg
     static std::vector<std::string> journalines;
     static void journaladdwrapped(const char *prefix, const char *text)
     {
-        // Wrap at ~58 chars on word boundaries; continuation lines indent.
+        // Wrap at ~50 chars on word boundaries; continuation lines indent.
+        // (Dec 11 journal layout pass: 58 chars at 0.6 scale spilled past
+        // the steel frame's dark interior; 50 at 0.65 stays inside the
+        // 34-FONTW column with padding and reads larger.)
         char line[256];
         const char *p = text;
         bool first = true;
@@ -4415,7 +4494,7 @@ namespace rpg
         {
             const char *pre = first ? prefix : "  ";
             size_t prelen = strlen(pre);
-            size_t maxw = 58 > prelen ? 58 - prelen : 10;
+            size_t maxw = 50 > prelen ? 50 - prelen : 10;
             size_t len = strlen(p);
             if(len > maxw)
             {
@@ -4432,9 +4511,11 @@ namespace rpg
         }
         if(first) journalines.push_back(std::string(prefix)); // empty text
     }
+    static std::vector<int> journalactive; // qids, definition order
     void rpg_buildjournal()
     {
         journalines.clear();
+        journalactive.clear();
         journalines.push_back("=== Active Quests ===");
         bool anyactive = false, anydone = false;
         int nq = questdefcount();
@@ -4446,6 +4527,7 @@ namespace rpg
             if(st > 0 && st != qd->finalstage)
             {
                 anyactive = true;
+                journalactive.push_back(qd->qid);
                 journalines.push_back(std::string(qd->name));
                 const queststage *qs = queststageof(qd, st);
                 char obj[192] = "";
@@ -4481,6 +4563,11 @@ namespace rpg
             }
         }
         if(!anydone) journaladdwrapped("  ", "(none)");
+    }
+    int rpg_journal_active() { return (int)journalactive.size(); }
+    int rpg_journal_active_qid(int i)
+    {
+        return (i >= 0 && i < (int)journalactive.size()) ? journalactive[i] : -1;
     }
     int rpg_journal_lines() { return (int)journalines.size(); }
     void rpg_journal_line(int i, char *buf, int buflen)
@@ -4643,6 +4730,10 @@ namespace rpg
         if(soc_ranksel >= (int)soc_ranks.size()) soc_ranksel = -1;
     }
     int rpg_social_tab() { return soc_tab; }
+    // Dec 11 redesign verify: login clan-cache packet can miss (INCLAN 0
+    // with roster synced), hiding the whole Clan pane. Roster header is
+    // server-synced presentation data, so it is a safe fallback gate.
+    bool rpg_social_inclan() { int id, rank; return getclientclan(id, rank, NULL, NULL) || soc_clanname[0]; }
     void rpg_social_settab(int tab) { if(tab >= 0 && tab <= 2) { soc_tab = tab; soc_sel = -1; soc_control = false; soc_infoopen = false; } }
     int rpg_social_mode() { return soc_mode; }
     void rpg_social_setmode(int mode) { if(mode == 0 || mode == 1) soc_mode = mode; }
@@ -4769,7 +4860,7 @@ namespace rpg
             {
                 if(row < 0 || row >= (int)soc_friends.size()) return;
                 const soc_friend &fr = soc_friends[row];
-                formatstring(buf)("%s%-16s %3d  %-7s  %s",
+                formatstring(buf)("%s%s%-16s %3d  %-7s  %s", fr.online ? "\f0+ " : "\f4- ",
                     soc_classcolor(fr.cls.c_str()), fr.name.c_str(), fr.level, fr.cls.c_str(), fr.lastseen.c_str());
                 return;
             }
@@ -4781,14 +4872,14 @@ namespace rpg
                 if(soc_mode == 0)
                 {
                     soc_trunc(zone, m.zone.c_str(), 12);
-                    formatstring(buf)("%s%-16s %-12s %3d  %-7s",
+                    formatstring(buf)("%s%s%-16s %-12s %3d  %-7s", m.online ? "\f0+ " : "\f4- ",
                         soc_classcolor(m.cls.c_str()), m.name.c_str(), zone, m.level, m.cls.c_str());
                 }
                 else
                 {
                     soc_trunc(rank, m.rankname.c_str(), 9);
                     soc_trunc(note, m.note.c_str(), 20);
-                    formatstring(buf)("%s%-16s %-9s %-20s %s",
+                    formatstring(buf)("%s%s%-16s %-9s %-20s %s", m.online ? "\f0+ " : "\f4- ",
                         soc_classcolor(m.cls.c_str()), m.name.c_str(), rank, note, m.lastseen.c_str());
                 }
                 return;
@@ -4798,7 +4889,7 @@ namespace rpg
                 if(row < 0 || row >= (int)soc_who.size()) return;
                 const soc_friend &fr = soc_who[row];
                 soc_trunc(zone, fr.zone.c_str(), 12);
-                formatstring(buf)("%s%-16s %-12s %3d  %-7s",
+                formatstring(buf)("%s%s%-16s %-12s %3d  %-7s", fr.online ? "\f0+ " : "\f4- ",
                     soc_classcolor(fr.cls.c_str()), fr.name.c_str(), zone, fr.level, fr.cls.c_str());
                 return;
             }

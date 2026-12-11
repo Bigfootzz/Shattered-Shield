@@ -6,6 +6,7 @@
 
 // --- RPG: Shattered Shield persistence (milestone steps 1+2, additive; see src/rpg) ---
 #include "rpg/rpg.h"
+#include "rpg/events.h"
 #include "rpg/abilities.h"
 #include "rpg/stats.h"
 #include "rpg/crafting.h"
@@ -498,7 +499,10 @@ namespace server
     #define MM_COOPSERV (MM_AUTOAPPROVE | MM_PUBSERV | (1<<MM_LOCKED))
 
     bool notgotitems = true;        // true when map has changed and waiting for clients to send item
-    int gamemode = 0;
+    // Fresh server starts in RPG mode (Dec 11, Ed): rotatemap on first
+    // connect loads DEFAULT_MAP with this mode; 0 meant FFA on rpg_01.
+    // BG instances override via startmap/startmode in serverinit.
+    int gamemode = DEFAULT_MODE;
     int gamemillis = 0, gamelimit = 0, nextexceeded = 0, gamespeed = 100;
     bool gamepaused = false, shouldstep = true, waitingForMapLoad = false;
 
@@ -1689,6 +1693,8 @@ namespace server
     }
 #endif
     
+    static void rpg_levelup_broadcast(const rpg::events::event &ev, void *);
+
     void serverinit()
     {
         smapname[0] = '\0';
@@ -1696,6 +1702,10 @@ namespace server
         auth::init();
         // --- RPG: Shattered Shield persistence (milestone steps 1+2, additive; see src/rpg) ---
         rpg::init();
+        // Event bus (Godot item 5): init-time subscribers. clear()
+        // first so a server restart in-process never double-registers.
+        rpg::events::clear();
+        rpg::events::subscribe(rpg::events::EV_LEVEL_UP, rpg_levelup_broadcast);
         // --- RPG: content data layer (crafting build step 0): items + loot from data/rpg ---
         rpg::loadcontent();
         // --- Battleground instances (Dec 7, 2026): startup map/mode ---
@@ -3854,9 +3864,11 @@ namespace server
                 rpg::unpinmonster(target->clientnum); // test pin ends with the monster
                 bool rpg_leveled = false;
                 int rpg_newlevel = rpg::awardxp(actor->name, rpg::XP_PER_MONSTER_KILL, &rpg_leveled);
+                rpg::events::emit(rpg::events::EV_MONSTER_KILLED, actor->name, target->name, target->clientnum);
                 if(rpg_leveled)
                 {
-                    sendservmsgf("\f2%s \f7reached RPG level \f2%d!", actor->name, rpg_newlevel);
+                    if(!rpg::events::emit(rpg::events::EV_LEVEL_UP, actor->name, NULL, rpg_newlevel))
+                        sendservmsgf("\f2%s \f7reached RPG level \f2%d!", actor->name, rpg_newlevel);
                     // --- RPG: Shattered Shield stats (milestone step 5, additive) ---
                     // Max health follows the formula on RPG maps. Current HP is
                     // kept (no silent full heal); the client learns the new cap via
@@ -4244,11 +4256,21 @@ namespace server
         sendf(cq->clientnum, 1, "ris", N_RPG_QMSG, line);
     }
 
+    // Event bus proof subscriber (Godot item 5): the level-up
+    // broadcast is a handler on EV_LEVEL_UP, registered in
+    // serverinit. Emit sites fall back to the direct broadcast when
+    // no handler ran, so behavior is identical either way.
+    static void rpg_levelup_broadcast(const rpg::events::event &ev, void *)
+    {
+        sendservmsgf("\f2%s \f7reached RPG level \f2%d!", ev.actor, ev.a);
+    }
+
     // Shared level-up handling (broadcast + hpmax sync on RPG maps).
     static void rpg_levelupfx(clientinfo *cq, int newlevel)
     {
         if(!cq || newlevel <= 0) return;
-        sendservmsgf("\f2%s \f7reached RPG level \f2%d!", cq->name, newlevel);
+        if(!rpg::events::emit(rpg::events::EV_LEVEL_UP, cq->name, NULL, newlevel))
+            sendservmsgf("\f2%s \f7reached RPG level \f2%d!", cq->name, newlevel);
         if(rpg::mapactive(smapname))
         {
             int maxhp = rpg::stat_maxhp(newlevel, rpg::buffbonus(cq->name, rpg::ATTR_VITALITY) + rpg::gearbonus(cq->name, rpg::ATTR_VITALITY)) + rpg::maxhpbonusvalue(cq->name); // Phase 2: Vitality buff
@@ -4321,7 +4343,11 @@ namespace server
             int st = rpg::queststate(cq->name, qd->qid);
             int have = 0, need = 0;
             rpg::questprogress(cq->name, qd->qid, have, need);
-            sendf(cq->clientnum, 1, "ri5", N_RPG_QUEST, qd->qid, st, have, need);
+            // Pool (Dec 11, protocol 279): server-derived
+            // available/active/completed so client markers/board
+            // never evaluate dialogue conditions themselves.
+            sendf(cq->clientnum, 1, "ri6", N_RPG_QUEST, qd->qid, st, have, need,
+                  rpg::questpoolof(cq->name, qd->qid));
             // MAXSTRLEN, not 160: rpg_questobjtext formats via formatstring(),
             // which assumes a MAXSTRLEN buffer and unconditionally writes the
             // terminator at [MAXSTRLEN-1] (tools.h vformatstring). A 160-byte
@@ -4332,6 +4358,25 @@ namespace server
             rpg_questobjtext(cq->name, qd->qid, objtext, sizeof(objtext));
             sendf(cq->clientnum, 1, "riis", N_RPG_QTEXT, qd->qid, objtext);
         }
+    }
+
+    // Abandon quest (Dec 11): journal Abandon button. Server
+    // validates (active quests only; completed refuse), resets
+    // progress via rpg::questabandon (repeatable cooldown + fetch
+    // roll preserved, so no re-roll farming), reports, re-syncs.
+    static void rpg_questabandon(clientinfo *cq, int qid)
+    {
+        if(!rpg::connected() || !cq) return;
+        if(cq->state.ai.type != ai::AI_TYPE_NONE) return;
+        if(!rpg::mapactive(smapname)) return;
+        const rpg::questdef *qd = rpg::questdefbyid(qid);
+        if(qd && rpg::questabandon(cq->name, qid))
+        {
+            defformatstring(msg)("Quest abandoned: %s", qd->name);
+            rpg_qmsg(cq, msg);
+        }
+        else rpg_qmsg(cq, "That quest cannot be abandoned.");
+        rpg_syncquest(cq);
     }
 
     // Bundle (Oct 28): HUD buff display sync. Clear marker first, then one
@@ -5368,6 +5413,7 @@ namespace server
                 defformatstring(done)("Quest complete: %s", qd->name);
                 if(xp_granted > 0) formatstring(done)("Quest complete: %s (+%d XP)", qd->name, xp_granted);
                 rpg_qmsg(cq, done);
+                rpg::events::emit(rpg::events::EV_QUEST_COMPLETED, name, qd->name, a.qid, xp_granted);
                 return true;
             }
             case rpg::ACT_GIVEITEM:
@@ -6345,6 +6391,16 @@ namespace server
     // anchors is flat), so 25u below the anchor can only be a fall, with
     // margin on both sides. Rescue throttled per point so a bad anchor
     // cannot spam the log.
+    // CONVENTION (Dec 11, forest giants): the anchor z is an EYE-level
+    // value (ground + eyeheight - 2; placement adds the +2 back), but
+    // the server's state.o.z is a FEET value - N_POS is sent as
+    // o.z - eyeheight (client.cpp sendposition) and stored raw here.
+    // Comparing feet against the eye anchor made every giant (eyeheight
+    // 50) read as 48u fallen while standing correctly on the ground
+    // (feet 2128, anchor 2176), so the net teleported all four home
+    // every 5s forever. Small mobs never tripped it only because their
+    // eyeheight (13-14) is under the 25u drop. The check below converts
+    // the anchor to expected feet first.
     #define RPG_ZSAFETY_DROP 25.0f
     #define RPG_ZSAFETY_RETRY_MS 5000
     struct rpg_ambientrec { int clientnum; int generation; int nextrespawn; int lastfight; int foecn; int fullhp; bool engaged; int lastzsafety; };
@@ -6510,11 +6566,13 @@ namespace server
             if(!mi || mi->state.state != CS_ALIVE) continue;
             const rpg::spawndef *sp = rpg::spawnpoint(i);
             if(!sp) continue;
-            if(mi->state.o.z < sp->z - RPG_ZSAFETY_DROP && totalmillis - rec.lastzsafety > RPG_ZSAFETY_RETRY_MS)
+            float eyeheight = monster::getMonsterType(mi->state.getMonsterType()).modelInfo.eyeheight;
+            float expectedfeet = sp->z - eyeheight + 2.0f; // anchor is eye-level; state.o.z is feet (see above)
+            if(mi->state.o.z < expectedfeet - RPG_ZSAFETY_DROP && totalmillis - rec.lastzsafety > RPG_ZSAFETY_RETRY_MS)
             {
                 rec.lastzsafety = totalmillis;
-                diaglog("rpg: z safety net: '%s' (spawn %d %s) fell to z %.0f, anchor %.0f - back home",
-                        mi->name, i, sp->area, mi->state.o.z, sp->z);
+                diaglog("rpg: z safety net: '%s' (spawn %d %s) fell to z %.0f, expected feet %.0f (anchor %.0f) - back home",
+                        mi->name, i, sp->area, mi->state.o.z, expectedfeet, sp->z);
                 mi->state.o = vec(sp->x, sp->y, sp->z + 2.0f);
                 rpg_sendmobhome(mi, vec(sp->x, sp->y, sp->z));
             }
@@ -6582,8 +6640,9 @@ namespace server
         if(!mi || mi->state.ai.type != ai::AI_TYPE_MONSTER || mi->state.state != CS_ALIVE || mi->ownernum < 0) { engaged = false; return; }
         clientinfo *foe = rpg_findambientcn(foecn);
         bool foegone = !foe || foe->state.ai.type != ai::AI_TYPE_NONE || foe->state.state != CS_ALIVE;
-        // Horizontal distances only: home z is a feet level, state.o an
-        // eye-height origin - a 3D distance would carry a constant bias.
+        // Horizontal distances only: home z is an eye-level anchor while
+        // state.o.z is feet (N_POS convention) - a 3D distance would
+        // carry a constant eyeheight bias.
         float dhome = vec(mi->state.o.x - home.x, mi->state.o.y - home.y, 0).magnitude();
         float foedist = foegone ? 1e9f : vec(foe->state.o.x - home.x, foe->state.o.y - home.y, 0).magnitude();
         const float backstop = rpg::MOB_LEASH_RANGE + 15.0f; // the client leash (60) acts first; this is the authority net
@@ -10290,6 +10349,12 @@ namespace server
             {
                 int idx = getint(p);
                 if(cq) rpg_respond(cq, idx);
+                break;
+            }
+            case N_RPG_QABANDON: // abandon quest (Dec 11, protocol 279)
+            {
+                int qid = getint(p);
+                if(cq) rpg_questabandon(cq, qid);
                 break;
             }
             case N_BG_CANCEL: // battlegrounds v0.1.41: leave the queue

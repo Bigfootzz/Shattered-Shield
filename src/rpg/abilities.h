@@ -114,6 +114,11 @@ namespace rpg
     // attack the right-click auto-attack loop uses. No mana, short
     // cooldown, damage = ability base (0) + weapon + Strength.
     const abilitydef &ability(int id); // id in [0, ABILITY_COUNT)
+    // Godot list item 6 (Dec 11 2026): load data/rpg/abilities.cfg over the
+    // compiled table (absent fields keep compiled values; any error keeps
+    // the whole compiled table). Idempotent; called from loadcontent() on
+    // both server and client. Returns true when data values are live.
+    bool loadabilities();
     bool validability(int id);
     // v0.1.8: class ability list for the HUD and keybinds. Fills out[] with
     // ability ids in display order for the archetype ("Warrior", "Magi",

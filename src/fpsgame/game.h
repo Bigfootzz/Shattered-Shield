@@ -674,8 +674,8 @@ enum
 {
     RPG_CHAT_WORLD = 0,
     RPG_CHAT_CLAN = 1,
-    RPG_CHAT_SYSTEM = 2,
-    RPG_CHAT_WHISPER = 3,
+    RPG_CHAT_WHISPER = 2,
+    RPG_CHAT_SYSTEM = 3,
     RPG_CHAT_NTABS = 4
 };
 
@@ -746,7 +746,7 @@ enum
     // Shattered Shield quest engine v2 (additive, Oct 21)
     N_RPG_TALK,    // c->s: talk to an NPC (npc index); server replies with N_RPG_DIALOG
     N_RPG_QMSG,    // s->c: quest dialogue/event line for the System tab (string)
-    N_RPG_QUEST,   // s->c: per-quest sync (qid, stage, progress, target)
+    N_RPG_QUEST,   // s->c: per-quest sync (qid, stage, progress, target, pool)
     N_RPG_DIALOG,  // s->c: dialogue node (nodeid, npcname, text, nresp, 4 responses); nodeid -1 = close
     N_RPG_RESPOND, // c->s: dialogue response button index
     N_RPG_QTEXT,   // s->c: quest objective display text (qid, text)
@@ -838,6 +838,11 @@ enum
     // connects to the given address, re-entering as the same
     // character (see N_BG_REDIRECT in client.cpp).
     N_BG_REDIRECT,
+    // Quest pools + abandon (Dec 11): appended last so no existing
+    // wire value moves. N_RPG_QUEST also grew a pool int (protocol
+    // 279). c->s: abandon an active quest by id; server validates
+    // and re-syncs quest state either way.
+    N_RPG_QABANDON, // c->s: abandon quest (qid)
     NUMSV
 };
 
@@ -884,7 +889,7 @@ static const int msgsizes[] =               // size inclusive message token, 0 f
     N_RPG_CAST, 4, // (ability id, client-advisory yaw, advisory selected target, -1 = none)
     N_RPG_EQUIP, 0, N_RPG_UNEQUIP, 2, N_RPG_USE, 0, N_RPG_DROP, 0, N_RPG_INVL, 1,
     N_RPG_INV, 0, N_RPG_GOLD, 2, N_RPG_VENDOR, 2, N_RPG_BUY, 0, N_RPG_SELL, 0, N_RPG_LOOT, 6, N_RPG_UNLOOT, 2, N_RPG_VWEP, 0, N_RPG_APPEAR, 3, N_RPG_ARMOR, 0, N_RPG_MANA, 3, N_RPG_CD, 3, N_RPG_HPMAX, 2,
-    N_RPG_TALK, 2, N_RPG_QMSG, 0, N_RPG_QUEST, 5, N_RPG_DIALOG, 0, N_RPG_RESPOND, 2, N_RPG_QTEXT, 0, N_RPG_CLANCHAT, 0, N_RPG_CLAN, 0, N_RPG_HP, 2, N_RPG_MOBHOME, 5,
+    N_RPG_TALK, 2, N_RPG_QMSG, 0, N_RPG_QUEST, 6, N_RPG_DIALOG, 0, N_RPG_RESPOND, 2, N_RPG_QTEXT, 0, N_RPG_CLANCHAT, 0, N_RPG_CLAN, 0, N_RPG_HP, 2, N_RPG_MOBHOME, 5,
     N_RPG_PROJ, 8, N_RPG_PROJHIT, 4, N_RPG_PROJFIZZLE, 2,
     N_RPG_CRAFT, 0, N_RPG_CRAFTL, 1, N_RPG_RECIPES, 0, N_RPG_CRAFTRESULT, 0,
     N_BG_QUEUE, 3, N_BG_START, 2, N_BG_CANCEL, 1, N_BG_LEAVE, 1, N_BG_LEFT, 1, N_RPG_FLOATDMG, 5, N_RPG_EMBERS, 2, N_RPG_NOTICE, 0, N_BG_POINT, 8, N_RPG_WHISPER, 0, N_RPG_CLANSAY, 0, N_RPG_SOCREQ, 0, N_RPG_SOCSYNC, 0,
@@ -893,6 +898,7 @@ static const int msgsizes[] =               // size inclusive message token, 0 f
     N_RPG_CASTGROUND, 5, N_RPG_AOE, 8, N_RPG_AOELAND, 2, N_RPG_AOEEND, 2, N_RPG_INVMOVE, 3,
     N_RPG_HELLO, 0, N_RPG_CHARLIST, 0, N_RPG_CHARLISTRES, 0, N_RPG_CHARCREATE, 0, N_RPG_CHARCREATERES, 0, N_RPG_CHARDELETE, 0, N_RPG_CHARDELETERES, 0,
     N_BG_REDIRECT, 3,
+    N_RPG_QABANDON, 2,
     -1
 };
 
@@ -908,7 +914,7 @@ static const int msgsizes[] =               // size inclusive message token, 0 f
 // defaults only: mastername / masterport remain user-overridable.
 #define RR_MASTER_HOST "100.99.77.23"
 
-#define PROTOCOL_VERSION 278            // bump when protocol changes (278: battleground instances — N_BG_REDIRECT queue->instance redirect + return, Dec 8; an old client refuses a 278 server at N_SERVINFO, and the dedicated server must be rebuilt for it)
+#define PROTOCOL_VERSION 279            // bump when protocol changes (279: quest pools + abandon — N_RPG_QUEST grew a pool int, N_RPG_QABANDON added, Dec 11; 278: battleground instances, Dec 8; an old client refuses a newer server at N_SERVINFO, and the dedicated server must be rebuilt for it)
 #define DEMO_VERSION 1                  // bump when demo format changes
 #define DEMO_MAGIC "REVREV_DEMO"
 

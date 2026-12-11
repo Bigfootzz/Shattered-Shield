@@ -48,6 +48,7 @@ struct soundchannel
     soundslot *slot;
     extentity *ent; 
     int radius, volume, pan, flags;
+    int bus;
     bool dirty;
 
     soundchannel(int id) : id(id) { reset(); }
@@ -65,11 +66,19 @@ struct soundchannel
         volume = -1;
         pan = -1;
         flags = 0;
+        bus = 0;
         dirty = false;
     }
 };
 vector<soundchannel> channels;
 int maxchannels = 0;
+
+// Audio buses (Godot item 10, gain-only tier): Master is soundvol,
+// Music is musicvol, game sounds route to SFX, map-entity sounds
+// (ET_SOUND / SND_MAP) route to Ambience. No UI sounds exist in the
+// codebase, so there is no UI bus. Effective gain is
+// master * bus * per-sound volume, each 0..255.
+enum { BUS_SFX = 0, BUS_AMBIENCE = 1 };
 
 soundchannel &newchannel(int n, soundslot *slot, const vec *loc = NULL, extentity *ent = NULL, int flags = 0, int radius = 0)
 {
@@ -85,7 +94,8 @@ soundchannel &newchannel(int n, soundslot *slot, const vec *loc = NULL, extentit
     if(loc) chan.loc = *loc;
     chan.slot = slot;
     chan.ent = ent;
-    chan.flags = 0;
+    chan.flags = flags;
+    chan.bus = ent || flags&SND_MAP ? BUS_AMBIENCE : BUS_SFX;
     chan.radius = radius;
     return chan;
 }
@@ -121,8 +131,13 @@ void stopchannels()
 }
 
 void setmusicvol(int musicvol);
-VARFP(soundvol, 0, 255, 255, if(!soundvol) { stopchannels(); setmusicvol(0); });
-VARFP(musicvol, 0, 128, 255, setmusicvol(soundvol ? musicvol : 0));
+extern int soundvol, musicvol;
+VARFP(soundvol, 0, 255, 255, setmusicvol(musicvol)); // Master bus; channels pick it up in updatesounds
+VARFP(musicvol, 0, 128, 255, setmusicvol(musicvol)); // Music bus
+VARFP(sfxvol, 0, 255, 255, {}); // SFX bus
+VARFP(ambiencevol, 0, 255, 255, {}); // Ambience bus (map-entity sounds)
+
+int busvolume(int bus) { return bus == BUS_AMBIENCE ? ambiencevol : sfxvol; }
 
 char *musicfile = NULL, *musicdonecmd = NULL;
 
@@ -133,7 +148,7 @@ stream *musicstream = NULL;
 void setmusicvol(int musicvol)
 {
     if(nosound) return;
-    if(music) Mix_VolumeMusic((musicvol*MAXVOL)/255);
+    if(music) Mix_VolumeMusic(((soundvol*musicvol/255)*MAXVOL)/255);
 }
 
 void stopmusic()
@@ -215,7 +230,7 @@ void startmusic(char *name, char *cmd)
             musicfile = newstring(file);
             if(cmd[0]) musicdonecmd = newstring(cmd);
             Mix_PlayMusic(music, cmd[0] ? 0 : -1);
-            Mix_VolumeMusic((musicvol*MAXVOL)/255);
+            Mix_VolumeMusic(((soundvol*musicvol/255)*MAXVOL)/255);
             intret(1);
         }
         else
@@ -374,7 +389,8 @@ VARP(maxsoundradius, 0, 340, 10000);
 bool updatechannel(soundchannel &chan)
 {
     if(!chan.slot) return false;
-    int vol = soundvol, pan = 255/2;
+    int basevol = soundvol*busvolume(chan.bus)/255;
+    int vol = basevol, pan = 255/2;
     if(chan.hasloc())
     {
         vec v;
@@ -390,7 +406,7 @@ bool updatechannel(soundchannel &chan)
             }
         }
         else if(chan.radius > 0) rad = maxsoundradius ? min(maxsoundradius, chan.radius) : chan.radius;
-        if(rad > 0) vol -= int(clamp(dist/rad, 0.0f, 1.0f)*soundvol); // simple mono distance attenuation
+        if(rad > 0) vol -= int(clamp(dist/rad, 0.0f, 1.0f)*basevol); // simple mono distance attenuation
         if(stereo && (v.x != 0 || v.y != 0) && dist>0)
         {
             v.rotate_around_z(-camera1->yaw*RAD);
@@ -417,7 +433,7 @@ void updatesounds()
     loopv(channels)
     {
         soundchannel &chan = channels[i];
-        if(chan.inuse && chan.hasloc() && updatechannel(chan)) dirty++;
+        if(chan.inuse && updatechannel(chan)) dirty++;
     }
     if(dirty)
     {
@@ -695,7 +711,7 @@ void resetsound()
     if(music && loadmusic(musicfile))
     {
         Mix_PlayMusic(music, musicdonecmd ? 0 : -1);
-        Mix_VolumeMusic((musicvol*MAXVOL)/255);
+        Mix_VolumeMusic(((soundvol*musicvol/255)*MAXVOL)/255);
     }
     else
     {

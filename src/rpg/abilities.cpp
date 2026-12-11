@@ -2,9 +2,14 @@
 // Tune here; the server enforces everything below.
 
 #include "abilities.h"
+#include "items.h" // parsecontentfile / contentfileexists (shared ss_* parser)
 #include "stats.h"
+#include "cube.h" // conoutf
 #include <cstddef> // NULL
+#include <cstdlib> // strtol / strtof
 #include <cstring> // strcmp
+#include <deque>
+#include <string>
 
 namespace rpg
 {
@@ -154,45 +159,249 @@ namespace rpg
     // ticks 6, total 60 vs ~21 upfront (15 + weapon + STR). DoT total ~2.7x
     // the upfront hit: a strong opener that still needs follow-up against
     // 180-HP starter zombies. Refresh-on-recast, no stacking.
+    // --- live tables (Godot list item 6, Dec 11 2026) ---
+    // ABILITIES above stays the compiled fallback. The live copies start
+    // as exact copies of it; loadabilities() may overwrite fields from
+    // data/rpg/abilities.cfg. Strings from the file are pooled (deque
+    // push_back never invalidates c_str), like items.cpp.
+    static std::deque<std::string> abstrpool;
+    static const char *abpoolstr(const std::string &v)
+    {
+        abstrpool.push_back(v);
+        return abstrpool.back().c_str();
+    }
+
+    struct abilitylive
+    {
+        abilitydef def;
+        bool hasdot;  dotdef dot;
+        bool hasslow; slowdef slow;
+        bool hasaoe;  aoedef aoe;
+    };
+    static abilitylive LIVE[ABILITY_COUNT];
+    static bool liveinit = false;
+
+    static void initlive()
+    {
+        if(liveinit) return;
+        liveinit = true;
+        for(int i = 0; i < ABILITY_COUNT; i++)
+        {
+            LIVE[i].def = ABILITIES[i];
+            LIVE[i].hasdot = LIVE[i].hasslow = LIVE[i].hasaoe = false;
+        }
+        LIVE[6].hasdot = true;  LIVE[6].dot  = { 10000, 1000, 5, ATTR_DEXTERITY, "poison" }; // Venom Shot
+        LIVE[7].hasdot = true;  LIVE[7].dot  = { 10000, 1000, 5, ATTR_STRENGTH,  "bleed"  }; // Rend
+        LIVE[11].hasdot = true; LIVE[11].dot = { 6000,  1000, 5, ATTR_KNOWLEDGE, "burn"   }; // Flamestrike burn
+        LIVE[17].hasslow = true; LIVE[17].slow = { 5000, 5 }; // Concussive Blow
+        LIVE[10].hasaoe = true; LIVE[10].aoe = { 60.0f, 40.0f, 0,    0,    0,    8, 0, 0 }; // Arcane Nova
+        LIVE[11].hasaoe = true; LIVE[11].aoe = { 40.0f, 40.0f, 1200, 0,    0,    8, 0, 0 }; // Flamestrike
+        LIVE[12].hasaoe = true; LIVE[12].aoe = { 50.0f, 40.0f, 0,    8000, 1000, 6, 0, 3 }; // Blizzard
+        LIVE[13].hasaoe = true; LIVE[13].aoe = { 40.0f, 40.0f, 0,    8000, 1000, 8, 0, 5 }; // Crippling Shot
+        LIVE[14].hasaoe = true; LIVE[14].aoe = { 40.0f, 40.0f, 1000, 0,    0,    1, 0, 0 }; // Volley
+    }
+
     const dotdef *abilitydot(int id)
     {
-        static const dotdef venom = { 10000, 1000, 5, ATTR_DEXTERITY, "poison" };
-        static const dotdef rend  = { 10000, 1000, 5, ATTR_STRENGTH,  "bleed"  };
-        static const dotdef burn  = { 6000,  1000, 5, ATTR_KNOWLEDGE, "burn"   }; // Flamestrike burn (Nov 29, Ed): 6s, 1s ticks, Knowledge-scaled, same system as Rend
-        if(id == 6) return &venom; // "poisonshot"
-        if(id == 7) return &rend;  // "rend"
-        if(id == 11) return &burn; // "flamestrike"
-        return NULL;
+        initlive();
+        return validability(id) && LIVE[id].hasdot ? &LIVE[id].dot : NULL;
     }
 
-    // Slow-on-hit definitions (Nov 29, Warrior trio). Same side-table
-    // pattern as the DoTs above: duration + percent, enforced by
-    // rpg_applyslow (server.cpp). Concussive Blow: 5% for 5s — the
-    // strong bit (WE_SLOWED_STRONG, like Crippling Shot), so it never
-    // stacks numerically with Blizzard's 3% (updateEffects applies
-    // the stronger one only). Refresh-on-re-hit, like the DoTs.
     const slowdef *abilityslow(int id)
     {
-        static const slowdef concussive = { 5000, 5 }; // Concussive Blow (id 17): dizzy, walks slow
-        if(id == 17) return &concussive;
-        return NULL;
+        initlive();
+        return validability(id) && LIVE[id].hasslow ? &LIVE[id].slow : NULL;
     }
 
-    // AoE definitions for the three Magi AoE spells (Nov 29). Values are
-    // the design-doc starting numbers, tune in playtest.
     const aoedef *abilityaoe(int id)
     {
-        static const aoedef nova  = { 60.0f, 40.0f, 0,    0,    0,    8, 0, 0 }; // Arcane Nova: self burst
-        static const aoedef strike = { 40.0f, 40.0f, 1200, 0,    0,    8, 0, 0 }; // Flamestrike: delayed ground burst
-        static const aoedef blizz = { 50.0f, 40.0f, 0,    8000, 1000, 6, 0, 3 }; // Blizzard: lingering zone + 3% slow
-        static const aoedef snare = { 40.0f, 40.0f, 0,    8000, 1000, 8, 0, 5 }; // Crippling Shot: rope-net zone + 5% slow (Ranger trio, Nov 29)
-        static const aoedef volley = { 40.0f, 40.0f, 1000, 0,    0,    1, 0, 0 }; // Volley: 1s arrow rain, ONE target (maxtargets 1)
-        if(id == 10) return &nova;
-        if(id == 11) return &strike;
-        if(id == 12) return &blizz;
-        if(id == 13) return &snare;
-        if(id == 14) return &volley;
-        return NULL;
+        initlive();
+        return validability(id) && LIVE[id].hasaoe ? &LIVE[id].aoe : NULL;
+    }
+
+    // --- data file loader (data/rpg/abilities.cfg) ---
+    // Same ss_* setter shape and strict parser as items.cfg. Builds into a
+    // scratch copy seeded from the compiled table, so any field the file
+    // omits keeps its compiled value; the whole file is rejected (compiled
+    // table stays live) on any error. Server and client both call this via
+    // loadcontent(); the server remains the authority for the numbers.
+    static abilitylive BUILD[ABILITY_COUNT];
+    static int buildcur = -1;
+    static bool buildseen[ABILITY_COUNT];
+
+    static bool abparseint(const char *cmd, const char *v, int &out, std::string &err)
+    {
+        char *end = NULL;
+        long n = std::strtol(v, &end, 10);
+        if(!end || *end) { err = std::string(cmd) + ": not an integer '" + v + "'"; return false; }
+        out = (int)n;
+        return true;
+    }
+    static bool abparsefloat(const char *cmd, const char *v, float &out, std::string &err)
+    {
+        char *end = NULL;
+        float n = std::strtof(v, &end);
+        if(!end || *end) { err = std::string(cmd) + ": not a number '" + v + "'"; return false; }
+        out = n;
+        return true;
+    }
+
+    static bool abilitysethandler(const char *cmd, int argc, const char *argv[], std::string &err)
+    {
+        std::string c(cmd);
+        if(c == "ss_ability")
+        {
+            int id = -1;
+            if(argc != 2 || !abparseint(cmd, argv[0], id, err)) { if(err.empty()) err = "ss_ability: expected <id> \"<key>\""; return false; }
+            if(!validability(id)) { err = "ss_ability: id out of range"; return false; }
+            if(buildseen[id]) { err = std::string("ss_ability: duplicate id for '") + argv[1] + "'"; return false; }
+            if(strcmp(argv[1], ABILITIES[id].key)) { err = std::string("ss_ability: key '") + argv[1] + "' does not match compiled key for that id (ids are permanent)"; return false; }
+            buildseen[id] = true;
+            buildcur = id;
+            return true;
+        }
+        if(buildcur < 0) { err = c + " before any ss_ability"; return false; }
+        abilitylive &b = BUILD[buildcur];
+        if(c == "ss_ability_name")       { if(argc != 1) { err = c + ": expected 1 argument"; return false; } b.def.name = abpoolstr(argv[0]); return true; }
+        if(c == "ss_ability_damagetype") { if(argc != 1) { err = c + ": expected 1 argument"; return false; } b.def.damagetype = abpoolstr(argv[0]); return true; }
+        if(c == "ss_ability_projectile") { if(argc != 1) { err = c + ": expected 1 argument"; return false; } b.def.projectile = argv[0][0] ? abpoolstr(argv[0]) : NULL; return true; }
+        if(c == "ss_ability_reqclass")   { if(argc != 1) { err = c + ": expected 1 argument"; return false; } b.def.reqclass = argv[0][0] ? abpoolstr(argv[0]) : NULL; return true; }
+        if(c == "ss_ability_desc")       { if(argc != 1) { err = c + ": expected 1 argument"; return false; } b.def.desc = abpoolstr(argv[0]); return true; }
+        if(c == "ss_ability_efk")        { if(argc != 1) { err = c + ": expected 1 argument"; return false; } b.def.efk = argv[0][0] ? abpoolstr(argv[0]) : NULL; return true; }
+        if(c == "ss_ability_cooldown")   { return argc == 1 && abparseint(cmd, argv[0], b.def.cooldownms, err) && b.def.cooldownms >= 0; }
+        if(c == "ss_ability_mana")       { return argc == 1 && abparseint(cmd, argv[0], b.def.manacost, err) && b.def.manacost >= 0; }
+        if(c == "ss_ability_damage")     { return argc == 1 && abparseint(cmd, argv[0], b.def.damage, err) && b.def.damage >= 0; }
+        if(c == "ss_ability_range")      { return argc == 1 && abparsefloat(cmd, argv[0], b.def.range, err) && b.def.range >= 0; }
+        if(c == "ss_ability_melee")      { int v = 0; if(argc != 1 || !abparseint(cmd, argv[0], v, err)) return false; b.def.melee = v != 0; return true; }
+        if(c == "ss_ability_delivery")
+        {
+            if(argc != 1) { err = c + ": expected 1 argument"; return false; }
+            std::string d(argv[0]);
+            if(d == "instant") b.def.delivery = DELIVERY_INSTANT;
+            else if(d == "projectile") b.def.delivery = DELIVERY_PROJECTILE;
+            else if(d == "aoe_self") b.def.delivery = DELIVERY_AOE_SELF;
+            else if(d == "aoe_ground") b.def.delivery = DELIVERY_AOE_GROUND;
+            else if(d == "cone") b.def.delivery = DELIVERY_CONE;
+            else { err = c + ": unknown delivery '" + d + "'"; return false; }
+            return true;
+        }
+        if(c == "ss_ability_dot")
+        {
+            if(argc != 5) { err = c + ": expected <durationms> <tickms> <tickdmg> <attr|none> \"<resist>\""; return false; }
+            dotdef d;
+            if(!abparseint(cmd, argv[0], d.durationms, err) || !abparseint(cmd, argv[1], d.tickms, err) || !abparseint(cmd, argv[2], d.tickdmg, err)) return false;
+            std::string a(argv[3]);
+            if(a == "none") d.attr = -1;
+            else if(a == "strength") d.attr = ATTR_STRENGTH;
+            else if(a == "dexterity") d.attr = ATTR_DEXTERITY;
+            else if(a == "vitality") d.attr = ATTR_VITALITY;
+            else if(a == "knowledge") d.attr = ATTR_KNOWLEDGE;
+            else if(a == "wisdom") d.attr = ATTR_WISDOM;
+            else if(a == "cunning") d.attr = ATTR_CUNNING;
+            else { err = c + ": unknown attr '" + a + "'"; return false; }
+            d.resist = abpoolstr(argv[4]);
+            b.dot = d; b.hasdot = true;
+            return true;
+        }
+        if(c == "ss_ability_slow")
+        {
+            if(argc != 2) { err = c + ": expected <durationms> <slowpct>"; return false; }
+            if(!abparseint(cmd, argv[0], b.slow.durationms, err) || !abparseint(cmd, argv[1], b.slow.slowpct, err)) return false;
+            b.hasslow = true;
+            return true;
+        }
+        if(c == "ss_ability_aoe")
+        {
+            if(argc != 8) { err = c + ": expected <radius> <zheight> <delayms> <durationms> <tickms> <maxtargets> <falloffpct> <slowpct>"; return false; }
+            aoedef a;
+            if(!abparsefloat(cmd, argv[0], a.radius, err) || !abparsefloat(cmd, argv[1], a.zheight, err) ||
+               !abparseint(cmd, argv[2], a.delayms, err) || !abparseint(cmd, argv[3], a.durationms, err) ||
+               !abparseint(cmd, argv[4], a.tickms, err) || !abparseint(cmd, argv[5], a.maxtargets, err) ||
+               !abparseint(cmd, argv[6], a.falloffpct, err) || !abparseint(cmd, argv[7], a.slowpct, err)) return false;
+            b.aoe = a; b.hasaoe = true;
+            return true;
+        }
+        err = "unknown content command '" + c + "'";
+        return false;
+    }
+
+    static bool streqnull(const char *a, const char *b)
+    {
+        if(!a || !b) return a == b;
+        return !strcmp(a, b);
+    }
+
+    // Asset-path check (Pandora gap, Dec 11): efk effect paths are strings
+    // nothing verified; a typo meant a silently missing spell visual.
+    // Report-only, same rule as the item asset check in items.cpp.
+    static void checkabilityassets()
+    {
+        int refs = 0, missing = 0;
+        for(int i = 0; i < ABILITY_COUNT; i++)
+        {
+            const abilitydef &a = LIVE[i].def;
+            if(!a.efk || !a.efk[0]) continue;
+            refs++;
+            if(!findfile(a.efk, "e") && !fileexists(a.efk, "r"))
+            {
+                missing++;
+                conoutf(CON_WARN, "rpg: abilities: asset check: efk '%s' for ability '%s' not found", a.efk, a.key);
+            }
+        }
+        conoutf("rpg: abilities: asset check: %d efk references, %d missing", refs, missing);
+    }
+
+    bool loadabilities()
+    {
+        static bool attempted = false;
+        static bool fromdata = false;
+        if(attempted) return fromdata;
+        attempted = true;
+        initlive();
+        if(!contentfileexists("data/rpg/abilities.cfg"))
+        {
+            conoutf(CON_ERROR, "rpg: abilities: data/rpg/abilities.cfg missing - compiled-in ability table stays active");
+            checkabilityassets();
+            return false;
+        }
+        for(int i = 0; i < ABILITY_COUNT; i++) { BUILD[i] = LIVE[i]; buildseen[i] = false; }
+        buildcur = -1;
+        std::string err;
+        if(!parsecontentfile("data/rpg/abilities.cfg", abilitysethandler, err))
+        {
+            conoutf(CON_ERROR, "rpg: abilities: abilities.cfg rejected (%s) - compiled-in ability table stays active", err.c_str());
+            checkabilityassets();
+            return false;
+        }
+        int defined = 0, diffs = 0;
+        for(int i = 0; i < ABILITY_COUNT; i++)
+        {
+            if(buildseen[i]) defined++;
+            const abilitydef &a = BUILD[i].def, &d = ABILITIES[i];
+            if(!streqnull(a.name, d.name) || a.cooldownms != d.cooldownms || a.manacost != d.manacost ||
+               a.range != d.range || a.damage != d.damage || a.melee != d.melee ||
+               !streqnull(a.damagetype, d.damagetype) || a.delivery != d.delivery ||
+               !streqnull(a.projectile, d.projectile) || !streqnull(a.reqclass, d.reqclass) ||
+               !streqnull(a.desc, d.desc) || !streqnull(a.efk, d.efk)) diffs++;
+            if(BUILD[i].hasdot != LIVE[i].hasdot || BUILD[i].hasslow != LIVE[i].hasslow || BUILD[i].hasaoe != LIVE[i].hasaoe) diffs++;
+            else
+            {
+                if(BUILD[i].hasdot && (BUILD[i].dot.durationms != LIVE[i].dot.durationms || BUILD[i].dot.tickms != LIVE[i].dot.tickms ||
+                   BUILD[i].dot.tickdmg != LIVE[i].dot.tickdmg || BUILD[i].dot.attr != LIVE[i].dot.attr ||
+                   !streqnull(BUILD[i].dot.resist, LIVE[i].dot.resist))) diffs++;
+                if(BUILD[i].hasslow && (BUILD[i].slow.durationms != LIVE[i].slow.durationms || BUILD[i].slow.slowpct != LIVE[i].slow.slowpct)) diffs++;
+                if(BUILD[i].hasaoe && (BUILD[i].aoe.radius != LIVE[i].aoe.radius || BUILD[i].aoe.zheight != LIVE[i].aoe.zheight ||
+                   BUILD[i].aoe.delayms != LIVE[i].aoe.delayms || BUILD[i].aoe.durationms != LIVE[i].aoe.durationms ||
+                   BUILD[i].aoe.tickms != LIVE[i].aoe.tickms || BUILD[i].aoe.maxtargets != LIVE[i].aoe.maxtargets ||
+                   BUILD[i].aoe.falloffpct != LIVE[i].aoe.falloffpct || BUILD[i].aoe.slowpct != LIVE[i].aoe.slowpct)) diffs++;
+            }
+        }
+        for(int i = 0; i < ABILITY_COUNT; i++) LIVE[i] = BUILD[i];
+        fromdata = true;
+        if(diffs) conoutf("rpg: abilities: %d of %d abilities loaded from data/rpg/abilities.cfg (%d differ from compiled defaults)", defined, ABILITY_COUNT, diffs);
+        else conoutf("rpg: abilities: %d of %d abilities loaded from data/rpg/abilities.cfg (identical to compiled defaults)", defined, ABILITY_COUNT);
+        checkabilityassets();
+        return true;
     }
 
     const abilitydef &ability(int id)
@@ -203,7 +412,8 @@ namespace rpg
         // never validated) read out of bounds and could segfault on
         // ab.name. Clamp to a valid entry instead of crashing.
         if(id < 0 || id >= ABILITY_COUNT) id = 0;
-        return ABILITIES[id];
+        initlive();
+        return LIVE[id].def;
     }
 
     bool validability(int id)

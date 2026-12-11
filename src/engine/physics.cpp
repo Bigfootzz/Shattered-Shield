@@ -991,6 +991,22 @@ const int COYOTETIME = 120;      // remember the floor this long after walking o
 const int JUMPBUFFERTIME = 120;  // remember a jump press this long before landing
 const float JUMPCUT = 0.5f;      // velocity multiplier when jump is released early
 
+// Floor snap / slope speed / step-up (Godot CharacterBody3D pattern,
+// item 12). STAIRHEIGHT above is the step-up height: lips up to that
+// tall are walked up by trystepup instead of blocking. SLOPEZ is the
+// floor_max_angle equivalent: floor normals with z >= SLOPEZ are
+// walkable floor, steeper is a slide. FLOORSNAP is the snap length:
+// a grounded character that moves past a crest or down a slope is
+// pulled back onto the floor if it is within this distance below,
+// instead of going briefly airborne. Snap never applies after a jump
+// (jumped) or with real upward velocity, so jumps and knockback
+// still leave the ground. Applies to players and AI alike; the snap
+// distance equals the step height, so it cannot let mobs climb
+// anything step-up could not already climb.
+const float FLOORSNAP = STAIRHEIGHT;  // max distance below feet to snap to floor
+const float FLOORSNAPSTEP = 0.25f;    // probe resolution while snapping
+const float FLOORSNAPMAXVELZ = 30.0f; // upward velocity above this defeats snap
+
 bool ellipseboxcollide(physent *d, const vec &dir, const vec &o, const vec &center, float yaw, float xr, float yr, float hi, float lo)
 {
     float below = (o.z+center.z-lo) - (d->o.z+d->aboveeye),
@@ -1840,8 +1856,34 @@ bool findfloor(physent *d, bool collided, const vec &obstacle, bool &slide, vec 
     return found;
 }
 
+bool tryfloorsnap(physent *d, vec &floor)
+{
+    // Grounded last step but findfloor came up empty: probe straight
+    // down in small increments for walkable floor within FLOORSNAP.
+    // collide() is an overlap test, so the first probe that reports
+    // a floor means the surface is between the previous probe and
+    // this one; settle at the previous probe, just above it.
+    vec start(d->o);
+    for(float dist = FLOORSNAPSTEP; dist <= FLOORSNAP + 1e-4f; dist += FLOORSNAPSTEP)
+    {
+        d->o = start;
+        d->o.z -= dist;
+        if(collide(d, vec(0, 0, -1), SLOPEZ))
+        {
+            if(collidewall.z < SLOPEZ) break; // steep/side contact, not floor
+            floor = collidewall;
+            d->o.z = start.z - (dist - FLOORSNAPSTEP);
+            return true;
+        }
+        if(collideinside) break; // embedded in geometry, do not snap deeper
+    }
+    d->o = start;
+    return false;
+}
+
 bool move(physent *d, vec &dir)
 {
+    bool wasgrounded = d->physstate >= PHYS_SLOPE;
     vec old(d->o);
     bool collided = false, slidecollide = false;
     vec obstacle;
@@ -1897,6 +1939,10 @@ bool move(physent *d, vec &dir)
         //if(d->type == ENT_AI || d->type == ENT_INANIMATE)
         d->blocked = true;
     }
+    if(!found && wasgrounded && !d->jumped && !d->inwater &&
+       d->vel.z <= FLOORSNAPMAXVELZ && d->falling.z > -FLOORSNAPMAXVELZ &&
+       (d->move || d->strafe || d->vel.x || d->vel.y))
+        found = tryfloorsnap(d, floor);
     if(found) landing(d, dir, floor, collided);
     else falling(d, dir, floor);
     return !collided;
@@ -2196,8 +2242,13 @@ void modifygravity(physent *pl, bool water, int curtime)
     float secs = curtime/1000.0f;
     vec g(0, 0, 0);
     if(pl->physstate == PHYS_FALL) g.z -= GRAVITY*secs;
-    else if(pl->floor.z > 0 && pl->floor.z < FLOORZ)
+    else if(pl->floor.z > 0 && pl->floor.z < SLOPEZ)
     {
+        // Slide-steep only. On walkable slopes (floor.z >= SLOPEZ)
+        // gravity no longer accumulates into falling, so it cannot
+        // speed the character up downhill or drag it back uphill:
+        // desired velocity is already normalized along the slope in
+        // modifyvelocity, giving Godot's constant speed on slopes.
         g.z = -1;
         g.project(pl->floor);
         g.normalize();

@@ -4,6 +4,7 @@
 # server can link it.
 add_library(rpg STATIC
     rpg.cpp
+    events.cpp
     abilities.cpp
     stats.cpp
     items.cpp

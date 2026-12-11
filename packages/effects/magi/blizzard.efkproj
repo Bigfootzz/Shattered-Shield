@@ -20,8 +20,8 @@
             <Start>
               <X>
                 <Center>0</Center>
-                <Max>40</Max>
-                <Min>-40</Min>
+                <Max>28</Max>
+                <Min>-28</Min>
               </X>
               <Y>
                 <Center>16</Center>
@@ -29,18 +29,18 @@
                 <Min>12</Min>
               </Y>
               <Z>
-                <Max>16</Max>
-                <Min>-16</Min>
+                <Max>28</Max>
+                <Min>-28</Min>
               </Z>
             </Start>
             <End>
               <X>
-                <Max>16</Max>
-                <Min>-16</Min>
+                <Max>28</Max>
+                <Min>-28</Min>
               </X>
               <Z>
-                <Max>16</Max>
-                <Min>-16</Min>
+                <Max>28</Max>
+                <Min>-28</Min>
               </Z>
             </End>
             <StartSpeed>-30</StartSpeed>
@@ -112,8 +112,8 @@
             <Start>
               <X>
                 <Center>0</Center>
-                <Max>40</Max>
-                <Min>-40</Min>
+                <Max>28</Max>
+                <Min>-28</Min>
               </X>
               <Y>
                 <Center>20</Center>
@@ -121,18 +121,18 @@
                 <Min>16</Min>
               </Y>
               <Z>
-                <Max>16</Max>
-                <Min>-16</Min>
+                <Max>28</Max>
+                <Min>-28</Min>
               </Z>
             </Start>
             <End>
               <X>
-                <Max>16</Max>
-                <Min>-16</Min>
+                <Max>28</Max>
+                <Min>-28</Min>
               </X>
               <Z>
-                <Max>16</Max>
-                <Min>-16</Min>
+                <Max>28</Max>
+                <Min>-28</Min>
               </Z>
             </End>
             <StartSpeed>-30</StartSpeed>
@@ -213,27 +213,27 @@
             <Start>
               <X>
                 <Center>0</Center>
-                <Max>40</Max>
-                <Min>-40</Min>
+                <Max>28</Max>
+                <Min>-28</Min>
               </X>
               <Y>
-                <Center>64</Center>
-                <Max>80</Max>
-                <Min>48</Min>
+                <Center>36</Center>
+                <Max>48</Max>
+                <Min>24</Min>
               </Y>
               <Z>
-                <Max>16</Max>
-                <Min>-16</Min>
+                <Max>28</Max>
+                <Min>-28</Min>
               </Z>
             </Start>
             <End>
               <X>
-                <Max>40</Max>
-                <Min>-40</Min>
+                <Max>28</Max>
+                <Min>-28</Min>
               </X>
               <Z>
-                <Max>16</Max>
-                <Min>-16</Min>
+                <Max>28</Max>
+                <Min>-28</Min>
               </Z>
             </End>
             <StartSpeed>-30</StartSpeed>
@@ -319,27 +319,27 @@
             <Start>
               <X>
                 <Center>0</Center>
-                <Max>40</Max>
-                <Min>-40</Min>
+                <Max>28</Max>
+                <Min>-28</Min>
               </X>
               <Y>
-                <Center>80</Center>
-                <Max>96</Max>
-                <Min>64</Min>
+                <Center>44</Center>
+                <Max>56</Max>
+                <Min>32</Min>
               </Y>
               <Z>
-                <Max>16</Max>
-                <Min>-16</Min>
+                <Max>28</Max>
+                <Min>-28</Min>
               </Z>
             </Start>
             <End>
               <X>
-                <Max>40</Max>
-                <Min>-40</Min>
+                <Max>28</Max>
+                <Min>-28</Min>
               </X>
               <Z>
-                <Max>16</Max>
-                <Min>-16</Min>
+                <Max>28</Max>
+                <Min>-28</Min>
               </Z>
             </End>
             <StartSpeed>-30</StartSpeed>

@@ -1776,6 +1776,8 @@ static vector<gui> guis2d, guis3d;
 
 VARP(guipushdist, 1, 4, 64);
 
+bool guitextediting() { return fieldmode != FIELDSHOW && currentfocus() != NULL; }
+
 bool menukey(int code, bool isdown, int cooked)
 {
     editor *e = currentfocus();
@@ -1908,6 +1910,14 @@ bool menukey(int code, bool isdown, int cooked)
         case -5:
             break;
         default:
+            // Keyboard capture while a text field is editing (Ed, Dec 11):
+            // SDL_KEYDOWN arrives with cooked==0 (characters come via
+            // SDL_TEXTINPUT/code -6 above), so returning false here let
+            // every letter/digit/function key fall through to execbind
+            // and fire shortcut binds while typing a clan/friend name.
+            // Capture all keyboard codes; mouse buttons (negative) keep
+            // their existing routing. Escape/Enter/Tab handled above.
+            if(code >= 0) return true;
             if(!cooked || (code<32)) return false;
             break;
     }

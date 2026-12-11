@@ -672,4 +672,66 @@ namespace rpg
         }
         *o = '\0';
     }
+
+    // --- quest pools (Dec 11): see rpg.h for the semantics. The
+    // available scan walks every dialogue graph looking for an accept
+    // response (setstage above 0) whose node + response conditions
+    // hold for this character right now. 12 quests x a handful of
+    // graphs/nodes: trivially cheap, and only run on quest sync.
+    bool questavailable(const char *name, int qid)
+    {
+        if(!name || !name[0] || !validquest(qid)) return false;
+        if(queststate(name, qid) != 0) return false;
+        loopi(nqgraphs)
+        {
+            const dlggraph &g = qgraphs[i];
+            loopj(g.nnodes)
+            {
+                const dlgnode &nd = g.nodes[j];
+                bool whenok = true;
+                loopk(nd.nwhen) if(!dlgcondmet(name, nd.when[k])) { whenok = false; break; }
+                if(!whenok) continue;
+                loopk(nd.nresp)
+                {
+                    const dlgresponse &r = nd.resp[k];
+                    bool accepts = false;
+                    loopl(r.nact)
+                        if(r.act[l].verb == ACT_SETSTAGE && r.act[l].qid == qid && r.act[l].n > 0)
+                            accepts = true;
+                    if(!accepts) continue;
+                    bool condok = true;
+                    loopl(r.ncond) if(!dlgcondmet(name, r.cond[l])) { condok = false; break; }
+                    if(condok) return true;
+                }
+            }
+        }
+        return false;
+    }
+    int questpoolof(const char *name, int qid)
+    {
+        const questdef *qd = questdefbyid(qid);
+        if(!qd || !name || !name[0]) return QUESTPOOL_NONE;
+        int st = queststate(name, qid);
+        if(st == qd->finalstage) return QUESTPOOL_COMPLETED;
+        if(st > 0) return QUESTPOOL_ACTIVE;
+        return questavailable(name, qid) ? QUESTPOOL_AVAILABLE : QUESTPOOL_NONE;
+    }
+    int questpool(const char *name, int pool, questpoolentry *out, int max)
+    {
+        if(!name || !name[0] || !out || max <= 0) return 0;
+        int n = 0;
+        loopi(nqdefs)
+        {
+            if(n >= max) break;
+            const questdef *qd = &qdefs[i];
+            if(questpoolof(name, qd->qid) != pool) continue;
+            questpoolentry &e = out[n++];
+            e.qid = qd->qid;
+            e.pool = pool;
+            e.stage = queststate(name, qd->qid);
+            questprogress(name, qd->qid, e.have, e.need);
+            e.giver = qd->giver;
+        }
+        return n;
+    }
 }

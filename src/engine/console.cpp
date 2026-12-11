@@ -692,11 +692,13 @@ void consolekey(int code, bool isdown, int cooked)
 }
 
 extern bool menukey(int code, bool isdown, int cooked);
+extern bool guitextediting();
 
 void keypress(int code, bool isdown, int cooked)
 {
     keym *haskey = keyms.access(code);
-    if(haskey && haskey->pressed) execbind(*haskey, isdown); // allow pressed keys to release
+    if(haskey && haskey->pressed && isdown && guitextediting()) { } // swallow key-repeat binds while typing in a GUI text field (Dec 11); keyup below still releases
+    else if(haskey && haskey->pressed) execbind(*haskey, isdown); // allow pressed keys to release
     else if(!menukey(code, isdown, cooked)) // 3D GUI mouse button intercept
     {
         // Chat tabs stay clickable while the chat input is open (Nov 29):

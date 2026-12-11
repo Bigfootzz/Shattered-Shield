@@ -2493,12 +2493,11 @@ namespace game
         if(!rpg_introsent()) sendintro();
         diaglog("rpg_enterworld: connected, calling changemap(rpg_01)");
         // Stronger gate (Oct 26, Ed): ENTER WORLD always loads RPG play.
-        // Turn edit off if on, and never enter the world in an edit mode:
-        // fall back to the existing default (DEFAULT_MODE) if the requested mode has M_EDIT.
+        // Turn edit off if on. Mode is forced to DEFAULT_MODE (Dec 11, Ed):
+        // inheriting nextmode/localmode let a stale saved mode 0 load the
+        // world as FFA (black load-in with console chatter, Dec 11 note 1).
         if(editmode) toggleedit();
-        int m = m_valid(nextmode) ? nextmode : localmode;
-        if(m_check(m, M_EDIT)) m = DEFAULT_MODE;
-        changemap("rpg_01", m);
+        changemap("rpg_01", DEFAULT_MODE);
         diaglog("rpg_enterworld: changemap returned");
         cleargui();
     });
@@ -3071,11 +3070,11 @@ namespace game
     static const int RPG_CHAT_CAP = 500;
     static const int RPG_CHAT_VISIBLE = 8;
     static int rpg_chatscroll[RPG_CHAT_NTABS] = { 0, 0, 0, 0 };
-    static const char *rpg_chatnames[RPG_CHAT_NTABS] = { "World", "Clan", "System", "Whisper" };
-    // channel colors: warm white / green / amber / pink (WoW whisper pink,
+    static const char *rpg_chatnames[RPG_CHAT_NTABS] = { "World", "Clan", "Whisper", "System" };
+    // channel colors: warm white / green / pink / amber (WoW whisper pink,
     // research report §7.1: whisper = pink/purple)
     static const float rpg_chancol[RPG_CHAT_NTABS][3] = {
-        { 1.00f, 0.93f, 0.86f }, { 0.55f, 1.00f, 0.55f }, { 1.00f, 0.78f, 0.42f }, { 1.00f, 0.55f, 1.00f }
+        { 1.00f, 0.93f, 0.86f }, { 0.55f, 1.00f, 0.55f }, { 1.00f, 0.55f, 1.00f }, { 1.00f, 0.78f, 0.42f }
     };
     // tab hit-rects from the last draw (virtual coords), for click routing
     static float rpg_chattabs[RPG_CHAT_NTABS][4];

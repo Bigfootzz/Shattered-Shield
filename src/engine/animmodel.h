@@ -63,9 +63,15 @@ struct animmodel : model
         part *owner;
         animpos cur, prev;
         float interp;
+        // Godot item 8: second clip blended over cur/prev on the same
+        // bones with continuous weight 0..1 (0 = unused, old pose exact).
+        animpos blend;
+        float blendweight;
 
-        bool operator==(const animstate &a) const { return cur==a.cur && (interp<1 ? interp==a.interp && prev==a.prev : a.interp>=1); }
-        bool operator!=(const animstate &a) const { return cur!=a.cur || (interp<1 ? interp!=a.interp || prev!=a.prev : a.interp<1); }
+        animstate() : owner(NULL), interp(1), blendweight(0) {}
+
+        bool operator==(const animstate &a) const { return cur==a.cur && (interp<1 ? interp==a.interp && prev==a.prev : a.interp>=1) && (blendweight>0 ? blendweight==a.blendweight && blend==a.blend : a.blendweight<=0); }
+        bool operator!=(const animstate &a) const { return !(*this==a); }
     };
 
     struct linkedpart;
@@ -795,6 +801,19 @@ struct animmodel : model
                 p.owner = this;
                 p.cur.setframes(info);
                 p.interp = 1;
+                p.blendweight = 0;
+                if(d && d->animblendweight>0)
+                {
+                    // interp -1: blend clip must not disturb prev/cur
+                    // transition tracking in d->animinterp.
+                    animinfo binfo;
+                    int baitime = aitime;
+                    if(calcanim(i, d->animblendanim, d->animblendbasetime, 0, d, -1, binfo, baitime))
+                    {
+                        p.blend.setframes(binfo);
+                        p.blendweight = d->animblendweight;
+                    }
+                }
                 if(interp>=0 && d->animinterp[interp].prev.range>0)
                 {
                     int diff = lastmillis-d->animinterp[interp].lastswitch;

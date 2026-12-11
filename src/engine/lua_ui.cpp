@@ -67,6 +67,7 @@ namespace lua_ui
     static bool frame_script_loaded = false;  // data/lua/ui/settings_frame.lua (Phase 2)
     static bool input_test_script_loaded = false; // data/lua/ui/input_test.lua (Phase 3)
     static bool spells_script_loaded = false; // data/lua/ui/spells_frame.lua (Phase 4)
+    static bool theme_script_loaded = false;  // data/lua/ui/theme.lua (Godot item 11)
     static bool addons_loaded = false;        // data/addons/*/ (Phase 4)
 
     // Phase 4 — defined below init() (the loader section, before
@@ -1142,6 +1143,7 @@ namespace lua_ui
     {
         ScopedHardwareEvent hwe;
         if(!init()) { conoutf(CON_ERROR, "lua_ui: could not create Lua state"); return false; }
+        if(!ensure_script("data/lua/ui/theme.lua", theme_script_loaded)) return false;
         if(!ensure_script("data/lua/ui/settings_frame.lua", frame_script_loaded)) return false;
         if(!run_global("open_frame_settings"))
         {
@@ -1159,6 +1161,7 @@ namespace lua_ui
     {
         ScopedHardwareEvent hwe;
         if(!init()) { conoutf(CON_ERROR, "lua_ui: could not create Lua state"); return false; }
+        if(!ensure_script("data/lua/ui/theme.lua", theme_script_loaded)) return false;
         if(!ensure_script("data/lua/ui/input_test.lua", input_test_script_loaded)) return false;
         if(!run_global("open_frame_input_test"))
         {
@@ -1177,6 +1180,7 @@ namespace lua_ui
     {
         ScopedHardwareEvent hwe;
         if(!init()) { conoutf(CON_ERROR, "lua_ui: could not create Lua state"); return false; }
+        if(!ensure_script("data/lua/ui/theme.lua", theme_script_loaded)) return false;
         if(!ensure_script("data/lua/ui/spells_frame.lua", spells_script_loaded)) return false;
         if(!run_global("open_frame_spells"))
         {
