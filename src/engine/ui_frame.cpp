@@ -97,7 +97,7 @@ namespace ui_frame
         sizeW(0), sizeH(0), hasSize(false), fitWidth(0), textScale(1.0f), minWidth(0),
         strata(STRATA_MEDIUM), kind(FRAME_RECT),
         color(0xFFFFFF), fillColor(0x14141C), hasFillColor(false),
-        textureCache(NULL),
+        textureCache(NULL), bgTextureCache(NULL),
         minVal(0), maxVal(100), scale(1.0f), value(0),
         onClickRef(-1), onChangeRef(-1),
         onHoverRef(-1), onDragRef(-1), onScrollRef(-1), onUpdateRef(-1),
@@ -208,6 +208,19 @@ namespace ui_frame
     {
         texturePath = t ? t : "";
         textureCache = NULL;
+    }
+
+    void UIFrame::setBackgroundTexture(const char *t)
+    {
+        bgTexturePath = t ? t : "";
+        bgTextureCache = NULL;
+    }
+
+    Texture *UIFrame::backgroundTexture()
+    {
+        if(!bgTextureCache && bgTexturePath[0])
+            bgTextureCache = textureload(bgTexturePath.c_str(), 0, true, false);
+        return bgTextureCache;
     }
 
     Texture *UIFrame::texture()
@@ -981,8 +994,11 @@ namespace ui_frame
                 if(s_dragFrame && s_dragFrame->getOnDragRef() >= 0)
                     queue_frame_event(s_dragFrame, s_dragFrame->getOnDragRef(), 1);
             }
-            else if(s_releaseTopmost == s_pressFrame)
+            else if(s_releaseTopmost == s_pressFrame && g3d_gui_dragstate() != 3)
             {
+                // Dec 11: state 3 = a Shift+drag just dropped on this
+                // release; the drop is not a click (guidragimage masks
+                // G3D_UP for CubeScript the same way).
                 UIFrameKind k = s_pressFrame->getKind();
                 if(k != FRAME_BUTTON && k != FRAME_CHECKBOX && k != FRAME_SLIDER && s_pressFrame->getOnClickRef() >= 0)
                     queue_frame_event(s_pressFrame, s_pressFrame->getOnClickRef(), 1);
@@ -1261,7 +1277,60 @@ namespace ui_frame
                 if(t && f->rectH() > 0.5f)
                 {
                     float scale = f->rectH() / (2.0f * FONTH);
-                    g.image(t, scale, false, f->getColor());
+                    // Dec 11 inventory: a drag action routes through
+                    // guidragimage (Shift+drag ghost, drop reporting),
+                    // the exact widget CubeScript cells used.
+                    // Dec 11 inventory: frame text on an Image is a
+                    // bottom-left overlay (stack count), drawn the
+                    // CubeScript cell way: vertical mini-list, image,
+                    // back up, count over the cell's bottom-left. The
+                    // list lays out exactly the image box.
+                    bool overlay = f->getText()[0] != 0;
+                    // Dec 11 character: layered slot frame under the
+                    // main art. Vertical mini-list, background image,
+                    // back up over it, main image on top; the list
+                    // lays out exactly the image box (overlay trick).
+                    Texture *bgt = f->backgroundTexture();
+                    if(bgt && bgt != notexture)
+                    {
+                        g.pushlist();
+                        g.image(bgt, scale, false, f->getColor());
+                        g.space(-f->rectH() / FONTH);
+                        g.pushlist();
+                        if(f->getDragAction()[0])
+                            g.dragimage(t, scale, false, f->getColor(), f->getDragAction(), f->getTexture());
+                        else
+                            g.image(t, scale, false, f->getColor());
+                        if(overlay)
+                        {
+                            g.space(-0.7f);
+                            g.pushlist();
+                            g.space(0.25f);
+                            settextscale(0.65f);
+                            g.text(f->getText(), 0xFFFFFF);
+                            settextscale(1.0f);
+                            g.poplist();
+                        }
+                        g.poplist();
+                        g.poplist();
+                        break;
+                    }
+                    if(overlay) g.pushlist();
+                    if(f->getDragAction()[0])
+                        g.dragimage(t, scale, false, f->getColor(), f->getDragAction(), f->getTexture());
+                    else
+                        g.image(t, scale, false, f->getColor());
+                    if(overlay)
+                    {
+                        g.space(-0.7f); // count glyphs sit in the cell bottom
+                        g.pushlist();
+                        g.space(0.25f);
+                        settextscale(0.65f);
+                        g.text(f->getText(), 0xFFFFFF);
+                        settextscale(1.0f);
+                        g.poplist();
+                        g.poplist();
+                    }
                 }
                 break;
             }

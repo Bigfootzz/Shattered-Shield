@@ -907,12 +907,15 @@ static const int msgsizes[] =               // size inclusive message token, 0 f
 #define RR_SERVINFO_PORT 16961
 
 #define RR_MASTER_PORT 16963
-// SS dedicated-server master (Dec 3): the default master is the PC master
-// on Ed's game PC (Tailscale 100.99.77.23), the only master our server
-// registers with. The old public Revelade master never lists it, so a
-// fresh install could never find the server via auto-connect. These are
-// defaults only: mastername / masterport remain user-overridable.
-#define RR_MASTER_HOST "100.99.77.23"
+// SS dedicated-server master: PUBLIC route (Dec 11, Ed: tailnet-only is
+// dumb, real players are not on our tailnet). Default master is the game
+// PC's public address; router forwards TCP 16963 (master) and UDP
+// 16980-16993 (world + battlegrounds + info) to the PC. The public IP is
+// dynamic (changed .62 -> .38 between Dec 2 and Dec 11), so this wants a
+// DDNS hostname once Ed picks one; until then update on change. Defaults
+// only: mastername / masterport remain user-overridable, and
+// rpg_autoconnect migrates a saved tailnet mastername to this default.
+#define RR_MASTER_HOST "216.49.129.38"
 
 #define PROTOCOL_VERSION 279            // bump when protocol changes (279: quest pools + abandon — N_RPG_QUEST grew a pool int, N_RPG_QABANDON added, Dec 11; 278: battleground instances, Dec 8; an old client refuses a newer server at N_SERVINFO, and the dedicated server must be rebuilt for it)
 #define DEMO_VERSION 1                  // bump when demo format changes

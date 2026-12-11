@@ -6,8 +6,8 @@
 -- The CubeScript `newgui rpgsocial` definition stays INTACT in
 -- data/menus/rpg.cfg; this panel replaces the entry point
 -- (lua_ui_frame_social: O key, HUD icon, clan sub-window returns),
--- the Spells precedent. Clan Control / Clan Info are still the
--- CubeScript sub-windows; their Back/X return here.
+-- the Spells precedent. Clan Control / Clan Info are the Lua
+-- sub-windows in clan_frame.lua; their Back/X return here.
 --
 -- Functionality is the .177 window, command for command: every button
 -- executes the exact string the CubeScript button executed
@@ -112,6 +112,50 @@ local function mklist(parent, name, scale)
             lastSig = nil
         end)
         rows[i] = r
+    end
+    local empty1 = mktext(list, name .. "Empty1", 0.7, UITheme.color.text)
+    local empty2 = mktext(list, name .. "Empty2", 0.62, UITheme.color.faint)
+    return { list = list, rows = rows, empty1 = empty1, empty2 = empty2 }
+end
+
+
+-- Clan roster rows: TRUE absolute columns (Ed Dec 11, second report:
+-- space-padding still drifted). Each row is a Rect container (fill =
+-- selected/secondary, OnClick = full-row click target) holding four
+-- Text cells anchored at fixed FONTW x positions; header cells use
+-- the same x. No padding arithmetic anywhere in the row.
+local CLAN_COLX = { 0.35, 16.0, 28.5, 33.0 }
+local CLAN_COLW = { 15.25, 12.1, 4.1, 10.65 }
+local function mkclanlist(parent, name)
+    local list = CreateFrame("ScrollList", name, parent)
+    list:SetSize(COL_W, 4)
+    list:SetStrata("medium")
+    local rows = {}
+    for i = 1, MAX_ROWS do
+        local r = CreateFrame("Rect", name .. "Row" .. i, list)
+        r:SetSize(COL_W, 0.72)
+        r:SetFillColor(UITheme.color.secondary)
+        r:SetState("index", tostring(i - 1))
+        r:SetScript("OnClick", function(self, value)
+            record_event(name .. "Row", self:GetState("index", "?"))
+            exec("rpgsocial_setsel " .. self:GetState("index", "-1"))
+            lastSig = nil
+        end)
+        local cells = {}
+        for c = 1, 4 do
+            local t = CreateFrame("Text", name .. "Row" .. i .. "C" .. c, r)
+            t:SetText("")
+            t:SetTextScale(0.72)
+            -- NO SetFitWidth: textfit's bound is in scaled FONTW, so
+            -- long cells double-shrank and flow advance fell short of
+            -- the solved rect, drifting every later column left.
+            -- trunc_w already caps text to the column.
+            t:SetColor(0xDDDDDD)
+            t:ClearPoints()
+            t:SetPoint("TOPLEFT", r, "TOPLEFT", CLAN_COLX[c], 0)
+            cells[c] = t
+        end
+        rows[i] = { frame = r, cells = cells }
     end
     local empty1 = mktext(list, name .. "Empty1", 0.7, UITheme.color.text)
     local empty2 = mktext(list, name .. "Empty2", 0.62, UITheme.color.faint)
@@ -319,15 +363,22 @@ local function build()
     W.cControl = mkbtn(cp, "LuaSocialCControl", "Clan Control", 0.66, nil, function()
         exec('rpgsocialreq 4 ""')
         CloseFramePanel()
-        exec("showgui rpgclancontrol")
+        exec("lua_ui_frame_clancontrol")
     end)
     W.cInfo = mkbtn(cp, "LuaSocialCInfo", "Clan Info", 0.66, nil, function()
         exec('rpgsocialreq 3 ""')
         CloseFramePanel()
-        exec("showgui rpgclaninfo")
+        exec("lua_ui_frame_claninfo")
     end)
     W.cHeader = mktext(cp, "LuaSocialCHeader", 0.72, UITheme.color.faint)
-    W.cList = mklist(cp, "LuaSocialRoster")
+    W.cHeader:SetVisible(false) -- retired: header is absolute cells
+    W.cHeadCells = {}
+    for c = 1, 4 do
+        local t = mktext(cp, "LuaSocialCHead" .. c, 0.72, UITheme.color.faint)
+        t:SetFitWidth(0) -- see mkclanlist: fitWidth double-shrinks
+        W.cHeadCells[c] = t
+    end
+    W.cList = mkclanlist(cp, "LuaSocialRoster")
     -- Not-in-a-clan form (same pane, toggled)
     W.cNoClan = mktext(cp, "LuaSocialCNoClan", 0.9, UITheme.color.text)
     W.cNoClanSub = mktext(cp, "LuaSocialCNoClanSub", 0.62, UITheme.color.faint)
@@ -376,22 +427,63 @@ local function build()
 end
 
 -- Refresh -------------------------------------------------------------
-local function vislen(s) return #(tostring(s or ""):gsub(".", "")) end
-local function pad(s, n)
-    s = tostring(s or "")
-    local d = n - vislen(s)
-    if d > 0 then s = s .. string.rep(" ", d) end
-    return s
-end
 local function online_of(tab, i)
     local row = C_Social.GetRow(tab, i) or ""
     return row:sub(1, 3) == "0+" or row:find("+", 1, true) ~= nil
         and row:sub(1, 2) == "0"
 end
 
--- WoW row treatment: friends/who are two-line rows (status + Name,
--- Level X Class / zone muted underneath, selected fill full row);
--- clan is a clean single-line column table.
+-- Clan roster columns: absolute cells (see mkclanlist). Cell text
+-- truncates by measured width to its column; nothing is padded, so
+-- Zone/Lvl/Class start at CLAN_COLX on every row and the header.
+local ROW_SCALE = 0.72
+local function trunc_w(s, maxw)
+    s = tostring(s or "")
+    if UITextWidth(s, ROW_SCALE) <= maxw then return s end
+    while #s > 1 and UITextWidth(s .. "..", ROW_SCALE) > maxw do
+        s = s:sub(1, -2)
+    end
+    return s .. ".."
+end
+
+local function fill_clan_list(L, sel, empty1, empty2)
+    local rows = C_Social.GetRows(1)
+    local mode = C_Social.GetMode()
+    for i = 1, MAX_ROWS do
+        local row = L.rows[i]
+        if i <= rows then
+            local idx = i - 1
+            local name = C_Social.GetCell(1, idx, 0) or ""
+            local on = online_of(1, idx)
+            local dot = on and "\f0+ " or "\f4- "
+            row.cells[1]:SetText(dot .. trunc_w(name, CLAN_COLW[1] - 1.2))
+            if mode == 0 then
+                row.cells[2]:SetText(trunc_w(C_Social.GetCell(1, idx, 1), CLAN_COLW[2] - 0.4))
+                row.cells[3]:SetText(trunc_w(C_Social.GetCell(1, idx, 2), CLAN_COLW[3] - 0.4))
+                row.cells[4]:SetText(trunc_w(C_Social.GetCell(1, idx, 3), CLAN_COLW[4] - 0.4))
+                row.cells[4]:SetVisible(true)
+            else
+                row.cells[2]:SetText(trunc_w(C_Social.GetCell(1, idx, 1), CLAN_COLW[2] - 0.4))
+                row.cells[3]:SetText(trunc_w(C_Social.GetCell(1, idx, 3), CLAN_COLW[3] + CLAN_COLW[4] - 0.4))
+                row.cells[4]:SetVisible(false)
+            end
+            row.frame:SetFillColor(idx == sel and 0x2E3A55 or UITheme.color.secondary)
+            place(row.frame, L.list, 0, idx * 0.78)
+            row.frame:SetVisible(true)
+        else
+            row.frame:SetVisible(false)
+        end
+    end
+    local empty = rows == 0
+    L.empty1:SetVisible(empty)
+    L.empty2:SetVisible(empty)
+    if empty then
+        center_text(L.empty1, L.list, empty1, 0.7, 1.5)
+        center_text(L.empty2, L.list, empty2, 0.62, 2.4)
+    end
+    return rows
+end
+
 local function fill_list(L, tab, sel, empty1, empty2)
     local rows = C_Social.GetRows(tab)
     local pitch = tab == 1 and 0.78 or 1.52
@@ -402,21 +494,7 @@ local function fill_list(L, tab, sel, empty1, empty2)
             local name = C_Social.GetCell(tab, idx, 0) or ""
             local on = online_of(tab, idx)
             local dot = on and "0+ " or "4- "
-            if tab == 1 then
-                local line
-                if C_Social.GetMode() == 0 then
-                    line = dot .. pad(name, 16) .. "\f7" ..
-                        pad(C_Social.GetCell(tab, idx, 1) or "", 13) ..
-                        pad(C_Social.GetCell(tab, idx, 2) or "", 5) ..
-                        (C_Social.GetCell(tab, idx, 3) or "")
-                else
-                    line = dot .. pad(name, 16) .. "\f7" ..
-                        pad(C_Social.GetCell(tab, idx, 1) or "", 13) ..
-                        (C_Social.GetCell(tab, idx, 3) or "")
-                end
-                r:SetText(line)
-                r:SetSubText("", 0xAAAAAA)
-            else
+            do
                 r:SetText(dot .. name .. "7, Level " ..
                     (C_Social.GetCell(tab, idx, 2) or "?") .. " " ..
                     (C_Social.GetCell(tab, idx, 3) or ""))
@@ -580,11 +658,16 @@ function refresh_social()
                 and "Show Offline: ON" or "Show Offline: OFF", 0.8),
         }, y)
         y = y + 0.8 + 0.25
-        W.cHeader:SetVisible(true)
-        W.cHeader:SetText(C_Social.GetMode() == 0
-            and ("  " .. pad("Name", 16) .. pad("Zone", 13) .. pad("Lvl", 5) .. "Class")
-            or ("  " .. pad("Name", 16) .. pad("Rank", 13) .. "Last Online"))
-        place(W.cHeader, cp, 0.8, y)
+        W.cHeader:SetVisible(false)
+        local heads = C_Social.GetMode() == 0
+            and { "Name", "Zone", "Lvl", "Class" }
+            or { "Name", "Rank", "Last Online", "" }
+        for c = 1, 4 do
+            local t = W.cHeadCells[c]
+            t:SetText(heads[c])
+            t:SetVisible(heads[c] ~= "")
+            place(t, cp, CLAN_COLX[c], y)
+        end
         y = y + 0.82
         -- Bottom stack, anchored: count line, MOTD, action bars.
         local barY = PANE_H - 1.1       -- info/control (+add) bar
@@ -597,7 +680,7 @@ function refresh_social()
         W.cList.list:SetVisible(true)
         W.cList.list:SetSize(COL_W, math.max(countY - selH - y - 0.15, 0.78))
         place(W.cList.list, cp, 0, y)
-        fill_list(W.cList, 1, sel, "No members online.",
+        fill_clan_list(W.cList, sel, "No members online.",
             "Turn on Show Offline to see the full roster.")
         local sy = countY - selH
         if sel >= 0 then
@@ -671,7 +754,8 @@ function refresh_social()
             W.cShowOff, W.cCardName, W.cCardDetail, W.cMotdLabel,
             W.cMotdText, W.cHint, W.cWhisper, W.cInvite, W.cPromote,
             W.cDemote, W.cKick, W.cAddField, W.cAddBtn, W.cControl,
-            W.cInfo, W.cHeader }) do
+            W.cInfo, W.cHeader, W.cHeadCells[1], W.cHeadCells[2],
+            W.cHeadCells[3], W.cHeadCells[4] }) do
             f:SetVisible(false)
         end
         W.cList.list:SetVisible(false)

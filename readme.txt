@@ -1,3 +1,5 @@
+Shattered Shield is powered by the Cube 3 engine, descended from Cube 2: Sauerbraten via Revelade Revolution. Original credits below.
+
 Revelade Revolution is a post-apocalyptic zombie survival game, you have limited health and ammo that you must use to survive against herds of zombies that get tougher every round.
 
 You can also play the game locally or online in a variety of modes including Free for all, Capture the flag, Infection, Survival, Invasion, Coop edit and many more on any of the many maps available, using the player class of your choice.

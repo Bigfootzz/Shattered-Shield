@@ -2402,7 +2402,13 @@ namespace game
         if(hovChanged) { conoutf("rpg: frame: targeting done"); fflush(stdout); }
     }
     ICOMMAND(rpginventory, "", (), { addmsg(N_RPG_INVL, "r"); showgui("rpginv"); });
+    // Dec 11 Lua inventory: the sync half of rpginventory, no panel
+    // (rpgjournalreq precedent). The Lua panel opens itself.
+    ICOMMAND(rpginvreq, "", (), { addmsg(N_RPG_INVL, "r"); });
     ICOMMAND(rpgcharacter, "", (), { addmsg(N_RPG_INVL, "r"); showgui("rpgchar"); });
+    // Dec 11 Lua character sheet: the sync half of rpgcharacter, no
+    // panel (rpgjournalreq/rpginvreq precedent). Lua opens itself.
+    ICOMMAND(rpgcharreq, "", (), { addmsg(N_RPG_INVL, "r"); });
     // v0.1.23 vendor: buy/sell (server validates gold + ownership).
     ICOMMAND(rpgbuy, "s", (char *itemid), { if(!require_hardware_event("rpgbuy")) return; addmsg(N_RPG_BUY, "rs", itemid); });
     ICOMMAND(rpgsell, "s", (char *itemid), { if(!require_hardware_event("rpgsell")) return; addmsg(N_RPG_SELL, "rs", itemid); });
@@ -2771,8 +2777,11 @@ namespace game
     static string rpg_craftresult;
     static int rpg_craftresultok = 0;
     static bool rpg_craftresultset = false;
-    ICOMMAND(rpgcraftopen, "", (), { addmsg(N_RPG_INVL, "r"); addmsg(N_RPG_CRAFTL, "r"); showgui("rpgcraft"); });
-    ICOMMAND(rpgcraft, "", (), { addmsg(N_RPG_INVL, "r"); addmsg(N_RPG_CRAFTL, "r"); showgui("rpgcraft"); });
+    // Dec 11: Lua crafting panel replaces the entry point; the
+    // CubeScript newgui rpgcraft definition stays intact. Sync
+    // requests unchanged, then lua_ui_frame_craft opens the panel.
+    ICOMMAND(rpgcraftopen, "", (), { addmsg(N_RPG_INVL, "r"); addmsg(N_RPG_CRAFTL, "r"); execute("lua_ui_frame_craft"); });
+    ICOMMAND(rpgcraft, "", (), { addmsg(N_RPG_INVL, "r"); addmsg(N_RPG_CRAFTL, "r"); execute("lua_ui_frame_craft"); });
     ICOMMAND(rpgcraftadd, "i", (int *i), {
         if(!require_hardware_event("rpgcraftadd")) return;
         rpg_refreshcl();
@@ -2822,7 +2831,7 @@ namespace game
     {
         rpg_craftresult[0] = '\0'; rpg_craftresultok = 0; rpg_craftresultset = false;
         addmsg(N_RPG_CRAFT, "rss", rpg_craftslot[0], rpg_craftslot[1]);
-        showgui("rpgcraft");
+        execute("lua_ui_frame_craft"); // Dec 11: re-show lands on the Lua panel, stay-open rule kept
     }
     ICOMMAND(rpgcraftsend, "", (), {
         if(!require_hardware_event("rpgcraftsend")) return;
@@ -2894,7 +2903,7 @@ namespace game
     {
         copystring(rpg_craftresult, why, sizeof(string));
         rpg_craftresultok = 0; rpg_craftresultset = true;
-        showgui("rpgcraft");
+        execute("lua_ui_frame_craft"); // Dec 11: refuse re-show lands on the Lua panel
         return false;
     }
     // Fill both slots from recipe i and send. False = refused locally
@@ -2943,9 +2952,24 @@ namespace game
         static string p;
         if(id >= 0 && rpg_cleq[id] >= 0)
         {
-            const char *iid = rpg::item(rpg_cleq[id]).id;
-            const char *base = strchr(iid, '_');
-            formatstring(p)("packages/ui/rpg/icons/cell_%s.png", base ? base + 1 : iid);
+            // Same dead-path fallback as rpgcell (Note 93): the old
+            // first-underscore suffix returned cell_magi_book.png for
+            // pvp_magi_book, which does not exist, so the Lua sheet
+            // skipped the whole off-hand cell and Shoulder shifted
+            // into its place. Full id, last-underscore suffix, item
+            // icon, empty slot -- never a dead path.
+            const rpg::itemdef &it = rpg::item(rpg_cleq[id]);
+            formatstring(p)("packages/ui/rpg/icons/cell_%s.png", it.id);
+            if(!findfile(p, "e") && !fileexists(p, "r"))
+            {
+                const char *base = strrchr(it.id, '_');
+                if(base) formatstring(p)("packages/ui/rpg/icons/cell_%s.png", base + 1);
+                if(!base || (!findfile(p, "e") && !fileexists(p, "r")))
+                {
+                    if(it.icon && it.icon[0] && (findfile(it.icon, "e") || fileexists(it.icon, "r"))) copystring(p, it.icon);
+                    else copystring(p, "packages/ui/rpg/slots/slot.png");
+                }
+            }
             result(p);
         }
         else result("packages/ui/rpg/slots/slot.png");
@@ -5952,9 +5976,10 @@ namespace game
                 // Failures qmsg their own message, which has no "You craft"
                 // substring and stays out of the feed: no success line,
                 // no spam.
-                // Re-show the window: the result line lives in rpgcraft, and
-                // the window must still be open when the result arrives.
-                showgui("rpgcraft");
+                // Re-show the window: the result line lives in the
+                // crafting panel, and the window must still be open
+                // when the result arrives. Dec 11: Lua panel.
+                execute("lua_ui_frame_craft");
                 break;
             }
             case N_RPG_RECIPES: // crafting Phase 1: discovered recipes, \n-separated lines

@@ -84,7 +84,7 @@ def gemini_review(api_key, diff):
     """Send the diff to Gemini and return the review text."""
     prompt = (
         "You are reviewing a pull request diff for Shattered Shield, a C++ game "
-        "built on the Cube 2 engine. Report only real problems: bugs, crashes, "
+        "built on the Cube 3 engine (descended from Cube 2: Sauerbraten). Report only real problems: bugs, crashes, "
         "memory errors, logic errors, security issues, and correctness problems. "
         "Do not comment on style, formatting, naming, or minor preferences. "
         "If nothing is wrong, say \"No issues found.\" Keep the whole review under "

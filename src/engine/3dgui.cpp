@@ -1981,6 +1981,8 @@ bool g3d_gui_hud_frame(float &ox, float &oy, float &sx, float &sy)
 
 int g3d_gui_buttons() { return mousebuttons; }
 
+int g3d_gui_dragstate() { return guidragstate; }
+
 int g3d_scroll_offset(const char *name)
 {
     if(!name || !name[0]) return -1;

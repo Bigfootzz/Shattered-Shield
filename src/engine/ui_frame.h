@@ -228,7 +228,20 @@ namespace ui_frame
         // on a missing file) and caches the result.
         void setTexture(const char *t);
         const char *getTexture() const { return texturePath.c_str(); }
+        // Dec 11 inventory migration: Shift+drag action for FRAME_IMAGE
+        // (the guidragimage path). Empty = plain image. The action
+        // string identifies the cell to the engine drag machine
+        // (guidragpress/hover/from/to), exactly as CubeScript cells.
+        void setDragAction(const char *a) { dragAction = a ? a : ""; }
+        const char *getDragAction() const { return dragAction.c_str(); }
+        // Dec 11 character migration: layered background texture for
+        // FRAME_IMAGE (slot frame under the ghost/item art, the
+        // CubeScript paperdoll's slot.png + slotbg + cell stack).
+        // Drawn at the same rect first; one frame, one hit target.
+        void setBackgroundTexture(const char *t);
+        const char *getBackgroundTexture() const { return bgTexturePath.c_str(); }
         Texture *texture();
+        Texture *backgroundTexture();
 
         // Phase 2 — cvar binding for SLIDER / CHECKBOX frames. The
         // emitter reads the cvar live every frame and writes it back
@@ -364,7 +377,10 @@ namespace ui_frame
         bool hasFillColor;
         // Phase 4: FRAME_IMAGE texture path + lazily loaded Texture*.
         std::string texturePath;
+        std::string dragAction;
+        std::string bgTexturePath;
         Texture *textureCache;
+        Texture *bgTextureCache;
         // Phase 2: cvar binding + Lua callback refs (see setters above).
         std::string boundVar;
         int minVal, maxVal;
@@ -551,5 +567,9 @@ bool g3d_gui_cursor(float &hx, float &hy, void *&cb);
 bool g3d_gui_hud_frame(float &ox, float &oy, float &sx, float &sy);
 int g3d_gui_buttons();
 int g3d_scroll_offset(const char *name);
+// Dec 11: engine Shift+drag state (guidragstate: 0 idle, 1 armed,
+// 2 live, 3 dropped). The frame layer reads it so a drop release
+// never also queues a click (CubeScript masked G3D_UP the same way).
+int g3d_gui_dragstate();
 
 #endif

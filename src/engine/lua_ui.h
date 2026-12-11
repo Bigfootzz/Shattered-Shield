@@ -51,6 +51,35 @@ namespace lua_ui
     // definition stays intact; this replaces the entry point.
     bool open_frame_journal();
 
+    // Dec 11: open/toggle the retained Inventory panel
+    // (data/lua/ui/inventory_frame.lua). The CubeScript rpginv
+    // definition stays intact; this replaces the entry point.
+    bool open_frame_inventory();
+
+    // Dec 11: open/toggle the retained Character sheet panel
+    // (data/lua/ui/character_frame.lua). The CubeScript rpgchar
+    // definition stays intact; this replaces the entry point.
+    bool open_frame_character();
+
+    // Dec 11: open the retained vendor shop panel
+    // (data/lua/ui/shop_frame.lua), Glimmer or Blasque. The
+    // CubeScript rpgvendor / rpgvendor_pvp definitions stay
+    // intact; rpgvendoropen / rpgvendor_pvpopen replace the
+    // entry points.
+    bool open_frame_shop(bool pvp);
+
+    // Dec 11: open the retained Clan Control / Clan Information
+    // panels (data/lua/ui/clan_frame.lua) from the Lua Social Clan
+    // tab. The CubeScript rpgclancontrol / rpgclaninfo definitions
+    // stay intact; X/Back returns to Social.
+    bool open_frame_clancontrol();
+    bool open_frame_claninfo();
+
+    // Dec 11: open the retained Crafting panel
+    // (data/lua/ui/craft_frame.lua). No toggle; the CubeScript
+    // rpgcraft definition stays intact.
+    bool open_frame_craft();
+
     // Phase 4 — list the loaded add-ons (lua_ui_addons).
     void list_addons();
 

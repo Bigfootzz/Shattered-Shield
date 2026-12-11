@@ -815,6 +815,17 @@ namespace game
     // unreachable, or the list has not arrived yet), the client waits a
     // few seconds for it and then falls back to the local server, so the
     // player can still play the RPG world offline.
+    static bool rpg_offline_mode = false;
+    // Offline fallback notice (Dec 11, Ed): local solo play is a real
+    // mode (airport/offline), not a silent failure. All ambient mobs
+    // spawn locally incl. forest giants; battlegrounds/chat need the
+    // dedicated server. conoutf "rpg: " prefix routes to System tab.
+    static void rpg_enter_offline()
+    {
+        if(rpg_offline_mode) return;
+        rpg_offline_mode = true;
+        conoutf("rpg: Offline mode: solo play, battlegrounds and chat unavailable");
+    }
     static bool rpg_autoconnect_pending = false;
     static int rpg_autoconnect_start = 0;
     static const int rpg_autoconnect_timeout = 5000; // ms to wait for the master list
@@ -848,8 +859,8 @@ namespace game
             else if(totalmillis - rpg_autoconnect_start > rpg_autoconnect_timeout)
             {
                 rpg_autoconnect_pending = false;
-                conoutf("rpg: no dedicated server found, playing solo");
                 localconnect();
+                rpg_enter_offline();
             }
         }
         extern int connectionState;
@@ -2327,6 +2338,11 @@ namespace game
         // local server on timeout, so the player is never stuck.
         // Called from the main menu at startup (data/menus/main.cfg).
         if(isconnected()) return;
+        // Public-master migration (Dec 11): installs that saved the old
+        // tailnet mastername would never reach the master off-tailnet.
+        // Rewrite exactly that stale value to the public default; any
+        // other user-set mastername is left alone.
+        execute("if (=s $mastername \"100.99.77.23\") [mastername \"" RR_MASTER_HOST "\"]");
         if(!rpg_tryautoconnect())
         {
             execute("updatefrommaster");
@@ -2486,7 +2502,7 @@ namespace game
         // for want of a server. (Oct 21, Ed's call: the Server text field
         // was removed from the select screen; this replaces the local-only
         // connect that stood in its place.)
-        if(!isconnected() && !rpg_tryautoconnect()) localconnect();
+        if(!isconnected() && !rpg_tryautoconnect()) { localconnect(); rpg_enter_offline(); }
         // N_CONNECT (sendintro) was deferred at SERVINFO until a
         // character was chosen; send it now. (No-login v0.1.162: the
         // deferral is no longer about a login, just about the pick.)
@@ -4452,7 +4468,7 @@ namespace game
         if(rpg_radar_char_rect[0] >= 0 && vx >= rpg_radar_char_rect[0] && vx < rpg_radar_char_rect[2] &&
            vy >= rpg_radar_char_rect[1] && vy < rpg_radar_char_rect[3])
         {
-            execute("rpgcharacter"); // same as C key: sync + show character sheet
+            execute("lua_ui_frame_character"); // same as C key: Lua character sheet (sync rides its open)
             return true;
         }
         if(rpg_radar_bag_rect[0] >= 0 && vx >= rpg_radar_bag_rect[0] && vx < rpg_radar_bag_rect[2] &&
