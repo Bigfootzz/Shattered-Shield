@@ -1,7 +1,5 @@
-Shattered Shield v0.1.175-test is out!
-- Flamestrike: two fire orbs now spiral up and intertwine like comets, with glowing trails.
-- Arcane Nova: the pulse now expands as a dome around you instead of a flat wash.
-- Blizzard: real snowflake crystals fall and spin. They were switched off before, now they are on.
-- All three spells fade cleanly where they meet the ground.
-- Movement: coyote time and jump buffering, plus tap for a short hop, hold for a full jump.
-- The launcher keeps you up to date: it downloads just the patch and installs it.
+Shattered Shield v0.1.176-test is out!
+- Chat and social fixes: removing friends works, whisper from the social window works, reply goes to the right person.
+- System tab is read-only, unread tabs flash with a count.
+- Blizzard snow now falls centered in its ring, and AoE rings are 20% smaller.
+- Shop buttons no longer have bright white outlines.
