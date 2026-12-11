@@ -3079,6 +3079,7 @@ namespace game
     };
     // tab hit-rects from the last draw (virtual coords), for click routing
     static float rpg_chattabs[RPG_CHAT_NTABS][4];
+    static int rpg_chatunread[RPG_CHAT_NTABS] = { 0, 0, 0, 0 }; // Dec 11: unread counts for inactive tabs
     // chat box rect from the last draw (virtual coords), for wheel hover
     static float rpg_chatboxrect[4] = { 0, 0, 0, 0 };
 
@@ -3144,6 +3145,7 @@ namespace game
         // main feed (mirrored in game::rpg_ownline, client.cpp). CON_INFO only.
         else if((type & CON_INFO) && rpg_serverline(line)) tab = RPG_CHAT_SYSTEM;
         if(tab < 0) return;
+        if(tab != rpg_chattab && rpg_chatunread[tab] < 99) rpg_chatunread[tab]++;
         vector<rpg_chatline> &b = rpg_chatbuf[tab];
         rpg_chatline cl; copystring(cl.text, line);
         cl.millis = lastmillis;
@@ -3201,6 +3203,7 @@ namespace game
         if(tab < 0) tab = 0;
         if(tab >= RPG_CHAT_NTABS) tab = RPG_CHAT_NTABS-1;
         rpg_chattab = tab;
+        rpg_chatunread[tab] = 0;
     }
 
     // WoW chat Phase 3 (Nov 25): dock the chat box (rpgchatdock <0|1>).
@@ -3313,7 +3316,7 @@ namespace game
         loopi(RPG_CHAT_NTABS)
             if(vx >= rpg_chattabs[i][0] && vx < rpg_chattabs[i][2] &&
                vy >= rpg_chattabs[i][1] && vy < rpg_chattabs[i][3])
-            { rpg_chattab = i; return true; }
+            { rpg_chattab = i; rpg_chatunread[i] = 0; return true; }
         return false;
     }
 
@@ -3539,10 +3542,14 @@ namespace game
                 rpg_solidquad(tx0+2, by0+2, tabw-4, tabh-2, 0.12f, 0.13f, 0.18f, 0.9f);
                 rpg_fillrect(tx0+8, by0+tabh-5, tabw-16, 3, cr, cg, cb, 1.0f);
             }
+            else if(rpg_chatunread[i] > 0 && (lastmillis/500)%2 == 0) { /* flash channel color */ }
             else { cr = cg = cb = 0.55f; }
-            rpg_chattextc(rpg_chatnames[i], tx0 + tabw/2, by0 + tabh/2, 28.6f, cr, cg, cb);
+            if(rpg_chatunread[i] > 0 && i != rpg_chattab)
+            { defformatstring(lbl)("%s (%d)", rpg_chatnames[i], rpg_chatunread[i]); rpg_chattextc(lbl, tx0 + tabw/2, by0 + tabh/2, 28.6f, cr, cg, cb); }
+            else rpg_chattextc(rpg_chatnames[i], tx0 + tabw/2, by0 + tabh/2, 28.6f, cr, cg, cb);
         }
 
+        rpg_chatunread[rpg_chattab] = 0; // active tab is read by definition
         // messages, bottom-aligned above the input field, most recent first.
         // WoW chat Phase 1 (Nov 14): the visible window ends scroll_offset
         // lines before the newest line (0 = newest, auto-scroll). Clamped

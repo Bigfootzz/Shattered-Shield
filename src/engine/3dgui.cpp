@@ -1330,7 +1330,7 @@ struct gui : g3d_gui
                 else if(hit && clickable) glColor4f(0.14f, 0.14f, 0.19f, 0.95f);
                 else glColor4f(0.10f, 0.10f, 0.14f, 0.92f);
                 rect_(fx, fy, fw, fh);
-                glColor4f(0.38f, 0.40f, 0.45f, 0.95f);
+                glColor4f(0.20f, 0.22f, 0.27f, 0.95f); // Dec 11 playtest: steel border read as white lines on shop menus; darkened to panel steel
                 rect_(fx, fy, fw, 2);
                 rect_(fx, fy + fh - 2, fw, 2);
                 rect_(fx, fy, 2, fh);

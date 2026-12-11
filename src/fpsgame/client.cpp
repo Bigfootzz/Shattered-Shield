@@ -718,6 +718,7 @@ namespace game
     }
     static void rpg_drawaodisc(const vec &center, float radius, const vec &col, const char *texname, uchar alpha, float pulsehz)
     {
+        radius *= 0.8f; // Ed, Dec 11: rings 20% smaller than damage radius
         Texture *tex = textureload(texname, 0, true, false);
         if(!tex) return;
         // Ring grid: centre + 5 rings x 32 segments, each vertex at the
@@ -4185,21 +4186,34 @@ namespace game
     // "y" into the input by the same SDL_TEXTINPUT mechanism as "/") means a
     // "/w ..." typed after Y arrives as "y/w ..." and is NOT a command —
     // the player must delete the stray "y" first.
-    static string rpg_lastwhisperfrom; // name of the last whisper sender, for /r
+    static string rpg_lastwhisperfrom; // sticky whisper partner: last conversation (set on send AND receive), for /r and the Whisper tab
     static void rpg_sendwhisper(const char *target, const char *text) // raw send only: gate + throttle already passed by the caller
     {
-        if(!target || !target[0] || !text || !text[0]) return;
+        if(!target || !target[0]) { conoutf("rpg: Whisper to whom? Use /w <name> <message>."); return; }
+        if(!text || !text[0]) { conoutf("rpg: Usage: /w <name> <message>"); return; }
+        copystring(rpg_lastwhisperfrom, target); // sticky: sending starts/continues the conversation
         // no local echo: the server sends the inform packet back (the
         // CHAT_MSG_WHISPER_INFORM copy), so the sender's line is a real
         // server packet too. Errors come back as System-tab rpg_qmsg lines.
         addmsg(N_RPG_WHISPER, "rss", target, text);
     }
-    static void rpg_sendclan(const char *text) // raw send + local echo: gate + throttle already passed by the caller
+    static void rpg_sendclan(const char *text) // raw send only: server inform copy echoes on confirm (Dec 11, mirror whisper)
     {
         if(!text || !text[0]) return;
-        conoutf(CON_TEAMCHAT, "%s:\f1 %s", colorname(player1), text);
         addmsg(N_RPG_CLANSAY, "rs", text);
     }
+    // Dec 11: System tab input is blocked with a visible note, never broadcast.
+    ICOMMAND(rpgchatblocked, "", (), { conoutf("rpg: The System tab is read-only. Switch to World, Clan or Whisper to chat."); });
+    // Dec 11: dynamic chat prompt so the sticky whisper target is visible.
+    ICOMMAND(rpgchatprompt, "", (),
+    {
+        extern int rpg_chattab;
+        if(rpg_chattab == RPG_CHAT_WHISPER && rpg_lastwhisperfrom[0])
+        { defformatstring(p)("[Whisper: %s]", rpg_lastwhisperfrom); result(p); }
+        else if(rpg_chattab == RPG_CHAT_SYSTEM) result("[System: read-only]");
+        else if(rpg_chattab == RPG_CHAT_CLAN) result("[Clan]");
+        else result("[Chat]");
+    });
     static bool rpg_chatslash(char *text)
     {
         if(!text || text[0] != '/') return false;
@@ -4208,13 +4222,18 @@ namespace game
         const char *sp = strchr(text, ' ');
         if(sp) { copystring(cmd, text, min(int(sp - text) + 1, (int)sizeof(cmd))); copystring(rest, sp + 1); }
         else { copystring(cmd, text); rest[0] = '\0'; }
+        // Dec 11: trim leading spaces (social window prefill "/w  Name  "
+        // gave an empty target and a silent drop). Never silent on error.
+        { const char *r = rest; while(*r == ' ') r++; if(r != rest) memmove(rest, r, strlen(r) + 1); }
         // ---- /w <name> <msg> (also /whisper, /t, /tell) ----
         if(!strcmp(cmd, "/w") || !strcmp(cmd, "/whisper") || !strcmp(cmd, "/t") || !strcmp(cmd, "/tell"))
         {
             const char *sp2 = strchr(rest, ' ');
-            if(!sp2 || !sp2[1]) { conoutf("rpg: Usage: /w <name> <message>"); return true; }
+            if(!sp2 || sp2 == rest) { conoutf("rpg: Whisper to whom? Use /w <name> <message>."); return true; }
+            const char *msg = sp2 + 1; while(*msg == ' ') msg++;
+            if(!msg[0]) { conoutf("rpg: Usage: /w <name> <message>"); return true; }
             string target; copystring(target, rest, min(int(sp2 - rest) + 1, (int)sizeof(target)));
-            rpg_sendwhisper(target, sp2 + 1);
+            rpg_sendwhisper(target, msg);
             return true;
         }
         // ---- /r <msg> (also /reply): reply to the last whisper sender ----
@@ -4276,24 +4295,25 @@ namespace game
     // WoW chat Phase 1 (Nov 14): sending requires a hardware event (the
     // sandbox counter), so scripts, quests and timers cannot flood chat.
     // The edit-box Enter handler and key binds run at depth > 0.
-    void toserver(char *text) { if(!require_hardware_event("say")) return; if(!rpg_chatthrottle()) return; if(rpg_gps(text)) return; if(rpg_chatslash(text)) return; conoutf(CON_CHAT, "%s:\f0 %s", colorname(player1), text); addmsg(N_TEXT, "rcs", player1, text); }
+    static bool rpg_chatempty(char *text) { if(!text) return true; while(*text == ' ') text++; return !text[0]; } // Dec 11 empty-send guard (also trims in place via caller copy)
+    void toserver(char *text) { if(!require_hardware_event("say")) return; if(rpg_chatempty(text)) return; while(*text == ' ') text++; if(!rpg_chatthrottle()) return; if(rpg_gps(text)) return; if(rpg_chatslash(text)) return; conoutf(CON_CHAT, "%s:\f0 %s", colorname(player1), text); addmsg(N_TEXT, "rcs", player1, text); }
     COMMANDN(say, toserver, "C");
 
-    void sayteam(char *text) { if(!require_hardware_event("sayteam")) return; if(!rpg_chatthrottle()) return; if(rpg_gps(text)) return; if(rpg_chatslash(text)) return; conoutf(CON_TEAMCHAT, "%s:\f1 %s", colorname(player1), text); addmsg(N_SAYTEAM, "rcs", player1, text); }
+    void sayteam(char *text) { if(!require_hardware_event("sayteam")) return; if(rpg_chatempty(text)) return; while(*text == ' ') text++; if(!rpg_chatthrottle()) return; if(rpg_gps(text)) return; if(rpg_chatslash(text)) return; conoutf(CON_TEAMCHAT, "%s:\f1 %s", colorname(player1), text); addmsg(N_SAYTEAM, "rcs", player1, text); }
     COMMAND(sayteam, "C");
 
     // WoW chat Phase 3 (Nov 25): Clan-tab send. Same gate + throttle as
     // say/sayteam; goes out as N_RPG_CLANSAY (dedicated clan packet) instead
     // of N_SAYTEAM, so a player with no clan gets a System-tab error from
     // the server instead of a silent drop through stock team chat.
-    void sayclan(char *text) { if(!require_hardware_event("sayclan")) return; if(!rpg_chatthrottle()) return; if(rpg_gps(text)) return; if(rpg_chatslash(text)) return; rpg_sendclan(text); }
+    void sayclan(char *text) { if(!require_hardware_event("sayclan")) return; if(rpg_chatempty(text)) return; while(*text == ' ') text++; if(!rpg_chatthrottle()) return; if(rpg_gps(text)) return; if(rpg_chatslash(text)) return; rpg_sendclan(text); }
     COMMAND(sayclan, "C");
 
     // WoW chat Phase 3 (Nov 25): Whisper-tab send (rpg.cfg routes the
     // Whisper tab here). Plain text goes to the last whisper sender (WoW
     // sticky whisper); slash lines still parse first, so "/w ..." typed in
     // the Whisper tab works. No last sender -> a usage note, never a send.
-    void rpgwhisperreply(char *text) { if(!require_hardware_event("rpgwhisperreply")) return; if(!rpg_chatthrottle()) return; if(rpg_gps(text)) return; if(rpg_chatslash(text)) return; if(!rpg_lastwhisperfrom[0]) { conoutf("rpg: Whisper to whom? Use /w <name> <message>."); return; } rpg_sendwhisper(rpg_lastwhisperfrom, text); }
+    void rpgwhisperreply(char *text) { if(!require_hardware_event("rpgwhisperreply")) return; if(rpg_chatempty(text)) return; while(*text == ' ') text++; if(!rpg_chatthrottle()) return; if(rpg_gps(text)) return; if(rpg_chatslash(text)) return; if(!rpg_lastwhisperfrom[0]) { conoutf("rpg: Whisper to whom? Use /w <name> <message>."); return; } rpg_sendwhisper(rpg_lastwhisperfrom, text); }
     COMMANDN(rpgwhisperreply, rpgwhisperreply, "C");
 
     void sendposition(fpsent *d, packetbuf &q)
@@ -5986,7 +6006,7 @@ namespace game
                 filtertext(text, text);
                 fpsent *d = getclient(scn);
                 if(!d) break;
-                if(inform) rpg_chat_event(CHAT_MSG_WHISPER_INFORM, colorname(d), text);
+                if(inform) { copystring(rpg_lastwhisperfrom, d->name); rpg_chat_event(CHAT_MSG_WHISPER_INFORM, colorname(d), text); }
                 else
                 {
                     copystring(rpg_lastwhisperfrom, d->name);

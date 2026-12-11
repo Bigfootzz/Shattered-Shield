@@ -212,9 +212,9 @@
           <Easing>
             <Start>
               <X>
-                <Center>24</Center>
+                <Center>0</Center>
                 <Max>40</Max>
-                <Min>8</Min>
+                <Min>-40</Min>
               </X>
               <Y>
                 <Center>64</Center>
@@ -228,8 +228,8 @@
             </Start>
             <End>
               <X>
-                <Max>16</Max>
-                <Min>-16</Min>
+                <Max>40</Max>
+                <Min>-40</Min>
               </X>
               <Z>
                 <Max>16</Max>
@@ -318,9 +318,9 @@
           <Easing>
             <Start>
               <X>
-                <Center>24</Center>
+                <Center>0</Center>
                 <Max>40</Max>
-                <Min>8</Min>
+                <Min>-40</Min>
               </X>
               <Y>
                 <Center>80</Center>
@@ -334,8 +334,8 @@
             </Start>
             <End>
               <X>
-                <Max>16</Max>
-                <Min>-16</Min>
+                <Max>40</Max>
+                <Min>-40</Min>
               </X>
               <Z>
                 <Max>16</Max>

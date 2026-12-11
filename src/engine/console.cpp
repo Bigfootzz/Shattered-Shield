@@ -11,6 +11,7 @@ string commandbuf;
 char *commandaction = NULL, *commandprompt = NULL;
 enum { CF_COMPLETE = 1<<0, CF_EXECUTE = 1<<1, CF_CHATBOX = 1<<2 };
 int commandflags = 0, commandpos = -1;
+static int commandswallowmillis = -1; // Dec 11: swallow opening key TEXTINPUT char (Y/SLASH stray)
 
 // RPG chat-box tap (Shattered Shield, additive only): routes console chat and
 // system lines into the RPG chat box buffers. Compiled out of the standalone
@@ -352,6 +353,7 @@ void inputcommand(char *init, char *action = NULL, char *prompt = NULL, char *fl
     if(action && action[0]) commandaction = newstring(action);
     if(prompt && prompt[0]) commandprompt = newstring(prompt);
     commandflags = 0;
+    commandswallowmillis = init ? totalmillis : -1;
     if(flags) while(*flags) switch(*flags++)
     {
         case 'c': commandflags |= CF_COMPLETE; break;
@@ -640,6 +642,8 @@ void consolekey(int code, bool isdown, int cooked)
 
             default:
                 resetcomplete();
+                // Dec 11: opening key (Y/SLASH) also delivers TEXTINPUT same poll; swallow that one char for chat-box inputs.
+                if(cooked && (commandflags & CF_CHATBOX) && totalmillis == commandswallowmillis) { commandswallowmillis = -1; break; }
                 if(cooked)
                 {
                     size_t len = (int)strlen(commandbuf);

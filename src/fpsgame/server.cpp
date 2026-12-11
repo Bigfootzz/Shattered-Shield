@@ -1339,11 +1339,12 @@ namespace server
     // WoW chat Phase 3 (Nov 25): clan send. Shared by the N_RPG_CLANSAY
     // packet handler, the /g fallback in rpg_chatcmd, and the N_SAYTEAM
     // clan branch. Fans the line out as N_RPG_CLANCHAT to online clan
-    // members only. The sender is skipped: they already saw the local
-    // echo (the old N_SAYTEAM branch did not skip, so clan senders saw
-    // their line twice — once plain, once with [TAG]). Not in a clan ->
+    // members only, sender included (inform copy). Not in a clan ->
     // false, no line printed here; the caller decides the feedback (the
     // packet path errors, the N_SAYTEAM path falls through to stock).
+    // Dec 11: the sender gets the server copy too (inform model, like
+    // whisper CHAT_MSG_WHISPER_INFORM in MaNGOS) and the client no longer
+    // echoes locally, so a rejected clan line never shows as sent.
     static bool rpg_clansay(clientinfo *cq, const char *text)
     {
         if(!cq || !text || !text[0]) return false;
@@ -1354,7 +1355,7 @@ namespace server
         loopi(n)
         {
             clientinfo *t = rpg_findclient(names[i]);
-            if(!t || t == cq || t->state.state == CS_SPECTATOR) continue;
+            if(!t || t->state.state == CS_SPECTATOR) continue; // sender included: server inform copy
             if(rpg::ismuted(t->name, cq->name)) continue;
             sendf(t->clientnum, 1, "riiss", N_RPG_CLANCHAT, cq->clientnum, ctag, text);
         }
@@ -5723,6 +5724,13 @@ namespace server
         const char *sp = strchr(text, ' ');
         if(sp) { copystring(cmd, text, min(int(sp - text) + 1, (int)sizeof(cmd))); copystring(args, sp + 1); }
         else { copystring(cmd, text); args[0] = '\0'; }
+        // Dec 11 chat overhaul: trim leading spaces once. CubeScript concat
+        // in the social window sent "/friendremove  Name" (two spaces) and
+        // args arrived as " Name": exact-match DELETEs missed and friend
+        // adds stored a poisoned leading-space row. MaNGOS normalizes the
+        // target name server-side (normalizePlayerName); we trim here so
+        // every command benefits, whatever client sent it.
+        { const char *a = args; while(*a == ' ') a++; if(a != args) memmove(args, a, strlen(a) + 1); }
         // ---- /phelp ----
         if(!strcmp(cmd, "/phelp"))
         {
@@ -5744,9 +5752,11 @@ namespace server
         if(!strcmp(cmd, "/w") || !strcmp(cmd, "/whisper") || !strcmp(cmd, "/t") || !strcmp(cmd, "/tell"))
         {
             const char *sp2 = strchr(args, ' ');
-            if(!sp2 || !sp2[1]) { rpg_qmsg(cq, "Usage: /w <name> <message>"); return true; }
+            if(!sp2) { rpg_qmsg(cq, "Usage: /w <name> <message>"); return true; }
+            const char *msg = sp2 + 1; while(*msg == ' ') msg++;
+            if(!msg[0]) { rpg_qmsg(cq, "Usage: /w <name> <message>"); return true; }
             string target; copystring(target, args, min(int(sp2 - args) + 1, (int)sizeof(target)));
-            rpg_whisper(cq, target, sp2 + 1);
+            rpg_whisper(cq, target, msg);
             return true;
         }
         // ---- /g (clan fallback, WoW chat Phase 3) ----
