@@ -1,6 +1,5 @@
-Shattered Shield v0.1.177-test is out!
-- Quest journal: abandon quests, quest pool tracking for future markers.
-- Social window redesigned, journal and settings panels fixed.
-- Village grass, forest giants stand in their clearing, load-in mode fixed.
-- Movement polish: floor snap and slope speed. Audio buses with new sliders.
-- Blizzard snow stays tighter inside its ring.
+Shattered Shield v0.1.178-test is out!
+- Social window rebuilt in Lua: WoW-style friend rows, bottom tabs, cleaner clan page.
+- Quest journal rebuilt in Lua with Active, Available and Completed sections.
+- Selecting a mob no longer locks your character facing it.
+- Grass seam lines beside your character fixed.
