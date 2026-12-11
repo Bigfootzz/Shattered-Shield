@@ -1,6 +1,7 @@
-Shattered Shield v0.1.174 is out!
-- New launcher: it checks for updates, downloads just the patch, installs it and starts the game.
-- Discord and website links plus patch notes are right in the launcher.
-- The game itself is the same as v0.1.173-test: rebuilt Flamestrike, lowered Arcane Nova columns, Blizzard falling for the full 8 seconds.
-- AoE spells snap to the ground and imps no longer float in the air.
-- Run ShatteredShieldLauncher.exe instead of the game exe and it will keep you up to date.
+Shattered Shield v0.1.175-test is out!
+- Flamestrike: two fire orbs now spiral up and intertwine like comets, with glowing trails.
+- Arcane Nova: the pulse now expands as a dome around you instead of a flat wash.
+- Blizzard: real snowflake crystals fall and spin. They were switched off before, now they are on.
+- All three spells fade cleanly where they meet the ground.
+- Movement: coyote time and jump buffering, plus tap for a short hop, hold for a full jump.
+- The launcher keeps you up to date: it downloads just the patch and installs it.
