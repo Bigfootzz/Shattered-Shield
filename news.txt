@@ -1,5 +1,5 @@
-Shattered Shield v0.1.178-test is out!
-- Social window rebuilt in Lua: WoW-style friend rows, bottom tabs, cleaner clan page.
-- Quest journal rebuilt in Lua with Active, Available and Completed sections.
-- Selecting a mob no longer locks your character facing it.
-- Grass seam lines beside your character fixed.
+Shattered Shield v0.1.179-test is out!
+- Now powered by the Cube 3 engine.
+- Inventory, character, shop, clan and crafting windows rebuilt in Lua.
+- Clan roster columns aligned, main menus polished.
+- Offline solo mode notice, public master by default.
