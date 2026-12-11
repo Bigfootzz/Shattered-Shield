@@ -516,7 +516,7 @@ struct gui : g3d_gui
         gtextscale = oldscale;
         return ret;
     }
-    int button(const char *text, int color, const char *icon, int minwidth, bool framed, int fillcolor = 0, bool clickable = true) { autotab(); return button_(text, color, icon, clickable, false, minwidth, framed, fillcolor); }
+    int button(const char *text, int color, const char *icon, int minwidth, bool framed, int fillcolor = 0, bool clickable = true, const char *subtext = NULL, int subcolor = 0) { autotab(); return button_(text, color, icon, clickable, false, minwidth, framed, fillcolor, subtext, subcolor); }
     int title (const char *text, int color, const char *icon, int minwidth) { autotab(); return button_(text, color, icon, false, true, minwidth); }
     ///RR
     void separator() { autotab(); line_(FONTH/3); }
@@ -1262,7 +1262,7 @@ struct gui : g3d_gui
     }
 
     // RR -> Minimum width
-    int button_(const char *rawText, int color, const char *icon, bool clickable, bool center, int minwidth, bool framed = false, int fillcolor = 0)
+    int button_(const char *rawText, int color, const char *icon, bool clickable, bool center, int minwidth, bool framed = false, int fillcolor = 0, const char *subtext = NULL, int subcolor = 0)
     {
         // RR: Try to find a translation
         const char *text = rawText[0] == 't' && rawText[1] == ':' ? getTranslation((rawText+2)) : rawText;
@@ -1292,9 +1292,14 @@ struct gui : g3d_gui
         // fps.cpp (rpg_fillrect). Padding is 1 FONTW each side; the layout
         // width includes it so frames never overlap neighbours.
         const int fpad = framed ? FONTW : 0;
+        // Dec 11 WoW polish: two-line row button. Height 1.8 FONTH
+        // (matches ui_frame solver), one framed box, subtext muted
+        // on the second line indented under the name.
+        const int bh = subtext ? int(FONTH * 1.8f) : FONTH;
+        if(subtext) w = max(w, text_width(subtext) + FONTW/2);
         if(visible())
         {
-            bool hit = ishit(w + 2*fpad, FONTH, curx - fpad, cury);
+            bool hit = ishit(w + 2*fpad, bh, curx - fpad, cury);
             if(hit && clickable && !fillcolor) color = 0xFF0000;
             int x = curx;
             if(isvertical() && center) x += (xsize-w)/2;
@@ -1312,7 +1317,7 @@ struct gui : g3d_gui
                 // texture (font atlas, mostly transparent) and render
                 // invisible — the first version of this frame drew nothing.
                 // Same wrap as background() elsewhere in this file.
-                int fx = x - fpad, fy = cury + 1, fw = w + 2*fpad, fh = FONTH - 2;
+                int fx = x - fpad, fy = cury + 1, fw = w + 2*fpad, fh = bh - 2;
                 glDisable(GL_TEXTURE_2D);
                 notextureshader->set();
                 if(fillcolor)
@@ -1365,8 +1370,9 @@ struct gui : g3d_gui
             }
             if(icon && text) x += padding;
             if(text) text_(text, x, cury, color, center || (hit && clickable && actionon), hit && clickable);
+            if(subtext) text_(subtext, x + FONTW/2, cury + int(FONTH * 0.85f), subcolor ? subcolor : color, false, false);
         }
-        return layout(w + 2*fpad, FONTH);
+        return layout(w + 2*fpad, bh);
     }
 
     static Texture *skintex, *overlaytex, *slidertex;

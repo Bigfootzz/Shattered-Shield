@@ -94,13 +94,13 @@ namespace ui_frame
 
     UIFrame::UIFrame(const char *n, UIFrame *p) :
         name(n ? n : ""), parent(p),
-        sizeW(0), sizeH(0), hasSize(false), fitWidth(0),
+        sizeW(0), sizeH(0), hasSize(false), fitWidth(0), textScale(1.0f), minWidth(0),
         strata(STRATA_MEDIUM), kind(FRAME_RECT),
         color(0xFFFFFF), fillColor(0x14141C), hasFillColor(false),
         textureCache(NULL),
         minVal(0), maxVal(100), scale(1.0f), value(0),
         onClickRef(-1), onChangeRef(-1),
-        onHoverRef(-1), onDragRef(-1), onScrollRef(-1),
+        onHoverRef(-1), onDragRef(-1), onScrollRef(-1), onUpdateRef(-1),
         visible(true), modal(false), draggable(false),
         rx(0), ry(0), rw(0), rh(0),
         solved(false), solveState(0), cycleReported(false)
@@ -194,6 +194,7 @@ namespace ui_frame
             case FRAME_CHECKBOX: return "checkbox";
             case FRAME_SCROLLLIST: return "scrolllist";
             case FRAME_IMAGE: return "image";
+            case FRAME_EDITBOX: return "editbox";
         }
         return "?";
     }
@@ -302,9 +303,9 @@ namespace ui_frame
             // exactly what the emitter draws with g.textfit and the
             // row math never sees a width past the fit bound. With no
             // fit width set this is the natural width, unchanged.
-            float nat = text[0] ? float(text_width(text.c_str()))/float(FONTW) : 0;
+            float nat = text[0] ? float(text_width(text.c_str()))/float(FONTW) * textScale : 0;
             sizeW = (fitWidth > 0 && nat > fitWidth) ? fitWidth : nat;
-            sizeH = 1.0f;
+            sizeH = textScale;
             hasSize = true;
         }
         else if(kind == FRAME_BUTTON || kind == FRAME_CHECKBOX)
@@ -312,8 +313,9 @@ namespace ui_frame
             // Button width: text plus 2*FONTW padding each side (framed
             // buttons); checkbox adds roughly one icon width.
             float pad = kind == FRAME_CHECKBOX ? 3.0f*FONTW : 2.0f*FONTW;
-            sizeW = text[0] ? float(text_width(text.c_str()) + pad)/float(FONTW) : 2.0f;
-            sizeH = 1.0f;
+            sizeW = (text[0] ? float(text_width(text.c_str()) + pad)/float(FONTW) : 2.0f) * textScale;
+            if(minWidth > sizeW) sizeW = minWidth;
+            sizeH = textScale * (subText.empty() ? 1.0f : 1.8f);
             hasSize = true;
         }
         else if(kind == FRAME_SLIDER)
@@ -328,6 +330,13 @@ namespace ui_frame
             // A scroll list is a fixed viewport: keep an explicit
             // SetSize, default 18x6 (viewport 6 rows of 1 FONTH).
             if(!hasSize) { sizeW = 18.0f; sizeH = 6.0f; hasSize = true; }
+        }
+        else if(kind == FRAME_EDITBOX)
+        {
+            // Field width is maxlength chars + 1 FONTW of box padding
+            // (field_ lays out length*FONTW + FONTW), height 1 FONTH.
+            // An explicit SetSize wins, like the scroll list.
+            if(!hasSize) { sizeW = float(maxVal > 0 ? maxVal : 12) + 1.0f; sizeH = 1.0f; hasSize = true; }
         }
         else if(kind == FRAME_IMAGE)
         {
@@ -1122,6 +1131,10 @@ namespace ui_frame
         switch(f->getKind())
         {
             case FRAME_TEXT:
+                // Dec 11: per-frame text scale (guitextscale equivalent).
+                // textfit takes the scale directly; plain text wraps in
+                // settextscale so glyphs and layout shrink together,
+                // exactly as the solver measured them.
                 // Phase 4 fix — text fit (see ui_frame.h SetFitWidth):
                 // with a fit width the line draws through g.textfit, so
                 // it scales down to the bound instead of running past
@@ -1129,8 +1142,8 @@ namespace ui_frame
                 // Scale 0 keeps the current text scale: full scale when
                 // the text fits, reduced just enough when it does not.
                 // No fit width: the plain g.text path, unchanged.
-                if(f->getFitWidth() > 0) g.textfit(f->getText(), f->getColor(), f->getFitWidth(), 0);
-                else g.text(f->getText(), f->getColor());
+                if(f->getFitWidth() > 0) g.textfit(f->getText(), f->getColor(), f->getFitWidth(), f->getTextScale());
+                else { settextscale(f->getTextScale()); g.text(f->getText(), f->getColor()); settextscale(1.0f); }
                 break;
             case FRAME_TITLE:
                 // Same fit path as FRAME_TEXT. A title's centering comes
@@ -1138,8 +1151,8 @@ namespace ui_frame
                 // a horizontal row list, where button_'s center flag is
                 // inert), so textfit renders it identically modulo the
                 // fit. No fit width: the plain g.title path, unchanged.
-                if(f->getFitWidth() > 0) g.textfit(f->getText(), f->getColor(), f->getFitWidth(), 0);
-                else g.title(f->getText(), f->getColor());
+                if(f->getFitWidth() > 0) g.textfit(f->getText(), f->getColor(), f->getFitWidth(), f->getTextScale());
+                else { settextscale(f->getTextScale()); g.title(f->getText(), f->getColor()); settextscale(1.0f); }
                 break;
             case FRAME_BUTTON:
             {
@@ -1159,7 +1172,20 @@ namespace ui_frame
                 // fill color is passed only when SetFillColor was
                 // called (orange main actions); otherwise the engine's
                 // default dark fill is kept.
-                int ret = g.button(f->getText(), f->getColor(), NULL, 0, true, f->getHasFillColor() ? f->getFillColor() : 0, modal_allows(f)); // framed
+                // MinWidth (FONTW) -> button_'s minwidth (spaces at the
+                // current text scale): total layout = max(text, spaces)
+                // + 2 framed pads, all scaled; solve for spaces so the
+                // total equals the solver's rect width.
+                int minw = 0;
+                if(f->getMinWidth() > 0)
+                {
+                    float sp = float(text_width(" "))/float(FONTW);
+                    float spaces = (f->getMinWidth() - 2.0f*f->getTextScale()) / (f->getTextScale() * (sp > 0 ? sp : 0.5f));
+                    if(spaces > 0) minw = int(spaces + 0.5f);
+                }
+                settextscale(f->getTextScale());
+                int ret = g.button(f->getText(), f->getColor(), NULL, minw, true, f->getHasFillColor() ? f->getFillColor() : 0, modal_allows(f), f->getSubText()[0] ? f->getSubText() : NULL, f->getSubColor()); // framed
+                settextscale(1.0f);
                 if(ret&G3D_UP)
                 {
                     if(f->getOnClickRef() >= 0 && click_delivers(f)) queue_frame_event(f, f->getOnClickRef(), 1);
@@ -1181,7 +1207,9 @@ namespace ui_frame
                 float cur = 0;
                 get_cvar_float(f->getBoundVar(), cur);
                 bool enabled = cur != 0;
+                settextscale(f->getTextScale());
                 int ret = g.button(f->getText(), f->getColor(), enabled ? "checkbox_on" : "checkbox_off", 0, false, 0, modal_allows(f));
+                settextscale(1.0f);
                 if(ret&G3D_UP)
                 {
                     if(click_delivers(f))
@@ -1235,6 +1263,29 @@ namespace ui_frame
                     float scale = f->rectH() / (2.0f * FONTH);
                     g.image(t, scale, false, f->getColor());
                 }
+                break;
+            }
+            case FRAME_EDITBOX:
+            {
+                // Dec 11: the guifield path. The bound CubeScript string
+                // var is the field's editor name and its initial value;
+                // g.field returns the committed text on Enter / wander-
+                // out, written back to the var exactly like guifield's
+                // updateval. Focus, caret and keyboard capture are
+                // 3dgui's (menukey fieldmode), unchanged.
+                const char *var = f->getBoundVar();
+                // Field vars are CubeScript aliases (rpgsoc_* = "" in
+                // rpg.cfg), not SVARs: read/write them the way
+                // guifield's getsval/updateval do, alias first.
+                const char *initval = var[0] ? getalias(var) : NULL;
+                if(!initval)
+                {
+                    ident *id = var[0] ? getident(var) : NULL;
+                    initval = (id && id->type == ID_SVAR && *id->storage.s) ? *id->storage.s : "";
+                }
+                int len = f->getMaxVal() > 0 ? f->getMaxVal() : 12;
+                char *result = g.field(var, f->getColor(), len, 0, initval);
+                if(result && var[0]) alias(var, result);
                 break;
             }
             case FRAME_RECT:

@@ -96,3 +96,59 @@ function UIContainer.hstack(parent, items, opts)
     end
     return total
 end
+
+-- Measured layout (Dec 11 social migration): widths come from the real
+-- font (UITextWidth, lua_ui.cpp), never from string-length guesses or
+-- hand-tuned pads. A framed button's layout width is its text plus
+-- 1 FONTW of frame padding each side, all at its text scale (the
+-- solver's formula in ui_frame.cpp refreshContentSize).
+function UIContainer.buttonWidth(text, scale)
+    scale = scale or 1
+    return UITextWidth(text, scale) + 2 * scale
+end
+
+-- UIContainer.centerRow(parent, items, opts)
+--   items: array of { frame = f, w = measured width }
+--   opts:  { y = row top offset in parent, spacing = gap,
+--            width = parent content width (default: parent width is
+--            unknown to Lua, so callers pass it) }
+-- Anchors the row as one centered group: first item TOPLEFT at
+-- ((width - total)/2, y), each next LEFT to the previous RIGHT.
+-- Returns total width. Invisible items must be filtered by the
+-- caller before the call, so conditional buttons re-center the row.
+function UIContainer.centerRow(parent, items, opts)
+    opts = opts or {}
+    local spacing = opts.spacing or 0
+    local total = 0
+    for i, item in ipairs(items) do
+        total = total + (item.w or 0)
+        if i > 1 then total = total + spacing end
+    end
+    local x = ((opts.width or total) - total) / 2
+    local prev = nil
+    for i, item in ipairs(items) do
+        item.frame:ClearPoints()
+        if prev then
+            -- TOPLEFT/TOPRIGHT, not LEFT/RIGHT: center anchors offset
+            -- the tops of mixed-height items (field 1.0 beside button
+            -- 0.85), and the row emitter groups by top edge, so the
+            -- button dropped to the next row (Dec 11 social proof).
+            item.frame:SetPoint("TOPLEFT", prev, "TOPRIGHT", spacing, 0)
+        else
+            item.frame:SetPoint("TOPLEFT", parent, "TOPLEFT", x, opts.y or 0)
+        end
+        prev = item.frame
+    end
+    return total
+end
+
+-- UIContainer.centerText(parent, frame, text, scale, opts)
+-- Centers one text frame by its measured width. opts { y, width }.
+function UIContainer.centerText(parent, frame, text, scale, opts)
+    opts = opts or {}
+    local w = UITextWidth(text, scale or 1)
+    frame:ClearPoints()
+    frame:SetPoint("TOPLEFT", parent, "TOPLEFT",
+        ((opts.width or w) - w) / 2, opts.y or 0)
+    return w
+end

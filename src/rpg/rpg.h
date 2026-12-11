@@ -799,4 +799,16 @@ namespace rpg
     // recorded by rpg_buildjournal, definition order.
     int rpg_journal_active();          // count
     int rpg_journal_active_qid(int i); // qid, -1 out of range
+    // Structured journal rows (Dec 11 Lua journal): recorded by
+    // rpg_buildjournal, ordered Active, Available, Completed (pool
+    // from the server sync; definition order inside each pool).
+    struct journalrow
+    {
+        int qid, pool, stage, have, need; // pool = QUESTPOOL_*
+        char name[96];
+        char giver[96];   // quest giver display name, "" when unknown
+        char detail[320]; // stage journal / donetext / speak-with line
+    };
+    int rpg_journal_rows();                    // count
+    const journalrow *rpg_journal_row(int i);  // NULL out of range
 }

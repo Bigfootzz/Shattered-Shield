@@ -371,6 +371,18 @@ namespace game
     // toward the mob on screen. Sets a 1s face window; the per-frame update
     // below keeps facing the target while auto-attacking. Bow shots get the
     // hold extended to 2000ms in the N_RPG_CD handler (Note 264).
+    // Face-hold length for a cast (Dec 11, .177 playtest): manual casts
+    // hold 1s (bow shots extended to 2s by the N_RPG_CD handler). An
+    // auto-attack swing holds through its swing interval (cooldown + a
+    // beat, capped) so the character does not flip back to camera-facing
+    // between swings and snap again on the next one. Selection alone
+    // never sets this; only an actual cast does.
+    static int rpg_faceholdms(int ability)
+    {
+        if(!rpg::autoattacking() || !rpg::validability(ability)) return 1000;
+        int hold = rpg::ability(ability).cooldownms + 250;
+        return hold < 1000 ? 1000 : (hold > 2250 ? 2250 : hold);
+    }
     static void rpg_facetarget(int ability)
     {
         if(!player1 || !rpg::mapactive(getclientmap())) return;
@@ -412,7 +424,7 @@ namespace game
                 }
             }
             else player1->yaw = camera1->yaw;
-            rpg_facetill = totalmillis + 1000;
+            rpg_facetill = totalmillis + rpg_faceholdms(ability);
             return;
         }
         vec delta(sel->o); delta.sub(player1->o); delta.z = 0;
@@ -420,7 +432,7 @@ namespace game
         float yaw, pitch;
         vectoyawpitch(delta, yaw, pitch);
         player1->yaw = yaw;
-        rpg_facetill = totalmillis + 1000;
+        rpg_facetill = totalmillis + rpg_faceholdms(ability);
     }
 
     // --- RPG: Magi AoE (Nov 29, additive) ---
@@ -1578,6 +1590,27 @@ namespace game
     // J-key quest log: a derived view (no new table). rpgjournal rebuilds the
     // lines from the client quest caches and opens the panel.
     ICOMMAND(rpgjournal, "", (), { addmsg(N_RPG_INVL, "r"); rpg::rpg_buildjournal(); showgui("rpgjournal"); });
+    // Dec 11 Lua journal: same sync request + rebuild as rpgjournal,
+    // without opening the CubeScript panel (lua_ui_frame_journal is
+    // the entry point; the newgui definition stays intact).
+    ICOMMAND(rpgjournalreq, "", (), { addmsg(N_RPG_INVL, "r"); rpg::rpg_buildjournal(); });
+    ICOMMAND(rpg_journal_rows, "", (), intret(rpg::rpg_journal_rows()));
+    // field: 0 qid, 1 pool, 2 stage, 3 have, 4 need
+    ICOMMAND(rpg_journal_row_int, "ii", (int *i, int *f),
+        { const rpg::journalrow *r = rpg::rpg_journal_row(*i);
+          int v = -1;
+          if(r) switch(*f) { case 0: v = r->qid; break; case 1: v = r->pool; break;
+              case 2: v = r->stage; break; case 3: v = r->have; break; case 4: v = r->need; break; }
+          intret(v); });
+    // field: 0 name, 1 giver, 2 detail
+    ICOMMAND(rpg_journal_row_str, "ii", (int *i, int *f),
+        { const rpg::journalrow *r = rpg::rpg_journal_row(*i);
+          result(!r ? "" : *f == 0 ? r->name : *f == 1 ? r->giver : r->detail); });
+    // TEST-ONLY: seed the client quest cache (the setclientquest path
+    // N_RPG_QUEST uses) so the Lua journal can be proofed headless.
+    ICOMMAND(rpgtestquest, "iiiii", (int *qid, int *st, int *have, int *need, int *pool),
+        { rpg::setclientquest(*qid, *st, *have, *need, *pool);
+          conoutf("rpgtestquest: qid %d stage %d pool %d", *qid, *st, *pool); });
     ICOMMAND(rpg_journal_lines, "", (), intret(rpg::rpg_journal_lines()));
     ICOMMAND(rpg_journal_line, "i", (int *i),
         { char b[256]; rpg::rpg_journal_line(*i, b, sizeof(b)); result(b); });
@@ -2198,51 +2231,39 @@ namespace game
         }
         camera1->pitch = rpg_campitch; // follow-cam elevation, applied every frame (see rpg_campitch note)
 
-        // Follow-camera facing (user design, Oct 19; Note 165 fix, Nov 18):
-        // the character faces the camera's forward direction; while a target
-        // is selected it faces the target instead, so strikes visibly play
-        // out toward the mob on screen. The old gate (auto-attack, or 1s
-        // after a manual cast) left the Ranger facing sideways between
-        // attacks whenever auto-attack was off, because the selection alone
-        // did not count as fighting. A selected target IS the fight, so
-        // face it whenever sel is set; deselect (or the target dying)
-        // returns the character to camera-facing.
+        // Follow-camera facing (user design, Oct 19; reworked Dec 11,
+        // .177 playtest): the character faces the camera's forward
+        // direction (movement heading). SELECTION ALONE NEVER ROTATES
+        // THE CHARACTER OR CAMERA: the old code steered player1->yaw to
+        // the selected target every frame ("a selected target IS the
+        // fight"), so merely selecting a mob locked facing onto it and
+        // the camera felt wrong while moving. Target facing now happens
+        // only inside the cast face-hold window (rpg_facetill, set by
+        // rpg_facetarget/rpg_facepoint at the moment of an actual cast
+        // or auto-attack swing) and only while standing still: moving
+        // (or A/D turning) hands facing back to the movement/camera
+        // heading immediately, even mid-hold, so the player can always
+        // run away from a selected mob facing where they are going.
+        bool rpg_targetdriven = false;
         {
-            fpsent *facesel = sel;
-            // Nov 18 (.140, Notes 218/219): A/D turning BREAKS the
-            // target lock. The old code steered the CHARACTER to the
-            // target every frame even while the player held A/D, so
-            // the character snapped back to the target and the player
-            // felt stuck locked (turning turned the camera, but the
-            // character would not stay turned). While A/D is held the
-            // character follows the camera instead, so the player can
-            // turn away and disengage; releasing A/D re-engages the
-            // lock and the character steers back to the target.
-            if(facesel && !turndir)
+            float hspeed = sqrtf(player1->vel.x*player1->vel.x + player1->vel.y*player1->vel.y);
+            bool moving = hspeed > 1.0f || player1->move != 0;
+            if(sel && !turndir && !moving && totalmillis < rpg_facetill)
             {
-                vec delta(facesel->o); delta.sub(player1->o); delta.z = 0;
+                vec delta(sel->o); delta.sub(player1->o); delta.z = 0;
                 if(delta.magnitude() > 0.01f)
                 {
                     float fyaw, fpitch;
                     vectoyawpitch(delta, fyaw, fpitch);
                     player1->yaw = rpg_steeryaw(player1->yaw, fyaw, rpg_faceturn * (curtime/1000.0f));
+                    rpg_targetdriven = true;
                     // Camera (Dec 7, Note 5): targeting is SELECTION-ONLY.
-                    // The old code steered camera1->yaw to the target yaw
-                    // every frame while a target was selected, so the
-                    // camera spun to follow a mob or player running
-                    // around. The camera is never steered to the target
-                    // now; it follows the PLAYER instead, per the Camera
-                    // Following Style (rpg_camfollow) below. The character
-                    // still faces the target, so strikes play out toward
-                    // the mob on screen.
+                    // The camera is never steered to the target; it
+                    // follows the PLAYER per rpg_camfollow below.
                 }
             }
-            // Nov 18 (.142, Note 238): rpg_facetill is the 1s face hold
-            // set by rpg_facetarget() on every cast. It was write-only
-            // (never read), so this steer undid the cast facing on the
-            // next frame. While the hold is live, skip the camera-yaw
-            // steer and keep the facing the cast set (nearest mob).
-            else if(totalmillis >= rpg_facetill) player1->yaw = rpg_steeryaw(player1->yaw, camera1->yaw, rpg_faceturn * (curtime/1000.0f));
+            if(!rpg_targetdriven)
+                player1->yaw = rpg_steeryaw(player1->yaw, camera1->yaw, rpg_faceturn * (curtime/1000.0f));
         }
 
         // Camera Following Style (Ed, Dec 7, Note 5; WoW cameraSmoothStyle):
@@ -2270,16 +2291,18 @@ namespace game
         // the default Only-when-moving it ran while Ed walked up to the
         // mob and stopped the moment he planted his feet to attack —
         // exactly the reported "follows until engage, then stops".
-        // So the recentring is skipped whenever the character's facing
-        // is target-driven rather than the player's own: while a target
-        // is selected (!sel) and while a cast face-hold is live
-        // (rpg_facetill — rpg_facetarget/rpg_facepoint turn the character
-        // to the target, nearest mob, or ground point on a cast). The
-        // camera still recentres behind the player per rpg_camfollow
-        // whenever no target is driving the facing; targeting is now
-        // truly selection-only and the camera never follows the target
+        // So the recentring is skipped only while the character's
+        // facing is actually target-driven (rpg_targetdriven: inside a
+        // cast face-hold, standing still). Dec 11 (.177 playtest):
+        // selection alone no longer drives facing, so a selected target
+        // must not block recentring either — the old !sel gate left the
+        // camera un-recentred for as long as a mob stayed selected,
+        // which read as the camera behaving weirdly around a selection.
+        // The camera recentres behind the player per rpg_camfollow
+        // whenever facing is the player's own; targeting is truly
+        // selection-only and the camera never follows the target
         // before engage, during, or after.
-        if(rpg_camfollow > 0 && !turndir && !sel && totalmillis >= rpg_facetill && player1->state == CS_ALIVE)
+        if(rpg_camfollow > 0 && !turndir && !rpg_targetdriven && player1->state == CS_ALIVE)
         {
             bool recentre = rpg_camfollow == 2;
             if(!recentre && rpg_camfollow == 1)

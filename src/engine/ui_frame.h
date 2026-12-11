@@ -70,7 +70,7 @@ namespace ui_frame
         FRAME_SCROLLLIST, // scrollable viewport (Phase 3): children in rows,
                          // clipped to the viewport, wheel scrolls it (the
                          // engine's named scrollstate, keyed by frame name)
-        FRAME_IMAGE      // Phase 4: a texture drawn at the frame's rect
+        FRAME_IMAGE,     // Phase 4: a texture drawn at the frame's rect
                          // through the 3dgui image primitive (g.image).
                          // The texture path is set with SetTexture; the
                          // emitter derives the image scale from the
@@ -80,6 +80,12 @@ namespace ui_frame
                          // 2x height FONTH, e.g. SetSize(4, 2)) or the
                          // row's horizontal gaps will not match the
                          // rendered image.
+        FRAME_EDITBOX    // Dec 11 social migration: single-line text field
+                         // bound to a CubeScript string var (SetCVar names
+                         // it, SetMinMax's max is the char length), drawn
+                         // through g3d_gui::field — the guifield path, so
+                         // focus, caret, commit-on-wander and the Dec 11
+                         // keyboard capture are the engine's own.
     };
 
     struct UIAnchor
@@ -160,6 +166,37 @@ namespace ui_frame
         void setFitWidth(float w) { fitWidth = w > 0 ? w : 0; }
         float getFitWidth() const { return fitWidth; }
 
+        // Dec 11 social migration — per-frame text scale (the
+        // guitextscale equivalent). CubeScript panels authored rows at
+        // 0.62-0.9; the retained solver measured every text/button at
+        // full scale, so a migrated panel could not match its density.
+        // The solver measures width/height at this scale and the
+        // emitter wraps the widget in settextscale(scale), so solved
+        // and rendered geometry agree. 1 = full scale (default, every
+        // existing panel unchanged). Applies to TEXT/TITLE/BUTTON/
+        // CHECKBOX; EDITBOX stays full scale (the editor's caret math
+        // is in unscaled FONTW).
+        void setTextScale(float s) { textScale = s > 0 ? s : 1.0f; }
+        float getTextScale() const { return textScale; }
+
+        // Dec 11 social migration — minimum button width in FONTW
+        // (the guibuttonframed minwidth equivalent, but in layout
+        // units, not spaces). List rows are full-width framed buttons;
+        // without this the solver/emitter size them to their text and
+        // the row reads as a ragged stack. 0 = measured width only.
+        void setMinWidth(float w) { minWidth = w > 0 ? w : 0; }
+        float getMinWidth() const { return minWidth; }
+
+        // Dec 11 WoW polish: optional second line on a BUTTON row
+        // (name/level/class over zone, WoW friends style). Solver
+        // height grows to 1.8x text scale; emitter passes it to
+        // button_ which draws one framed box around both lines, so
+        // the selected fill covers the whole row. Empty = single
+        // line, every existing button unchanged.
+        void setSubText(const char *t, int c) { subText = t ? t : ""; subColor = c; }
+        const char *getSubText() const { return subText.c_str(); }
+        int getSubColor() const { return subColor; }
+
         // WoW-style SetPoint. Multiple anchors per frame are allowed; two
         // anchors pinning opposite edges of one axis derive that axis's
         // size from the anchor distance (SetSize is overridden for it).
@@ -235,6 +272,13 @@ namespace ui_frame
         int getOnDragRef() const { return onDragRef; }
         void setOnScrollRef(int ref) { onScrollRef = ref; }
         int getOnScrollRef() const { return onScrollRef; }
+        // Dec 11 social migration — OnUpdate: fired by lua_ui once per
+        // frame while this frame is the open panel root (value =
+        // totalmillis). Retained panels over live server data (social
+        // lists) refresh from it; the script throttles and diffs, so a
+        // quiet panel costs one signature check, not a rebuild.
+        void setOnUpdateRef(int ref) { onUpdateRef = ref; }
+        int getOnUpdateRef() const { return onUpdateRef; }
 
         // Phase 3 — visibility, modality, draggability. Invisible frames
         // are not emitted and never hit-tested (their subtrees either).
@@ -309,9 +353,13 @@ namespace ui_frame
         bool hasSize;
         // Phase 4 fix: text-fit bound in FONTW units, 0 = no fit.
         float fitWidth;
+        float textScale; // Dec 11: guitextscale equivalent, 1 = full
+        float minWidth;  // Dec 11: button minimum width, FONTW, 0 = none
         UIStrata strata;
         UIFrameKind kind;
         std::string text;
+        std::string subText;
+        int subColor = 0xAAAAAA;
         int color, fillColor;
         bool hasFillColor;
         // Phase 4: FRAME_IMAGE texture path + lazily loaded Texture*.
@@ -324,7 +372,7 @@ namespace ui_frame
         int value;
         int onClickRef, onChangeRef;
         // Phase 3: more callback refs + input state (see setters above).
-        int onHoverRef, onDragRef, onScrollRef;
+        int onHoverRef, onDragRef, onScrollRef, onUpdateRef;
         bool visible, modal, draggable;
         std::map<std::string, std::string> state;
         float rx, ry, rw, rh;

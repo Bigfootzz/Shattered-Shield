@@ -4512,10 +4512,12 @@ namespace rpg
         if(first) journalines.push_back(std::string(prefix)); // empty text
     }
     static std::vector<int> journalactive; // qids, definition order
+    static std::vector<journalrow> journalrows; // structured, Lua journal
     void rpg_buildjournal()
     {
         journalines.clear();
         journalactive.clear();
+        journalrows.clear();
         journalines.push_back("=== Active Quests ===");
         bool anyactive = false, anydone = false;
         int nq = questdefcount();
@@ -4563,6 +4565,63 @@ namespace rpg
             }
         }
         if(!anydone) journaladdwrapped("  ", "(none)");
+        // Structured rows for the Lua journal: Active, Available,
+        // Completed. Pool comes from the server sync cache; state
+        // derives the pool when no sync has landed yet (local world
+        // before first sync), so active/completed never vanish.
+        static const int poolorder[3] = { QUESTPOOL_ACTIVE, QUESTPOOL_AVAILABLE, QUESTPOOL_COMPLETED };
+        loopk(3)
+        {
+            loopi(nq)
+            {
+                const questdef *qd = questdefbyindex(i);
+                std::map<int, clquest>::iterator it = clquests.find(qd->qid);
+                int st = (it == clquests.end()) ? -1 : it->second.state;
+                int pool = (it == clquests.end()) ? QUESTPOOL_NONE : it->second.pool;
+                if(pool == QUESTPOOL_NONE)
+                {
+                    if(st > 0 && st != qd->finalstage) pool = QUESTPOOL_ACTIVE;
+                    else if(st == qd->finalstage) pool = QUESTPOOL_COMPLETED;
+                }
+                if(pool != poolorder[k]) continue;
+                journalrow row;
+                memset(&row, 0, sizeof(row));
+                row.qid = qd->qid; row.pool = pool; row.stage = st > 0 ? st : 0;
+                row.have = it == clquests.end() ? 0 : it->second.kills;
+                row.need = it == clquests.end() ? 0 : it->second.need;
+                const queststage *qs = queststageof(qd, st > 0 ? st : 1);
+                if(row.need <= 0 && qs) row.need = qs->objcount;
+                copystring(row.name, qd->name, sizeof(row.name));
+                const npcdef *nd = qd->giver >= 0 ? npcat(qd->giver) : NULL;
+                if(nd) copystring(row.giver, nd->name, sizeof(row.giver));
+                if(pool == QUESTPOOL_ACTIVE)
+                {
+                    char obj[192] = "";
+                    if(it != clquests.end() && it->second.objtext[0]) copystring(obj, it->second.objtext, sizeof(obj));
+                    else if(qs && qs->objtype == QOBJ_KILL) formatstring(obj)("%d/%d slain", row.have, qs->objcount);
+                    else if(qs && qs->objtype == QOBJ_BGKILL) formatstring(obj)("%d/%d enemies defeated", row.have, row.need);
+                    else if(qs && qs->objtype == QOBJ_BGWIN) formatstring(obj)("%d/%d battleground wins", row.have, row.need);
+                    else if(qs && qs->objtype == QOBJ_BGWINALL) formatstring(obj)("%d/%d modes won", row.have, row.need);
+                    formatstring(row.detail)("%s%s%s%s", qs ? qs->journal : "",
+                        obj[0] ? " [" : "", obj, obj[0] ? "]" : "");
+                }
+                else if(pool == QUESTPOOL_AVAILABLE)
+                {
+                    // First-stage journal line as the teaser; the
+                    // giver rides the meta line, so no duplication.
+                    const queststage *first = queststageof(qd, 1);
+                    copystring(row.detail, first ? first->journal : "", sizeof(row.detail));
+                }
+                else
+                    copystring(row.detail, qd->donetext, sizeof(row.detail));
+                journalrows.push_back(row);
+            }
+        }
+    }
+    int rpg_journal_rows() { return (int)journalrows.size(); }
+    const journalrow *rpg_journal_row(int i)
+    {
+        return (i >= 0 && i < (int)journalrows.size()) ? &journalrows[i] : NULL;
     }
     int rpg_journal_active() { return (int)journalactive.size(); }
     int rpg_journal_active_qid(int i)

@@ -67,6 +67,8 @@ namespace lua_ui
     static bool frame_script_loaded = false;  // data/lua/ui/settings_frame.lua (Phase 2)
     static bool input_test_script_loaded = false; // data/lua/ui/input_test.lua (Phase 3)
     static bool spells_script_loaded = false; // data/lua/ui/spells_frame.lua (Phase 4)
+    static bool social_script_loaded = false; // data/lua/ui/social_frame.lua (Dec 11)
+    static bool journal_script_loaded = false; // data/lua/ui/journal_frame.lua (Dec 11)
     static bool theme_script_loaded = false;  // data/lua/ui/theme.lua (Godot item 11)
     static bool addons_loaded = false;        // data/addons/*/ (Phase 4)
 
@@ -165,6 +167,9 @@ namespace lua_ui
             case ID_VAR: lua_pushinteger(L, *id->storage.i); break;
             case ID_FVAR: lua_pushnumber(L, *id->storage.f); break;
             case ID_SVAR: lua_pushstring(L, *id->storage.s ? *id->storage.s : ""); break;
+            // Dec 11: CubeScript string vars declared in cfg are
+            // aliases (rpgsoc_*), not SVARs; read them as strings.
+            case ID_ALIAS: lua_pushstring(L, id->getstr()); break;
             default: lua_pushnil(L); break;
         }
         return 1;
@@ -180,6 +185,7 @@ namespace lua_ui
             case ID_VAR: setvar(name, (int)luaL_checkinteger(L, 2)); break;
             case ID_FVAR: setfvar(name, (float)luaL_checknumber(L, 2)); break;
             case ID_SVAR: setsvar(name, luaL_checkstring(L, 2)); break;
+            case ID_ALIAS: alias(name, luaL_checkstring(L, 2)); break;
             default: lua_pushboolean(L, 0); return 1;
         }
         lua_pushboolean(L, 1);
@@ -236,6 +242,7 @@ namespace lua_ui
         else if(!strcmp(s, "CheckBox")) out = ui_frame::FRAME_CHECKBOX;
         else if(!strcmp(s, "ScrollList")) out = ui_frame::FRAME_SCROLLLIST;
         else if(!strcmp(s, "Image")) out = ui_frame::FRAME_IMAGE;
+        else if(!strcmp(s, "EditBox")) out = ui_frame::FRAME_EDITBOX;
         else return false;
         return true;
     }
@@ -335,6 +342,25 @@ namespace lua_ui
     {
         ui_frame::UIFrame *f = check_frame(L, 1);
         f->setFitWidth((float)luaL_checknumber(L, 2));
+        return 0;
+    }
+
+    // Dec 11 social migration: per-frame text scale + button min width.
+    static int l_frame_settextscale(lua_State *L)
+    {
+        check_frame(L, 1)->setTextScale((float)luaL_checknumber(L, 2));
+        return 0;
+    }
+
+    static int l_frame_setminwidth(lua_State *L)
+    {
+        check_frame(L, 1)->setMinWidth((float)luaL_checknumber(L, 2));
+        return 0;
+    }
+    static int l_frame_setsubtext(lua_State *L)
+    {
+        check_frame(L, 1)->setSubText(luaL_checkstring(L, 2),
+            (int)luaL_optinteger(L, 3, 0xAAAAAA));
         return 0;
     }
 
@@ -442,13 +468,14 @@ namespace lua_ui
         // the old ref is released, the function is stored in the
         // registry, and the frame layer queues a deferred FrameEvent.
         int old = -1;
-        int which = -1; // 0 OnClick, 1 OnValueChanged, 2 OnHover, 3 OnDrag, 4 OnScroll
+        int which = -1; // 0 OnClick, 1 OnValueChanged, 2 OnHover, 3 OnDrag, 4 OnScroll, 5 OnUpdate
         if(!strcmp(ev, "OnClick")) { old = f->getOnClickRef(); which = 0; }
         else if(!strcmp(ev, "OnValueChanged")) { old = f->getOnChangeRef(); which = 1; }
         else if(!strcmp(ev, "OnHover")) { old = f->getOnHoverRef(); which = 2; }
         else if(!strcmp(ev, "OnDrag")) { old = f->getOnDragRef(); which = 3; }
         else if(!strcmp(ev, "OnScroll")) { old = f->getOnScrollRef(); which = 4; }
-        else return luaL_argerror(L, 2, "unknown event (want OnClick, OnValueChanged, OnHover, OnDrag or OnScroll)");
+        else if(!strcmp(ev, "OnUpdate")) { old = f->getOnUpdateRef(); which = 5; }
+        else return luaL_argerror(L, 2, "unknown event (want OnClick, OnValueChanged, OnHover, OnDrag, OnScroll or OnUpdate)");
         if(old >= 0) luaL_unref(L, LUA_REGISTRYINDEX, old);
         int ref = -1;
         if(lua_isfunction(L, 3))
@@ -463,6 +490,7 @@ namespace lua_ui
             case 2: f->setOnHoverRef(ref); break;
             case 3: f->setOnDragRef(ref); break;
             case 4: f->setOnScrollRef(ref); break;
+            case 5: f->setOnUpdateRef(ref); break;
         }
         lua_pushboolean(L, 1);
         return 1;
@@ -575,6 +603,9 @@ namespace lua_ui
     {
         { "SetSize", l_frame_setsize },
         { "SetFitWidth", l_frame_setfitwidth },
+        { "SetTextScale", l_frame_settextscale },
+        { "SetMinWidth", l_frame_setminwidth },
+        { "SetSubText", l_frame_setsubtext },
         { "SetPoint", l_frame_setpoint },
         { "ClearPoints", l_frame_clearpoints },
         { "SetText", l_frame_settext },
@@ -780,6 +811,128 @@ namespace lua_ui
         { NULL, NULL }
     };
 
+    // Dec 11: C_Social, thin wrappers over the rpgsocial_* client
+    // ICOMMANDs, same pattern as C_Spells. No new data accessors, no
+    // protocol change. The social cache stays in rpg.cpp; Lua reads it
+    // through these and acts through C_Engine.Execute with the exact
+    // command strings the CubeScript window used (rpgsocialcmd /
+    // rpgsocialreq / rpgsocial_settab / rpgchat).
+    static int l_social_tab(lua_State *L) { return l_exec_int(L, "rpgsocial_tab"); }
+    static int l_social_inclan(lua_State *L) { return l_exec_int(L, "rpgsocial_inclan"); }
+    static int l_social_mode(lua_State *L) { return l_exec_int(L, "rpgsocial_mode"); }
+    static int l_social_showoff(lua_State *L) { return l_exec_int(L, "rpgsocial_showoff"); }
+    static int l_social_sel(lua_State *L) { return l_exec_int(L, "rpgsocial_sel"); }
+    static int l_social_ignorerows(lua_State *L) { return l_exec_int(L, "rpgsocial_ignorerows"); }
+    static int l_social_rows(lua_State *L)
+    {
+        char buf[64]; snprintf(buf, sizeof(buf), "rpgsocial_rows %d", (int)luaL_checkinteger(L, 1));
+        return l_exec_int(L, buf);
+    }
+    static int l_social_can(lua_State *L)
+    {
+        char buf[64]; snprintf(buf, sizeof(buf), "rpgsocial_can %d", (int)luaL_checkinteger(L, 1));
+        return l_exec_int(L, buf);
+    }
+    static int l_social_row(lua_State *L)
+    {
+        char buf[64]; snprintf(buf, sizeof(buf), "rpgsocial_row %d %d", (int)luaL_checkinteger(L, 1), (int)luaL_checkinteger(L, 2));
+        return l_exec_str(L, buf);
+    }
+    static int l_social_cell(lua_State *L)
+    {
+        char buf[64]; snprintf(buf, sizeof(buf), "rpgsocial_cell %d %d %d", (int)luaL_checkinteger(L, 1), (int)luaL_checkinteger(L, 2), (int)luaL_checkinteger(L, 3));
+        return l_exec_str(L, buf);
+    }
+    static int l_social_rowheader(lua_State *L)
+    {
+        char buf[64]; snprintf(buf, sizeof(buf), "rpgsocial_rowheader %d", (int)luaL_checkinteger(L, 1));
+        return l_exec_str(L, buf);
+    }
+    static int l_social_claninfo(lua_State *L)
+    {
+        char buf[64]; snprintf(buf, sizeof(buf), "rpgsocial_claninfo %d", (int)luaL_checkinteger(L, 1));
+        return l_exec_str(L, buf);
+    }
+    static int l_social_claninfoint(lua_State *L)
+    {
+        char buf[64]; snprintf(buf, sizeof(buf), "rpgsocial_claninfo %d", (int)luaL_checkinteger(L, 1));
+        return l_exec_int(L, buf);
+    }
+    static int l_social_selinfo(lua_State *L)
+    {
+        char buf[64]; snprintf(buf, sizeof(buf), "rpgsocial_selinfo %d", (int)luaL_checkinteger(L, 1));
+        return l_exec_str(L, buf);
+    }
+    static int l_social_selinfoint(lua_State *L)
+    {
+        char buf[64]; snprintf(buf, sizeof(buf), "rpgsocial_selinfo %d", (int)luaL_checkinteger(L, 1));
+        return l_exec_int(L, buf);
+    }
+    static int l_social_ignorecell(lua_State *L)
+    {
+        char buf[64]; snprintf(buf, sizeof(buf), "rpgsocial_ignorecell %d %d", (int)luaL_checkinteger(L, 1), (int)luaL_checkinteger(L, 2));
+        return l_exec_str(L, buf);
+    }
+    static const luaL_Reg social_funcs[] =
+    {
+        { "GetTab", l_social_tab },
+        { "InClan", l_social_inclan },
+        { "GetMode", l_social_mode },
+        { "GetShowOff", l_social_showoff },
+        { "GetSel", l_social_sel },
+        { "GetRows", l_social_rows },
+        { "GetRow", l_social_row },
+        { "GetCell", l_social_cell },
+        { "GetRowHeader", l_social_rowheader },
+        { "GetClanInfo", l_social_claninfo },
+        { "GetClanInfoInt", l_social_claninfoint },
+        { "GetSelInfo", l_social_selinfo },
+        { "GetSelInfoInt", l_social_selinfoint },
+        { "Can", l_social_can },
+        { "GetIgnoreRows", l_social_ignorerows },
+        { "GetIgnoreCell", l_social_ignorecell },
+        { NULL, NULL }
+    };
+
+    // Dec 11: C_Quests, thin wrappers over the rpg_journal_* client
+    // ICOMMANDs (structured rows recorded by rpg_buildjournal).
+    // Same pattern as C_Social: no new data accessors beyond the
+    // row view, no protocol change. Actions execute the exact
+    // command strings the CubeScript journal used (rpgjournalreq /
+    // rpgquestabandon).
+    static int l_quests_rows(lua_State *L) { return l_exec_int(L, "rpg_journal_rows"); }
+    static int l_quests_rowint(lua_State *L)
+    {
+        char buf[64]; snprintf(buf, sizeof(buf), "rpg_journal_row_int %d %d",
+            (int)luaL_checkinteger(L, 1), (int)luaL_checkinteger(L, 2));
+        return l_exec_int(L, buf);
+    }
+    static int l_quests_rowstr(lua_State *L)
+    {
+        char buf[64]; snprintf(buf, sizeof(buf), "rpg_journal_row_str %d %d",
+            (int)luaL_checkinteger(L, 1), (int)luaL_checkinteger(L, 2));
+        return l_exec_str(L, buf);
+    }
+    static const luaL_Reg quests_funcs[] =
+    {
+        { "GetRows", l_quests_rows },
+        { "GetRowInt", l_quests_rowint },
+        { "GetRowStr", l_quests_rowstr },
+        { NULL, NULL }
+    };
+
+    // Dec 11: UITextWidth(text, scale), measured text width in FONTW
+    // units at the given text scale, from the real font. Layout code
+    // centers button rows from measured widths instead of guessing
+    // string lengths: the padding-overflow class this migration ends.
+    static int l_uitextwidth(lua_State *L)
+    {
+        const char *t = luaL_checkstring(L, 1);
+        float scale = (float)luaL_optnumber(L, 2, 1.0);
+        lua_pushnumber(L, double(text_width(t)) / double(FONTW) * scale);
+        return 1;
+    }
+
     bool init()
     {
         if(L) return true;
@@ -817,6 +970,14 @@ namespace lua_ui
         lua_newtable(L);
         luaL_register(L, NULL, spells_funcs);
         lua_setglobal(L, "C_Spells");
+        // Dec 11 social migration table + measured-text global.
+        lua_newtable(L);
+        luaL_register(L, NULL, social_funcs);
+        lua_setglobal(L, "C_Social");
+        lua_newtable(L);
+        luaL_register(L, NULL, quests_funcs);
+        lua_setglobal(L, "C_Quests");
+        lua_pushcfunction(L, l_uitextwidth); lua_setglobal(L, "UITextWidth");
         // Phase 2 globals.
         lua_pushcfunction(L, l_createframe); lua_setglobal(L, "CreateFrame");
         lua_pushcfunction(L, l_openframepanel); lua_setglobal(L, "OpenFramePanel");
@@ -1191,6 +1352,56 @@ namespace lua_ui
     }
 
     // Phase 4 — list the loaded add-ons (name, title, version, files).
+    // Dec 11: the retained Social panel (data/lua/ui/social_frame.lua).
+    // Toggle: the O key / HUD icon / clan sub-window returns all call
+    // lua_ui_frame_social; calling it while the social panel is the open
+    // panel closes it. The CubeScript newgui rpgsocial definition stays
+    // intact; the retained panel replaces the entry point, not the
+    // definition (Spells precedent). Data requests ride the Lua open
+    // (rpgsocialreq, the same kinds rpgsocial requested).
+    bool open_frame_social()
+    {
+        ScopedHardwareEvent hwe;
+        if(ui_frame::panel_open() && !strcmp(ui_frame::open_panel_name(), "LuaSocialPanel"))
+        {
+            ui_frame::close_panel();
+            return true;
+        }
+        if(!init()) { conoutf(CON_ERROR, "lua_ui: could not create Lua state"); return false; }
+        if(!ensure_script("data/lua/ui/theme.lua", theme_script_loaded)) return false;
+        if(!ensure_script("data/lua/ui/social_frame.lua", social_script_loaded)) return false;
+        if(!run_global("open_frame_social"))
+        {
+            conoutf(CON_ERROR, "lua_ui: open_frame_social not defined in social_frame.lua");
+            return false;
+        }
+        return true;
+    }
+
+    // Dec 11: the retained Quest Log panel
+    // (data/lua/ui/journal_frame.lua). Toggle like social: the J key
+    // calls lua_ui_frame_journal; calling it while the journal is
+    // the open panel closes it. The CubeScript newgui rpgjournal /
+    // rpgabandonconfirm definitions stay intact.
+    bool open_frame_journal()
+    {
+        ScopedHardwareEvent hwe;
+        if(ui_frame::panel_open() && !strcmp(ui_frame::open_panel_name(), "LuaJournalPanel"))
+        {
+            ui_frame::close_panel();
+            return true;
+        }
+        if(!init()) { conoutf(CON_ERROR, "lua_ui: could not create Lua state"); return false; }
+        if(!ensure_script("data/lua/ui/theme.lua", theme_script_loaded)) return false;
+        if(!ensure_script("data/lua/ui/journal_frame.lua", journal_script_loaded)) return false;
+        if(!run_global("open_frame_journal"))
+        {
+            conoutf(CON_ERROR, "lua_ui: open_frame_journal not defined in journal_frame.lua");
+            return false;
+        }
+        return true;
+    }
+
     void list_addons()
     {
         if(!init()) return;
@@ -1226,6 +1437,28 @@ namespace lua_ui
     void process_frame_events()
     {
         if(!L) return;
+        // Dec 11: OnUpdate for the open panel root, once per
+        // menuprocess (value = totalmillis; the script throttles).
+        if(ui_frame::panel_open())
+        {
+            ui_frame::UIFrame *root = ui_frame::open_panel_frame();
+            if(root && root->getOnUpdateRef() >= 0)
+            {
+                lua_rawgeti(L, LUA_REGISTRYINDEX, root->getOnUpdateRef());
+                if(lua_isfunction(L, -1))
+                {
+                    push_frame(L, root);
+                    lua_pushinteger(L, totalmillis);
+                    ScopedHardwareEvent hwe;
+                    if(pcall_budgeted(L, 2, 0) != LUA_OK)
+                    {
+                        conoutf(CON_ERROR, "lua_ui: OnUpdate '%s': %s", root->getName(), lua_tostring(L, -1));
+                        lua_pop(L, 1);
+                    }
+                }
+                else lua_pop(L, 1);
+            }
+        }
         ui_frame::FrameEvent ev;
         while(ui_frame::poll_frame_event(ev))
         {
@@ -1256,6 +1489,8 @@ ICOMMAND(lua_ui_settings, "", (), lua_ui::open_settings());
 ICOMMAND(lua_ui_frame_settings, "", (), lua_ui::open_frame_settings());
 ICOMMAND(lua_ui_frame_input_test, "", (), lua_ui::open_frame_input_test());
 ICOMMAND(lua_ui_frame_spells, "", (), lua_ui::open_frame_spells());
+ICOMMAND(lua_ui_frame_social, "", (), lua_ui::open_frame_social());
+ICOMMAND(lua_ui_frame_journal, "", (), lua_ui::open_frame_journal());
 ICOMMAND(lua_ui_addons, "", (), lua_ui::list_addons());
 ICOMMAND(lua_ui_call, "s", (char *name), lua_ui::call(name));
 ICOMMAND(lua_ui_sandbox, "s", (char *file), lua_ui::run_test_script(file));

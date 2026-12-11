@@ -41,6 +41,16 @@ namespace lua_ui
     // definition.
     bool open_frame_spells();
 
+    // Dec 11: open/toggle the retained Social panel
+    // (data/lua/ui/social_frame.lua). The CubeScript rpgsocial
+    // definition stays intact; this replaces the entry point.
+    bool open_frame_social();
+
+    // Dec 11: open/toggle the retained Quest Log panel
+    // (data/lua/ui/journal_frame.lua). The CubeScript rpgjournal
+    // definition stays intact; this replaces the entry point.
+    bool open_frame_journal();
+
     // Phase 4 — list the loaded add-ons (lua_ui_addons).
     void list_addons();
 

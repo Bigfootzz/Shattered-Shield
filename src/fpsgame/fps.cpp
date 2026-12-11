@@ -4470,7 +4470,7 @@ namespace game
         if(rpg_radar_social_rect[0] >= 0 && vx >= rpg_radar_social_rect[0] && vx < rpg_radar_social_rect[2] &&
            vy >= rpg_radar_social_rect[1] && vy < rpg_radar_social_rect[3])
         {
-            execute("rpgsocial"); // same as O key: request fresh data + show social window
+            execute("lua_ui_frame_social"); // same as O key: Lua social panel (Dec 11), requests its own data
             return true;
         }
         // Nov 1 frame: zoom buttons (glyphs baked into the art's two small
