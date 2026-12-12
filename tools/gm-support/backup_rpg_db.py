@@ -19,7 +19,7 @@ LOCAL_DIR = ENV("GM_BACKUP_DIR", os.path.join(os.path.dirname(__file__), "backup
 KEEP_DAYS = 30
 
 def ssh(cmd, timeout=120):
-    args = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15"]
+    args = ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15"]
     if KEY: args += ["-i", KEY]
     args += [TARGET, cmd]
     r = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
@@ -46,7 +46,7 @@ def main():
     remote_py = (
         "import sqlite3,os; os.makedirs('%s',exist_ok=True); [os.remove('%s/%s'+x) for x in ('','-wal','-shm') if os.path.exists('%s/%s'+x)];"
         "src=sqlite3.connect('file:%s?mode=ro',uri=True);"
-        "dst=sqlite3.connect('%s/%s'); src.backup(dst); dst.close(); src.close();"
+        "dst=sqlite3.connect('%s/%s'); src.backup(dst); dst.execute('PRAGMA journal_mode=DELETE'); dst.close(); src.close();"
         "c=sqlite3.connect('file:%s/%s?mode=ro',uri=True);"
         "print(c.execute('PRAGMA integrity_check').fetchone()[0]);"
         "print(c.execute('SELECT COUNT(*) FROM characters').fetchone()[0]);"
