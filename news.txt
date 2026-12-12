@@ -1,5 +1,5 @@
-Shattered Shield v0.1.179-test is out!
-- Now powered by the Cube 3 engine.
-- Inventory, character, shop, clan and crafting windows rebuilt in Lua.
-- Clan roster columns aligned, main menus polished.
-- Offline solo mode notice, public master by default.
+Shattered Shield v0.1.180-test is out!
+- Online play now runs on the public VPS master by default. No tailnet needed.
+- Smoother locomotion animation blending, crossfades and footstep events.
+- Editor terrain sculpting, heightmap import and foliage scatter.
+- Glow and shadows settings, focus navigation, tonemapping options.
