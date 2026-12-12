@@ -1,2 +1,2 @@
-Shattered Shield v0.1.189-test is out!
-GM Jarvis: replies ask if that fixed it, CLOSE TICKET button in the support window, tickets auto-close after 3 days with no reply unless Ed is working the bug.
+Shattered Shield v0.1.190-test is out!
+GM Jarvis now answers in real time in the support window: grounded replies or an escalation notice right away, ticket confirmations distinct from GM replies, chat text wraps and the input stays inside its box. Bridge messages are acked and retried so nothing is silently lost.
