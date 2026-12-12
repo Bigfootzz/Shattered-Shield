@@ -816,26 +816,18 @@ namespace game
     int lastinterm = 0;
     bool shownvotes = false;
 
-    // Auto-connect (Dec 3): entering the RPG world connects to the
-    // dedicated server found in the master list, so the friends list and
-    // chat work without opening the server browser and without a
-    // hardcoded address. The world itself stays solo; only the social
-    // layer connects. If the master list has no dedicated server (master
-    // unreachable, or the list has not arrived yet), the client waits a
-    // few seconds for it and then falls back to the local server, so the
-    // player can still play the RPG world offline.
-    static bool rpg_offline_mode = false;
-    // Offline fallback notice (Dec 11, Ed): local solo play is a real
-    // mode (airport/offline), not a silent failure. All ambient mobs
-    // spawn locally incl. forest giants; battlegrounds/chat need the
-    // dedicated server. conoutf "rpg: " prefix routes to System tab.
-    static void rpg_enter_offline()
-    {
-        if(rpg_offline_mode) return;
-        rpg_offline_mode = true;
-        conoutf("rpg: Offline mode: solo play, battlegrounds and chat unavailable");
-    }
+    // Auto-connect (Dec 3; online-only Dec 12, protocol 280):
+    // the dedicated server is found in the master list, so the
+    // account login, friends list and chat work without opening
+    // the server browser and without a hardcoded address. There
+    // is NO local/offline fallback anymore: if the master list
+    // names no dedicated server the client waits a few seconds,
+    // then reports the failure on the login screen and stays
+    // there. The local rpg.db is only an import source (local
+    // characters register into the account on charlist).
     static bool rpg_autoconnect_pending = false;
+    static void rpg_start_autoconnect(); // defined with the account commands below
+    static void rpg_login_error_set(const char *display); // ditto
     static int rpg_autoconnect_start = 0;
     static const int rpg_autoconnect_timeout = 5000; // ms to wait for the master list
 
@@ -859,17 +851,17 @@ namespace game
     {
         // Auto-connect: rpg_autoconnect (menu startup) is waiting for
         // the master list to name the dedicated server. Retry each
-        // frame; fall back to the local server on timeout so the player
-        // is never stuck.
+        // frame; on timeout stay on the login screen with an error
+        // (online-only, protocol 280 — no local fallback).
         if(rpg_autoconnect_pending)
         {
-            if(isconnected()) rpg_autoconnect_pending = false;
+            if(isconnected(false, false)) rpg_autoconnect_pending = false;
             else if(rpg_tryautoconnect()) rpg_autoconnect_pending = false;
             else if(totalmillis - rpg_autoconnect_start > rpg_autoconnect_timeout)
             {
                 rpg_autoconnect_pending = false;
-                localconnect();
-                rpg_enter_offline();
+                rpg_login_error_set("Could not reach the server. Check your connection and try again.");
+                conoutf("rpg: autoconnect timed out, staying on the login screen");
             }
         }
         extern int connectionState;
@@ -2087,28 +2079,26 @@ namespace game
         if(player1 && player1->name[0]) rpg::chararchetype(player1->name, arch, sizeof(arch));
         result(arch);
     });
-    // No-login character registration (v0.1.162, Dec 3, Ed: remove the
-    // sign-in system). There is no account, no password, no recovery
-    // flow. The client is identified by a persistent per-install
+    // Account login (protocol 280, Dec 12): online-only. The
+    // account is the identity (characters owned by
+    // "acct:<username>" server-side); the persistent per-install
     // client id (rpg_clientid.txt in the engine home dir, next to
-    // rpg.db): a random 32-hex string generated once on first run. It
-    // is an identifier, not a secret — it names the install so the
-    // server can tell MY characters from someone else's. It is sent
-    // with N_RPG_HELLO at SERVINFO time and inside every character
-    // request (list/create/delete). The CHARACTER NAME is the unique
-    // key server-side (characters.name PRIMARY KEY): creation checks
-    // it, deletion frees it.
+    // rpg.db, a random 32-hex string generated once on first run)
+    // is only an identifier naming pre-account local rows so the
+    // server can transfer/import them into the account. It is
+    // sent with N_RPG_HELLO at SERVINFO time, inside N_RPG_LOGIN,
+    // and inside every character request. The CHARACTER NAME is
+    // the unique key server-side (characters.name PRIMARY KEY):
+    // creation checks it, deletion frees it.
     //
-    // Routing: while the client has a server link (isconnected(): an
-    // ENet peer, or the local listen server), list/create/delete go
-    // to the SERVER over direct packets (pre-N_CONNECT, same pattern
-    // the old salt exchange used — addmsg drops pre-N_CONNECT
-    // messages) and the server's registry is the authority. Replies
-    // are async: the handlers below populate the rpg_char* aliases
-    // and drive the menu (the guis re-evaluate every frame, so new
-    // aliases refresh the cards). With NO server link (offline,
-    // master unreachable, before auto-connect lands), the same
-    // commands use the LOCAL rpg.db directly, exactly as before.
+    // Routing: list/create/delete/enter require a remote server
+    // link AND a logged-in account, over direct packets
+    // (pre-N_CONNECT safe — addmsg drops pre-N_CONNECT messages).
+    // Replies are async: the handlers below populate the
+    // rpg_char* aliases and drive the menu. There is no local
+    // fallback: offline or logged out, the commands set
+    // rpg_loginerror and stay on the login/main screens. The
+    // local rpg.db is only an import source.
     static string rpg_clientid_buf = "";
     static bool rpg_clientid_loaded = false;
 
@@ -2154,36 +2144,264 @@ namespace game
         return rpg_clientid_buf;
     }
 
-    // Send N_RPG_HELLO: register this install's client id with the
-    // server before N_CONNECT (direct packet: N_CONNECT has not been
-    // sent yet, so addmsg would drop it).
-    static void rpg_charlist_server();
-    static void rpg_send_create(const char *name, const char *arch, const char *model);
-    // Create submitted while autoconnect was still in flight (Ed,
-    // Dec 12: PLAY/Create before the background connect finished took
-    // the local path, then nothing re-asked the server once it
-    // connected -- the list only appeared after the disconnect kick
-    // dropped him back to the local list). Queued here, sent on HELLO.
-    static bool rpg_create_queued = false;
-    static string rpg_create_queued_name = "";
-    static string rpg_create_queued_arch = "";
-    static string rpg_create_queued_model = "";
-    void rpg_send_hello()
+    // --- account login (protocol 280, Dec 12): online-only ---
+    // The server account is the identity; characters are owned by
+    // "acct:<username>" server-side. The remembered session token
+    // lives in rpg_account.txt (username + token, engine home dir
+    // next to rpg_clientid.txt) and auto-logs-in on every HELLO,
+    // including the battleground redirect reconnect. Aliases for
+    // the menus: rpg_loggedin (0/1), rpg_accountname,
+    // rpg_loginerror (display text, "" = none),
+    // rpg_resetcode_shown (plain reset code after create/reset,
+    // "" otherwise). The local rpg.db is only an import source:
+    // charlist sends local rows for the server to register into
+    // the account, and create/delete mirror locally for the
+    // model lookup. No local list/create/delete/enter fallback.
+    static string rpg_account_name = "";
+    static string rpg_account_token = "";
+    static bool rpg_account_loggedin = false;
+    static bool rpg_account_loaded = false;
+    static bool rpg_login_pending = false;
+
+    static void rpg_account_aliases()
     {
-        if(!isconnected()) return;
+        defformatstring(cmd)("alias rpg_loggedin %d", rpg_account_loggedin ? 1 : 0); execute(cmd);
+        defformatstring(an)("alias rpg_accountname (concatword \"%s\")", rpg_account_name); execute(an);
+    }
+    // Display text only: callers pass fixed literals (never wire
+    // text), so the CubeScript string is safe by construction.
+    static void rpg_login_error_set(const char *display)
+    {
+        defformatstring(cmd)("alias rpg_loginerror \"%s\"", display ? display : ""); execute(cmd);
+    }
+    static void rpg_resetcode_alias(const char *code)
+    {
+        // Reset codes are [0-9A-F-] by construction; validate
+        // anyway before putting wire text into CubeScript.
+        bool valid = code && code[0];
+        if(valid) for(const char *c = code; *c; c++)
+            if(!((*c >= '0' && *c <= '9') || (*c >= 'A' && *c <= 'F') || *c == '-')) valid = false;
+        defformatstring(cmd)("alias rpg_resetcode_shown (concatword \"%s\")", valid ? code : ""); execute(cmd);
+    }
+    static void rpg_account_load()
+    {
+        if(rpg_account_loaded) return;
+        rpg_account_loaded = true;
+        const char *p = findfile("rpg_account.txt", "w");
+        if(p && p[0])
+        {
+            FILE *f = fopen(p, "r");
+            if(f)
+            {
+                char user[64] = "", token[128] = "";
+                if(fgets(user, sizeof(user), f) && fgets(token, sizeof(token), f))
+                {
+                    int n = (int)strlen(user);
+                    while(n > 0 && (user[n-1] == '\n' || user[n-1] == '\r' || user[n-1] == ' ' || user[n-1] == '\t')) user[--n] = '\0';
+                    n = (int)strlen(token);
+                    while(n > 0 && (token[n-1] == '\n' || token[n-1] == '\r' || token[n-1] == ' ' || token[n-1] == '\t')) token[--n] = '\0';
+                    bool uvalid = strlen(user) >= 3 && strlen(user) <= 24;
+                    for(const char *c = user; uvalid && *c; c++)
+                        uvalid = (*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9') || *c == '_';
+                    bool tvalid = strlen(token) == 64;
+                    for(const char *c = token; tvalid && *c; c++)
+                        tvalid = (*c >= '0' && *c <= '9') || (*c >= 'a' && *c <= 'f');
+                    if(uvalid) copystring(rpg_account_name, user, sizeof(rpg_account_name));
+                    if(uvalid && tvalid) copystring(rpg_account_token, token, sizeof(rpg_account_token));
+                }
+                fclose(f);
+            }
+        }
+        rpg_account_aliases();
+        rpg_login_error_set("");
+        rpg_resetcode_alias("");
+    }
+    static void rpg_account_save()
+    {
+        const char *p = findfile("rpg_account.txt", "w");
+        if(!p || !p[0]) return;
+        FILE *w = fopen(p, "w");
+        if(w) { fprintf(w, "%s\n%s\n", rpg_account_name, rpg_account_token); fclose(w); }
+    }
+    static void rpg_account_forget_token()
+    {
+        rpg_account_token[0] = '\0';
+        const char *p = findfile("rpg_account.txt", "w");
+        if(p && p[0]) remove(p);
+    }
+    static void rpg_charlist_server();
+    static void rpg_clear_server_cache(); // defined with the charlist cache below
+    // Send N_RPG_LOGIN (direct packet: pre-N_CONNECT safe, and
+    // logout also works in-world). Returns false with the login
+    // error alias set when there is no server link.
+    static bool rpg_send_login(int mode, const char *user, const char *secret, const char *extra)
+    {
+        if(rpg_login_pending) return false;
+        if(!isconnected(false, false))
+        {
+            rpg_login_error_set("Connecting to the server, try again in a moment.");
+            rpg_start_autoconnect();
+            execute("showgui login");
+            return false;
+        }
+        rpg_login_pending = true;
+        packetbuf p(MAXTRANS, ENET_PACKET_FLAG_RELIABLE);
+        putint(p, N_RPG_LOGIN);
+        putint(p, mode);
+        sendstring(user ? user : "", p);
+        sendstring(secret ? secret : "", p);
+        sendstring(extra ? extra : "", p);
+        sendstring(rpg_clientid(), p);
+        sendclientpacket(p.finalize(), 1);
+        return true;
+    }
+    // LOGINOK reply. Empty token = logout ack. bgredirect: the
+    // redirect re-enter (client.cpp) owns the screen, no menu gui.
+    void rpg_on_loginok(const char *username, const char *token, const char *resetcode, bool bgredirect)
+    {
+        rpg_login_pending = false;
+        rpg_login_error_set("");
+        if(!token || !token[0])
+        {
+            rpg_account_loggedin = false;
+            rpg_clear_server_cache();
+            rpg_account_forget_token();
+            rpg_resetcode_alias("");
+            rpg_account_aliases();
+            conoutf("rpg: logged out");
+            if(rpg_introsent()) { disconnect(); localdisconnect(); }
+            execute("showgui login");
+            return;
+        }
+        rpg_account_loggedin = true;
+        if(username && username[0]) copystring(rpg_account_name, username, sizeof(rpg_account_name));
+        copystring(rpg_account_token, token, sizeof(rpg_account_token));
+        rpg_account_save();
+        rpg_account_aliases();
+        conoutf("rpg: logged in as %s", rpg_account_name);
+        rpg_clear_server_cache(); // never show a previous account's list
+        // Fetch the account's characters (also imports local rows
+        // into the account server-side) so select is ready.
+        rpg_charlist_server();
+        if(bgredirect) return;
+        if(resetcode && resetcode[0])
+        {
+            rpg_resetcode_alias(resetcode);
+            execute("showgui resetcode");
+        }
+        else
+        {
+            rpg_resetcode_alias("");
+            if(!rpg_introsent()) execute("showgui main");
+        }
+    }
+    // LOGINFAIL reply: reason is a code, mapped to fixed display
+    // text here (wire text never reaches CubeScript).
+    void rpg_on_loginfaill(const char *reason, bool bgredirect)
+    {
+        rpg_login_pending = false;
+        if(rpg_account_loggedin && reason && !strcmp(reason, "alreadyconnected")) return; // duplicate attempt race
+        rpg_account_loggedin = false;
+        const char *display = "Login failed. Try again.";
+        if(reason)
+        {
+            if(!strcmp(reason, "badusername")) display = "Username must be 3-24 letters, numbers or underscores.";
+            else if(!strcmp(reason, "weakpassword")) display = "Password must be at least 6 characters.";
+            else if(!strcmp(reason, "usertaken")) display = "That username is taken.";
+            else if(!strcmp(reason, "badcredentials")) display = "Wrong username or password.";
+            else if(!strcmp(reason, "badtoken")) display = "Your saved login expired. Log in again.";
+            else if(!strcmp(reason, "badresetcode")) display = "That reset code is not valid.";
+            else if(!strcmp(reason, "ratelimited")) display = "Too many attempts. Wait a minute and try again.";
+            else if(!strcmp(reason, "notloggedin")) display = "Log in to your account first.";
+            else if(!strcmp(reason, "alreadyconnected")) display = "Already logged in.";
+            else if(!strcmp(reason, "servererror")) display = "The server could not process the login. Try again.";
+        }
+        if(reason && (!strcmp(reason, "badtoken") || !strcmp(reason, "notloggedin")))
+            rpg_account_forget_token(); // dead token: stop auto-trying it
+        rpg_account_aliases();
+        rpg_login_error_set(display);
+        conoutf("rpg: login refused: %s", display);
+        if(bgredirect || !rpg_introsent()) execute("showgui login");
+    }
+    ICOMMAND(rpg_login, "ss", (char *user, char *pass),
+    {
+        rpg_account_load();
+        if(rpg_account_loggedin) { execute("showgui main"); return; }
+        if(!user || !user[0] || !pass || !pass[0])
+        {
+            rpg_login_error_set("Enter your username and password.");
+            execute("showgui login");
+            return;
+        }
+        rpg_login_error_set("");
+        rpg_send_login(0, user, pass, "");
+    });
+    ICOMMAND(rpg_createaccount, "ss", (char *user, char *pass),
+    {
+        rpg_account_load();
+        if(rpg_account_loggedin) { execute("showgui main"); return; }
+        if(!user || !user[0] || !pass || !pass[0])
+        {
+            rpg_login_error_set("Choose a username and password.");
+            execute("showgui login");
+            return;
+        }
+        rpg_login_error_set("");
+        rpg_send_login(1, user, pass, "");
+    });
+    ICOMMAND(rpg_resetpassword, "sss", (char *user, char *code, char *newpass),
+    {
+        rpg_account_load();
+        if(!user || !user[0] || !code || !code[0] || !newpass || !newpass[0])
+        {
+            rpg_login_error_set("Enter your username, reset code and a new password.");
+            execute("showgui login");
+            return;
+        }
+        rpg_login_error_set("");
+        rpg_send_login(3, user, code, newpass);
+    });
+    ICOMMAND(rpg_logout, "", (),
+    {
+        rpg_account_load();
+        if(isconnected(false, false) && rpg_account_loggedin)
+        {
+            // Server revokes the token and acks with LOGINOK +
+            // empty token; the handler clears the saved token,
+            // disconnects if in-world, and shows the login gui.
+            rpg_send_login(4, rpg_account_name, rpg_account_token, "");
+            return;
+        }
+        // Not connected/logged in: forget the remembered token
+        // locally (the server copy expires on its own).
+        rpg_account_loggedin = false;
+        rpg_account_forget_token();
+        rpg_resetcode_alias("");
+        rpg_account_aliases();
+        rpg_login_error_set("");
+        execute("showgui login");
+    });
+
+    // Send N_RPG_HELLO: register this install's client id with the
+    // server before N_CONNECT (direct packet: N_CONNECT has not
+    // been sent yet, so addmsg would drop it), then auto-login
+    // with the remembered token when one is saved. No character
+    // list is requested until LOGINOK. Returns true when a token
+    // login was sent (the BG redirect waits for its LOGINOK).
+    bool rpg_send_hello()
+    {
+        if(!isconnected()) return false;
         packetbuf p(MAXTRANS, ENET_PACKET_FLAG_RELIABLE);
         putint(p, N_RPG_HELLO);
         sendstring(rpg_clientid(), p);
         sendclientpacket(p.finalize(), 1);
-        // Always fetch the server character list on connect, so the
-        // select screen is correct whenever PLAY is clicked -- before,
-        // during, or after the background autoconnect.
-        rpg_charlist_server();
-        if(rpg_create_queued)
-        {
-            rpg_create_queued = false;
-            rpg_send_create(rpg_create_queued_name, rpg_create_queued_arch, rpg_create_queued_model);
-        }
+        if(!isconnected(false, false)) return false; // local listen server: no account flow
+        rpg_account_load();
+        rpg_account_aliases();
+        if(rpg_account_name[0] && rpg_account_token[0] && !rpg_account_loggedin)
+            return rpg_send_login(2, rpg_account_name, rpg_account_token, "");
+        if(!rpg_account_loggedin && !rpg_introsent()) execute("showgui login");
+        return false;
     }
 
     // --- character select aliases (shared by the local + server paths) ---
@@ -2206,6 +2424,7 @@ namespace game
     static char rpg_server_archs[3][32];
     static char rpg_server_models[3][64];
     static int rpg_server_n = 0;
+    static void rpg_clear_server_cache() { rpg_server_n = 0; }
     static bool rpg_charlist_pending = false;
     // Pending server create: the name/model the reply belongs to, so
     // the success path can mirror the character into the local DB
@@ -2218,19 +2437,22 @@ namespace game
     static string rpg_delete_pending_name = "";
     static bool rpg_delete_pending = false;
 
-    static void rpg_charlist_local()
+    // Online-only (protocol 280): no local character list. The
+    // select screen shows the account's server list, or empty.
+    static void rpg_charlist_empty()
     {
         char names[3][64]; int levels[3]; char archs[3][32]; char models[3][64];
         loopi(3) { names[i][0] = '\0'; levels[i] = 0; archs[i][0] = '\0'; models[i][0] = '\0'; }
-        int n = rpg::charlist(names, levels, archs, models, 3);
-        rpg_setcharlist(names, levels, archs, models, n);
+        rpg_setcharlist(names, levels, archs, models, 0);
     }
 
-    // Server character list: client id + our local character names
-    // (\x1f-separated) so the server can claim pre-removal legacy rows
-    // for this client. Direct packet (pre-N_CONNECT safe).
+    // Server character list: client id + our local character
+    // details (\x1f-separated) so the server can import local
+    // rows into the account / claim legacy rows for it. Direct
+    // packet (pre-N_CONNECT safe). Login required.
     static void rpg_charlist_server()
     {
+        if(!rpg_account_loggedin || !isconnected(false, false)) { rpg_charlist_empty(); return; }
         char names[3][64]; int levels[3]; int xps[3]; int coppers[3]; int embers[3]; char archs[3][32]; char models[3][64]; char hotbars[3][128];
         loopi(3) { names[i][0] = '\0'; levels[i] = 0; xps[i] = 0; coppers[i] = 0; embers[i] = 0; archs[i][0] = '\0'; models[i][0] = '\0'; hotbars[i][0] = '\0'; }
         int n = rpg::charlist_details(names, levels, xps, coppers, embers, archs, models, hotbars, 3);
@@ -2280,16 +2502,32 @@ namespace game
         sendclientpacket(p.finalize(), 1);
     }
 
-    // Disconnect while a menu request was in flight: unblock the
-    // select/create screens with the local list instead of leaving
-    // "Contacting server..." up until the next PLAY click.
-    void rpg_menu_disconnected()
+    // Disconnect: clear menu request state and the account
+    // session (the remembered token stays for auto-login on the
+    // next connect). Online-only: no local list to fall back to,
+    // so a dropped logged-in session returns to the login screen
+    // and retries the autoconnect once (token login lands back
+    // on main). A battleground redirect keeps the session state:
+    // the token re-login on the new server continues it.
+    void rpg_menu_disconnected(bool bgredirect)
     {
         rpg_charlist_pending = false;
         rpg_create_pending = false;
-        rpg_create_queued = false;
+        rpg_delete_pending = false;
+        rpg_login_pending = false;
         execute("alias rpg_charlist_pending 0");
-        rpg_charlist_local();
+        rpg_server_n = 0;
+        rpg_charlist_empty();
+        if(bgredirect) return;
+        bool wasloggedin = rpg_account_loggedin;
+        rpg_account_loggedin = false;
+        rpg_account_aliases();
+        if(wasloggedin)
+        {
+            rpg_login_error_set("Connection lost. Reconnecting...");
+            execute("showgui login");
+            if(!isconnected(true, false)) rpg_start_autoconnect();
+        }
     }
 
     // Server character-list reply: payload is one
@@ -2348,7 +2586,8 @@ namespace game
     // refused with reason ("not available" / "slots full"). Drives
     // the menu: success lands on character select, refusal on the
     // create-failed screen with the reason. A success also mirrors
-    // the character into the local DB (solo fallback).
+    // the character into the local DB (import source / model
+    // lookup cache only — the account row is the authority).
     void rpg_on_charcreateres(int ok, const char *reason)
     {
         // Ignore a reply with no request in flight (stray/duplicate).
@@ -2369,6 +2608,7 @@ namespace game
             const char *display = "This name is not available, or all 3 character slots are full.";
             if(reason && !strcmp(reason, "not available")) display = "This name is not available.";
             else if(reason && !strcmp(reason, "slots full")) display = "All 3 character slots are full.";
+            else if(reason && !strcmp(reason, "not logged in")) display = "Log in to your account first.";
             defformatstring(ec)("alias rpg_createerror \"%s\"", display); execute(ec);
             rpg_create_pending_name[0] = '\0'; rpg_create_pending_arch[0] = '\0'; rpg_create_pending_model[0] = '\0';
             conoutf("rpg: character creation refused: %s", display);
@@ -2391,14 +2631,17 @@ namespace game
         execute("rpg_charlist");
     }
 
-    ICOMMAND(rpg_autoconnect, "", (),
+    static void rpg_start_autoconnect()
     {
-        // No-login startup connect (v0.1.162): fetch the master list
-        // and connect to the dedicated server when it names one. The
-        // updateworld retry re-tries each frame and falls back to the
-        // local server on timeout, so the player is never stuck.
-        // Called from the main menu at startup (data/menus/main.cfg).
-        if(isconnected()) return;
+        // Startup connect: fetch the master list and connect to
+        // the dedicated server when it names one. The updateworld
+        // retry re-tries each frame; on timeout the login screen
+        // shows the error (online-only, no local fallback).
+        // Called from the main menu at startup (data/menus/main.cfg)
+        // and after a dropped session / offline login attempt.
+        rpg_account_load();
+        rpg_account_aliases();
+        if(isconnected(false, false) || rpg_autoconnect_pending) return;
         // Public-master migration (Dec 11): installs that saved the old
         // tailnet mastername would never reach the master off-tailnet.
         // Rewrite exactly that stale value to the public default; any
@@ -2411,28 +2654,29 @@ namespace game
             rpg_autoconnect_pending = true;
             rpg_autoconnect_start = totalmillis;
         }
-    });
+    }
+    ICOMMAND(rpg_autoconnect, "", (), { rpg_start_autoconnect(); });
     ICOMMAND(rpg_charlist, "", (),
     {
-        // Server link up: ask the server for MY characters (it is the
-        // authority there). No link: the local DB list (solo/offline).
-        // Server replies are async (rpg_on_charlistres refreshes the
-        // aliases); the local path fills them synchronously.
-        if(isconnected()) rpg_charlist_server();
-        else if(rpg_autoconnect_pending || isconnected(true, false))
+        // Online-only (protocol 280): the account's server list,
+        // or nothing. Logged out / offline sets the login error
+        // and shows an empty list; the caller owns the gui (the
+        // PLAY button follows with showgui characters, and the
+        // login screen is where a logged-out player belongs).
+        if(rpg_account_loggedin && isconnected(false, false)) rpg_charlist_server();
+        else if(rpg_autoconnect_pending || rpg_login_pending || isconnected(true, false))
         {
-            // Background connect still in flight: show "Contacting
-            // server..." and let the HELLO-time fetch fill the list.
-            // The local list here was the Dec 12 bug: it stuck on
-            // screen after the server connected, because nothing
-            // re-requested the server list.
+            // Connect/login still in flight: show "Contacting
+            // server..."; LOGINOK fetches the list.
             rpg_charlist_pending = true;
             execute("alias rpg_charlist_pending 1");
+            rpg_charlist_empty();
         }
         else
         {
             execute("alias rpg_charlist_pending 0");
-            rpg_charlist_local();
+            rpg_charlist_empty();
+            rpg_login_error_set(isconnected(false, false) ? "Log in to your account first." : "Not connected to the server.");
         }
     });
     ICOMMAND(rpg_createchar, "ss", (char *name, char *model),
@@ -2470,41 +2714,31 @@ namespace game
             execute("showgui charcreatefailed");
             return;
         }
-        if(isconnected())
+        if(!rpg_account_loggedin || !isconnected(false, false))
         {
-            // Server-side create: the server checks the name against
-            // its player database ("not available" when taken) and
-            // registers the character. Async: rpg_on_charcreateres
-            // drives the menu. Direct packet (pre-N_CONNECT safe).
-            rpg_send_create(name, archbuf, model);
+            // Online-only: no local creation. Stay on login/main.
+            defformatstring(cmd)("alias rpg_createok 0"); execute(cmd);
+            rpg_login_error_set(isconnected(false, false) ? "Log in to your account first." : "Not connected to the server.");
+            if(!isconnected(false, false)) rpg_start_autoconnect();
+            execute("showgui login");
             return;
         }
-        if(rpg_autoconnect_pending || isconnected(true, false))
-        {
-            // Connect still in flight: queue for the HELLO flush
-            // instead of creating locally (which the server list
-            // would then hide, and a mirrored name would refuse).
-            copystring(rpg_create_queued_name, name, sizeof(rpg_create_queued_name));
-            copystring(rpg_create_queued_arch, archbuf, sizeof(rpg_create_queued_arch));
-            copystring(rpg_create_queued_model, model ? model : "", sizeof(rpg_create_queued_model));
-            rpg_create_queued = true;
-            return;
-        }
-        // Offline: create in the local DB (name PRIMARY KEY refuses
-        // a taken name) and navigate synchronously.
-        int ok = rpg::charcreate(name, archbuf, model) ? 1 : 0;
-        defformatstring(cmd)("alias rpg_createok %d", ok); execute(cmd);
-        if(ok) execute("rpg_charlist; showgui characters");
-        else
-        {
-            execute("alias rpg_createerror \"This name is not available, or all 3 character slots are full.\"");
-            execute("showgui charcreatefailed");
-        }
+        // Server-side create: the server checks the name against
+        // its player database ("not available" when taken) and
+        // registers the character under the account. Async:
+        // rpg_on_charcreateres drives the menu. Direct packet
+        // (pre-N_CONNECT safe).
+        rpg_send_create(name, archbuf, model);
     });
     ICOMMAND(rpg_deletechar, "s", (char *name),
     {
         if(!name || !name[0]) return;
-        if(isconnected())
+        if(!rpg_account_loggedin || !isconnected(false, false))
+        {
+            // Online-only: never delete the local row as a fallback.
+            rpg_login_error_set(isconnected(false, false) ? "Log in to your account first." : "Not connected to the server.");
+            return;
+        }
         {
             // Server-side delete: the server removes the character
             // from its database, so the name becomes available again.
@@ -2517,18 +2751,24 @@ namespace game
             sendstring(name, p);
             sendstring(rpg_clientid(), p);
             sendclientpacket(p.finalize(), 1);
-            return;
         }
-        rpg::chardelete(name);
     });
     // ENTER WORLD: set name to the character, connect (local or server alias), load rpg_01
     ICOMMAND(rpg_enterworld, "s", (char *name),
     {
         if(!name || !name[0]) return;
-        // No-login (v0.1.162): entering the world no longer needs an
-        // account. The server checks the character name against the
-        // requesting client id at N_CONNECT (owned, claimable, or new)
-        // and refuses a name owned by another player.
+        // Account login (protocol 280): entering requires a
+        // remote server link and a logged-in account; the server
+        // checks the character against the account at N_CONNECT
+        // and refuses another player's character. Online-only:
+        // no local fallback, stay on the login screen.
+        if(!rpg_account_loggedin || !isconnected(false, false))
+        {
+            rpg_login_error_set(isconnected(false, false) ? "Log in to your account first." : "Not connected to the server.");
+            if(!isconnected(false, false)) rpg_start_autoconnect();
+            execute("showgui login");
+            return;
+        }
         diaglog("rpg_enterworld(%s): entry", name);
         // Presentation-cache reset (Nov 15, Note 113 phantom cape): the
         // vwep/armor/cape maps survive a character switch, so the client
@@ -2555,7 +2795,13 @@ namespace game
         // to the matching index before entering.
         {
             char modeldir[64]; modeldir[0] = '\0';
-            if(rpg::charmodel(cname, modeldir, sizeof(modeldir)) && modeldir[0])
+            // Model dir: the account server list first (the
+            // authority; a character created on another install
+            // has no local row), local DB as the import cache.
+            loopi(3) if(i < rpg_server_n && !strcmp(rpg_server_names[i], cname))
+                copystring(modeldir, rpg_server_models[i], sizeof(modeldir));
+            if(!modeldir[0]) rpg::charmodel(cname, modeldir, sizeof(modeldir));
+            if(modeldir[0])
             {
                 int idx = rpg_modelidx(modeldir);
                 // Separate-model rule (Ed, Nov 15): only set playermodel
@@ -2569,16 +2815,11 @@ namespace game
             }
             diaglog("rpg_enterworld: charmodel modeldir='%s' playermodel=%d", modeldir, playermodel);
         }
-        // Auto-connect (Dec 3): the dedicated server is found in the
-        // master list, not hardcoded. Falls back to local (solo) when the
-        // list has no dedicated server, so entering the world never fails
-        // for want of a server. (Oct 21, Ed's call: the Server text field
-        // was removed from the select screen; this replaces the local-only
-        // connect that stood in its place.)
-        if(!isconnected() && !rpg_tryautoconnect()) { localconnect(); rpg_enter_offline(); }
-        // N_CONNECT (sendintro) was deferred at SERVINFO until a
-        // character was chosen; send it now. (No-login v0.1.162: the
-        // deferral is no longer about a login, just about the pick.)
+        // Online-only (protocol 280): the gate above already
+        // required the remote link + account, so there is no
+        // autoconnect/local fallback here.
+        // N_CONNECT (sendintro) was deferred at SERVINFO until
+        // login + character pick; send it now.
         if(!rpg_introsent()) sendintro();
         diaglog("rpg_enterworld: connected, calling changemap(rpg_01)");
         // Stronger gate (Oct 26, Ed): ENTER WORLD always loads RPG play.

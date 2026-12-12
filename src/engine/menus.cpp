@@ -757,6 +757,42 @@ void guikeyfield(char *var, int *maxlength, char *onchange)
     if(result) updateval(var, result, onchange);
 }
 
+// Field with display width (FONTW at current text scale) decoupled
+// from maxlength, so a compact panel column does not cap the value.
+void guifieldw(char *var, int *maxlength, float *width, char *onchange)
+{
+    if(!cgui) return;
+    const char *initval = getsval(var);
+    char *result = cgui->fieldw(var, GUI_BUTTON_COLOR, *maxlength ? *maxlength : 12, *width, initval);
+    if(result) updateval(var, result, onchange);
+}
+// Masked password field: display dots, real value preserved in var.
+void guipasswordfield(char *var, int *maxlength, float *width, char *onchange)
+{
+    if(!cgui) return;
+    const char *initval = getsval(var);
+    char *result = cgui->passwordfield(var, GUI_BUTTON_COLOR, *maxlength ? *maxlength : 12, *width, initval);
+    if(result) updateval(var, result, onchange);
+}
+// Panel button: framed inside its layout box, fractional minwidth
+// (see gui::buttonpanel). fillcolor 0 = dark secondary.
+void guibuttonpanel(char *name, char *action, float *minwidth, int *fillcolor, int *color)
+{
+    if(!cgui) return;
+    int ret = cgui->buttonpanel(name, *color ? *color : GUI_BUTTON_COLOR, *minwidth, *fillcolor);
+    if(ret&G3D_UP)
+    {
+        updatelater.add().schedule(action[0] ? action : name);
+        if(shouldclearmenu) clearlater = true;
+    }
+    else if(ret&G3D_ROLLOVER)
+    {
+        alias("guirollovername", name);
+        alias("guirolloveraction", action);
+        alias("guirolloveranyaction", action);
+    }
+}
+
 //use text<action> to do more...
 
 
@@ -920,6 +956,9 @@ COMMAND(guibitfield, "ssis");
 COMMAND(guicheckbox, "ssffs");
 COMMAND(guitab, "s");
 COMMAND(guifield, "sis");
+COMMAND(guifieldw, "sifs");
+COMMAND(guipasswordfield, "sifs");
+COMMAND(guibuttonpanel, "ssfii");
 COMMAND(guikeyfield, "sis");
 COMMAND(guieditor, "siii");
 COMMAND(guicolor, "i");

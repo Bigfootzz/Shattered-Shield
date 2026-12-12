@@ -517,6 +517,13 @@ struct gui : g3d_gui
         return ret;
     }
     int button(const char *text, int color, const char *icon, int minwidth, bool framed, int fillcolor = 0, bool clickable = true, const char *subtext = NULL, int subcolor = 0) { autotab(); return button_(text, color, icon, clickable, false, minwidth, framed, fillcolor, subtext, subcolor); }
+    // Panel button (account/menu rework): framed, but the frame sits
+    // INSIDE the layout box (legacy framed buttons draw it 1 FONTW
+    // left of the box, so a full-width button could never align both
+    // edges with its panel column) and minwidth is fractional so the
+    // frame can be an exact panel-column width. Text is padded by
+    // the same 1 FONTW inside the frame.
+    int buttonpanel(const char *text, int color, float minwidth, int fillcolor = 0) { autotab(); return button_(text, color, NULL, true, false, minwidth, true, fillcolor, NULL, 0, true); }
     int title (const char *text, int color, const char *icon, int minwidth) { autotab(); return button_(text, color, icon, false, true, minwidth); }
     ///RR
     void separator() { autotab(); line_(FONTH/3); }
@@ -876,15 +883,27 @@ struct gui : g3d_gui
     {
         return field_(name, color, length, height, initval, initmode, FIELDEDIT);
     }
+    // Display width decoupled from maxlength (displayw in FONTW at the
+    // current text scale; 0 = legacy maxlength-wide box), and the
+    // masked password variant (editor draws dots, value preserved).
+    char *fieldw(const char *name, int color, int length, float displayw, const char *initval, int initmode)
+    {
+        return field_(name, color, length, 0, initval, initmode, FIELDEDIT, false, displayw);
+    }
+    char *passwordfield(const char *name, int color, int length, float displayw, const char *initval, int initmode)
+    {
+        return field_(name, color, length, 0, initval, initmode, FIELDEDIT, true, displayw);
+    }
 
     char *keyfield(const char *name, int color, int length, int height, const char *initval, int initmode)
     {
         return field_(name, color, length, height, initval, initmode, FIELDKEY);
     }
 
-    char *field_(const char *name, int color, int length, int height, const char *initval, int initmode, int fieldtype = FIELDEDIT)
+    char *field_(const char *name, int color, int length, int height, const char *initval, int initmode, int fieldtype = FIELDEDIT, bool masked = false, float displayw = 0)
     {
         editor *e = useeditor(name, initmode, false, initval); // generate a new editor if necessary
+        e->masked = masked;
         if(layoutpass)
         {
             if(initval && e->mode==EDITORFOCUSED && (e!=currentfocus() || fieldmode == FIELDSHOW))
@@ -894,7 +913,7 @@ struct gui : g3d_gui
             e->linewrap = (length<0);
             e->maxx = (e->linewrap) ? -1 : length;
             e->maxy = (height<=0)?1:-1;
-            e->pixelwidth = abs(length)*FONTW;
+            e->pixelwidth = displayw > 0 ? int(displayw*FONTW) : abs(length)*FONTW;
             if(e->linewrap && e->maxy==1)
             {
                 int temp;
@@ -1262,7 +1281,7 @@ struct gui : g3d_gui
     }
 
     // RR -> Minimum width
-    int button_(const char *rawText, int color, const char *icon, bool clickable, bool center, int minwidth, bool framed = false, int fillcolor = 0, const char *subtext = NULL, int subcolor = 0)
+    int button_(const char *rawText, int color, const char *icon, bool clickable, bool center, float minwidth, bool framed = false, int fillcolor = 0, const char *subtext = NULL, int subcolor = 0, bool panel = false)
     {
         // RR: Try to find a translation
         const char *text = rawText[0] == 't' && rawText[1] == ':' ? getTranslation((rawText+2)) : rawText;
@@ -1280,7 +1299,7 @@ struct gui : g3d_gui
         // RR: Calculate minimum width
         if(minwidth)
         {
-            w = max(w, minwidth * text_width(" "));
+            w = max(w, int(minwidth * text_width(" ")));
         }
         ///RR
 
@@ -1299,9 +1318,14 @@ struct gui : g3d_gui
         if(subtext) w = max(w, text_width(subtext) + FONTW/2);
         if(visible())
         {
-            bool hit = ishit(w + 2*fpad, bh, curx - fpad, cury);
+            bool hit = ishit(w + 2*fpad, bh, panel ? curx : curx - fpad, cury);
             if(hit && clickable && !fillcolor) color = 0xFF0000;
-            int x = curx;
+            int x = panel ? curx + fpad : curx;
+            // Panel buttons center their label in the frame (Dec 12,
+            // Ed: menu buttons were not centered). w is the text box
+            // width (minwidth may exceed the label), so offset by
+            // half the slack; icon buttons keep left alignment.
+            if(panel && text && !icon) x += max(0, (w - text_width(text))/2);
             if(isvertical() && center) x += (xsize-w)/2;
 
             if(framed)
@@ -1317,7 +1341,7 @@ struct gui : g3d_gui
                 // texture (font atlas, mostly transparent) and render
                 // invisible — the first version of this frame drew nothing.
                 // Same wrap as background() elsewhere in this file.
-                int fx = x - fpad, fy = cury + 1, fw = w + 2*fpad, fh = bh - 2;
+                int fx = panel ? curx : x - fpad, fy = cury + 1, fw = w + 2*fpad, fh = bh - 2;
                 glDisable(GL_TEXTURE_2D);
                 notextureshader->set();
                 if(fillcolor)

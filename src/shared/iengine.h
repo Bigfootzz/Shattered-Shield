@@ -663,6 +663,13 @@ struct g3d_gui
     virtual void column(int col) = 0;
     virtual char *keyfield(const char *name, int color, int length, int height = 0, const char *initval = NULL, int initmode = EDITORFOCUSED) = 0;
     virtual char *field(const char *name, int color, int length, int height = 0, const char *initval = NULL, int initmode = EDITORFOCUSED) = 0;
+    // Account/menu rework: display-width fields, masked password field
+    // (dots drawn, real value preserved), panel button (frame inside
+    // its layout box, fractional minwidth). Defaults keep other
+    // implementers working; the real gui overrides all three.
+    virtual char *fieldw(const char *name, int color, int length, float displayw, const char *initval = NULL, int initmode = EDITORFOCUSED) { return field(name, color, length, 0, initval, initmode); }
+    virtual char *passwordfield(const char *name, int color, int length, float displayw, const char *initval = NULL, int initmode = EDITORFOCUSED) { return field(name, color, length, 0, initval, initmode); }
+    virtual int buttonpanel(const char *text, int color, float minwidth, int fillcolor = 0) { return button(text, color, NULL, int(minwidth), true, fillcolor); }
     virtual void textbox(const char *text, int width, int height, int color = 0xFFFFFF) = 0;
     virtual bool mergehits(bool on) = 0;
     virtual bool nopressed(bool on) = 0;

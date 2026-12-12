@@ -786,17 +786,22 @@ enum
     // recipe) — no new packet per list, and no fixed-size arrays.
     N_RPG_SOCREQ, // c->s: social data request (kind int, arg string)
     N_RPG_SOCSYNC, // s->c: social data sync (kind int, payload string)
-    // MMO phase 2 (Nov 27): account login, before character select.
-    // REMOVED in v0.1.162 (Dec 3, Ed: remove the sign-in system). The
-    // enum values are KEPT so no later wire value moves; no code sends
-    // them and no handler reads them (server ignores them, client
-    // never sends them). See N_RPG_HELLO / N_RPG_CHARLIST /
-    // N_RPG_CHARCREATE / N_RPG_CHARDELETE for the replacement.
+    // Account login (protocol 280, Dec 12): online-only accounts,
+    // reusing the v0.1.162-removed LOGIN wire values so no later
+    // value moves. LOGIN c->s: mode int, username, secret, extra,
+    // clientid strings. Modes: 0 login (secret=password), 1 create
+    // account (secret=password), 2 token login (secret=token),
+    // 3 reset (secret=reset code, extra=new password), 4 logout
+    // (secret=token, revokes it). LOGINOK s->c: username, token,
+    // resetcode (resetcode only on create/reset, else ""; token ""
+    // is the logout ack). LOGINFAIL s->c: reason code string.
+    // Characters are owned by "acct:<username>"; CHARLIST/CREATE/
+    // DELETE and entering the world require a logged-in account.
     N_RPG_SALTREQ, // REMOVED v0.1.162: was c->s salt request (account name)
     N_RPG_SALT,    // REMOVED v0.1.162: was s->c salt for the account
-    N_RPG_LOGIN,   // REMOVED v0.1.162: was c->s login attempt
-    N_RPG_LOGINOK, // REMOVED v0.1.162: was s->c login accepted
-    N_RPG_LOGINFAIL, // REMOVED v0.1.162: was s->c login refused
+    N_RPG_LOGIN,   // c->s: account login/create/token/reset/logout (above)
+    N_RPG_LOGINOK, // s->c: login accepted (username, token, resetcode)
+    N_RPG_LOGINFAIL, // s->c: login refused (reason code string)
     // MMO phase 2 recovery code (Nov 28): REMOVED v0.1.162 with the
     // login system (see above). Enum value kept, no handler.
     N_RPG_RECOVERYACK, // REMOVED v0.1.162: was c->s recovery-code confirm
@@ -824,12 +829,12 @@ enum
     // CHARLIST carries the client's local character names so the server
     // can claim pre-removal legacy rows (owner empty) for this client.
     // CHARCREATE replies "not available" when the name is taken.
-    N_RPG_HELLO, // c->s: register client id (clientid string), before N_CONNECT
-    N_RPG_CHARLIST, // c->s: request my characters (clientid, local names \x1f-separated)
+    N_RPG_HELLO, // c->s: register client id (clientid string), before N_CONNECT; no charlist until LOGINOK
+    N_RPG_CHARLIST, // c->s: request my account's characters (clientid, local import entries \x1f-separated); login required
     N_RPG_CHARLISTRES, // s->c: my characters (one "name|level|arch|model" per char, \x1f-separated; "" = none)
-    N_RPG_CHARCREATE, // c->s: create character (name, archetype, model, clientid)
+    N_RPG_CHARCREATE, // c->s: create character under the account (name, archetype, model, clientid); login required
     N_RPG_CHARCREATERES, // s->c: create result (ok int, reason string: "" or "not available" / "slots full")
-    N_RPG_CHARDELETE, // c->s: delete character (name, clientid)
+    N_RPG_CHARDELETE, // c->s: delete my account's character (name, clientid); login required
     N_RPG_CHARDELETERES, // s->c: delete result (ok int)
     // Battleground instances (Step D, Dec 8): appended last so no
     // existing wire value moves. s->c: redirect to a battleground
@@ -893,7 +898,7 @@ static const int msgsizes[] =               // size inclusive message token, 0 f
     N_RPG_PROJ, 8, N_RPG_PROJHIT, 4, N_RPG_PROJFIZZLE, 2,
     N_RPG_CRAFT, 0, N_RPG_CRAFTL, 1, N_RPG_RECIPES, 0, N_RPG_CRAFTRESULT, 0,
     N_BG_QUEUE, 3, N_BG_START, 2, N_BG_CANCEL, 1, N_BG_LEAVE, 1, N_BG_LEFT, 1, N_RPG_FLOATDMG, 5, N_RPG_EMBERS, 2, N_RPG_NOTICE, 0, N_BG_POINT, 8, N_RPG_WHISPER, 0, N_RPG_CLANSAY, 0, N_RPG_SOCREQ, 0, N_RPG_SOCSYNC, 0,
-    N_RPG_SALTREQ, 0, N_RPG_SALT, 0, N_RPG_LOGIN, 0, N_RPG_LOGINOK, 2, N_RPG_LOGINFAIL, 0,
+    N_RPG_SALTREQ, 0, N_RPG_SALT, 0, N_RPG_LOGIN, 0, N_RPG_LOGINOK, 0, N_RPG_LOGINFAIL, 0,
     N_RPG_RECOVERYACK, 1, N_RPG_RESETREQ, 0, N_RPG_RESETOK, 0, N_RPG_RESETFAIL, 0,
     N_RPG_CASTGROUND, 5, N_RPG_AOE, 8, N_RPG_AOELAND, 2, N_RPG_AOEEND, 2, N_RPG_INVMOVE, 3,
     N_RPG_HELLO, 0, N_RPG_CHARLIST, 0, N_RPG_CHARLISTRES, 0, N_RPG_CHARCREATE, 0, N_RPG_CHARCREATERES, 0, N_RPG_CHARDELETE, 0, N_RPG_CHARDELETERES, 0,
@@ -917,7 +922,7 @@ static const int msgsizes[] =               // size inclusive message token, 0 f
 // rpg_autoconnect migrates a saved tailnet mastername to this default.
 #define RR_MASTER_HOST "135.126.196.208"
 
-#define PROTOCOL_VERSION 279            // bump when protocol changes (279: quest pools + abandon — N_RPG_QUEST grew a pool int, N_RPG_QABANDON added, Dec 11; 278: battleground instances, Dec 8; an old client refuses a newer server at N_SERVINFO, and the dedicated server must be rebuilt for it)
+#define PROTOCOL_VERSION 280            // bump when protocol changes (280: account login reusing N_RPG_LOGIN/LOGINOK/LOGINFAIL, online-only characters owned by acct:<user>, Dec 12; 279: quest pools + abandon — N_RPG_QUEST grew a pool int, N_RPG_QABANDON added, Dec 11; 278: battleground instances, Dec 8; an old client refuses a newer server at N_SERVINFO, and the dedicated server must be rebuilt for it)
 #define DEMO_VERSION 1                  // bump when demo format changes
 #define DEMO_MAGIC "REVREV_DEMO"
 
@@ -1530,8 +1535,17 @@ namespace game
     // rpg_introsent() reports whether sendintro() has run on the
     // current connection.
     extern const char *rpg_clientid();
-    extern void rpg_send_hello();
-    extern void rpg_menu_disconnected(); // clear menu request state + local list on disconnect
+    // Account login (protocol 280): rpg_send_hello registers the
+    // client id and auto-logs-in with the remembered token
+    // (rpg_account.txt) when one is saved; returns true when a
+    // token login was sent (the BG redirect waits for LOGINOK
+    // before re-entering). rpg_on_loginok / rpg_on_loginfaill
+    // handle the replies; bgredirect suppresses the menu gui so
+    // the redirect re-enter is not yanked back to main/login.
+    extern bool rpg_send_hello();
+    extern void rpg_on_loginok(const char *username, const char *token, const char *resetcode, bool bgredirect);
+    extern void rpg_on_loginfaill(const char *reason, bool bgredirect);
+    extern void rpg_menu_disconnected(bool bgredirect = false); // clear menu/account session state on disconnect (bgredirect keeps the session for token re-login)
     extern void rpg_on_charlistres(const char *payload);
     extern void rpg_on_charcreateres(int ok, const char *reason);
     extern void rpg_on_chardeleteres(int ok);

@@ -10,6 +10,9 @@
 #include "cube.h"
 #include "diaglog.h"
 
+#ifdef _WIN32
+extern "C" int rand_s(unsigned int *);
+#endif
 #include <ctime>
 #include <map>
 #include <set>
@@ -208,6 +211,7 @@ namespace rpg
     {
         return db != NULL;
     }
+    static void acct_ensure_schema(sqlite3 *cdb); // accounts (protocol 280), defined with the account functions below
 
     static bool execsql(const char *sql)
     {
@@ -419,6 +423,11 @@ namespace rpg
         // copper/embers/bot/hotbar: ALTER fails harmlessly when the
         // column already exists.
         { char *err = NULL; sqlite3_exec(db, "ALTER TABLE characters ADD COLUMN owner TEXT NOT NULL DEFAULT ''", NULL, NULL, &err); sqlite3_free(err); }
+        // Accounts (protocol 280, Dec 12): online-only login table
+        // (username PK lower-case, salt, iterated-SHA256 passhash,
+        // reset-code hash, token hash + expiry, created). A legacy
+        // MMO phase 2 accounts table is renamed aside inside.
+        acct_ensure_schema(db);
         // --- inventory & equipment v1 (milestone step 4) ---
         execsql("CREATE TABLE IF NOT EXISTS rpg_inventory("
                 "name TEXT NOT NULL,"
@@ -4408,6 +4417,455 @@ namespace rpg
         sqlite3_close(cdb);
         conoutf("rpg: character '%s' deleted, name available again", name);
         return true;
+    }
+
+    // --- accounts (protocol 280, Dec 12): online-only login ---
+    // No SHA-256 util existed in the tree (crypto.cpp hashstring is
+    // Tiger, for the master-auth challenge), so this is a small
+    // self-contained SHA-256. Passwords: iterated SHA-256 over
+    // salt+password. Reset code / session token: only hashes are
+    // stored, the plain values are shown/sent once.
+    struct acct_sha256
+    {
+        unsigned int h[8];
+        unsigned long long len;
+        unsigned char buf[64];
+        int buflen;
+        static unsigned int rotr(unsigned int x, int n) { return (x >> n) | (x << (32 - n)); }
+        void init()
+        {
+            h[0]=0x6a09e667; h[1]=0xbb67ae85; h[2]=0x3c6ef372; h[3]=0xa54ff53a;
+            h[4]=0x510e527f; h[5]=0x9b05688c; h[6]=0x1f83d9ab; h[7]=0x5be0cd19;
+            len = 0; buflen = 0;
+        }
+        void block(const unsigned char *p)
+        {
+            static const unsigned int k[64] = {
+                0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+                0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+                0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+                0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+                0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+                0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+                0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+                0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2 };
+            unsigned int w[64];
+            loopi(16) w[i] = ((unsigned int)p[i*4] << 24) | ((unsigned int)p[i*4+1] << 16) | ((unsigned int)p[i*4+2] << 8) | (unsigned int)p[i*4+3];
+            for(int i = 16; i < 64; i++)
+            {
+                unsigned int s0 = rotr(w[i-15], 7) ^ rotr(w[i-15], 18) ^ (w[i-15] >> 3);
+                unsigned int s1 = rotr(w[i-2], 17) ^ rotr(w[i-2], 19) ^ (w[i-2] >> 10);
+                w[i] = w[i-16] + s0 + w[i-7] + s1;
+            }
+            unsigned int a=h[0],b=h[1],c=h[2],d=h[3],e=h[4],f=h[5],g=h[6],hh=h[7];
+            loopi(64)
+            {
+                unsigned int S1 = rotr(e,6) ^ rotr(e,11) ^ rotr(e,25);
+                unsigned int ch = (e & f) ^ (~e & g);
+                unsigned int t1 = hh + S1 + ch + k[i] + w[i];
+                unsigned int S0 = rotr(a,2) ^ rotr(a,13) ^ rotr(a,22);
+                unsigned int maj = (a & b) ^ (a & c) ^ (b & c);
+                unsigned int t2 = S0 + maj;
+                hh=g; g=f; f=e; e=d+t1; d=c; c=b; b=a; a=t1+t2;
+            }
+            h[0]+=a; h[1]+=b; h[2]+=c; h[3]+=d; h[4]+=e; h[5]+=f; h[6]+=g; h[7]+=hh;
+        }
+        void update(const unsigned char *p, int n)
+        {
+            len += n;
+            while(n > 0)
+            {
+                int take = 64 - buflen; if(take > n) take = n;
+                memcpy(buf + buflen, p, take);
+                buflen += take; p += take; n -= take;
+                if(buflen == 64) { block(buf); buflen = 0; }
+            }
+        }
+        void final(unsigned char out[32])
+        {
+            unsigned long long bits = len * 8;
+            unsigned char pad = 0x80;
+            update(&pad, 1); len -= 1; // padding is not message
+            pad = 0;
+            while(buflen != 56) { int before = buflen; update(&pad, 1); len -= 1; if(buflen == before) break; }
+            unsigned char lb[8];
+            loopi(8) lb[i] = (unsigned char)(bits >> (56 - i*8));
+            // feed the length without counting it as message
+            loopi(8)
+            {
+                buf[buflen++] = lb[i];
+                if(buflen == 64) { block(buf); buflen = 0; }
+            }
+            loopi(8)
+            {
+                out[i*4] = (unsigned char)(h[i] >> 24);
+                out[i*4+1] = (unsigned char)(h[i] >> 16);
+                out[i*4+2] = (unsigned char)(h[i] >> 8);
+                out[i*4+3] = (unsigned char)h[i];
+            }
+        }
+    };
+    static void acct_sha256_hex(const char *data, int datalen, char out[65])
+    {
+        acct_sha256 s; s.init();
+        s.update((const unsigned char *)data, datalen);
+        unsigned char digest[32]; s.final(digest);
+        static const char *hexd = "0123456789abcdef";
+        loopi(32) { out[i*2] = hexd[digest[i] >> 4]; out[i*2+1] = hexd[digest[i] & 15]; }
+        out[64] = '\0';
+    }
+    // Iterated salted hash (hex). iters total SHA-256 rounds.
+    static void acct_hash_iter(const char *salt, const char *secret, int iters, char out[65])
+    {
+        char buf[512];
+        snprintf(buf, sizeof(buf), "%s:%s", salt ? salt : "", secret ? secret : "");
+        acct_sha256_hex(buf, (int)strlen(buf), out);
+        for(int i = 1; i < iters; i++)
+        {
+            char prev[65]; copystring(prev, out, sizeof(prev));
+            acct_sha256_hex(prev, 64, out);
+        }
+    }
+    static bool acct_cteq(const char *a, const char *b)
+    {
+        if(!a || !b) return false;
+        size_t la = strlen(a), lb = strlen(b);
+        unsigned int diff = (unsigned int)(la ^ lb);
+        size_t n = la < lb ? la : lb;
+        for(size_t i = 0; i < n; i++) diff |= (unsigned char)(a[i] ^ b[i]);
+        return diff == 0 && la > 0;
+    }
+    // Random bytes for salts/tokens/reset codes: OS source first
+    // (/dev/urandom, rand_s on Windows), engine PRNG+clock only as
+    // a last resort so account creation never hard-fails.
+    static void acct_random(unsigned char *out, int n)
+    {
+        int got = 0;
+#ifdef _WIN32
+        while(got < n)
+        {
+            unsigned int v = 0;
+            if(rand_s(&v) != 0) break;
+            for(int i = 0; i < 4 && got < n; i++) out[got++] = (unsigned char)(v >> (i*8));
+        }
+#else
+        FILE *f = fopen("/dev/urandom", "rb");
+        if(f) { got = (int)fread(out, 1, n, f); fclose(f); }
+#endif
+        while(got < n)
+        {
+            unsigned int v = (unsigned int)rnd(0x7fffffff) ^ (unsigned int)time(NULL) ^ (unsigned int)(got * 2654435761u);
+            for(int i = 0; i < 4 && got < n; i++) out[got++] = (unsigned char)(v >> (i*8));
+        }
+    }
+    static void acct_random_hex(char *out, int hexchars)
+    {
+        unsigned char bytes[32];
+        int nbytes = (hexchars + 1) / 2;
+        if(nbytes > (int)sizeof(bytes)) nbytes = (int)sizeof(bytes);
+        acct_random(bytes, nbytes);
+        static const char *hexd = "0123456789abcdef";
+        loopi(hexchars) out[i] = hexd[(bytes[i/2] >> (i % 2 ? 0 : 4)) & 15];
+        out[hexchars] = '\0';
+    }
+    // Accounts schema. A pre-v0.1.162 database may still carry the
+    // MMO phase 2 accounts table (id PK, username UNIQUE, salt,
+    // hash, created): that shape cannot hold the new columns
+    // (hash is NOT NULL with no default), so it is renamed aside
+    // untouched (accounts_legacy_v162) and the new table created.
+    // Fresh/current databases take the CREATE + harmless ALTERs.
+    static void acct_ensure_schema(sqlite3 *cdb)
+    {
+        if(!cdb) return;
+        bool exists = false, haspasshash = false;
+        sqlite3_stmt *st = NULL;
+        if(sqlite3_prepare_v2(cdb, "PRAGMA table_info(accounts)", -1, &st, NULL) == SQLITE_OK)
+        {
+            while(sqlite3_step(st) == SQLITE_ROW)
+            {
+                exists = true;
+                const unsigned char *col = sqlite3_column_text(st, 1);
+                if(col && !strcmp((const char *)col, "passhash")) haspasshash = true;
+            }
+            sqlite3_finalize(st);
+        }
+        if(exists && !haspasshash)
+        {
+            char *err = NULL;
+            sqlite3_exec(cdb, "ALTER TABLE accounts RENAME TO accounts_legacy_v162", NULL, NULL, &err);
+            if(err)
+            {
+                sqlite3_free(err); err = NULL;
+                defformatstring(sql)("ALTER TABLE accounts RENAME TO accounts_legacy_v162_%d", (int)time(NULL));
+                sqlite3_exec(cdb, sql, NULL, NULL, &err);
+                sqlite3_free(err);
+            }
+            conoutf("rpg: legacy accounts table renamed aside, creating account table (protocol 280)");
+        }
+        char *err = NULL;
+        sqlite3_exec(cdb,
+            "CREATE TABLE IF NOT EXISTS accounts("
+            "username TEXT PRIMARY KEY,"
+            "salt TEXT NOT NULL,"
+            "passhash TEXT NOT NULL,"
+            "resetcode_hash TEXT NOT NULL DEFAULT '',"
+            "token_hash TEXT NOT NULL DEFAULT '',"
+            "token_expiry INTEGER NOT NULL DEFAULT 0,"
+            "created INTEGER NOT NULL DEFAULT 0)",
+            NULL, NULL, &err);
+        sqlite3_free(err);
+        const char *alters[] = {
+            "ALTER TABLE accounts ADD COLUMN salt TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE accounts ADD COLUMN passhash TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE accounts ADD COLUMN resetcode_hash TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE accounts ADD COLUMN token_hash TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE accounts ADD COLUMN token_expiry INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE accounts ADD COLUMN created INTEGER NOT NULL DEFAULT 0",
+            NULL
+        };
+        for(int i = 0; alters[i]; i++) { err = NULL; sqlite3_exec(cdb, alters[i], NULL, NULL, &err); sqlite3_free(err); }
+    }
+    static bool acct_valid_username(const char *user, char lower[32])
+    {
+        if(!user) return false;
+        size_t n = strlen(user);
+        if(n < 3 || n > 24) return false;
+        loopi((int)n)
+        {
+            char c = user[i];
+            bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+            if(!ok) return false;
+            lower[i] = (c >= 'A' && c <= 'Z') ? c + 32 : c;
+        }
+        lower[n] = '\0';
+        return true;
+    }
+    // Reset codes are shown grouped XXXX-XXXX-XXXX-XXXX (upper
+    // hex); hashing uses the normalized form (no dashes, upper).
+    static void acct_resetcode_plain(char out[20])
+    {
+        char hex[17]; acct_random_hex(hex, 16);
+        loopi(16) if(hex[i] >= 'a' && hex[i] <= 'f') hex[i] -= 32;
+        snprintf(out, 20, "%.4s-%.4s-%.4s-%.4s", hex, hex+4, hex+8, hex+12);
+    }
+    static void acct_resetcode_norm(const char *code, char out[64])
+    {
+        int n = 0;
+        if(code) for(const char *p = code; *p && n < 63; p++)
+        {
+            char c = *p;
+            if(c == '-' || c == ' ') continue;
+            if(c >= 'a' && c <= 'z') c -= 32;
+            out[n++] = c;
+        }
+        out[n] = '\0';
+    }
+    // Issue + store a fresh session token (30 days). Returns the
+    // plain token in outtoken; only its hash is stored.
+    static bool acct_issue_token(sqlite3 *cdb, const char *user, char *outtoken, int outtokenmax)
+    {
+        char token[65]; acct_random_hex(token, 64);
+        char thash[65]; acct_sha256_hex(token, 64, thash);
+        sqlite3_stmt *st = NULL;
+        bool ok = false;
+        if(sqlite3_prepare_v2(cdb, "UPDATE accounts SET token_hash=?1, token_expiry=?2 WHERE username=?3", -1, &st, NULL) == SQLITE_OK)
+        {
+            sqlite3_bind_text(st, 1, thash, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int64(st, 2, (sqlite3_int64)time(NULL) + 30*24*3600);
+            sqlite3_bind_text(st, 3, user, -1, SQLITE_TRANSIENT);
+            ok = sqlite3_step(st) == SQLITE_DONE && sqlite3_changes(cdb) > 0;
+            sqlite3_finalize(st);
+        }
+        if(ok && outtoken && outtokenmax > 0) copystring(outtoken, token, outtokenmax);
+        return ok;
+    }
+    int account_login(int mode, const char *username, const char *secret, const char *extra, char *outuser, int outusermax, char *outtoken, int outtokenmax, char *outreset, int outresetmax, char *reason, int reasonmax)
+    {
+        if(outuser && outusermax > 0) outuser[0] = '\0';
+        if(outtoken && outtokenmax > 0) outtoken[0] = '\0';
+        if(outreset && outresetmax > 0) outreset[0] = '\0';
+        if(reason && reasonmax > 0) copystring(reason, "servererror", reasonmax);
+        char user[32];
+        if(mode < 0 || mode > 3 || !acct_valid_username(username, user))
+        {
+            if(reason && reasonmax > 0) copystring(reason, "badusername", reasonmax);
+            return 0;
+        }
+        if(!secret) secret = "";
+        if(!extra) extra = "";
+        if(strlen(secret) > 256 || strlen(extra) > 256)
+        {
+            if(reason && reasonmax > 0) copystring(reason, "badcredentials", reasonmax);
+            return 0;
+        }
+        sqlite3 *cdb = chardb_open();
+        if(!cdb) return 0;
+        acct_ensure_schema(cdb);
+        // Load the row (if any).
+        char salt[128] = "", passhash[128] = "", resethash[128] = "", tokenhash[128] = "";
+        long long tokenexpiry = 0;
+        bool found = false;
+        {
+            sqlite3_stmt *st = NULL;
+            if(sqlite3_prepare_v2(cdb, "SELECT salt, passhash, resetcode_hash, token_hash, token_expiry FROM accounts WHERE username=?1", -1, &st, NULL) == SQLITE_OK)
+            {
+                sqlite3_bind_text(st, 1, user, -1, SQLITE_TRANSIENT);
+                if(sqlite3_step(st) == SQLITE_ROW)
+                {
+                    found = true;
+                    const unsigned char *v;
+                    v = sqlite3_column_text(st, 0); copystring(salt, v ? (const char *)v : "", sizeof(salt));
+                    v = sqlite3_column_text(st, 1); copystring(passhash, v ? (const char *)v : "", sizeof(passhash));
+                    v = sqlite3_column_text(st, 2); copystring(resethash, v ? (const char *)v : "", sizeof(resethash));
+                    v = sqlite3_column_text(st, 3); copystring(tokenhash, v ? (const char *)v : "", sizeof(tokenhash));
+                    tokenexpiry = sqlite3_column_int64(st, 4);
+                }
+                sqlite3_finalize(st);
+            }
+            else { sqlite3_close(cdb); return 0; }
+        }
+        int result = 0;
+        if(mode == 1) // create account
+        {
+            if(strlen(secret) < 6) { if(reason && reasonmax > 0) copystring(reason, "weakpassword", reasonmax); }
+            else if(found) { if(reason && reasonmax > 0) copystring(reason, "usertaken", reasonmax); }
+            else
+            {
+                char newsalt[33]; acct_random_hex(newsalt, 32);
+                char newpass[65]; acct_hash_iter(newsalt, secret, 100000, newpass);
+                char plaincode[20]; acct_resetcode_plain(plaincode);
+                char norm[64]; acct_resetcode_norm(plaincode, norm);
+                char newreset[65]; acct_hash_iter(newsalt, norm, 10000, newreset);
+                sqlite3_stmt *st = NULL;
+                bool ok = false;
+                if(sqlite3_prepare_v2(cdb, "INSERT INTO accounts(username, salt, passhash, resetcode_hash, token_hash, token_expiry, created) VALUES(?1, ?2, ?3, ?4, '', 0, ?5)", -1, &st, NULL) == SQLITE_OK)
+                {
+                    sqlite3_bind_text(st, 1, user, -1, SQLITE_TRANSIENT);
+                    sqlite3_bind_text(st, 2, newsalt, -1, SQLITE_TRANSIENT);
+                    sqlite3_bind_text(st, 3, newpass, -1, SQLITE_TRANSIENT);
+                    sqlite3_bind_text(st, 4, newreset, -1, SQLITE_TRANSIENT);
+                    sqlite3_bind_int64(st, 5, (sqlite3_int64)time(NULL));
+                    ok = sqlite3_step(st) == SQLITE_DONE;
+                    sqlite3_finalize(st);
+                }
+                if(ok && acct_issue_token(cdb, user, outtoken, outtokenmax))
+                {
+                    if(outreset && outresetmax > 0) copystring(outreset, plaincode, outresetmax);
+                    result = 1;
+                }
+                else if(reason && reasonmax > 0) copystring(reason, ok ? "servererror" : "usertaken", reasonmax);
+            }
+        }
+        else if(mode == 0) // password login
+        {
+            char calc[65];
+            // Dummy iteration for a missing user keeps the timing
+            // shape of a real check.
+            acct_hash_iter(found ? salt : "00000000000000000000000000000000", secret, 100000, calc);
+            if(found && acct_cteq(calc, passhash) && acct_issue_token(cdb, user, outtoken, outtokenmax)) result = 1;
+            else if(reason && reasonmax > 0) copystring(reason, "badcredentials", reasonmax);
+        }
+        else if(mode == 2) // token login (battleground redirect reconnect)
+        {
+            char calc[65]; acct_sha256_hex(secret, (int)strlen(secret), calc);
+            if(found && tokenhash[0] && tokenexpiry > (long long)time(NULL) && acct_cteq(calc, tokenhash)
+               && acct_issue_token(cdb, user, outtoken, outtokenmax)) result = 1;
+            else if(reason && reasonmax > 0) copystring(reason, "badtoken", reasonmax);
+        }
+        else if(mode == 3) // reset with code, extra = new password
+        {
+            if(strlen(extra) < 6) { if(reason && reasonmax > 0) copystring(reason, "weakpassword", reasonmax); }
+            else
+            {
+                char norm[64]; acct_resetcode_norm(secret, norm);
+                char calc[65];
+                acct_hash_iter(found ? salt : "00000000000000000000000000000000", norm, 10000, calc);
+                if(found && resethash[0] && acct_cteq(calc, resethash))
+                {
+                    char newpass[65]; acct_hash_iter(salt, extra, 100000, newpass);
+                    char plaincode[20]; acct_resetcode_plain(plaincode);
+                    char newnorm[64]; acct_resetcode_norm(plaincode, newnorm);
+                    char newreset[65]; acct_hash_iter(salt, newnorm, 10000, newreset);
+                    sqlite3_stmt *st = NULL;
+                    bool ok = false;
+                    if(sqlite3_prepare_v2(cdb, "UPDATE accounts SET passhash=?1, resetcode_hash=?2 WHERE username=?3", -1, &st, NULL) == SQLITE_OK)
+                    {
+                        sqlite3_bind_text(st, 1, newpass, -1, SQLITE_TRANSIENT);
+                        sqlite3_bind_text(st, 2, newreset, -1, SQLITE_TRANSIENT);
+                        sqlite3_bind_text(st, 3, user, -1, SQLITE_TRANSIENT);
+                        ok = sqlite3_step(st) == SQLITE_DONE && sqlite3_changes(cdb) > 0;
+                        sqlite3_finalize(st);
+                    }
+                    if(ok && acct_issue_token(cdb, user, outtoken, outtokenmax))
+                    {
+                        if(outreset && outresetmax > 0) copystring(outreset, plaincode, outresetmax);
+                        result = 1;
+                    }
+                }
+                else if(reason && reasonmax > 0) copystring(reason, "badresetcode", reasonmax);
+            }
+        }
+        if(result && outuser && outusermax > 0) copystring(outuser, user, outusermax);
+        sqlite3_close(cdb);
+        return result;
+    }
+    bool account_logout(const char *username)
+    {
+        char user[32];
+        if(!acct_valid_username(username, user)) return false;
+        sqlite3 *cdb = chardb_open();
+        if(!cdb) return false;
+        acct_ensure_schema(cdb);
+        bool ok = false;
+        sqlite3_stmt *st = NULL;
+        if(sqlite3_prepare_v2(cdb, "UPDATE accounts SET token_hash='', token_expiry=0 WHERE username=?1", -1, &st, NULL) == SQLITE_OK)
+        {
+            sqlite3_bind_text(st, 1, user, -1, SQLITE_TRANSIENT);
+            ok = sqlite3_step(st) == SQLITE_DONE;
+            sqlite3_finalize(st);
+        }
+        sqlite3_close(cdb);
+        return ok;
+    }
+    // Move this install's pre-account characters (owner = raw
+    // client id) into the account, cap 3. Rows owned by anyone
+    // else are never touched.
+    int account_transfer_clientid(const char *clientid, const char *owner)
+    {
+        if(!clientid || !clientid[0] || !owner || !owner[0] || !strcmp(clientid, owner)) return 0;
+        int count = charcount_owner(owner);
+        if(count >= 3) return 0;
+        sqlite3 *cdb = chardb_open();
+        if(!cdb) return 0;
+        char names[16][64]; int n = 0;
+        sqlite3_stmt *st = NULL;
+        if(sqlite3_prepare_v2(cdb, "SELECT name FROM characters WHERE owner=?1 AND bot=0 ORDER BY last_seen DESC", -1, &st, NULL) == SQLITE_OK)
+        {
+            sqlite3_bind_text(st, 1, clientid, -1, SQLITE_TRANSIENT);
+            while(n < 16 && sqlite3_step(st) == SQLITE_ROW)
+            {
+                const unsigned char *nm = sqlite3_column_text(st, 0);
+                if(nm && !charlist_isbot((const char *)nm)) copystring(names[n++], (const char *)nm, 64);
+            }
+            sqlite3_finalize(st);
+        }
+        int moved = 0;
+        loopi(n)
+        {
+            if(count >= 3) break;
+            sqlite3_stmt *up = NULL;
+            if(sqlite3_prepare_v2(cdb, "UPDATE characters SET owner=?1 WHERE name=?2 AND owner=?3 AND bot=0", -1, &up, NULL) == SQLITE_OK)
+            {
+                sqlite3_bind_text(up, 1, owner, -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(up, 2, names[i], -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(up, 3, clientid, -1, SQLITE_TRANSIENT);
+                if(sqlite3_step(up) == SQLITE_DONE && sqlite3_changes(cdb) > 0) { moved++; count++; }
+                sqlite3_finalize(up);
+            }
+        }
+        sqlite3_close(cdb);
+        if(moved) conoutf("rpg: transferred %d character(s) from client id to account", moved);
+        return moved;
     }
 
     // --- quest engine v2: client presentation caches (never authoritative) ---

@@ -71,6 +71,31 @@ namespace rpg
     // Never steals or overwrites an existing row; unclaimed rows are
     // claimed as-is. Returns true when the row is owned by clientid.
     bool charimport_owner(const char *name, int level, int xp, int copper, int embers, const char *archetype, const char *model, const char *hotbar, const char *clientid);
+    // --- accounts (protocol 280, Dec 12): online-only login. The
+    // accounts table is keyed by lower-cased username; passwords
+    // are stored as iterated SHA-256 over a per-account salt, the
+    // reset code and the session token only as hashes (token with
+    // an expiry). account_login modes mirror the wire: 0 login
+    // (secret=password), 1 create (secret=password), 2 token
+    // login (secret=token), 3 reset (secret=reset code,
+    // extra=new password). Returns 1 on success (outuser = stored
+    // lower-case username, outtoken = fresh session token,
+    // outreset = new plain reset code on create/reset, else "")
+    // and 0 on failure with a reason CODE in reason
+    // (badusername/weakpassword/usertaken/badcredentials/
+    // badtoken/badresetcode/servererror). Username 3-24 chars
+    // [A-Za-z0-9_], password >= 6. Every success rotates the
+    // token, so a remembered token works across a battleground
+    // redirect reconnect and nowhere else once reused.
+    // account_logout revokes the stored token. The owner string
+    // for characters is "acct:<username>": the *_owner functions
+    // above take it in their clientid parameter.
+    // account_transfer_clientid moves rows owned by the raw
+    // per-install client id to the account owner, cap 3, and
+    // never touches rows owned by anyone else; returns moved.
+    int account_login(int mode, const char *username, const char *secret, const char *extra, char *outuser, int outusermax, char *outtoken, int outtokenmax, char *outreset, int outresetmax, char *reason, int reasonmax);
+    bool account_logout(const char *username);
+    int account_transfer_clientid(const char *clientid, const char *owner);
     // Battlegrounds (v0.1.40, Slice 3): set a character's archetype row
     // (bots are created by onconnect with an empty archetype; the class
     // gate in rpg_cast reads this column). No-op when the row is missing.

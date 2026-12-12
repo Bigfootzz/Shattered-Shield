@@ -4182,7 +4182,7 @@ namespace game
         // drop the AoE entries on disconnect.
         rpg_clear_aoefxs();
         connectionState = CONNECTION_STATE_NONE;
-        rpg_menu_disconnected();
+        rpg_menu_disconnected(bgredirect_pending);
         remote = false;
         player1->clientnum = -1;
         sessionid = 0;
@@ -4760,26 +4760,29 @@ namespace game
                 }
                 getstring(text, p);
                 copystring(servinfo, text);
-                // No-login (v0.1.162): N_CONNECT (sendintro) stays
-                // deferred until the player picks a character
-                // (rpg_enterworld sends it). Register this install's
-                // client id now, so the server knows it before
-                // N_CONNECT arrives.
-                rpg_send_hello();
-                // Battleground instances (Step D, Dec 8): a redirect is
-                // in flight, so re-enter at once with the remembered
+                // Account login (protocol 280): N_CONNECT
+                // (sendintro) stays deferred until login +
+                // character pick (rpg_enterworld sends it).
+                // Register this install's client id now and
+                // auto-login with the remembered token when one
+                // is saved; no character list until LOGINOK.
+                bool tokenlogin = rpg_send_hello();
+                // Battleground instances (Step D, Dec 8): a redirect
+                // is in flight, so re-enter with the remembered
                 // character name instead of waiting for character
-                // select. player1->name, playerclass and playermodel
-                // all survive gamedisconnect, and sendintro() is the
-                // pre-.162 SERVINFO path (it just builds N_CONNECT).
-                // The server then sends N_MAPCHANGE for the BG map (or
-                // rpg_01 on the way home). cleargui drops any leftover
-                // queue overlay.
-                if(bgredirect_pending)
+                // select — but only after the token LOGINOK on
+                // this server (protocol 280: entering requires
+                // the account). player1->name, playerclass and
+                // playermodel all survive gamedisconnect. The
+                // LOGINOK handler below sends sendintro() and
+                // cleargui; the server then sends N_MAPCHANGE
+                // for the BG map (or rpg_01 on the way home).
+                // No remembered token: the redirect cannot
+                // re-enter, land on the login screen.
+                if(bgredirect_pending && !tokenlogin)
                 {
                     bgredirect_pending = false;
-                    sendintro();
-                    cleargui();
+                    rpg_on_loginfaill("badtoken", true);
                 }
                 break;
             }
@@ -6105,7 +6108,36 @@ namespace game
                 break;
             }
 
-            case N_RPG_CHARLISTRES: // No-login character registration (v0.1.162): my characters from the server
+            case N_RPG_LOGINOK: // Account login (protocol 280): username, token, resetcode ("" token = logout ack)
+            {
+                string user, token, resetcode;
+                getstring(user, p);
+                getstring(token, p);
+                getstring(resetcode, p);
+                bool bg = bgredirect_pending;
+                if(bg) bgredirect_pending = false;
+                rpg_on_loginok(user, token, resetcode, bg);
+                if(bg && token[0])
+                {
+                    // Token login landed on the redirect target:
+                    // re-enter as the remembered character now.
+                    sendintro();
+                    cleargui();
+                }
+                break;
+            }
+
+            case N_RPG_LOGINFAIL: // Account login (protocol 280): reason code string
+            {
+                string reason;
+                getstring(reason, p);
+                bool bg = bgredirect_pending;
+                if(bg) bgredirect_pending = false;
+                rpg_on_loginfaill(reason, bg);
+                break;
+            }
+
+            case N_RPG_CHARLISTRES: // my account's characters from the server
             {
                 string payload;
                 getstring(payload, p);
@@ -6113,7 +6145,7 @@ namespace game
                 break;
             }
 
-            case N_RPG_CHARCREATERES: // No-login (v0.1.162): server create result (ok, reason)
+            case N_RPG_CHARCREATERES: // server create result (ok, reason)
             {
                 int ok = getint(p);
                 string reason;
@@ -6122,17 +6154,15 @@ namespace game
                 break;
             }
 
-            case N_RPG_CHARDELETERES: // No-login (v0.1.162): server delete result (ok)
+            case N_RPG_CHARDELETERES: // server delete result (ok)
             {
                 int ok = getint(p);
                 rpg_on_chardeleteres(ok);
                 break;
             }
-            // (N_RPG_SALT / N_RPG_LOGIN / N_RPG_LOGINOK / N_RPG_LOGINFAIL /
-            // N_RPG_RESETOK / N_RPG_RESETFAIL were the removed login
-            // exchange — no cases: the server never sends them and the
-            // client never asks. An old server is refused at N_SERVINFO
-            // by the protocol version check, so they cannot arrive.)
+            // (N_RPG_SALT / N_RPG_RESETOK / N_RPG_RESETFAIL stay
+            // removed — no cases: an old server is refused at
+            // N_SERVINFO by the protocol version check.)
 
             case N_BUY:
             {

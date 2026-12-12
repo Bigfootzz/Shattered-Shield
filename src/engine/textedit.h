@@ -150,6 +150,7 @@ struct editor
     int scrolly; // vertical scroll offset
     
     bool linewrap;
+    bool masked; // password field: draw dots, never the real text
     int pixelwidth; // required for up/down/hit/draw/bounds
     int pixelheight; // -1 for variable sized, i.e. from bounds()
     
@@ -157,7 +158,7 @@ struct editor
         
     editor(const char *name, int mode, const char *initval) : 
         mode(mode), active(true), rendered(false), name(newstring(name)), filename(NULL),
-        cx(0), cy(0), mx(-1), maxx(-1), maxy(-1), scrolly(0), linewrap(false), pixelwidth(-1), pixelheight(-1)
+        cx(0), cy(0), mx(-1), maxx(-1), maxy(-1), scrolly(0), linewrap(false), masked(false), pixelwidth(-1), pixelheight(-1)
     {
         //printf("editor %08x '%s'\n", this, name);
         lines.add().set(initval ? initval : "");
@@ -260,6 +261,7 @@ struct editor
     void copyselectionto(editor *b)
     {
         if(b==this) return;
+        if(masked) { b->clear(NULL); b->lines.add().set(""); return; } // never copy a password out
 
         b->clear(NULL);
         int sx, sy, ex, ey;
@@ -284,6 +286,7 @@ struct editor
 
     char *tostring()
     {
+        if(masked) return newstring("");
         int len = 0;
         loopv(lines) len += lines[i].len + 1;
         char *str = newstring(len);
@@ -301,6 +304,7 @@ struct editor
 
     char *selectiontostring()
     {
+        if(masked) return newstring("");
         vector<char> buf;
         int sx, sy, ex, ey;
         region(sx, sy, ex, ey);
@@ -515,8 +519,16 @@ struct editor
         }
     }
 
+    int maskedcharw() { return max(10, (FONTW*3)/5); }
     void hit(int hitx, int hity, bool dragged)
     {
+        if(masked)
+        {
+            int len = lines[cy].len;
+            int x = clamp((hitx + maskedcharw()/2) / maskedcharw(), 0, len);
+            if(dragged) { mx = x; my = cy; } else { cx = x; }
+            return;
+        }
         int maxwidth = linewrap?pixelwidth:-1;
         int h = 0;
         for(int i = scrolly; i < lines.length(); i++)
@@ -556,6 +568,43 @@ struct editor
         
         int sx, sy, ex, ey;
         bool selection = region(sx, sy, ex, ey);
+        if(masked)
+        {
+            // One filled dot per real character, fixed spacing: the
+            // real value stays in lines[] (commit reads it unchanged)
+            // but is never drawn, and dot spacing leaks no char widths.
+            int cw = maskedcharw();
+            notextureshader->set();
+            glDisable(GL_TEXTURE_2D);
+            if(selection)
+            {
+                glColor3ub(0xA0, 0x80, 0x80);
+                glBegin(GL_QUADS);
+                glVertex2f(x+sx*cw, y); glVertex2f(x+ex*cw, y);
+                glVertex2f(x+ex*cw, y+FONTH); glVertex2f(x+sx*cw, y+FONTH);
+                glEnd();
+            }
+            glColor3ub(color>>16, (color>>8)&0xFF, color&0xFF);
+            float r = max(3.0f, FONTH/11.0f), cy2 = y + FONTH/2.0f;
+            loopi(lines[0].len)
+            {
+                float cx2 = x + i*cw + cw/2.0f;
+                glBegin(GL_TRIANGLE_FAN);
+                glVertex2f(cx2, cy2);
+                loopj(13) { float a = j*6.2831853f/12.0f; glVertex2f(cx2 + r*cosf(a), cy2 + r*sinf(a)); }
+                glEnd();
+            }
+            if(hit && ((totalmillis/250)&1))
+            {
+                glBegin(GL_QUADS);
+                glVertex2f(x+cx*cw, y+FONTH/5); glVertex2f(x+cx*cw+2, y+FONTH/5);
+                glVertex2f(x+cx*cw+2, y+FONTH*4/5); glVertex2f(x+cx*cw, y+FONTH*4/5);
+                glEnd();
+            }
+            glEnable(GL_TEXTURE_2D);
+            defaultshader->set();
+            return;
+        }
         
         // fix scrolly so that <cx, cy> is always on screen
         if(cy < scrolly) scrolly = cy;
@@ -709,6 +758,7 @@ ICOMMAND(textlist, "", (), // @DEBUG return list of all the editors
     result(s.getbuf());
 );
 TEXTCOMMAND(textshow, "", (), // @DEBUG return the start of the buffer
+    if(top->masked) { result(""); return; }
     editline line;
     line.combinelines(top->lines);
     result(line.text);
@@ -756,7 +806,7 @@ TEXTCOMMAND(textmark, "i", (int *m),  // (1=mark, 2=unmark), return current mark
 );
 TEXTCOMMAND(textselectall, "", (), top->selectall(););
 TEXTCOMMAND(textclear, "", (), top->clear(););
-TEXTCOMMAND(textcurrentline, "",  (), result(top->currentline().text););
+TEXTCOMMAND(textcurrentline, "",  (), result(top->masked ? "" : top->currentline().text););
 
 TEXTCOMMAND(textexec, "i", (int *selected), // execute script commands from the buffer (0=all, 1=selected region only)
     char *script = *selected ? top->selectiontostring() : top->tostring();
