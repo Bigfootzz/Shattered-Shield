@@ -153,6 +153,18 @@ def main(argv):
             z.write(full, arcname=rel.replace(os.sep, "/"))
             total_bytes += os.path.getsize(full)
 
+    # Guard (2026-12-12, .188-.190 wrapper bug): a hand-zipped patch with a
+    # ShatteredShield/ wrapper extracts nested inside the game dir and the
+    # launcher reports "version is still <old>". Fail loudly if this zip
+    # ever has the wrapper or lacks version.txt at the root.
+    with zipfile.ZipFile(out_zip) as z:
+        names = z.namelist()
+    bad = [n for n in names if n.startswith("ShatteredShield/")]
+    if bad or "version.txt" not in names:
+        print(f"error: patch zip layout wrong (wrapper entries: {bad}, "
+              f"version.txt at root: {'version.txt' in names})")
+        return 1
+
     print(f"patch zip: {out_zip}")
     print(f"files: {len(changed)}")
     print(f"uncompressed bytes: {total_bytes}")
