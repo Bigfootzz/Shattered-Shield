@@ -495,9 +495,22 @@ def handle_ticket(pkt):
     dup = c.execute("SELECT * FROM tickets WHERE fingerprint=? AND status='open' AND created>?",
                     (fp, int(time.time()) - 86400)).fetchone()
     if dup:
-        c.execute("UPDATE tickets SET dupes=dupes+1 WHERE id=?", (dup["id"],)); c.commit(); c.close()
+        # A repeat question the GM can answer gets the answer, not a
+        # dedupe brush-off (Ed Dec 12: follow-ups must be answered).
+        ans = (smalltalk(text) or answer_from_sources(text) or gemini_answer(text)) if kind == "question" else None
+        c.execute("INSERT INTO messages(ticket,ts,who,text) VALUES(?,?,?,?)",
+                  (dup["id"], int(time.time()), character or account, text))
+        if ans:
+            c.execute("UPDATE tickets SET dupes=dupes+1, last_player_ts=?, status='answered' WHERE id=?",
+                      (int(time.time()), dup["id"]))
+            reply = f"Ticket #{dup['id']}: {ans}" + FIXED_PROMPT
+        else:
+            c.execute("UPDATE tickets SET dupes=dupes+1, last_player_ts=? WHERE id=?",
+                      (int(time.time()), dup["id"]))
+            reply = f"Already on it: ticket #{dup['id']} covers this. Added your repeat report."
+        c.commit(); c.close()
         send_to_server(server, {"type": "gm_reply", "character": character, "ticket": dup["id"],
-            "text": f"Already on it: ticket #{dup['id']} covers this. Added your repeat report."})
+            "text": reply})
         return
     urgent = 1 if any(k in text.lower() for k in URGENT) else 0
     cur = c.execute("INSERT INTO tickets(created,account,character,server,kind,text,snapshot,"
