@@ -22,10 +22,16 @@ def ssh(cmd, timeout=120):
     args = ["ssh", "-n", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15"]
     if KEY: args += ["-i", KEY]
     args += [TARGET, cmd]
-    r = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+    # Windows OpenSSH hangs when stdout is a captured pipe; use a file.
+    out_path = os.path.join(LOCAL_DIR, ".ssh-out.txt")
+    os.makedirs(LOCAL_DIR, exist_ok=True)
+    with open(out_path, "w") as fh:
+        r = subprocess.run(args, stdout=fh, stderr=subprocess.STDOUT,
+                           stdin=subprocess.DEVNULL, timeout=timeout)
+    out = open(out_path).read()
     if r.returncode != 0:
-        raise RuntimeError(f"ssh failed: {r.stderr.strip()[:300]}")
-    return r.stdout
+        raise RuntimeError(f"ssh failed: {out.strip()[:300]}")
+    return out
 
 def alert(msg):
     print("ALERT:", msg, flush=True)
@@ -62,7 +68,7 @@ def main():
     args = ["scp", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15"]
     if KEY: args += ["-i", KEY]
     args += [f"{TARGET}:{VPS_DIR}/{name}", local]
-    r = subprocess.run(args, capture_output=True, text=True, timeout=300)
+    r = subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL, timeout=300)
     if r.returncode != 0:
         raise RuntimeError(f"scp pull failed: {r.stderr.strip()[:300]}")
     # 3. Restore test: open the pulled copy read-only, integrity + counts
