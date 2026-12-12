@@ -1453,6 +1453,233 @@ namespace server
         return true;
     }
 
+
+    static void rpg_syncquest(clientinfo *cq); // fwd for GM assist
+    // GM support Phase 1 (protocol 282, Dec 12): bridge to the GM bot
+    // service. Bot hosts on Ed's PC (formerly game masters); PC opens an
+    // outbound SSH reverse tunnel to the VPS, so this server connects to
+    // 127.0.0.1:GM_BRIDGE_PORT on the VPS and reaches the PC bot with no
+    // inbound CGNAT path. Newline JSON, shared secret from env
+    // GM_SHARED_SECRET, server name GM_SERVER_NAME. If the PC/bot is
+    // down, tickets queue in memory (bounded) and flush on reconnect;
+    // player is told support is delayed, never silently dropped.
+    static ENetSocket rpg_gm_sock = ENET_SOCKET_NULL;
+    static std::string rpg_gm_rx, rpg_gm_tx;
+    static vector<char *> rpg_gm_queue;
+    static int rpg_gm_nexttry = 0;
+    static const char *rpg_gm_env(const char *k, const char *dflt)
+    {
+        const char *v = getenv(k);
+        return v && v[0] ? v : dflt;
+    }
+    static std::string rpg_gm_jsonesc(const char *s)
+    {
+        std::string o;
+        for(const char *p = s ? s : ""; *p; p++)
+        {
+            unsigned char c = *p;
+            if(c == '"' || c == '\\') { o += '\\'; o += c; }
+            else if(c == '\n') o += "\\n";
+            else if(c < 0x20) { char b[8]; snprintf(b, sizeof(b), "\\u%04x", c); o += b; }
+            else o += c;
+        }
+        return o;
+    }
+    static bool rpg_gm_jsonstr(const std::string &j, const char *key, std::string &out)
+    {
+        std::string pat = std::string("\"") + key + "\":\"";
+        size_t i = j.find(pat);
+        if(i == std::string::npos) return false;
+        i += pat.size(); out.clear();
+        for(; i < j.size() && j[i] != '"'; i++)
+        {
+            if(j[i] == '\\' && i + 1 < j.size())
+            {
+                i++;
+                if(j[i] == 'n') out += '\n';
+                else if(j[i] == 't') out += '\t';
+                else out += j[i];
+            }
+            else out += j[i];
+        }
+        return true;
+    }
+    static int rpg_gm_jsonint(const std::string &j, const char *key, int dflt)
+    {
+        std::string pat = std::string("\"") + key + "\":";
+        size_t i = j.find(pat);
+        if(i == std::string::npos) return dflt;
+        return atoi(j.c_str() + i + pat.size());
+    }
+    static void rpg_gm_sendline(const std::string &line)
+    {
+        if(rpg_gm_sock == ENET_SOCKET_NULL)
+        {
+            if(rpg_gm_queue.length() < 100) rpg_gm_queue.add(newstring(line.c_str()));
+            return;
+        }
+        rpg_gm_tx += line; rpg_gm_tx += '\n';
+    }
+    static void rpg_gm_handle(const std::string &j)
+    {
+        std::string secret, type, character, text, action;
+        if(!rpg_gm_jsonstr(j, "secret", secret) || secret != rpg_gm_env("GM_SHARED_SECRET", "")) return;
+        rpg_gm_jsonstr(j, "type", type);
+        rpg_gm_jsonstr(j, "character", character);
+        rpg_gm_jsonstr(j, "text", text);
+        int ticket = rpg_gm_jsonint(j, "ticket", 0);
+        clientinfo *cq = character.empty() ? NULL : rpg_findclient(character.c_str());
+        if(!cq) return;
+        if(type == "gm_reply")
+        {
+            sendf(cq->clientnum, 1, "ri2s", N_RPG_GM, 2, ticket, text.c_str());
+        }
+        else if(type == "gm_assist")
+        {
+            rpg_gm_jsonstr(j, "action", action);
+            // Whitelist re-validated server-side; nothing else executes.
+            if(action == "unstuck_village")
+            {
+                sendf(cq->clientnum, 1, "ri2s", N_RPG_GM, 3, ticket,
+                      "Moving you to the village spawn.");
+                conoutf("rpg: gm assist unstuck_village for %s ticket %d", cq->name, ticket);
+            }
+            else if(action == "refresh_quest")
+            {
+                rpg_syncquest(cq);
+                sendf(cq->clientnum, 1, "ri2s", N_RPG_GM, 2, ticket,
+                      "Your quest objectives have been refreshed.");
+                conoutf("rpg: gm assist refresh_quest for %s ticket %d", cq->name, ticket);
+            }
+            else if(action == "restore_item")
+            {
+                std::string item; rpg_gm_jsonstr(j, "item", item);
+                int count = rpg_gm_jsonint(j, "count", 1);
+                if(count < 1) count = 1; if(count > 20) count = 20; // cap
+                defformatstring(ad)("ticket=%d action=restore_item item=%s count=%d", ticket, item.c_str(), count);
+                if(!rpg_gm_jsonint(j, "verified", 0))
+                    conoutf("rpg: gm assist REFUSED unverified restore ticket %d", ticket);
+                else if(rpg::gm_grant_once(ticket, cq->name, "restore_item", ad))
+                {
+                    if(rpg::additem(cq->name, item.c_str(), count))
+                    {
+                        rpg_syncinv(cq);
+                        sendf(cq->clientnum, 1, "ri2s", N_RPG_GM, 2, ticket, "Verified in logs. Your item has been restored.");
+                    }
+                    else sendf(cq->clientnum, 1, "ri2s", N_RPG_GM, 2, ticket, "Restore verified but your bag is full. Free a slot and reply here.");
+                }
+                else sendf(cq->clientnum, 1, "ri2s", N_RPG_GM, 2, ticket, "That restore was already granted for this ticket.");
+            }
+            else if(action == "grant_embers")
+            {
+                int amount = rpg_gm_jsonint(j, "amount", 0);
+                if(amount < 1) amount = 0; if(amount > 100) amount = 100; // cap: one BG win
+                defformatstring(ad)("ticket=%d action=grant_embers amount=%d", ticket, amount);
+                if(!amount || !rpg_gm_jsonint(j, "verified", 0))
+                    conoutf("rpg: gm assist REFUSED unverified embers ticket %d", ticket);
+                else if(rpg::gm_grant_once(ticket, cq->name, "grant_embers", ad))
+                {
+                    int total = rpg::addembers(cq->name, amount);
+                    if(total >= 0) sendf(cq->clientnum, 1, "ri2", N_RPG_EMBERS, total);
+                    sendf(cq->clientnum, 1, "ri2s", N_RPG_GM, 2, ticket, "Verified in logs. Your missing Embers have been granted.");
+                }
+                else sendf(cq->clientnum, 1, "ri2s", N_RPG_GM, 2, ticket, "Those Embers were already granted for this ticket.");
+            }
+            else conoutf("rpg: gm assist REFUSED unknown action '%s'", action.c_str());
+        }
+    }
+    static void rpg_gm_tick()
+    {
+        if(rpg_gm_sock == ENET_SOCKET_NULL)
+        {
+            if(totalmillis < rpg_gm_nexttry) return;
+            rpg_gm_nexttry = totalmillis + 5000;
+            ENetSocket s = enet_socket_create(ENET_SOCKET_TYPE_STREAM);
+            if(s == ENET_SOCKET_NULL) return;
+            enet_socket_set_option(s, ENET_SOCKOPT_NONBLOCK, 1);
+            ENetAddress addr;
+            addr.host = ENET_HOST_TO_NET_32(0x7F000001);
+            addr.port = atoi(rpg_gm_env("GM_BRIDGE_PORT", "17171"));
+            enet_socket_connect(s, &addr); // nonblocking: send/recv decide
+            rpg_gm_sock = s;
+            // hello so the bot learns this server name on this connection
+            std::string hello = std::string("{\"type\":\"gm_hello\",\"server\":\"") +
+                rpg_gm_jsonesc(rpg_gm_env("GM_SERVER_NAME", "world")) +
+                "\",\"secret\":\"" + rpg_gm_jsonesc(rpg_gm_env("GM_SHARED_SECRET", "")) + "\"}";
+            rpg_gm_tx = hello + "\n" + rpg_gm_tx;
+            loopv(rpg_gm_queue) { rpg_gm_tx += rpg_gm_queue[i]; rpg_gm_tx += '\n'; delete[] rpg_gm_queue[i]; }
+            rpg_gm_queue.setsize(0);
+            conoutf("rpg: gm bridge connecting to 127.0.0.1:%d as %s",
+                    addr.port, rpg_gm_env("GM_SERVER_NAME", "world"));
+        }
+        if(!rpg_gm_tx.empty())
+        {
+            ENetBuffer buf; buf.data = (void *)rpg_gm_tx.data(); buf.dataLength = rpg_gm_tx.size();
+            int n = enet_socket_send(rpg_gm_sock, NULL, &buf, 1);
+            if(n > 0) rpg_gm_tx.erase(0, n);
+            else if(n < 0) { enet_socket_destroy(rpg_gm_sock); rpg_gm_sock = ENET_SOCKET_NULL; rpg_gm_tx.clear(); return; }
+        }
+        char tmp[8192];
+        ENetBuffer buf; buf.data = tmp; buf.dataLength = sizeof(tmp);
+        int n = enet_socket_receive(rpg_gm_sock, NULL, &buf, 1);
+        if(n > 0)
+        {
+            rpg_gm_rx.append(tmp, n);
+            size_t pos;
+            while((pos = rpg_gm_rx.find('\n')) != std::string::npos)
+            {
+                std::string line = rpg_gm_rx.substr(0, pos);
+                rpg_gm_rx.erase(0, pos + 1);
+                if(!line.empty()) rpg_gm_handle(line);
+            }
+            if(rpg_gm_rx.size() > 65536) rpg_gm_rx.clear();
+        }
+        else if(n == 0)
+        {
+            enet_socket_destroy(rpg_gm_sock); rpg_gm_sock = ENET_SOCKET_NULL; rpg_gm_rx.clear();
+        }
+    }
+    static void rpg_gm_ticket(clientinfo *cq, int kind, int ticket, const char *text)
+    {
+        if(!cq || !cq->account[0])
+        {
+            if(cq) sendf(cq->clientnum, 1, "ri2s", N_RPG_GM, 2, 0,
+                         "Log in first, then use GM support.");
+            return;
+        }
+        int level = 0, xp = 0; rpg::getstats(cq->name, level, xp);
+        char arch[64] = ""; rpg::chararchetype(cq->name, arch, sizeof(arch));
+        string ctag; rpg::clan_tagof(cq->name, ctag);
+        rpg::questpoolentry qe[8];
+        int nq = rpg::questpool(cq->name, rpg::QUESTPOOL_ACTIVE, qe, 8);
+        std::string quests = "[";
+        loopi(nq) { char qb[96]; snprintf(qb, sizeof(qb), "%s{\"qid\":%d,\"stage\":%d,\"have\":%d,\"need\":%d}",
+                     i ? "," : "", qe[i].qid, qe[i].stage, qe[i].have, qe[i].need); quests += qb; }
+        quests += "]";
+        char snap[1536];
+        snprintf(snap, sizeof(snap),
+            "{\"level\":%d,\"xp\":%d,\"class\":\"%s\",\"map\":\"%s\",\"x\":%.1f,\"y\":%.1f,\"z\":%.1f,"
+            "\"health\":%d,\"copper\":%d,\"embers\":%d,\"clan\":\"%s\",\"protocol\":%d,\"time\":%d,\"active_quests\":%s}",
+            level, xp, rpg_gm_jsonesc(arch).c_str(), rpg_gm_jsonesc(smapname).c_str(),
+            cq->state.o.x, cq->state.o.y, cq->state.o.z, cq->state.health,
+            rpg::getcopper(cq->name), rpg::getembers(cq->name), rpg_gm_jsonesc(ctag).c_str(),
+            PROTOCOL_VERSION, (int)time(NULL), quests.c_str());
+        std::string j = std::string("{\"type\":\"gm_ticket\",\"server\":\"") +
+            rpg_gm_jsonesc(rpg_gm_env("GM_SERVER_NAME", "world")) +
+            "\",\"secret\":\"" + rpg_gm_jsonesc(rpg_gm_env("GM_SHARED_SECRET", "")) +
+            "\",\"account\":\"" + rpg_gm_jsonesc(cq->account) +
+            "\",\"character\":\"" + rpg_gm_jsonesc(cq->name) +
+            "\",\"kind\":\"" + (kind == 1 ? "bug" : "question") +
+            "\",\"ticket\":" + std::to_string(ticket) +
+            ",\"text\":\"" + rpg_gm_jsonesc(text) +
+            "\",\"snapshot\":" + snap + "}";
+        bool queued = rpg_gm_sock == ENET_SOCKET_NULL;
+        rpg_gm_sendline(j);
+        conoutf("rpg: gm ticket from %s/%s kind=%d queued=%d", cq->account, cq->name, kind, queued ? 1 : 0);
+        if(queued) sendf(cq->clientnum, 1, "ri2s", N_RPG_GM, 2, ticket,
+                         "Support bot is offline right now. Your ticket is queued and will be sent when it returns.");
+    }
+
     static void rpg_syncquest(clientinfo *cq); // quest engine v2, defined below
     static void rpg_syncbuffs(clientinfo *cq); // bundle: active buff sync, defined below
     static void rpg_spawnchampion(clientinfo *cq); // defined with the mob spawns below
@@ -3433,6 +3660,7 @@ namespace server
                 defformatstring(bankmsg)("+%d Embers banked.", it->second);
                 rpg_qmsg(ci, bankmsg);
                 conoutf("rpg: battleground pending bank: +%d Embers to '%s' (total %d)", it->second, ci->name, newtotal);
+                { defformatstring(ad)("embers=%d total=%d", it->second, newtotal); rpg::gm_audit("bg_embers_banked", ci->name, ad); }
             }
             else conoutf("rpg: WARNING battleground pending bank FAILED for '%s' (+%d Embers) - addembers returned %d (character row missing?)", ci->name, it->second, newtotal);
         }
@@ -3469,6 +3697,7 @@ namespace server
                 // result; the world banks it and applies the win.
                 bg_result_add(ci->name, winnerteam, 100, true);
                 conoutf("rpg: battleground win record: +100 Embers to '%s' (team %d, for master result)", ci->name, winnerteam);
+                { defformatstring(ad)("embers=100 team=%d", winnerteam); rpg::gm_audit("bg_win_recorded", ci->name, ad); }
                 continue;
             }
             int newtotal = rpg::addembers(ci->name, 100);
@@ -3477,6 +3706,7 @@ namespace server
                 sendf(ci->clientnum, 1, "ri2", N_RPG_EMBERS, newtotal);
                 rpg_qmsg(ci, "+100 Embers (battleground victory bonus).");
                 conoutf("rpg: battleground win: +100 Embers to '%s' (total %d, team %d)", ci->name, newtotal, winnerteam);
+                { defformatstring(ad)("embers=100 total=%d team=%d", newtotal, winnerteam); rpg::gm_audit("bg_win_granted", ci->name, ad); }
             }
             else conoutf("rpg: WARNING battleground win grant FAILED for '%s' (+100 Embers, team %d) - addembers returned %d (character row missing?)", ci->name, winnerteam, newtotal);
             // Call to Arms: quest wins record ONLY for humans on the winning
@@ -8315,6 +8545,7 @@ namespace server
         defformatstring(msg)("\f2%s \f7dropped.", rpg::itemname(id));
         sendf(cq->clientnum, 1, "ris", N_SERVMSG, msg);
         conoutf("rpg: '%s' drops %s (drop #%d)", cq->name, rpg::itemname(id), idx);
+        { defformatstring(ad)("item=%s count=1", itemid); rpg::gm_audit("item_dropped", cq->name, ad); }
         rpg_sendvwep(cq);
         rpg_syncinv(cq);
     }
@@ -8735,6 +8966,7 @@ namespace server
         else { defformatstring(tmp)("%s sold for %d copper.", rpg::itemname(id), total); copystring(msg, tmp); }
         rpg_qmsg(cq, msg);
         conoutf("rpg: '%s' sells %s x%d for %dc", cq->name, rpg::itemname(id), beforecount, total);
+        { defformatstring(ad)("item=%s count=%d copper=%d", itemid, beforecount, total); rpg::gm_audit("item_sold", cq->name, ad); }
         rpg_sendvwep(cq);
         rpg_syncinv(cq);
     }
@@ -8980,6 +9212,7 @@ namespace server
         rpg_aoetick(); // lands delayed bursts, ticks lingering zones; no-op when empty
         // --- Battlegrounds (v0.1.40): queue + start-countdown tick ---
         bg_tick();
+        rpg_gm_tick(); // GM support bridge poll (Dec 12)
         // --- RPG: Shattered Shield inventory (milestone step 4, additive; see src/rpg) ---
         // Loot: server-validated walk-over pickup + expiry, RPG maps only.
         if(rpg::connected() && rpg::mapactive(smapname))
@@ -10618,6 +10851,13 @@ namespace server
                         rpg_qmsg(cq, "The System tab is read-only. Switch to World, Clan or Whisper to chat.");
                         break;
                 }
+                break;
+            }
+            case N_RPG_GM: // GM support ticket (kind, ticket, text)
+            {
+                int kind = getint(p), ticket = getint(p);
+                string text; getstring(text, p); filtertext(text, text);
+                if(cq && text[0] && rpg_chatfloodgate(cq)) rpg_gm_ticket(cq, kind, ticket, text);
                 break;
             }
             case N_RPG_WHISPER: // legacy whisper send (target, text); delivery is typed

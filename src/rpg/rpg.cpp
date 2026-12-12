@@ -528,6 +528,14 @@ namespace rpg
         { char *err = NULL; sqlite3_exec(db, "ALTER TABLE rpg_clans ADD COLUMN info TEXT NOT NULL DEFAULT ''", NULL, NULL, &err); sqlite3_free(err); }
         { char *err = NULL; sqlite3_exec(db, "ALTER TABLE rpg_clan_members ADD COLUMN note TEXT NOT NULL DEFAULT ''", NULL, NULL, &err); sqlite3_free(err); }
         { char *err = NULL; sqlite3_exec(db, "ALTER TABLE rpg_clan_members ADD COLUMN onote TEXT NOT NULL DEFAULT ''", NULL, NULL, &err); sqlite3_free(err); }
+        // GM support audit (Dec 12): verified-restore evidence + idempotent grants.
+        execsql("CREATE TABLE IF NOT EXISTS rpg_gm_audit("
+                "id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, event TEXT NOT NULL,"
+                "character TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '')");
+        execsql("CREATE TABLE IF NOT EXISTS rpg_gm_grants("
+                "ticket INTEGER NOT NULL, character TEXT NOT NULL, action TEXT NOT NULL,"
+                "detail TEXT NOT NULL DEFAULT '', ts INTEGER NOT NULL,"
+                "PRIMARY KEY(ticket, action))");
         conoutf("rpg: character database open at %s (sqlite %s)", (const char *)dbfile, sqlite3_libversion());
     }
 
@@ -1059,6 +1067,36 @@ namespace rpg
         if(cc->embers < 0) cc->embers = 0;
         saveembers(name, cc->embers);
         return cc->embers;
+    }
+    void gm_audit(const char *event, const char *name, const char *detail)
+    {
+        if(!db || !event || !name) return;
+        sqlite3_stmt *st = NULL;
+        if(sqlite3_prepare_v2(db, "INSERT INTO rpg_gm_audit(ts,event,character,detail) VALUES(strftime('%s','now'),?1,?2,?3)", -1, &st, NULL) == SQLITE_OK)
+        {
+            sqlite3_bind_text(st, 1, event, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(st, 2, name, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(st, 3, detail ? detail : "", -1, SQLITE_TRANSIENT);
+            stepdone(db, st, "gm_audit"); sqlite3_finalize(st);
+        }
+        conoutf("rpg: gm-audit %s character=%s %s", event, name, detail ? detail : "");
+    }
+    // True only first time per (ticket,action): idempotent GM grants.
+    bool gm_grant_once(int ticket, const char *name, const char *action, const char *detail)
+    {
+        if(!db || ticket <= 0 || !name || !action) return false;
+        sqlite3_stmt *st = NULL; bool first = false;
+        if(sqlite3_prepare_v2(db, "INSERT OR IGNORE INTO rpg_gm_grants(ticket,character,action,detail,ts) VALUES(?1,?2,?3,?4,strftime('%s','now'))", -1, &st, NULL) == SQLITE_OK)
+        {
+            sqlite3_bind_int(st, 1, ticket);
+            sqlite3_bind_text(st, 2, name, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(st, 3, action, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(st, 4, detail ? detail : "", -1, SQLITE_TRANSIENT);
+            if(sqlite3_step(st) == SQLITE_DONE) first = sqlite3_changes(db) > 0;
+            sqlite3_finalize(st);
+        }
+        if(first) gm_audit("gm_grant", name, detail);
+        return first;
     }
     bool spendembers(const char *name, int amount)
     {

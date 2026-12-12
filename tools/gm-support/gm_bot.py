@@ -1,0 +1,437 @@
+#!/usr/bin/env python3
+"""Shattered Shield GM support service (Phase 1).
+
+Hosts on Ed's PC (formerly game masters, Dec 12). PC opens outbound
+connections only: Discord API, SSH to the VPS for log pull, and an SSH
+reverse tunnel (PC -> VPS) that exposes this bot on VPS localhost for the
+game servers. No inbound path through CGNAT. Players never see the
+Discord token; Discord text is display-only in game. Reuse patterns:
+sauerworld-irc (separate bridge process, token+channel from env) and
+spaghettimod-assorted (server-side modules) - patterns only, no stale
+code ported (spaghettimod strips CubeScript, heavy Lua binding).
+
+Without DISCORD_BOT_TOKEN it runs in mock mode: every Discord post is
+recorded in the sqlite outbox + printed, so the full ticket flow is provable
+locally before Ed creates the bot application.
+"""
+import hashlib, json, os, re, socket, sqlite3, subprocess, threading, time
+import urllib.request, urllib.error
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+ENV = os.environ.get
+HOST = ENV("GM_BIND", "127.0.0.1")
+UDP_PORT = int(ENV("GM_UDP_PORT", "17171"))
+HTTP_PORT = int(ENV("GM_HTTP_PORT", "17173"))
+SECRET = ENV("GM_SHARED_SECRET", "")
+TOKEN = ENV("DISCORD_BOT_TOKEN", "")
+GUILD = ENV("DISCORD_GUILD_ID", "")
+HELP_CH = ENV("DISCORD_GM_HELP_CHANNEL_ID", "")
+STAFF_CH = ENV("DISCORD_GM_STAFF_CHANNEL_ID", "")
+ED_ID = ENV("DISCORD_ED_USER_ID", "")
+DB_PATH = ENV("GM_DB", "gm.db")
+GAME_DIR = ENV("GM_GAME_DIR", ".")
+SSH_TARGET = ENV("GM_SSH_TARGET", "")  # e.g. root@135.126.196.208, PC outbound
+SSH_KEY = ENV("GM_SSH_KEY", "")
+LOG_UNITS = [u for u in ENV("GM_LOG_UNITS", "ss-world,ss-bg1,ss-bg2,ss-bg3,ss-bg4,ss-bg5,ss-bg6").split(",") if u]
+DIGEST_HOUR = int(ENV("GM_DIGEST_HOUR", "9"))  # local hour, non-urgent digest
+MOCK = not TOKEN
+
+URGENT = ("stuck", "can't move", "cannot move", "lost item", "lost gold",
+          "missing item", "crash", "exploit", "cheat", "harass", "login",
+          "can't log", "cannot log", "account")
+ASSISTS = {  # whitelist only; server re-validates the action name
+    "unstuck_village": ("stuck", "can't move", "cannot move", "fell through", "under the world"),
+    "refresh_quest": ("quest objective", "objective not updating", "quest stuck", "quest won't update"),
+}
+STOP = set("the a an is are do does how what where when can i my me to of in on for and or it this that with from get got".split())
+
+def db():
+    os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
+    c = sqlite3.connect(DB_PATH); c.row_factory = sqlite3.Row
+    c.executescript("""
+    CREATE TABLE IF NOT EXISTS tickets(id INTEGER PRIMARY KEY, created INT, account TEXT,
+      character TEXT, server TEXT, kind TEXT, text TEXT, snapshot TEXT, verdict TEXT,
+      status TEXT, urgent INT, fingerprint TEXT, dupes INT DEFAULT 0,
+      discord_thread TEXT, escalated INT DEFAULT 0, digest_sent INT DEFAULT 0, category TEXT DEFAULT '', action TEXT DEFAULT '');
+    CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, ticket INT, ts INT,
+      who TEXT, text TEXT);
+    CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY, ts INT, channel TEXT, text TEXT);
+    CREATE TABLE IF NOT EXISTS cursors(channel TEXT PRIMARY KEY, last_id TEXT);
+    CREATE TABLE IF NOT EXISTS ratelimit(account TEXT, ts INT);
+    """)
+    return c
+
+# ---------- source answers: game data only, source named ----------
+def load_sources():
+    docs = []
+    def add(name, text, source):
+        if name and text: docs.append((name, text.strip(), source))
+    def read(rel):
+        try:
+            with open(os.path.join(GAME_DIR, rel), encoding="utf-8", errors="ignore") as f: return f.read()
+        except OSError: return ""
+    for rel, kind in (("data/rpg/quests.cfg", "Quest"), ("data/rpg/items.cfg", "Item"),
+                      ("data/rpg/abilities.cfg", "Ability")):
+        cur = {}
+        for line in read(rel).splitlines():
+            m = re.match(r'\s*ss_(quest|item|ability)(?:_(\w+))?\s+(.*)', line)
+            if not m: continue
+            field, rest = m.group(2), m.group(3)
+            q = re.findall(r'"([^"]*)"', rest)
+            if field is None:
+                if cur.get("name"): add(cur["name"], cur.get("desc") or cur.get("journal") or "", f"{kind}: {cur['name']}")
+                cur = {}
+            elif field == "name" and q: cur["name"] = q[0]
+            elif field in ("desc", "journal", "done") and q: cur[field] = q[0]
+            elif field in ("type", "slot", "weaponcat", "armorclass", "reqclass") and q:
+                cur["desc"] = (cur.get("desc", "") + f" {field}: {q[0]}.").strip()
+            elif field in ("damage", "mana", "cooldown", "range", "value") :
+                cur["desc"] = (cur.get("desc", "") + f" {field}: {rest.split()[0]}.").strip()
+            elif field == "giver" and q: cur["desc"] = (cur.get("desc", "") + f" Quest giver: {q[0]}.").strip()
+        if cur.get("name"): add(cur["name"], cur.get("desc") or cur.get("journal") or "", f"{kind}: {cur['name']}")
+    for line in read("news.txt").splitlines():
+        if line.strip(): add("Latest update", line, "Patch notes")
+    faq = read("tools/gm-support/faq.md") or read("data/rpg/gm_faq.md")
+    for block in re.split(r"\n##\s+", faq):
+        lines = [l for l in block.splitlines() if l.strip() and not l.startswith("#")]
+        if len(lines) >= 2: add(lines[0], " ".join(lines[1:]), "GM FAQ")
+    return docs
+
+SOURCES = load_sources()
+
+def answer_from_sources(text):
+    words = [w for w in re.findall(r"[a-z0-9']+", text.lower()) if w not in STOP and len(w) > 2]
+    best, score = None, 0
+    for name, body, source in SOURCES:
+        hay = (name + " " + body).lower()
+        s = sum(3 if w in name.lower() else 1 for w in words if w in hay)
+        if s > score: best, score = (name, body, source), s
+    if best and score >= 3:
+        return f"{best[1][:400]} (Source: {best[2]})"
+    return None
+
+# ---------- log verification ----------
+def log_slice(character, account):
+    lines = []
+    for unit in LOG_UNITS:
+        try:
+            if SSH_TARGET:
+                cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]
+                if SSH_KEY: cmd += ["-i", SSH_KEY]
+                cmd += [SSH_TARGET, f"journalctl -u {unit} --since '-2 hours' --no-pager -n 400"]
+            else:
+                cmd = ["journalctl", "-u", unit, "--since", "-2 hours", "--no-pager", "-n", "400"]
+            out = subprocess.run(cmd, capture_output=True, text=True, timeout=15).stdout
+        except Exception:
+            continue
+        for line in out.splitlines():
+            if (character and character in line) or (account and account in line):
+                lines.append(f"[{unit}] {line[-300:]}")
+    return lines[-25:]
+
+def verdict_for(text, logs):
+    low = text.lower()
+    errs = [l for l in logs if re.search(r"error|warn|fail|timeout|disconnect|flood|reject", l, re.I)]
+    if errs: return "verified in logs", errs
+    if any(k in low for k in URGENT): return "needs Ed", logs
+    return "not seen in logs", logs
+
+
+def verified_grant(text, character, logs):
+    """Autonomous grants ONLY when audit logs confirm (Ed Dec 12).
+    Returns (action_dict, evidence) or (None, evidence). Unverified
+    escalates with no action. Caps mirror server caps."""
+    low = text.lower()
+    audit = [l for l in logs if "gm-audit" in l and f"character={character}" in l]
+    if any(k in low for k in ("deleted", "sold", "dropped", "lost my", "missing item")):
+        for line in reversed(audit):
+            m = re.search(r"gm-audit item_(?:sold|dropped) .*item=(\S+) count=(\d+)", line)
+            if m and not any("gm_grant" in l and f"item={m.group(1)}" in l for l in audit):
+                return {"action": "restore_item", "item": m.group(1),
+                        "count": min(int(m.group(2)), 20), "verified": 1}, [line]
+        return None, audit
+    if "ember" in low and any(k in low for k in ("win", "won", "battleground", "missing")):
+        recorded = [l for l in audit if "bg_win_recorded" in l]
+        granted = [l for l in audit if "bg_win_granted" in l or "bg_embers_banked" in l]
+        if recorded and len(granted) < len(recorded):
+            return {"action": "grant_embers", "amount": 100, "verified": 1}, recorded[-1:]
+        return None, audit
+    return None, audit
+
+
+def categorize(text, kind):
+    low = text.lower()
+    for cat, keys in (("stuck", ("stuck", "can't move", "cannot move")),
+                      ("item", ("item", "sold", "deleted", "dropped", "sword", "armor")),
+                      ("embers", ("ember",)),
+                      ("quest", ("quest", "objective")),
+                      ("account", ("login", "password", "account")),
+                      ("crash", ("crash", "disconnect")),
+                      ("exploit", ("exploit", "cheat", "harass")),
+                      ("howto", ("how", "where", "what"))):
+        if any(k in low for k in keys): return cat
+    return kind
+
+def metrics(c):
+    rows = c.execute("SELECT category,status,verdict,urgent,dupes FROM tickets").fetchall()
+    from collections import Counter
+    cats = Counter(r[0] or "?" for r in rows)
+    stats = Counter(r[1] for r in rows)
+    verdicts = Counter(r[2] for r in rows)
+    urgent = sum(r[3] for r in rows); dupes = sum(r[4] for r in rows)
+    top = c.execute("SELECT id,character,category,dupes FROM tickets ORDER BY dupes DESC LIMIT 3").fetchall()
+    return (f"Trends: {len(rows)} tickets, {urgent} urgent, {dupes} duplicate reports. "
+            f"By category: {dict(cats)}. By status: {dict(stats)}. By verdict: {dict(verdicts)}. "
+            f"Most repeated: {[(t[0], t[2], t[3]+1) for t in top]}")
+
+# ---------- Discord REST (polling; no public endpoint, no gateway) ----------
+def discord(method, path, payload=None):
+    if MOCK:
+        c = db(); c.execute("INSERT INTO outbox(ts,channel,text) VALUES(?,?,?)",
+                            (int(time.time()), path, json.dumps(payload or {}))); c.commit(); c.close()
+        print(f"[mock discord] {method} {path} {json.dumps(payload or {})[:300]}", flush=True)
+        return {"id": f"mock-{int(time.time()*1000)}"}
+    req = urllib.request.Request("https://discord.com/api/v10" + path, method=method,
+        data=json.dumps(payload).encode() if payload is not None else None,
+        headers={"Authorization": f"Bot {TOKEN}", "Content-Type": "application/json",
+                 "User-Agent": "ShatteredShieldGM/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            body = r.read().decode()
+            return json.loads(body) if body else {}
+    except urllib.error.HTTPError as e:
+        print(f"discord {method} {path} -> {e.code} {e.read().decode()[:200]}", flush=True)
+        return None
+
+def post(channel, text, ping_id=""):
+    if channel:
+        return discord("POST", f"/channels/{channel}/messages",
+                       {"content": text[:1900],
+                        "allowed_mentions": {"parse": [], "users": [ping_id] if ping_id else []}})
+
+# ---------- tickets ----------
+server_conns = {}  # server name -> socket (via PC->VPS reverse tunnel)
+server_lock = threading.Lock()
+
+def send_to_server(server, obj):
+    with server_lock:
+        conn = server_conns.get(server)
+    if not conn: return False
+    obj["secret"] = SECRET
+    try:
+        conn.sendall((json.dumps(obj) + "\n").encode()); return True
+    except OSError:
+        with server_lock: server_conns.pop(server, None)
+        return False
+
+def rate_limited(account):
+    now = int(time.time()); c = db()
+    c.execute("DELETE FROM ratelimit WHERE ts<?", (now - 600,))
+    n = c.execute("SELECT COUNT(*) FROM ratelimit WHERE account=?", (account,)).fetchone()[0]
+    c.execute("INSERT INTO ratelimit VALUES(?,?)", (account, now)); c.commit(); c.close()
+    return n >= 5  # 5 tickets / 10 min / account
+
+def handle_ticket(pkt):
+    account = str(pkt.get("account", ""))[:64]
+    character = str(pkt.get("character", ""))[:64]
+    server = str(pkt.get("server", "world"))[:32]
+    kind = str(pkt.get("kind", "question"))[:16]
+    text = str(pkt.get("text", ""))[:1000].strip()
+    snap = pkt.get("snapshot") or {}
+    if not text or not account: return
+    if rate_limited(account):
+        send_to_server(server, {"type": "gm_reply", "character": character, "ticket": 0,
+            "text": "Support is rate limited for a few minutes. Your open ticket still stands."})
+        return
+    fp = hashlib.sha1((account + "|" + re.sub(r"\W+", " ", text.lower())).encode()).hexdigest()
+    c = db()
+    dup = c.execute("SELECT * FROM tickets WHERE fingerprint=? AND status='open' AND created>?",
+                    (fp, int(time.time()) - 86400)).fetchone()
+    if dup:
+        c.execute("UPDATE tickets SET dupes=dupes+1 WHERE id=?", (dup["id"],)); c.commit(); c.close()
+        send_to_server(server, {"type": "gm_reply", "character": character, "ticket": dup["id"],
+            "text": f"Already on it: ticket #{dup['id']} covers this. Added your repeat report."})
+        return
+    logs = log_slice(character, account)
+    verdict, evidence = verdict_for(text, logs)
+    urgent = 1 if any(k in text.lower() for k in URGENT) else 0
+    cur = c.execute("INSERT INTO tickets(created,account,character,server,kind,text,snapshot,"
+                    "verdict,status,urgent,fingerprint,category) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (int(time.time()), account, character, server, kind, text,
+                     json.dumps(snap), verdict, "open", urgent, fp, categorize(text, kind)))
+    tid = cur.lastrowid
+    c.execute("INSERT INTO messages(ticket,ts,who,text) VALUES(?,?,?,?)",
+              (tid, int(time.time()), character or account, text))
+    c.commit(); c.close()
+
+    ans = answer_from_sources(text) if kind == "question" else None
+    grant, gevidence = verified_grant(text, character, logs)
+    if grant:
+        send_to_server(server, {"type": "gm_assist", "character": character,
+                                "ticket": tid, **grant})
+        reply = f"Ticket #{tid}: verified in audit logs. Granting now (one time, capped)."
+        c = db(); c.execute("UPDATE tickets SET action=? WHERE id=?", (str(grant), tid)); c.commit(); c.close()
+        escalate(tid, pkt, "verified in logs", gevidence, urgent,
+                 note=f"Autonomous verified grant: {grant}")
+        send_to_server(server, {"type": "gm_reply", "character": character, "ticket": tid, "text": reply})
+        print(f"ticket #{tid} verified grant {grant}", flush=True)
+        return
+    assist = next((a for a, keys in ASSISTS.items() if any(k in text.lower() for k in keys)), None)
+    if assist and verdict != "not seen in logs" or (assist == "unstuck_village" and urgent):
+        send_to_server(server, {"type": "gm_assist", "character": character,
+                                "ticket": tid, "action": assist})
+        reply = (f"Ticket #{tid}: verified ({verdict}). "
+                 + ("Moving you to the village now." if assist == "unstuck_village"
+                    else "Refreshing your quest objective now."))
+        escalate(tid, pkt, verdict, evidence, urgent, note=f"Whitelist assist executed: {assist}")
+    elif ans:
+        reply = f"Ticket #{tid}: {ans}"
+        c = db(); c.execute("UPDATE tickets SET status='answered' WHERE id=?", (tid,)); c.commit(); c.close()
+    else:
+        reply = (f"Ticket #{tid} created ({verdict}). I don't know that one yet, "
+                 "so it has been passed to Ed. Replies will appear here.")
+        escalate(tid, pkt, verdict, evidence, urgent)
+    send_to_server(server, {"type": "gm_reply", "character": character, "ticket": tid, "text": reply})
+    print(f"ticket #{tid} {account}/{character} {kind} urgent={urgent} verdict={verdict}", flush=True)
+
+def escalate(tid, pkt, verdict, evidence, urgent, note=""):
+    snap = pkt.get("snapshot") or {}
+    ping = f"<@{ED_ID}> " if urgent and ED_ID else ""
+    body = (f"{ping}**GM ticket #{tid}** ({'URGENT' if urgent else 'routine'}, {verdict})\n"
+            f"Account `{pkt.get('account')}` character `{pkt.get('character')}` on `{pkt.get('server')}`\n"
+            f"Snapshot: `{json.dumps(snap)[:600]}`\n> {str(pkt.get('text',''))[:500]}\n"
+            + (f"{note}\n" if note else "")
+            + ("Log evidence:\n```\n" + "\n".join(evidence[-8:])[:1200] + "\n```" if evidence
+               else "No matching log lines in the last 2 hours."))
+    thread_id = ""
+    if STAFF_CH or MOCK:
+        th = discord("POST", f"/channels/{STAFF_CH or 'mock-staff'}/threads",
+                     {"name": f"gm-ticket-{tid}", "type": 11, "auto_archive_duration": 10080})
+        if th and th.get("id"):
+            thread_id = str(th["id"]); post(thread_id, body, ED_ID if urgent else "")
+    c = db()
+    c.execute("UPDATE tickets SET escalated=1, discord_thread=? WHERE id=?", (thread_id, tid))
+    c.commit(); c.close()
+
+def digest():
+    c = db()
+    rows = c.execute("SELECT * FROM tickets WHERE escalated=1 AND urgent=0 AND digest_sent=0 "
+                     "AND status='open'").fetchall()
+    if rows and (STAFF_CH or MOCK):
+        lines = [f"**GM digest**: {len(rows)} routine open ticket(s)", metrics(c)]
+        lines += [f"#{r['id']} {r['character']} ({r['verdict']}, x{r['dupes']+1}): {r['text'][:120]}" for r in rows]
+        post(STAFF_CH or "mock-staff", "\n".join(lines))
+        c.execute("UPDATE tickets SET digest_sent=1 WHERE id IN (%s)" % ",".join(str(r["id"]) for r in rows))
+        c.commit()
+    c.close(); return len(rows)
+
+# ---------- Discord inbound polling ----------
+def poll_channel(channel, handler):
+    if MOCK or not channel: return
+    c = db(); row = c.execute("SELECT last_id FROM cursors WHERE channel=?", (channel,)).fetchone(); c.close()
+    path = f"/channels/{channel}/messages?limit=20" + (f"&after={row[0]}" if row else "")
+    msgs = discord("GET", path)
+    if not isinstance(msgs, list) or not msgs: return
+    for m in reversed(msgs):
+        if m.get("author", {}).get("bot"): continue
+        handler(m)
+    c = db(); c.execute("INSERT OR REPLACE INTO cursors VALUES(?,?)", (channel, msgs[0]["id"]))
+    c.commit(); c.close()
+
+def on_help(m):
+    text = m.get("content", "").strip()
+    if not text.lower().startswith(("!gm", "!bug")): return
+    kind = "bug" if text.lower().startswith("!bug") else "question"
+    q = text[4:].strip() if kind == "bug" else text[3:].strip()
+    ans = answer_from_sources(q) if kind == "question" else None
+    if ans: post(HELP_CH, ans)
+    else:
+        post(HELP_CH, "I don't know that one yet. A ticket has been opened for Ed.")
+        handle_ticket({"account": "discord:" + m["author"]["id"], "character": m["author"]["username"],
+                       "server": "discord", "kind": kind, "text": q, "snapshot": {"discord": True}})
+
+def on_staff_thread(m):
+    # staff reply inside a gm-ticket-<id> thread relays to the player in game
+    c = db()
+    row = c.execute("SELECT * FROM tickets WHERE discord_thread=?", (m.get("channel_id", ""),)).fetchone()
+    c.close()
+    if not row: return
+    text = m.get("content", "").strip()
+    if text.lower() in ("close", "/close"):
+        c = db(); c.execute("UPDATE tickets SET status='closed' WHERE id=?", (row["id"],)); c.commit(); c.close()
+        send_to_server(row["server"], {"type": "gm_reply", "character": row["character"],
+            "ticket": row["id"], "text": f"Ticket #{row['id']} closed by Ed. Thanks for reporting."})
+        return
+    send_to_server(row["server"], {"type": "gm_reply", "character": row["character"],
+        "ticket": row["id"], "text": f"Ed (ticket #{row['id']}): {text[:800]}"})
+
+def discord_loop():
+    last_digest_day = None
+    while True:
+        try:
+            poll_channel(HELP_CH, on_help)
+            c = db(); threads = [r[0] for r in c.execute(
+                "SELECT discord_thread FROM tickets WHERE status='open' AND discord_thread!=''")]; c.close()
+            for t in threads: poll_channel(t, on_staff_thread)
+            now = time.localtime()
+            if now.tm_hour == DIGEST_HOUR and last_digest_day != now.tm_yday:
+                digest(); last_digest_day = now.tm_yday
+        except Exception as e:
+            print("discord loop error:", e, flush=True)
+        time.sleep(5)
+
+# ---------- TCP bridge (PC listens; VPS reaches it via reverse tunnel) ----------
+def conn_loop(conn, addr):
+    buf = b""; server = ""
+    try:
+        while True:
+            data = conn.recv(65536)
+            if not data: break
+            buf += data
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                if not line.strip(): continue
+                try: pkt = json.loads(line.decode())
+                except Exception: continue
+                if SECRET and pkt.get("secret") != SECRET: continue
+                if pkt.get("server"):
+                    server = str(pkt["server"])
+                    with server_lock: server_conns[server] = conn
+                if pkt.get("type") == "gm_ticket":
+                    threading.Thread(target=handle_ticket, args=(pkt,), daemon=True).start()
+    except OSError:
+        pass
+    finally:
+        with server_lock:
+            if server and server_conns.get(server) is conn: server_conns.pop(server, None)
+        try: conn.close()
+        except OSError: pass
+
+def tcp_loop():
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind((HOST, UDP_PORT)); srv.listen(16)
+    print(f"gm bot tcp {HOST}:{UDP_PORT} mock={MOCK} sources={len(SOURCES)}", flush=True)
+    while True:
+        conn, addr = srv.accept()
+        threading.Thread(target=conn_loop, args=(conn, addr), daemon=True).start()
+
+class Health(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/health":
+            c = db(); n = c.execute("SELECT COUNT(*) FROM tickets WHERE status='open'").fetchone()[0]; c.close()
+            body = json.dumps({"status": "ok", "mock": MOCK, "open_tickets": n,
+                               "servers": sorted(server_conns)}).encode()
+            self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers()
+            self.wfile.write(body)
+        elif self.path == "/digest":
+            body = json.dumps({"digested": digest()}).encode()
+            self.send_response(200); self.end_headers(); self.wfile.write(body)
+        else: self.send_response(404); self.end_headers()
+    def log_message(self, *a): pass
+
+if __name__ == "__main__":
+    threading.Thread(target=discord_loop, daemon=True).start()
+    threading.Thread(target=lambda: ThreadingHTTPServer((HOST, HTTP_PORT), Health).serve_forever(),
+                     daemon=True).start()
+    tcp_loop()

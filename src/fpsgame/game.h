@@ -860,6 +860,12 @@ enum
     // N_TEXT/N_SAYTEAM/N_RPG_WHISPER/N_RPG_CLANSAY sends stay accepted
     // server-side (slash commands ride N_TEXT) and fan out typed.
     N_RPG_CHAT,
+    // GM support Phase 1 (protocol 282, Dec 12): support icon window
+    // ticket chat. c->s: kind int (0 question, 1 bug), ticket int
+    // (0 new / open ticket id), text string. s->c: kind 2 reply,
+    // ticket id, display-only text. Server bridges to the VPS GM
+    // service on localhost; Discord token never reaches a client.
+    N_RPG_GM,
     NUMSV
 };
 
@@ -918,6 +924,7 @@ static const int msgsizes[] =               // size inclusive message token, 0 f
     N_BG_REDIRECT, 3,
     N_RPG_QABANDON, 2,
     N_RPG_CHAT, 0,
+    N_RPG_GM, 0,
     -1
 };
 
@@ -936,7 +943,7 @@ static const int msgsizes[] =               // size inclusive message token, 0 f
 // rpg_autoconnect migrates a saved tailnet mastername to this default.
 #define RR_MASTER_HOST "135.126.196.208"
 
-#define PROTOCOL_VERSION 281            // bump when protocol changes (281: Chat Phase B typed N_RPG_CHAT + SOC_CLANRESULT clan-create result, Dec 12; 280: account login reusing N_RPG_LOGIN/LOGINOK/LOGINFAIL, online-only characters owned by acct:<user>, Dec 12; 279: quest pools + abandon — N_RPG_QUEST grew a pool int, N_RPG_QABANDON added, Dec 11; 278: battleground instances, Dec 8; an old client refuses a newer server at N_SERVINFO, and the dedicated server must be rebuilt for it)
+#define PROTOCOL_VERSION 282            // bump when protocol changes (282: GM support N_RPG_GM ticket chat, Dec 12; 281: Chat Phase B typed N_RPG_CHAT + SOC_CLANRESULT clan-create result, Dec 12; 280: account login reusing N_RPG_LOGIN/LOGINOK/LOGINFAIL, online-only characters owned by acct:<user>, Dec 12; 279: quest pools + abandon — N_RPG_QUEST grew a pool int, N_RPG_QABANDON added, Dec 11; 278: battleground instances, Dec 8; an old client refuses a newer server at N_SERVINFO, and the dedicated server must be rebuilt for it)
 #define DEMO_VERSION 1                  // bump when demo format changes
 #define DEMO_MAGIC "REVREV_DEMO"
 

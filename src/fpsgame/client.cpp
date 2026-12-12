@@ -1640,6 +1640,42 @@ namespace game
         showgui("rpgsocial");
     });
     ICOMMAND(rpgsocialreq, "is", (int *kind, char *arg), { addmsg(N_RPG_SOCREQ, "ris", *kind, arg ? arg : ""); });
+    // --- GM support Phase 1 (protocol 282, Dec 12) ---
+    // Support icon -> rpgsupport window: question/bug ticket chat.
+    // Lines are display-only text from the server (bot or Ed relay);
+    // nothing arriving here can execute script or gameplay actions.
+    static vector<char *> rpg_gm_lines;
+    static int rpg_gm_ticket = 0;
+    static void rpg_gm_addline(const char *who, const char *text)
+    {
+        // wrap at 44 chars on word boundaries for the support panel
+        char buf[1024]; formatstring(buf)("%s: %s", who, text ? text : "");
+        char *cur = buf;
+        while(*cur)
+        {
+            int len = (int)strlen(cur);
+            if(len <= 44) { rpg_gm_lines.add(newstring(cur)); break; }
+            int cut = 44; while(cut > 20 && cur[cut] != ' ') cut--;
+            if(cur[cut] != ' ') cut = 44;
+            char save = cur[cut]; cur[cut] = '\0';
+            rpg_gm_lines.add(newstring(cur));
+            cur[cut] = save; cur += cut; while(*cur == ' ') cur++;
+        }
+        while(rpg_gm_lines.length() > 40) delete[] rpg_gm_lines.remove(0);
+    }
+    ICOMMAND(rpgsupport, "", (), { showgui("rpgsupport"); });
+    ICOMMAND(rpgsupport_send, "is", (int *kind, char *text), {
+        if(!text || !text[0]) return;
+        rpg_gm_addline("You", text);
+        addmsg(N_RPG_GM, "riis", *kind, rpg_gm_ticket, text);
+    });
+    ICOMMAND(rpgsupport_lines, "", (), intret(rpg_gm_lines.length()));
+    ICOMMAND(rpgsupport_line, "i", (int *i),
+        { result(*i >= 0 && *i < rpg_gm_lines.length() ? rpg_gm_lines[*i] : ""); });
+    ICOMMAND(rpgsupport_ticket, "", (), intret(rpg_gm_ticket));
+    // TEST-ONLY: seed support lines for headless screenshot proof.
+    ICOMMAND(rpgtestgm, "is", (int *ticket, char *text),
+        { rpg_gm_ticket = *ticket; rpg_gm_addline("GM", text); });
     ICOMMAND(rpgsocialcmd, "C", (char *s), {
         if(!s || !s[0] || s[0] != '/') { conoutf("rpgsocialcmd: expected a /command"); return; }
         addmsg(N_TEXT, "rcs", player1, s);
@@ -6082,6 +6118,27 @@ namespace game
                     copystring(rpg_lastwhisperfrom, d->name); // sticky partner, in or out
                 rpg_chat_event(chattype, colorname(d), text, tag[0] ? tag : NULL);
                 (void)inform; // type already splits whisper in vs inform copy
+                break;
+            }
+            case N_RPG_GM: // GM support reply (kind 2, ticket, display-only text)
+            {
+                int kind = getint(p), ticket = getint(p);
+                string text; getstring(text, p); filtertext(text, text);
+                if(kind == 3) // whitelist unstuck assist: village spawn
+                {
+                    if(player1 && player1->state == CS_ALIVE)
+                    {
+                        findplayerspawn(player1);
+                        player1->vel = vec(0, 0, 0);
+                    }
+                    rpg_gm_addline("GM", text);
+                }
+                else if(kind == 2)
+                {
+                    if(ticket > 0) rpg_gm_ticket = ticket;
+                    rpg_gm_addline("GM", text);
+                    rpg_chat_event(CHAT_MSG_SYSTEM, NULL, text);
+                }
                 break;
             }
             case N_RPG_CLANCHAT: // legacy receive (harness probe); server sends typed

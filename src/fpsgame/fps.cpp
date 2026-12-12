@@ -4871,6 +4871,7 @@ namespace game
     static float rpg_radar_social_rect[4] = {-1, -1, -1, -1};
     static float rpg_radar_zoomin_rect[4] = {-1, -1, -1, -1};
     static float rpg_radar_zoomout_rect[4] = {-1, -1, -1, -1};
+    static float rpg_support_rect[4] = {-1, -1, -1, -1}; // GM support icon (Dec 12)
     bool rpg_radariconclick(float vx, float vy)
     {
         if(!rpg::mapactive(getclientmap())) return false;
@@ -4902,6 +4903,12 @@ namespace game
         // upper-right sockets). Same funnel as the cluster icons (left
         // clicks only, menu owns the mouse when open). Clicking at either
         // end of the range still eats the click; the index clamps.
+        if(rpg_support_rect[0] >= 0 && vx >= rpg_support_rect[0] && vx < rpg_support_rect[2] &&
+           vy >= rpg_support_rect[1] && vy < rpg_support_rect[3])
+        {
+            execute("rpgsupport"); // support icon: GM ticket window
+            return true;
+        }
         if(rpg_radar_zoomin_rect[0] >= 0 && vx >= rpg_radar_zoomin_rect[0] && vx < rpg_radar_zoomin_rect[2] &&
            vy >= rpg_radar_zoomin_rect[1] && vy < rpg_radar_zoomin_rect[3])
         {
@@ -4932,6 +4939,7 @@ namespace game
             case 3: src = rpg_radar_social_rect; break;
             case 4: src = rpg_radar_zoomin_rect; break;
             case 5: src = rpg_radar_zoomout_rect; break;
+            case 6: src = rpg_support_rect; break;
             default: return false;
         }
         if(!src || src[0] < 0) return false;
@@ -5053,9 +5061,9 @@ namespace game
 
     void drawrpgradar(fpsent *d, int w, int h)
     {
-        if(!rpg::mapactive(getclientmap())) { rpg_radar_char_rect[0] = rpg_radar_bag_rect[0] = rpg_radar_craft_rect[0] = rpg_radar_social_rect[0] = rpg_radar_zoomin_rect[0] = rpg_radar_zoomout_rect[0] = -1; return; }
-        if(d->state == CS_DEAD || d->state == CS_SPECTATOR) { rpg_radar_char_rect[0] = rpg_radar_bag_rect[0] = rpg_radar_craft_rect[0] = rpg_radar_social_rect[0] = rpg_radar_zoomin_rect[0] = rpg_radar_zoomout_rect[0] = -1; return; }
-        if(!showradar) { rpg_radar_char_rect[0] = rpg_radar_bag_rect[0] = rpg_radar_craft_rect[0] = rpg_radar_social_rect[0] = rpg_radar_zoomin_rect[0] = rpg_radar_zoomout_rect[0] = -1; return; }
+        if(!rpg::mapactive(getclientmap())) { rpg_radar_char_rect[0] = rpg_radar_bag_rect[0] = rpg_radar_craft_rect[0] = rpg_radar_social_rect[0] = rpg_radar_zoomin_rect[0] = rpg_radar_zoomout_rect[0] = rpg_support_rect[0] = -1; return; }
+        if(d->state == CS_DEAD || d->state == CS_SPECTATOR) { rpg_radar_char_rect[0] = rpg_radar_bag_rect[0] = rpg_radar_craft_rect[0] = rpg_radar_social_rect[0] = rpg_radar_zoomin_rect[0] = rpg_radar_zoomout_rect[0] = rpg_support_rect[0] = -1; return; }
+        if(!showradar) { rpg_radar_char_rect[0] = rpg_radar_bag_rect[0] = rpg_radar_craft_rect[0] = rpg_radar_social_rect[0] = rpg_radar_zoomin_rect[0] = rpg_radar_zoomout_rect[0] = rpg_support_rect[0] = -1; return; }
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         // Ed's frame art (Nov 1 redesign): the map rect stays s x s (427, as
         // since v0.1.31) but is now CENTERED on the art's ring center,
@@ -5222,6 +5230,14 @@ namespace game
             float coff = 0.5f*hudvirtualheight(h)/h; // half a screen pixel each side
             rpg_hudtextc(tbuf, compx + 0.4992f*comp - coff, compy + 0.0862f*comp, cpxh);
             rpg_hudtextc(tbuf, compx + 0.4992f*comp + coff, compy + 0.0862f*comp, cpxh);
+            // GM support icon (Dec 12, Ed): below the minimap cluster,
+            // right aligned, same size as cluster icons.
+            float supz = 0.82f*0.1435f*comp;
+            float supx = compx + comp - supz - 8.0f, supy = compy + comp + 10.0f;
+            rpg_support_rect[0] = supx; rpg_support_rect[1] = supy;
+            rpg_support_rect[2] = supx + supz; rpg_support_rect[3] = supy + supz;
+            glBindTexture(GL_TEXTURE_2D, rpg_loadtex("packages/ui/rpg/hud/icon_support.png")->id);
+            rpg_drawtexuv(supx, supy, supz, supz, 0, 0, 1, 1);
         }
     }
 

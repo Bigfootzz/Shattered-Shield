@@ -182,6 +182,8 @@ namespace rpg
     // Per-character balance (characters.embers); spent at Blasque only.
     int getembers(const char *name);              // total Embers, -1 when unknown
     int addembers(const char *name, int amount);  // returns new total, -1 when unknown
+    void gm_audit(const char *event, const char *name, const char *detail);
+    bool gm_grant_once(int ticket, const char *name, const char *action, const char *detail);
     bool spendembers(const char *name, int amount); // false when insufficient
     // --- class derivation for the PvP shop purchase gate (Oct 31) ---
     // Same derivation as the weapon equip gate (archetype first, model-dir
