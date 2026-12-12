@@ -4182,6 +4182,7 @@ namespace game
         // drop the AoE entries on disconnect.
         rpg_clear_aoefxs();
         connectionState = CONNECTION_STATE_NONE;
+        rpg_menu_disconnected();
         remote = false;
         player1->clientnum = -1;
         sessionid = 0;

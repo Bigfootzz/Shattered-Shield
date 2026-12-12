@@ -1531,6 +1531,7 @@ namespace game
     // current connection.
     extern const char *rpg_clientid();
     extern void rpg_send_hello();
+    extern void rpg_menu_disconnected(); // clear menu request state + local list on disconnect
     extern void rpg_on_charlistres(const char *payload);
     extern void rpg_on_charcreateres(int ok, const char *reason);
     extern void rpg_on_chardeleteres(int ok);

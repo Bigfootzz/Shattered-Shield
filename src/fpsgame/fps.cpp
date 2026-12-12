@@ -2157,6 +2157,17 @@ namespace game
     // Send N_RPG_HELLO: register this install's client id with the
     // server before N_CONNECT (direct packet: N_CONNECT has not been
     // sent yet, so addmsg would drop it).
+    static void rpg_charlist_server();
+    static void rpg_send_create(const char *name, const char *arch, const char *model);
+    // Create submitted while autoconnect was still in flight (Ed,
+    // Dec 12: PLAY/Create before the background connect finished took
+    // the local path, then nothing re-asked the server once it
+    // connected -- the list only appeared after the disconnect kick
+    // dropped him back to the local list). Queued here, sent on HELLO.
+    static bool rpg_create_queued = false;
+    static string rpg_create_queued_name = "";
+    static string rpg_create_queued_arch = "";
+    static string rpg_create_queued_model = "";
     void rpg_send_hello()
     {
         if(!isconnected()) return;
@@ -2164,6 +2175,15 @@ namespace game
         putint(p, N_RPG_HELLO);
         sendstring(rpg_clientid(), p);
         sendclientpacket(p.finalize(), 1);
+        // Always fetch the server character list on connect, so the
+        // select screen is correct whenever PLAY is clicked -- before,
+        // during, or after the background autoconnect.
+        rpg_charlist_server();
+        if(rpg_create_queued)
+        {
+            rpg_create_queued = false;
+            rpg_send_create(rpg_create_queued_name, rpg_create_queued_arch, rpg_create_queued_model);
+        }
     }
 
     // --- character select aliases (shared by the local + server paths) ---
@@ -2238,6 +2258,33 @@ namespace game
         // case the reply has already run by now, and this re-shows the
         // just-updated cache — the handler refreshes it first.)
         rpg_setcharlist(rpg_server_names, rpg_server_levels, rpg_server_archs, rpg_server_models, rpg_server_n);
+    }
+
+    static void rpg_send_create(const char *name, const char *arch, const char *model)
+    {
+        copystring(rpg_create_pending_name, name, sizeof(rpg_create_pending_name));
+        copystring(rpg_create_pending_arch, arch, sizeof(rpg_create_pending_arch));
+        copystring(rpg_create_pending_model, model ? model : "", sizeof(rpg_create_pending_model));
+        rpg_create_pending = true;
+        packetbuf p(MAXTRANS, ENET_PACKET_FLAG_RELIABLE);
+        putint(p, N_RPG_CHARCREATE);
+        sendstring(name, p);
+        sendstring(arch, p);
+        sendstring(model ? model : "", p);
+        sendstring(rpg_clientid(), p);
+        sendclientpacket(p.finalize(), 1);
+    }
+
+    // Disconnect while a menu request was in flight: unblock the
+    // select/create screens with the local list instead of leaving
+    // "Contacting server..." up until the next PLAY click.
+    void rpg_menu_disconnected()
+    {
+        rpg_charlist_pending = false;
+        rpg_create_pending = false;
+        rpg_create_queued = false;
+        execute("alias rpg_charlist_pending 0");
+        rpg_charlist_local();
     }
 
     // Server character-list reply: payload is one
@@ -2367,6 +2414,16 @@ namespace game
         // Server replies are async (rpg_on_charlistres refreshes the
         // aliases); the local path fills them synchronously.
         if(isconnected()) rpg_charlist_server();
+        else if(rpg_autoconnect_pending || isconnected(true, false))
+        {
+            // Background connect still in flight: show "Contacting
+            // server..." and let the HELLO-time fetch fill the list.
+            // The local list here was the Dec 12 bug: it stuck on
+            // screen after the server connected, because nothing
+            // re-requested the server list.
+            rpg_charlist_pending = true;
+            execute("alias rpg_charlist_pending 1");
+        }
         else
         {
             execute("alias rpg_charlist_pending 0");
@@ -2414,17 +2471,18 @@ namespace game
             // its player database ("not available" when taken) and
             // registers the character. Async: rpg_on_charcreateres
             // drives the menu. Direct packet (pre-N_CONNECT safe).
-            copystring(rpg_create_pending_name, name, sizeof(rpg_create_pending_name));
-            copystring(rpg_create_pending_arch, archbuf, sizeof(rpg_create_pending_arch));
-            copystring(rpg_create_pending_model, model ? model : "", sizeof(rpg_create_pending_model));
-            rpg_create_pending = true;
-            packetbuf p(MAXTRANS, ENET_PACKET_FLAG_RELIABLE);
-            putint(p, N_RPG_CHARCREATE);
-            sendstring(name, p);
-            sendstring(archbuf, p);
-            sendstring(model ? model : "", p);
-            sendstring(rpg_clientid(), p);
-            sendclientpacket(p.finalize(), 1);
+            rpg_send_create(name, archbuf, model);
+            return;
+        }
+        if(rpg_autoconnect_pending || isconnected(true, false))
+        {
+            // Connect still in flight: queue for the HELLO flush
+            // instead of creating locally (which the server list
+            // would then hide, and a mirrored name would refuse).
+            copystring(rpg_create_queued_name, name, sizeof(rpg_create_queued_name));
+            copystring(rpg_create_queued_arch, archbuf, sizeof(rpg_create_queued_arch));
+            copystring(rpg_create_queued_model, model ? model : "", sizeof(rpg_create_queued_model));
+            rpg_create_queued = true;
             return;
         }
         // Offline: create in the local DB (name PRIMARY KEY refuses
