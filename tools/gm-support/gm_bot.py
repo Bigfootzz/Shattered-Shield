@@ -34,6 +34,10 @@ SSH_TARGET = ENV("GM_SSH_TARGET", "")  # e.g. root@135.126.196.208, PC outbound
 SSH_KEY = ENV("GM_SSH_KEY", "")
 LOG_UNITS = [u for u in ENV("GM_LOG_UNITS", "ss-world,ss-bg1,ss-bg2,ss-bg3,ss-bg4,ss-bg5,ss-bg6").split(",") if u]
 DIGEST_HOUR = int(ENV("GM_DIGEST_HOUR", "9"))  # local hour, non-urgent digest
+# Gemini (JustJarvis104 Google account): key lives ONLY in PC gm.env,
+# never in repo/client/chat. Empty key = disabled, rule answers only.
+GEMINI_KEY = ENV("GEMINI_API_KEY", "")
+GEMINI_MODEL = ENV("GEMINI_MODEL", "gemini-2.5-flash")
 MOCK = not TOKEN
 
 URGENT = ("stuck", "can't move", "cannot move", "lost item", "lost gold",
@@ -148,6 +152,85 @@ def answer_from_sources(text):
     if best and ((score >= 4 and matched >= 2) or topic):
         return f"{best[1][:400]} (Source: {best[2]})"
     return None
+
+
+# ---------- Gemini: grounded synthesis only, never a source itself ----------
+def top_sources(text, n=4):
+    words = [w for w in re.findall(r"[a-z0-9']+", text.lower()) if w not in STOP and len(w) > 2]
+    scored = []
+    for name, body, source in SOURCES:
+        hay = (name + " " + body).lower()
+        hits = [w for w in set(words) if w in hay]
+        sc = sum(3 if w in name.lower() else 1 for w in hits)
+        if sc: scored.append((sc, name, body, source))
+    return sorted(scored, reverse=True)[:n]
+
+def code_excerpts(text, n=5):
+    """Read-only game code excerpts from the PC checkout (GM_GAME_DIR,
+    synced from GitHub). Staff bug analysis only; never player-facing."""
+    words = [w for w in re.findall(r"[a-z_][a-z0-9_]{3,}", text.lower()) if w not in STOP][:6]
+    if not words: return []
+    out = []
+    for root, dirs, files in os.walk(GAME_DIR):
+        dirs[:] = [d for d in dirs if d not in (".git", "build", "packages", "third_party")]
+        for f in files:
+            if not f.endswith((".cpp", ".h", ".cfg", ".lua", ".md")): continue
+            path = os.path.join(root, f)
+            try: lines = open(path, errors="ignore").read().splitlines()
+            except Exception: continue
+            for i, line in enumerate(lines):
+                if any(w in line.lower() for w in words):
+                    rel = os.path.relpath(path, GAME_DIR)
+                    out.append(f"{rel}:{i+1}: {line.strip()[:200]}")
+                    break
+            if len(out) >= n: return out
+    return out
+
+def gemini_ask(prompt):
+    """Returns text or None. Disabled without key; any failure -> None
+    so callers fall back to rule answers / escalation. Key in header,
+    never URL, never logged."""
+    if not GEMINI_KEY: return None
+    body = json.dumps({"contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": 0.1, "maxOutputTokens": 600}}).encode()
+    req = urllib.request.Request(
+        f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
+        data=body, headers={"Content-Type": "application/json",
+                            "x-goog-api-key": GEMINI_KEY})
+    try:
+        with urllib.request.urlopen(req, timeout=25) as r:
+            d = json.loads(r.read())
+        parts = d["candidates"][0]["content"]["parts"]
+        return "".join(x.get("text", "") for x in parts).strip() or None
+    except Exception as e:
+        print(f"gemini unavailable: {type(e).__name__}", flush=True); return None
+
+def gemini_answer(text):
+    """Player question: rule answer already missed. Gemini may only
+    restate the excerpts below, must cite, must say UNKNOWN otherwise."""
+    src = top_sources(text)
+    if not src: return None
+    excerpts = "\n\n".join(f"[{s[3]}] {s[1]}: {s[2][:500]}" for s in src)
+    out = gemini_ask(
+        "You are GM Jarvis for Shattered Shield. Answer ONLY from the excerpts. "
+        "Never invent items, rates, locations or mechanics. If excerpts do not "
+        "answer, reply exactly UNKNOWN. Keep under 90 words, end with "
+        "(Source: <name>).\n\nExcerpts:\n" + excerpts + "\n\nQuestion: " + text)
+    if not out or out.strip().upper().startswith("UNKNOWN"): return None
+    return out[:700]
+
+def gemini_bug_analysis(text, verdict, evidence):
+    """Staff-only note for escalated tickets: likely code area + what to
+    check, from code excerpts + logs. Never grants, never player-facing."""
+    code = code_excerpts(text)
+    if not code and not evidence: return ""
+    out = gemini_ask(
+        "Staff bug triage for Shattered Shield. Use ONLY the code excerpts and "
+        "log lines. Name the likely file/function, probable cause, and a "
+        "concrete check. If evidence is insufficient say so. Under 150 words.\n"
+        f"Report: {text}\nVerdict: {verdict}\nLogs:\n" + "\n".join(evidence[-8:])
+        + "\nCode:\n" + "\n".join(code))
+    return f"Gemini triage (staff only): {out[:900]}\n" if out else ""
 
 # ---------- log verification ----------
 def log_slice(character, account):
@@ -303,7 +386,7 @@ def handle_ticket(pkt):
               (tid, int(time.time()), character or account, text))
     c.commit(); c.close()
 
-    ans = answer_from_sources(text) if kind == "question" else None
+    ans = (answer_from_sources(text) or gemini_answer(text)) if kind == "question" else None
     grant, gevidence = verified_grant(text, character, logs)
     if grant:
         send_to_server(server, {"type": "gm_assist", "character": character,
@@ -329,7 +412,8 @@ def handle_ticket(pkt):
     else:
         reply = (f"Ticket #{tid} created ({verdict}). I don't know that one yet, "
                  "so it has been passed to Ed. Replies will appear here.")
-        escalate(tid, pkt, verdict, evidence, urgent)
+        escalate(tid, pkt, verdict, evidence, urgent,
+                 note=gemini_bug_analysis(text, verdict, evidence))
     send_to_server(server, {"type": "gm_reply", "character": character, "ticket": tid, "text": reply})
     print(f"ticket #{tid} {account}/{character} {kind} urgent={urgent} verdict={verdict}", flush=True)
 
@@ -382,7 +466,7 @@ def on_help(m):
     if not text.lower().startswith(("!gm", "!bug")): return
     kind = "bug" if text.lower().startswith("!bug") else "question"
     q = text[4:].strip() if kind == "bug" else text[3:].strip()
-    ans = answer_from_sources(q) if kind == "question" else None
+    ans = (answer_from_sources(q) or gemini_answer(q)) if kind == "question" else None
     if ans: post(HELP_CH, ans)
     else:
         post(HELP_CH, "I don't know that one yet. A ticket has been opened for Ed.")
