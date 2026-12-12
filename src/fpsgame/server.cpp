@@ -1529,10 +1529,12 @@ namespace server
         rpg_gm_jsonstr(j, "text", text);
         int ticket = rpg_gm_jsonint(j, "ticket", 0);
         clientinfo *cq = character.empty() ? NULL : rpg_findclient(character.c_str());
+        conoutf("rpg: gm bridge msg type=%s character=%s ticket=%d online=%d",
+                type.c_str(), character.c_str(), ticket, cq ? 1 : 0);
         if(!cq) return;
         if(type == "gm_reply")
         {
-            sendf(cq->clientnum, 1, "ri2s", N_RPG_GM, 2, ticket, text.c_str());
+            sendf(cq->clientnum, 1, "ri3s", N_RPG_GM, 2, ticket, text.c_str());
         }
         else if(type == "gm_assist")
         {
@@ -1540,14 +1542,14 @@ namespace server
             // Whitelist re-validated server-side; nothing else executes.
             if(action == "unstuck_village")
             {
-                sendf(cq->clientnum, 1, "ri2s", N_RPG_GM, 3, ticket,
+                sendf(cq->clientnum, 1, "ri3s", N_RPG_GM, 3, ticket,
                       "Moving you to the village spawn.");
                 conoutf("rpg: gm assist unstuck_village for %s ticket %d", cq->name, ticket);
             }
             else if(action == "refresh_quest")
             {
                 rpg_syncquest(cq);
-                sendf(cq->clientnum, 1, "ri2s", N_RPG_GM, 2, ticket,
+                sendf(cq->clientnum, 1, "ri3s", N_RPG_GM, 2, ticket,
                       "Your quest objectives have been refreshed.");
                 conoutf("rpg: gm assist refresh_quest for %s ticket %d", cq->name, ticket);
             }
@@ -1564,11 +1566,11 @@ namespace server
                     if(rpg::additem(cq->name, item.c_str(), count))
                     {
                         rpg_syncinv(cq);
-                        sendf(cq->clientnum, 1, "ri2s", N_RPG_GM, 2, ticket, "Verified in logs. Your item has been restored.");
+                        sendf(cq->clientnum, 1, "ri3s", N_RPG_GM, 2, ticket, "Verified in logs. Your item has been restored.");
                     }
-                    else sendf(cq->clientnum, 1, "ri2s", N_RPG_GM, 2, ticket, "Restore verified but your bag is full. Free a slot and reply here.");
+                    else sendf(cq->clientnum, 1, "ri3s", N_RPG_GM, 2, ticket, "Restore verified but your bag is full. Free a slot and reply here.");
                 }
-                else sendf(cq->clientnum, 1, "ri2s", N_RPG_GM, 2, ticket, "That restore was already granted for this ticket.");
+                else sendf(cq->clientnum, 1, "ri3s", N_RPG_GM, 2, ticket, "That restore was already granted for this ticket.");
             }
             else if(action == "grant_embers")
             {
@@ -1581,9 +1583,9 @@ namespace server
                 {
                     int total = rpg::addembers(cq->name, amount);
                     if(total >= 0) sendf(cq->clientnum, 1, "ri2", N_RPG_EMBERS, total);
-                    sendf(cq->clientnum, 1, "ri2s", N_RPG_GM, 2, ticket, "Verified in logs. Your missing Embers have been granted.");
+                    sendf(cq->clientnum, 1, "ri3s", N_RPG_GM, 2, ticket, "Verified in logs. Your missing Embers have been granted.");
                 }
-                else sendf(cq->clientnum, 1, "ri2s", N_RPG_GM, 2, ticket, "Those Embers were already granted for this ticket.");
+                else sendf(cq->clientnum, 1, "ri3s", N_RPG_GM, 2, ticket, "Those Embers were already granted for this ticket.");
             }
             else conoutf("rpg: gm assist REFUSED unknown action '%s'", action.c_str());
         }
@@ -1656,7 +1658,7 @@ namespace server
     {
         if(!cq || !cq->account[0])
         {
-            if(cq) sendf(cq->clientnum, 1, "ri2s", N_RPG_GM, 2, 0,
+            if(cq) sendf(cq->clientnum, 1, "ri3s", N_RPG_GM, 2, 0,
                          "Log in first, then speak to GM Jarvis.");
             return;
         }
@@ -1687,9 +1689,14 @@ namespace server
             ",\"text\":\"" + rpg_gm_jsonesc(text) +
             "\",\"snapshot\":" + snap + "}";
         bool queued = rpg_gm_sock == ENET_SOCKET_NULL;
+        // Immediate visible confirmation (Dec 12): player must see the
+        // submit landed even before GM Jarvis replies with a ticket #.
+        if(!queued) sendf(cq->clientnum, 1, "ri3s", N_RPG_GM, 2, ticket,
+                         kind == 1 ? "Bug report received. GM Jarvis is filing your ticket now."
+                                   : "Message received. GM Jarvis is on it.");
         rpg_gm_sendline(j);
         conoutf("rpg: gm ticket from %s/%s kind=%d queued=%d", cq->account, cq->name, kind, queued ? 1 : 0);
-        if(queued) sendf(cq->clientnum, 1, "ri2s", N_RPG_GM, 2, ticket,
+        if(queued) sendf(cq->clientnum, 1, "ri3s", N_RPG_GM, 2, ticket,
                          "Support bot is offline right now. Your ticket is queued and will be sent when it returns.");
     }
 

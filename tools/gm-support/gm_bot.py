@@ -338,11 +338,16 @@ server_lock = threading.Lock()
 def send_to_server(server, obj):
     with server_lock:
         conn = server_conns.get(server)
-    if not conn: return False
+    if not conn:
+        print(f"send_to_server {server} {obj.get('type')} FAILED no connection", flush=True)
+        return False
     obj["secret"] = SECRET
     try:
-        conn.sendall((json.dumps(obj) + "\n").encode()); return True
-    except OSError:
+        conn.sendall((json.dumps(obj) + "\n").encode())
+        print(f"send_to_server {server} {obj.get('type')} ticket={obj.get('ticket')} ok", flush=True)
+        return True
+    except OSError as e:
+        print(f"send_to_server {server} {obj.get('type')} FAILED {e}", flush=True)
         with server_lock: server_conns.pop(server, None)
         return False
 
@@ -427,11 +432,19 @@ def escalate(tid, pkt, verdict, evidence, urgent, note=""):
             + ("Log evidence:\n```\n" + "\n".join(evidence[-8:])[:1200] + "\n```" if evidence
                else "No matching log lines in the last 2 hours."))
     thread_id = ""
-    if STAFF_CH or MOCK:
-        th = discord("POST", f"/channels/{STAFF_CH or 'mock-staff'}/threads",
-                     {"name": f"gm-ticket-{tid}", "type": 11, "auto_archive_duration": 10080})
+    # No private staff channel (bot lacks Manage Channels, Dec 12): fall
+    # back to a PRIVATE thread (type 12) in the help channel, Ed added.
+    parent = STAFF_CH or HELP_CH
+    if parent or MOCK:
+        th = discord("POST", f"/channels/{parent or 'mock-staff'}/threads",
+                     {"name": f"gm-ticket-{tid}", "type": 11 if STAFF_CH else 12,
+                      "auto_archive_duration": 10080, "invitable": False})
         if th and th.get("id"):
-            thread_id = str(th["id"]); post(thread_id, body, ED_ID if urgent else "")
+            thread_id = str(th["id"])
+            if ED_ID and not STAFF_CH:
+                discord("PUT", f"/channels/{thread_id}/thread-members/{ED_ID}")
+            post(thread_id, body, ED_ID if urgent else "")
+    print(f"ticket #{tid} discord thread={thread_id or 'NONE'}", flush=True)
     c = db()
     c.execute("UPDATE tickets SET escalated=1, discord_thread=? WHERE id=?", (thread_id, tid))
     c.commit(); c.close()
