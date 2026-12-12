@@ -513,6 +513,10 @@ void serverslice(bool dedicated, uint timeout)   // main server update, called f
                 string hn;
                 copystring(c.hostname, (enet_address_get_host_ip(&c.peer->address, hn, sizeof(hn))==0) ? hn : "unknown");
                 conoutf("client connected (%s)", c.hostname);
+                // Drop fix (Dec 12): match the client's 15-60s ENet
+                // timeout tolerance; the 5s default floor dropped
+                // sessions on brief UDP stalls.
+                enet_peer_timeout(c.peer, 32, 15000, 60000);
                 int reason = server::clientconnect(c.num, c.peer->address.host);
                 if(reason) disconnect_client(c.num, reason);
                 break;
@@ -528,7 +532,7 @@ void serverslice(bool dedicated, uint timeout)   // main server update, called f
             {
                 client *c = (client *)event.peer->data;
                 if(!c) break;
-                conoutf("disconnected client (%s)", c->hostname);
+                conoutf("disconnected client (%s) data=%u", c->hostname, event.data);
                 server::clientdisconnect(c->num);
                 delclient(c);
                 break;

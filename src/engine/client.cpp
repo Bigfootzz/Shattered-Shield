@@ -117,6 +117,10 @@ static void resolveCallback(uv_getaddrinfo_t *resolver, int status, struct addri
         if(clienthost)
         {
             connpeer = enet_host_connect(clienthost, &address, server::numchannels(), 0);
+            // Drop fix (Dec 12): ENet's default timeout floor is 5s, so a
+            // brief wifi/CGNAT UDP stall dropped the session every few
+            // minutes. Ride out stalls up to 15-60s instead.
+            if(connpeer) enet_peer_timeout(connpeer, 32, 15000, 60000);
             enet_host_flush(clienthost);
             connmillis = totalmillis;
             connattempts = 0;
@@ -320,6 +324,13 @@ void gets2c()           // get updates from the server
             break;
 
         case ENET_EVENT_TYPE_DISCONNECT:
+            // Drop fix (Dec 12): a stale peer's late disconnect event must
+            // not tear down the current (reconnected) session.
+            if(event.peer!=curpeer && event.peer!=connpeer)
+            {
+                conoutf("ignoring stale peer disconnect (data %u)", event.data);
+                break;
+            }
             if(event.data>=DISC_NUM) event.data = DISC_NONE;
             if(event.peer==connpeer)
             {

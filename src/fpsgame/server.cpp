@@ -9744,6 +9744,7 @@ namespace server
     void clientdisconnect(int n)
     {
         clientinfo *ci = getinfo(n);
+        if(ci && (ci->account[0] || ci->name[0])) conoutf("rpg: disconnect detail client %d account '%s' name '%s' state %d", n, ci->account, ci->name, ci->connectionState);
         if(ci->connectionState == CONNECTION_STATE_CONNECTED)
         {
             #ifdef SERVER
@@ -10234,6 +10235,21 @@ namespace server
         }
         copystring(ci->account, outuser);
         ci->loginattempts = 0; // a success clears the connection window
+        // Drop fix (Dec 12): one live session per account. A reconnect
+        // (auto-reconnect after a UDP stall, or a second launch) used to
+        // leave the ghost session in the world holding the character;
+        // it then timed out seconds later and saved over the new
+        // session. The newest login supersedes older ones immediately.
+        {
+            int stale[16]; int nstale = 0;
+            loopv(clients) { clientinfo *o = clients[i]; if(o && o != ci && o->account[0] && !strcmp(o->account, ci->account) && nstale < 16) stale[nstale++] = o->clientnum; }
+            loopv(connects) { clientinfo *o = connects[i]; if(o && o != ci && o->account[0] && !strcmp(o->account, ci->account) && nstale < 16) stale[nstale++] = o->clientnum; }
+            loopi(nstale)
+            {
+                conoutf("rpg: account '%s' duplicate session client %d superseded by client %d", ci->account, stale[i], ci->clientnum);
+                disconnect_client(stale[i], DISC_KICK);
+            }
+        }
         // Pre-account characters owned by this install's client id
         // move into the account (cap 3, never anyone else's rows).
         if(ci->clientid[0])
