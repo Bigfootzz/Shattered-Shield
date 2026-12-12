@@ -15,8 +15,11 @@ try:
     assert health["status"] == "ok" and health["mock"], health
     s = socket.create_connection(("127.0.0.1", 17199), timeout=5)
     f = s.makefile("r")
-    def ticket(kind, text, char="Test1"):
+    seq = [0]
+    def ticket(kind, text, char="Test1", msgid=None):
+        seq[0] += 1
         s.sendall((json.dumps({"type": "gm_ticket", "server": "world",
+            "msgid": msgid or f"test-{seq[0]}",
             "secret": "test-secret", "account": "ed", "character": char,
             "kind": kind, "ticket": 0, "text": text,
             "snapshot": {"level": 10, "class": "ranger", "map": "rpg_01"}}) + "\n").encode())
@@ -25,14 +28,29 @@ try:
         while True:
             line = f.readline()
             assert line, "no reply"
+            assert '"secret": "' not in line, line  # compact bridge JSON
             obj = json.loads(line); lines.append(obj)
-            if obj.get("type") == "gm_reply": return lines
+            if obj.get("type") == "gm_reply":
+                assert any(o.get("type") == "gm_ack" for o in lines), lines
+                return lines
+    r = ticket("question", "Hello")
+    assert "Tell me what you need" in r[-1]["text"], r
+    # duplicate msgid resend: ack only, no second ticket/reply
+    s.sendall((json.dumps({"type": "gm_ticket", "server": "world", "msgid": "test-1",
+        "secret": "test-secret", "account": "ed", "character": "Test1",
+        "kind": "question", "ticket": 0, "text": "Hello", "snapshot": {}}) + "\n").encode())
+    dup = json.loads(f.readline()); assert dup.get("type") == "gm_ack", dup
     r = ticket("question", "how do I create a clan")
     assert "1 gold" in r[-1]["text"] and "Source:" in r[-1]["text"], r
     r = ticket("bug", "I am stuck and cannot move")
-    assert any(o.get("type") == "gm_assist" and o.get("action") == "unstuck_village" for o in r), r
+    assert "checking the logs" in r[-1]["text"], r  # immediate reply first
+    while not any(o.get("type") == "gm_assist" for o in r):
+        r.append(json.loads(f.readline()))
+    assert any(o.get("action") == "unstuck_village" for o in r), r
+    while "Moving you" not in r[-1].get("text", ""):
+        r.append(json.loads(f.readline()))
     r = ticket("bug", "the moon is made of cheese and my sword sings")
-    assert "passed to Ed" in r[-1]["text"], r
+    assert "passing it to Ed" in r[-1]["text"], r
     r2 = ticket("bug", "the moon is made of cheese and my sword sings")
     assert "Already on it" in r2[-1]["text"], r2
     d = json.load(urllib.request.urlopen("http://127.0.0.1:17198/digest", timeout=5))

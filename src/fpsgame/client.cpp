@@ -1648,15 +1648,15 @@ namespace game
     static int rpg_gm_ticket = 0;
     static void rpg_gm_addline(const char *who, const char *text)
     {
-        // wrap at 48 chars on word boundaries for the support panel
+        // wrap at 40 chars on word boundaries for the support panel (Dec 12: 48 ran off at Ed res)
         char buf[1024]; formatstring(buf)("%s: %s", who, text ? text : "");
         char *cur = buf;
         while(*cur)
         {
             int len = (int)strlen(cur);
-            if(len <= 48) { rpg_gm_lines.add(newstring(cur)); break; }
-            int cut = 48; while(cut > 20 && cur[cut] != ' ') cut--;
-            if(cur[cut] != ' ') cut = 48;
+            if(len <= 40) { rpg_gm_lines.add(newstring(cur)); break; }
+            int cut = 40; while(cut > 16 && cur[cut] != ' ') cut--;
+            if(cur[cut] != ' ') cut = 40;
             char save = cur[cut]; cur[cut] = '\0';
             rpg_gm_lines.add(newstring(cur));
             cur[cut] = save; cur += cut; while(*cur == ' ') cur++;
@@ -6133,6 +6133,11 @@ namespace game
                         player1->vel = vec(0, 0, 0);
                     }
                     rpg_gm_addline("GM Jarvis", text);
+                }
+                else if(kind == 4) // submit confirmation, distinct from GM reply
+                {
+                    if(ticket > 0) rpg_gm_ticket = ticket;
+                    rpg_gm_addline("System", text);
                 }
                 else if(kind == 2)
                 {

@@ -680,6 +680,28 @@ struct editor
             }
         }
     
+        // Single-line field wider than its box (GM chat input, Dec 12):
+        // horizontal-scroll to the cursor and clip to the box instead
+        // of running off the panel/screen.
+        if(maxy == 1 && !linewrap && pixelwidth > 0 && lines.length())
+        {
+            const char *t = lines[0].text;
+            if(text_width(t) > pixelwidth)
+            {
+                int start = 0;
+                while(t[start] && text_width(t + start) > pixelwidth) start++;
+                if(start > cx) start = cx;
+                char sub[1024]; int n = 0;
+                while(t[start + n] && n < 1000)
+                {
+                    sub[n] = t[start + n]; sub[n + 1] = '\0';
+                    if(text_width(sub) > pixelwidth) { sub[n] = '\0'; break; }
+                    n++;
+                }
+                draw_text(sub, x, y, color>>16, (color>>8)&0xFF, color&0xFF, 0xFF, hit ? cx - start : -1, -1);
+                return;
+            }
+        }
         int h = 0;
         for(int i = scrolly; i < lines.length(); i++)
         {

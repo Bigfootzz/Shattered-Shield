@@ -1467,6 +1467,13 @@ namespace server
     static std::string rpg_gm_rx, rpg_gm_tx;
     static vector<char *> rpg_gm_queue;
     static int rpg_gm_nexttry = 0;
+    // Ack/retry (Dec 12): every ticket carries a msgid and stays here
+    // until the bot acks it; resent on reconnect and every 10s. Bot
+    // dedupes by msgid. Replies reverse the same scheme (seen set).
+    struct rpg_gm_unacked { std::string msgid, line; int lastsend; };
+    static vector<rpg_gm_unacked> rpg_gm_unackedq;
+    static vector<std::string> rpg_gm_seenreplies;
+    static int rpg_gm_msgcounter = 0;
     static const char *rpg_gm_env(const char *k, const char *dflt)
     {
         const char *v = getenv(k);
@@ -1487,10 +1494,13 @@ namespace server
     }
     static bool rpg_gm_jsonstr(const std::string &j, const char *key, std::string &out)
     {
-        std::string pat = std::string("\"") + key + "\":\"";
+        std::string pat = std::string("\"") + key + "\":";
         size_t i = j.find(pat);
         if(i == std::string::npos) return false;
-        i += pat.size(); out.clear();
+        i += pat.size();
+        while(i < j.size() && (j[i] == ' ' || j[i] == '\t')) i++;
+        if(i >= j.size() || j[i] != '"') return false;
+        i++; out.clear();
         for(; i < j.size() && j[i] != '"'; i++)
         {
             if(j[i] == '\\' && i + 1 < j.size())
@@ -1509,7 +1519,9 @@ namespace server
         std::string pat = std::string("\"") + key + "\":";
         size_t i = j.find(pat);
         if(i == std::string::npos) return dflt;
-        return atoi(j.c_str() + i + pat.size());
+        i += pat.size();
+        while(i < j.size() && (j[i] == ' ' || j[i] == '\t')) i++;
+        return atoi(j.c_str() + i);
     }
     static void rpg_gm_sendline(const std::string &line)
     {
@@ -1522,12 +1534,34 @@ namespace server
     }
     static void rpg_gm_handle(const std::string &j)
     {
-        std::string secret, type, character, text, action;
-        if(!rpg_gm_jsonstr(j, "secret", secret) || secret != rpg_gm_env("GM_SHARED_SECRET", "")) return;
+        std::string secret, type, character, text, action, msgid;
+        if(!rpg_gm_jsonstr(j, "secret", secret) || secret != rpg_gm_env("GM_SHARED_SECRET", ""))
+        {
+            conoutf("rpg: gm bridge msg REFUSED bad secret (len %d)", (int)j.size());
+            return;
+        }
+        rpg_gm_jsonstr(j, "msgid", msgid);
         rpg_gm_jsonstr(j, "type", type);
         rpg_gm_jsonstr(j, "character", character);
         rpg_gm_jsonstr(j, "text", text);
         int ticket = rpg_gm_jsonint(j, "ticket", 0);
+        if(type == "gm_ack")
+        {
+            loopvrev(rpg_gm_unackedq) if(rpg_gm_unackedq[i].msgid == msgid) rpg_gm_unackedq.remove(i);
+            return;
+        }
+        if(!msgid.empty() && (type == "gm_reply" || type == "gm_assist"))
+        {
+            // ack every copy, handle only the first (bot retries until ack)
+            std::string ack = std::string("{\"type\":\"gm_ack\",\"server\":\"") +
+                rpg_gm_jsonesc(rpg_gm_env("GM_SERVER_NAME", "world")) +
+                "\",\"msgid\":\"" + rpg_gm_jsonesc(msgid.c_str()) +
+                "\",\"secret\":\"" + rpg_gm_jsonesc(rpg_gm_env("GM_SHARED_SECRET", "")) + "\"}";
+            rpg_gm_tx += ack; rpg_gm_tx += '\n';
+            loopv(rpg_gm_seenreplies) if(rpg_gm_seenreplies[i] == msgid) return;
+            rpg_gm_seenreplies.add(msgid);
+            if(rpg_gm_seenreplies.length() > 200) rpg_gm_seenreplies.remove(0);
+        }
         clientinfo *cq = character.empty() ? NULL : rpg_findclient(character.c_str());
         conoutf("rpg: gm bridge msg type=%s character=%s ticket=%d online=%d",
                 type.c_str(), character.c_str(), ticket, cq ? 1 : 0);
@@ -1614,6 +1648,8 @@ namespace server
             rpg_gm_tx = hello + "\n" + rpg_gm_tx;
             loopv(rpg_gm_queue) { rpg_gm_tx += rpg_gm_queue[i]; rpg_gm_tx += '\n'; delete[] rpg_gm_queue[i]; }
             rpg_gm_queue.setsize(0);
+            loopv(rpg_gm_unackedq) { rpg_gm_tx += rpg_gm_unackedq[i].line; rpg_gm_tx += '\n'; rpg_gm_unackedq[i].lastsend = totalmillis; }
+            if(rpg_gm_unackedq.length()) conoutf("rpg: gm bridge resent %d unacked ticket(s)", rpg_gm_unackedq.length());
             // Server log only, throttled: dedicated stdout, never client System tab.
             static int rpg_gm_lastlog = -300000;
             if(totalmillis - rpg_gm_lastlog >= 300000)
@@ -1623,12 +1659,18 @@ namespace server
                         addr.port, rpg_gm_env("GM_SERVER_NAME", "world"));
             }
         }
+        loopv(rpg_gm_unackedq) if(totalmillis - rpg_gm_unackedq[i].lastsend >= 10000)
+        {
+            rpg_gm_tx += rpg_gm_unackedq[i].line; rpg_gm_tx += '\n';
+            rpg_gm_unackedq[i].lastsend = totalmillis;
+            conoutf("rpg: gm bridge retry unacked ticket msgid=%s", rpg_gm_unackedq[i].msgid.c_str());
+        }
         if(!rpg_gm_tx.empty())
         {
             ENetBuffer buf; buf.data = (void *)rpg_gm_tx.data(); buf.dataLength = rpg_gm_tx.size();
             int n = enet_socket_send(rpg_gm_sock, NULL, &buf, 1);
             if(n > 0) rpg_gm_tx.erase(0, n);
-            else if(n < 0) { enet_socket_destroy(rpg_gm_sock); rpg_gm_sock = ENET_SOCKET_NULL; rpg_gm_tx.clear(); return; }
+            else if(n < 0) { conoutf("rpg: gm bridge send failed, reconnecting; %d unacked kept", rpg_gm_unackedq.length()); enet_socket_destroy(rpg_gm_sock); rpg_gm_sock = ENET_SOCKET_NULL; rpg_gm_tx.clear(); return; }
         }
         // ENet receive returns 0 on would-block too, so only recv when
         // readable; 0 then really means the bot closed the connection.
@@ -1679,7 +1721,9 @@ namespace server
             cq->state.o.x, cq->state.o.y, cq->state.o.z, cq->state.health,
             rpg::getcopper(cq->name), rpg::getembers(cq->name), rpg_gm_jsonesc(ctag).c_str(),
             PROTOCOL_VERSION, (int)time(NULL), quests.c_str());
-        std::string j = std::string("{\"type\":\"gm_ticket\",\"server\":\"") +
+        char msgidb[96]; snprintf(msgidb, sizeof(msgidb), "%s-%d-%d",
+            rpg_gm_env("GM_SERVER_NAME", "world"), (int)time(NULL), ++rpg_gm_msgcounter);
+        std::string j = std::string("{\"type\":\"gm_ticket\",\"msgid\":\"") + msgidb + "\",\"server\":\"" +
             rpg_gm_jsonesc(rpg_gm_env("GM_SERVER_NAME", "world")) +
             "\",\"secret\":\"" + rpg_gm_jsonesc(rpg_gm_env("GM_SHARED_SECRET", "")) +
             "\",\"account\":\"" + rpg_gm_jsonesc(cq->account) +
@@ -1688,16 +1732,22 @@ namespace server
             "\",\"ticket\":" + std::to_string(ticket) +
             ",\"text\":\"" + rpg_gm_jsonesc(text) +
             "\",\"snapshot\":" + snap + "}";
+        if(rpg_gm_unackedq.length() < 100)
+        {
+            rpg_gm_unacked u; u.msgid = msgidb; u.line = j; u.lastsend = totalmillis;
+            rpg_gm_unackedq.add(u);
+        }
+        else conoutf("rpg: gm bridge unacked queue FULL, ticket from %s not retryable", cq->account);
         bool queued = rpg_gm_sock == ENET_SOCKET_NULL;
         // Immediate visible confirmation (Dec 12): player must see the
         // submit landed even before GM Jarvis replies with a ticket #.
-        if(!queued) sendf(cq->clientnum, 1, "ri3s", N_RPG_GM, 2, ticket,
+        if(!queued) sendf(cq->clientnum, 1, "ri3s", N_RPG_GM, 4, ticket,
                          kind == 1 ? "Bug report received. GM Jarvis is filing your ticket now."
                          : kind == 2 ? "Closing your ticket..."
                                    : "Message received. GM Jarvis is on it.");
         rpg_gm_sendline(j);
         conoutf("rpg: gm ticket from %s/%s kind=%d queued=%d", cq->account, cq->name, kind, queued ? 1 : 0);
-        if(queued) sendf(cq->clientnum, 1, "ri3s", N_RPG_GM, 2, ticket,
+        if(queued) sendf(cq->clientnum, 1, "ri3s", N_RPG_GM, 4, ticket,
                          "Support bot is offline right now. Your ticket is queued and will be sent when it returns.");
     }
 

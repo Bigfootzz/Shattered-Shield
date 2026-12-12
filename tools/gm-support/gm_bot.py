@@ -14,7 +14,7 @@ Without DISCORD_BOT_TOKEN it runs in mock mode: every Discord post is
 recorded in the sqlite outbox + printed, so the full ticket flow is provable
 locally before Ed creates the bot application.
 """
-import hashlib, json, os, re, socket, sqlite3, subprocess, threading, time
+import hashlib, json, os, re, socket, sqlite3, subprocess, threading, time, uuid
 import urllib.request, urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -62,6 +62,10 @@ def db():
     CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY, ts INT, channel TEXT, text TEXT);
     CREATE TABLE IF NOT EXISTS cursors(channel TEXT PRIMARY KEY, last_id TEXT);
     CREATE TABLE IF NOT EXISTS ratelimit(account TEXT, ts INT);
+    CREATE TABLE IF NOT EXISTS seen_msgs(msgid TEXT PRIMARY KEY, ts INT);
+    CREATE TABLE IF NOT EXISTS pending_out(msgid TEXT PRIMARY KEY, server TEXT, obj TEXT, ts INT, tries INT DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS pending_escalations(id INTEGER PRIMARY KEY, tid INT, pkt TEXT,
+      verdict TEXT, evidence TEXT, urgent INT, note TEXT, tries INT DEFAULT 0, next_ts INT);
     """)
     cols = [r[1] for r in c.execute("PRAGMA table_info(tickets)")]
     for col in ("last_player_ts", "last_staff_ts", "closed_ts"):
@@ -139,6 +143,14 @@ def load_sources():
     return docs
 
 SOURCES = load_sources()
+
+def smalltalk(text):
+    low = re.sub(r"[^a-z ]", "", text.lower()).strip()
+    if low in ("hello", "hi", "hey", "hello gm", "hi gm", "hey gm"):
+        return "Hello. Tell me what you need help with, or report a bug and I will file it."
+    if low in ("thanks", "thank you", "ty"):
+        return "You are welcome. Reply here if you need anything else."
+    return None
 
 def answer_from_sources(text):
     words = [w for w in re.findall(r"[a-z0-9']+", text.lower()) if w not in STOP and len(w) > 2]
@@ -340,28 +352,52 @@ def post(channel, text, ping_id=""):
 server_conns = {}  # server name -> socket (via PC->VPS reverse tunnel)
 server_lock = threading.Lock()
 
-def send_to_server(server, obj):
+def _raw_send(server, obj):
     with server_lock:
         conn = server_conns.get(server)
     if not conn:
-        print(f"send_to_server {server} {obj.get('type')} FAILED no connection", flush=True)
+        print(f"send_to_server {server} {obj.get('type')} FAILED no connection (queued for retry)", flush=True)
         return False
     obj["secret"] = SECRET
     try:
-        conn.sendall((json.dumps(obj) + "\n").encode())
+        conn.sendall((json.dumps(obj, separators=(",", ":")) + "\n").encode())
         print(f"send_to_server {server} {obj.get('type')} ticket={obj.get('ticket')} ok", flush=True)
         return True
     except OSError as e:
-        print(f"send_to_server {server} {obj.get('type')} FAILED {e}", flush=True)
+        print(f"send_to_server {server} {obj.get('type')} FAILED {e} (queued for retry)", flush=True)
         with server_lock: server_conns.pop(server, None)
         return False
+
+def send_to_server(server, obj):
+    """No silent loss: replies/assists persist in pending_out until the
+    game server acks the msgid; resent on reconnect and every retry
+    sweep. Server dedupes by msgid, so resends are safe."""
+    if obj.get("type") in ("gm_reply", "gm_assist"):
+        obj = dict(obj); obj.setdefault("msgid", uuid.uuid4().hex)
+        c = db(); c.execute("INSERT OR REPLACE INTO pending_out(msgid,server,obj,ts,tries) VALUES(?,?,?,?,0)",
+                            (obj["msgid"], server, json.dumps(obj), int(time.time())))
+        c.commit(); c.close()
+    return _raw_send(server, obj)
+
+def retry_pending(server=None):
+    c = db()
+    rows = c.execute("SELECT * FROM pending_out" + (" WHERE server=?" if server else ""),
+                     (server,) if server else ()).fetchall()
+    c.close(); n = 0
+    for r in rows:
+        if _raw_send(r["server"], json.loads(r["obj"])):
+            n += 1
+            c = db(); c.execute("UPDATE pending_out SET tries=tries+1, ts=? WHERE msgid=?",
+                                (int(time.time()), r["msgid"])); c.commit(); c.close()
+    if rows: print(f"retry_pending server={server} resent={n}/{len(rows)}", flush=True)
+    return n
 
 def rate_limited(account):
     now = int(time.time()); c = db()
     c.execute("DELETE FROM ratelimit WHERE ts<?", (now - 600,))
     n = c.execute("SELECT COUNT(*) FROM ratelimit WHERE account=?", (account,)).fetchone()[0]
     c.execute("INSERT INTO ratelimit VALUES(?,?)", (account, now)); c.commit(); c.close()
-    return n >= 5  # 5 tickets / 10 min / account
+    return n >= 20  # 20 messages / 10 min / account
 
 FIXED_PROMPT = " Did that fix it? Reply here if not, or press CLOSE TICKET if you are all set."
 AUTO_CLOSE_DAYS = 3
@@ -408,10 +444,6 @@ def handle_ticket(pkt):
     text = str(pkt.get("text", ""))[:1000].strip()
     snap = pkt.get("snapshot") or {}
     if not text or not account: return
-    if rate_limited(account):
-        send_to_server(server, {"type": "gm_reply", "character": character, "ticket": 0,
-            "text": "Support is rate limited for a few minutes. Your open ticket still stands."})
-        return
     # Player pressed CLOSE TICKET in game (kind=close).
     if kind == "close":
         tid = int(pkt.get("ticket") or 0)
@@ -420,6 +452,10 @@ def handle_ticket(pkt):
             "ticket": tid,
             "text": (f"Ticket #{tid} closed. Thanks for reporting." if row
                      else "No open ticket to close.")})
+        return
+    if rate_limited(account):
+        send_to_server(server, {"type": "gm_reply", "character": character, "ticket": 0,
+            "text": "Support is rate limited for a few minutes. Your open ticket still stands."})
         return
     # Follow-up message on the player's open ticket: append, reopen,
     # GM/Gemini answers again; Ed only sees it in the existing thread.
@@ -436,9 +472,7 @@ def handle_ticket(pkt):
                       "status=CASE WHEN status='answered' THEN 'open' ELSE status END "
                       "WHERE id=?", (int(time.time()), open_tid))
             thread = row["discord_thread"]; c.commit(); c.close()
-            if thread:
-                post(thread, f"Player reply on ticket #{open_tid}: {text[:800]}")
-            ans = answer_from_sources(text) or gemini_answer(text)
+            ans = smalltalk(text) or answer_from_sources(text) or gemini_answer(text)
             if ans:
                 c = db(); c.execute("UPDATE tickets SET status='answered' WHERE id=? "
                                     "AND status='open'", (open_tid,)); c.commit(); c.close()
@@ -451,6 +485,8 @@ def handle_ticket(pkt):
                              note="Follow-up the GM could not answer.")
             send_to_server(server, {"type": "gm_reply", "character": character,
                                     "ticket": open_tid, "text": reply})
+            if thread:
+                post(thread, f"Player reply on ticket #{open_tid}: {text[:800]}")
             print(f"ticket #{open_tid} follow-up answered={bool(ans)}", flush=True)
             return
         c.close()
@@ -463,13 +499,11 @@ def handle_ticket(pkt):
         send_to_server(server, {"type": "gm_reply", "character": character, "ticket": dup["id"],
             "text": f"Already on it: ticket #{dup['id']} covers this. Added your repeat report."})
         return
-    logs = log_slice(character, account)
-    verdict, evidence = verdict_for(text, logs)
     urgent = 1 if any(k in text.lower() for k in URGENT) else 0
     cur = c.execute("INSERT INTO tickets(created,account,character,server,kind,text,snapshot,"
                     "verdict,status,urgent,fingerprint,category) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                     (int(time.time()), account, character, server, kind, text,
-                     json.dumps(snap), verdict, "open", urgent, fp, categorize(text, kind)))
+                     json.dumps(snap), "checking", "open", urgent, fp, categorize(text, kind)))
     tid = cur.lastrowid
     c.execute("INSERT INTO messages(ticket,ts,who,text) VALUES(?,?,?,?)",
               (tid, int(time.time()), character or account, text))
@@ -477,38 +511,63 @@ def handle_ticket(pkt):
               (int(time.time()), tid))
     c.commit(); c.close()
 
-    ans = (answer_from_sources(text) or gemini_answer(text)) if kind == "question" else None
-    grant, gevidence = verified_grant(text, character, logs)
-    if grant:
-        send_to_server(server, {"type": "gm_assist", "character": character,
-                                "ticket": tid, **grant})
-        reply = f"Ticket #{tid}: verified in audit logs. Granting now (one time, capped)." + FIXED_PROMPT
-        c = db(); c.execute("UPDATE tickets SET action=? WHERE id=?", (str(grant), tid)); c.commit(); c.close()
-        escalate(tid, pkt, "verified in logs", gevidence, urgent,
-                 note=f"Autonomous verified grant: {grant}")
-        send_to_server(server, {"type": "gm_reply", "character": character, "ticket": tid, "text": reply})
-        print(f"ticket #{tid} verified grant {grant}", flush=True)
-        return
-    assist = next((a for a, keys in ASSISTS.items() if any(k in text.lower() for k in keys)), None)
-    if assist and verdict != "not seen in logs" or (assist == "unstuck_village" and urgent):
-        send_to_server(server, {"type": "gm_assist", "character": character,
-                                "ticket": tid, "action": assist})
-        reply = (f"Ticket #{tid}: verified ({verdict}). "
-                 + ("Moving you to the village now." if assist == "unstuck_village"
-                    else "Refreshing your quest objective now."))
-        escalate(tid, pkt, verdict, evidence, urgent, note=f"Whitelist assist executed: {assist}")
-    elif ans:
+    # Real-time intermediary (Ed Dec 12): the player gets a GM/Gemini
+    # answer or an escalation notice FIRST. Log pulls, verified-grant
+    # checks and Discord escalation are slow and run after, in a
+    # background thread; they may add a second message, never gate
+    # the first reply.
+    ans = (smalltalk(text) or answer_from_sources(text) or gemini_answer(text)) if kind == "question" else None
+    if ans:
         reply = f"Ticket #{tid}: {ans}" + FIXED_PROMPT
         c = db(); c.execute("UPDATE tickets SET status='answered' WHERE id=?", (tid,)); c.commit(); c.close()
+    elif kind == "bug":
+        reply = (f"Ticket #{tid} created. I am checking the logs now and "
+                 "passing it to Ed. Replies will appear here.")
     else:
-        reply = (f"Ticket #{tid} created ({verdict}). I don't know that one yet, "
+        reply = (f"Ticket #{tid} created. I don't know that one yet, "
                  "so it has been passed to Ed. Replies will appear here.")
-        escalate(tid, pkt, verdict, evidence, urgent,
-                 note=gemini_bug_analysis(text, verdict, evidence))
     send_to_server(server, {"type": "gm_reply", "character": character, "ticket": tid, "text": reply})
-    print(f"ticket #{tid} {account}/{character} {kind} urgent={urgent} verdict={verdict}", flush=True)
+    print(f"ticket #{tid} {account}/{character} {kind} urgent={urgent} answered={bool(ans)}", flush=True)
+    threading.Thread(target=finish_ticket,
+                     args=(tid, pkt, text, character, server, urgent, bool(ans)),
+                     daemon=True).start()
 
-def escalate(tid, pkt, verdict, evidence, urgent, note=""):
+def finish_ticket(tid, pkt, text, character, server, urgent, answered):
+    """Slow path after the immediate reply: log verification, verified
+    grants / whitelist assists only, Discord escalation with retry."""
+    try:
+        logs = log_slice(character, pkt.get("account", ""))
+        verdict, evidence = verdict_for(text, logs)
+        c = db(); c.execute("UPDATE tickets SET verdict=? WHERE id=?", (verdict, tid))
+        c.commit(); c.close()
+        grant, gevidence = verified_grant(text, character, logs)
+        if grant:
+            send_to_server(server, {"type": "gm_assist", "character": character,
+                                    "ticket": tid, **grant})
+            c = db(); c.execute("UPDATE tickets SET action=? WHERE id=?", (str(grant), tid)); c.commit(); c.close()
+            escalate(tid, pkt, "verified in logs", gevidence, urgent,
+                     note=f"Autonomous verified grant: {grant}")
+            send_to_server(server, {"type": "gm_reply", "character": character, "ticket": tid,
+                "text": f"Ticket #{tid}: verified in audit logs. Granting now (one time, capped)." + FIXED_PROMPT})
+            print(f"ticket #{tid} verified grant {grant}", flush=True)
+            return
+        assist = next((a for a, keys in ASSISTS.items() if any(k in text.lower() for k in keys)), None)
+        if assist and (verdict != "not seen in logs" or (assist == "unstuck_village" and urgent)):
+            send_to_server(server, {"type": "gm_assist", "character": character,
+                                    "ticket": tid, "action": assist})
+            escalate(tid, pkt, verdict, evidence, urgent, note=f"Whitelist assist executed: {assist}")
+            send_to_server(server, {"type": "gm_reply", "character": character, "ticket": tid,
+                "text": (f"Ticket #{tid}: verified ({verdict}). "
+                         + ("Moving you to the village now." if assist == "unstuck_village"
+                            else "Refreshing your quest objective now."))})
+        elif not answered:
+            escalate(tid, pkt, verdict, evidence, urgent,
+                     note=gemini_bug_analysis(text, verdict, evidence))
+    except Exception as e:
+        print(f"ticket #{tid} finish error: {type(e).__name__}: {e}", flush=True)
+        escalate(tid, pkt, "needs Ed", [], urgent, note=f"GM finish error: {type(e).__name__}")
+
+def escalate(tid, pkt, verdict, evidence, urgent, note="", _retry=False):
     snap = pkt.get("snapshot") or {}
     ping = f"<@{ED_ID}> " if urgent and ED_ID else ""
     body = (f"{ping}**GM Jarvis ticket #{tid}** ({'URGENT' if urgent else 'routine'}, {verdict})\n"
@@ -531,9 +590,22 @@ def escalate(tid, pkt, verdict, evidence, urgent, note=""):
                 discord("PUT", f"/channels/{thread_id}/thread-members/{ED_ID}")
             post(thread_id, body, ED_ID if urgent else "")
     print(f"ticket #{tid} discord thread={thread_id or 'NONE'}", flush=True)
+    if not thread_id and not MOCK:
+        # No silent loss: queue and retry from discord_loop until the
+        # private thread exists. Player already has the escalation
+        # notice in game; Ed sees it here once Discord accepts.
+        if not _retry:
+            c = db(); c.execute("INSERT INTO pending_escalations(tid,pkt,verdict,evidence,urgent,note,next_ts)"
+                                " VALUES(?,?,?,?,?,?,?)",
+                                (tid, json.dumps(pkt), verdict, json.dumps(evidence), urgent, note,
+                                 int(time.time()) + 30))
+            c.commit(); c.close()
+            print(f"ticket #{tid} escalation queued for Discord retry", flush=True)
+        return False
     c = db()
     c.execute("UPDATE tickets SET escalated=1, discord_thread=? WHERE id=?", (thread_id, tid))
     c.commit(); c.close()
+    return True
 
 def digest():
     c = db()
@@ -606,6 +678,17 @@ def discord_loop():
                 digest(); last_digest_day = now.tm_yday
             if time.time() - last_lifecycle > 3600:
                 last_lifecycle = time.time(); lifecycle()
+            retry_pending()
+            c = db(); due = c.execute("SELECT * FROM pending_escalations WHERE next_ts<=?",
+                                      (int(time.time()),)).fetchall(); c.close()
+            for r in due:
+                ok = escalate(r["tid"], json.loads(r["pkt"]), r["verdict"],
+                              json.loads(r["evidence"]), r["urgent"], r["note"], _retry=True)
+                c = db()
+                if ok: c.execute("DELETE FROM pending_escalations WHERE id=?", (r["id"],))
+                else: c.execute("UPDATE pending_escalations SET tries=tries+1, next_ts=? WHERE id=?",
+                                (int(time.time()) + min(600, 30 * (r["tries"] + 1)), r["id"]))
+                c.commit(); c.close()
         except Exception as e:
             print("discord loop error:", e, flush=True)
         time.sleep(5)
@@ -627,8 +710,33 @@ def conn_loop(conn, addr):
                 if pkt.get("server"):
                     server = str(pkt["server"])
                     with server_lock: server_conns[server] = conn
-                if pkt.get("type") == "gm_ticket":
-                    threading.Thread(target=handle_ticket, args=(pkt,), daemon=True).start()
+                if pkt.get("type") == "gm_hello":
+                    print(f"gm bridge hello from {server}", flush=True)
+                    threading.Thread(target=retry_pending, args=(server,), daemon=True).start()
+                elif pkt.get("type") == "gm_ack":
+                    c = db(); c.execute("DELETE FROM pending_out WHERE msgid=?",
+                                        (str(pkt.get("msgid", "")),)); c.commit(); c.close()
+                elif pkt.get("type") == "gm_ticket":
+                    msgid = str(pkt.get("msgid", ""))
+                    if msgid:
+                        c = db()
+                        seen = c.execute("SELECT 1 FROM seen_msgs WHERE msgid=?", (msgid,)).fetchone()
+                        if not seen:
+                            c.execute("INSERT INTO seen_msgs VALUES(?,?)", (msgid, int(time.time())))
+                        c.commit(); c.close()
+                        _raw_send(server, {"type": "gm_ack", "msgid": msgid})
+                        if seen:
+                            print(f"gm ticket msgid={msgid} duplicate, acked only", flush=True)
+                            continue
+                    def _safe(pkt=pkt):
+                        try: handle_ticket(pkt)
+                        except Exception as e:
+                            print(f"handle_ticket error: {type(e).__name__}: {e}", flush=True)
+                            send_to_server(str(pkt.get("server", "world")),
+                                {"type": "gm_reply", "character": str(pkt.get("character", "")),
+                                 "ticket": int(pkt.get("ticket") or 0),
+                                 "text": "GM Jarvis hit an error filing that. It has been passed to Ed."})
+                    threading.Thread(target=_safe, daemon=True).start()
     except OSError:
         pass
     finally:
