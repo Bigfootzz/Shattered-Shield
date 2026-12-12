@@ -164,14 +164,19 @@ void sendstring(const char *t, vector<uchar> &p) { sendstring_(t, p); }
 
 void getstring(char *text, ucharbuf &p, size_t len)
 {
-    char *t = text;
-    do
+    // Always consume the whole wire string, even past the buffer:
+    // returning early on overflow left the tail in the packet, which
+    // desynced every following message and disconnected the client
+    // (GM reply >259 chars into a 260-char string, Dec 12).
+    size_t i = 0;
+    for(;;)
     {
-        if(t>=&text[len]) { text[len-1] = 0; return; }
-        if(!p.remaining()) { *t = 0; return; }
-        *t = getint(p);
+        if(!p.remaining()) break;
+        int c = getint(p);
+        if(!c) break;
+        if(i + 1 < len) text[i++] = (char)c;
     }
-    while(*t++);
+    if(len) text[i < len ? i : len - 1] = 0;
 }
 
 void filtertext(char *dst, const char *src, bool whitespace, size_t len)

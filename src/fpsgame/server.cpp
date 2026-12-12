@@ -1532,6 +1532,29 @@ namespace server
         }
         rpg_gm_tx += line; rpg_gm_tx += '\n';
     }
+    // GM replies are chunked to <=200 chars per packet: the client
+    // string buffer is 260, and an over-long reply once desynced the
+    // packet stream and disconnected the player (Dec 12). The bot
+    // chunks too; this is the server-side guarantee for any sender.
+    static void rpg_gm_sendreply(clientinfo *cq, int kind, int ticket, const std::string &text)
+    {
+        size_t pos = 0;
+        if(text.empty()) { sendf(cq->clientnum, 1, "ri3s", N_RPG_GM, kind, ticket, ""); return; }
+        while(pos < text.size())
+        {
+            size_t n = text.size() - pos;
+            if(n > 200)
+            {
+                n = 200;
+                size_t sp = text.rfind(' ', pos + n);
+                if(sp != std::string::npos && sp > pos + 100) n = sp - pos;
+            }
+            std::string chunk = text.substr(pos, n);
+            sendf(cq->clientnum, 1, "ri3s", N_RPG_GM, kind, ticket, chunk.c_str());
+            pos += n;
+            while(pos < text.size() && text[pos] == ' ') pos++;
+        }
+    }
     static void rpg_gm_handle(const std::string &j)
     {
         std::string secret, type, character, text, action, msgid;
@@ -1568,7 +1591,7 @@ namespace server
         if(!cq) return;
         if(type == "gm_reply")
         {
-            sendf(cq->clientnum, 1, "ri3s", N_RPG_GM, 2, ticket, text.c_str());
+            rpg_gm_sendreply(cq, 2, ticket, text);
         }
         else if(type == "gm_assist")
         {

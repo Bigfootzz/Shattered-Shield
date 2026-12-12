@@ -340,6 +340,21 @@ def discord(method, path, payload=None):
             return json.loads(body) if body else {}
     except urllib.error.HTTPError as e:
         print(f"discord {method} {path} -> {e.code} {e.read().decode()[:200]}", flush=True)
+        if e.code == 404:
+            # Deleted thread/channel: forget it so the 5s poll loop
+            # stops 404ing forever (Dec 12). Help/staff parents are
+            # config, never cleared here.
+            m = re.match(r"/channels/([^/]+)/", path)
+            if m and m.group(1) not in (HELP_CH, STAFF_CH):
+                try:
+                    c = db()
+                    n = c.execute("UPDATE tickets SET discord_thread='' WHERE discord_thread=?",
+                                  (m.group(1),)).rowcount
+                    c.execute("DELETE FROM cursors WHERE channel=?", (m.group(1),))
+                    c.commit(); c.close()
+                    if n: print(f"discord thread {m.group(1)} gone (404), cleared from {n} ticket(s), polling stopped", flush=True)
+                except Exception as ex:
+                    print(f"discord 404 cleanup error: {ex}", flush=True)
         return None
 
 def post(channel, text, ping_id=""):
@@ -368,10 +383,27 @@ def _raw_send(server, obj):
         with server_lock: server_conns.pop(server, None)
         return False
 
+GM_CHUNK = 200  # client string buffer is 260; >259 once desynced
+                 # the packet stream and disconnected Ed (Dec 12)
+def chunk_text(text, limit=GM_CHUNK):
+    chunks, rest = [], str(text)
+    while len(rest) > limit:
+        cut = rest.rfind(" ", 0, limit + 1)
+        if cut < limit // 2: cut = limit
+        chunks.append(rest[:cut]); rest = rest[cut:].lstrip(" ")
+    if rest or not chunks: chunks.append(rest)
+    return chunks
+
 def send_to_server(server, obj):
     """No silent loss: replies/assists persist in pending_out until the
     game server acks the msgid; resent on reconnect and every retry
-    sweep. Server dedupes by msgid, so resends are safe."""
+    sweep. Server dedupes by msgid, so resends are safe. Long GM
+    replies go as ordered <=200-char chunks, each its own msgid."""
+    if obj.get("type") == "gm_reply" and len(str(obj.get("text", ""))) > GM_CHUNK:
+        ok = True
+        for part in chunk_text(obj["text"]):
+            ok = send_to_server(server, dict(obj, text=part)) and ok
+        return ok
     if obj.get("type") in ("gm_reply", "gm_assist"):
         obj = dict(obj); obj.setdefault("msgid", uuid.uuid4().hex)
         c = db(); c.execute("INSERT OR REPLACE INTO pending_out(msgid,server,obj,ts,tries) VALUES(?,?,?,?,0)",
@@ -381,7 +413,8 @@ def send_to_server(server, obj):
 
 def retry_pending(server=None):
     c = db()
-    rows = c.execute("SELECT * FROM pending_out" + (" WHERE server=?" if server else ""),
+    rows = c.execute("SELECT * FROM pending_out" + (" WHERE server=?" if server else "")
+                     + " ORDER BY rowid",
                      (server,) if server else ()).fetchall()
     c.close(); n = 0
     for r in rows:
@@ -684,7 +717,7 @@ def discord_loop():
         try:
             poll_channel(HELP_CH, on_help)
             c = db(); threads = [r[0] for r in c.execute(
-                "SELECT discord_thread FROM tickets WHERE status='open' AND discord_thread!=''")]; c.close()
+                "SELECT DISTINCT discord_thread FROM tickets WHERE status IN ('open','answered','working') AND discord_thread!=''")]; c.close()
             for t in threads: poll_channel(t, on_staff_thread)
             now = time.localtime()
             if now.tm_hour == DIGEST_HOUR and last_digest_day != now.tm_yday:

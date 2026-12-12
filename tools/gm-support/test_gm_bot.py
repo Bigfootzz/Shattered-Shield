@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Mock proof: ticket -> source answer / escalation / assist / digest."""
-import json, os, socket, subprocess, sys, tempfile, time, urllib.request
+import json, os, select, socket, subprocess, sys, tempfile, time, urllib.request
 
 tmp = tempfile.mkdtemp()
 env = dict(os.environ, GM_DB=os.path.join(tmp, "gm.db"),
@@ -14,7 +14,21 @@ try:
     health = json.load(urllib.request.urlopen("http://127.0.0.1:17198/health", timeout=5))
     assert health["status"] == "ok" and health["mock"], health
     s = socket.create_connection(("127.0.0.1", 17199), timeout=5)
-    f = s.makefile("r")
+    buf = [b""]
+    class F:
+        def readline(self, timeout=5):
+            end = time.time() + timeout
+            while b"\n" not in buf[0]:
+                left = end - time.time()
+                if left <= 0: return ""
+                r, _, _ = select.select([s], [], [], left)
+                if not r: return ""
+                data = s.recv(65536)
+                if not data: return ""
+                buf[0] += data
+            line, buf[0] = buf[0].split(b"\n", 1)
+            return line.decode() + "\n"
+    f = F()
     seq = [0]
     def ticket(kind, text, char="Test1", msgid=None, tid=0):
         seq[0] += 1
@@ -24,7 +38,6 @@ try:
             "kind": kind, "ticket": tid, "text": text,
             "snapshot": {"level": 10, "class": "ranger", "map": "rpg_01"}}) + "\n").encode())
         lines = []
-        s.settimeout(5)
         while True:
             line = f.readline()
             assert line, "no reply"
@@ -32,6 +45,19 @@ try:
             obj = json.loads(line); lines.append(obj)
             if obj.get("type") == "gm_reply":
                 assert any(o.get("type") == "gm_ack" for o in lines), lines
+                # Long replies arrive as ordered <=200-char chunks
+                # (Dec 12: >259 desynced the client and disconnected).
+                # Drain any following chunks, then join for asserts.
+                while True:
+                    nxt = f.readline(timeout=0.8)
+                    if not nxt: break
+                    o2 = json.loads(nxt); lines.append(o2)
+                    if o2.get("type") != "gm_reply": break
+                chunks = [o for o in lines if o.get("type") == "gm_reply"]
+                assert all(len(o["text"]) <= 200 for o in chunks), chunks
+                lines.append({"type": "gm_reply", "ticket": chunks[-1]["ticket"],
+                              "text": " ".join(o["text"] for o in chunks),
+                              "chunks": len(chunks)})
                 return lines
     r = ticket("question", "Hello")
     assert "Tell me what you need" in r[-1]["text"], r
@@ -44,6 +70,7 @@ try:
     # (Ed Dec 12: "How do I earn Embers?" was passed to Ed).
     hello_tid = r[-1]["ticket"]
     r = ticket("question", "How do I earn Embers?", tid=hello_tid)
+    assert r[-1]["chunks"] >= 2, r  # long answer must chunk, not overflow
     assert "10 Embers" in r[-1]["text"] and "100 Embers" in r[-1]["text"], r
     assert "Source: GM Jarvis FAQ" in r[-1]["text"], r
     assert "passed to Ed" not in r[-1]["text"], r

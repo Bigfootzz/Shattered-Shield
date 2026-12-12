@@ -1649,7 +1649,7 @@ namespace game
     static void rpg_gm_addline(const char *who, const char *text)
     {
         // wrap at 40 chars on word boundaries for the support panel (Dec 12: 48 ran off at Ed res)
-        char buf[1024]; formatstring(buf)("%s: %s", who, text ? text : "");
+        char buf[2048]; formatstring(buf)("%s: %s", who, text ? text : "");
         char *cur = buf;
         while(*cur)
         {
@@ -6124,7 +6124,12 @@ namespace game
             case N_RPG_GM: // GM support reply (kind 2, ticket, display-only text)
             {
                 int kind = getint(p), ticket = getint(p);
-                string text; getstring(text, p); filtertext(text, text);
+                // bigstring, not string: GM answers run past 259 chars.
+                // getstring now consumes the whole wire string either
+                // way, and the server/bot chunk replies to <=200, but
+                // a long line must display, never desync (Dec 12).
+                bigstring text; getstring(text, p);
+                filtertext(text, text, true, sizeof(text)-1);
                 if(kind == 3) // whitelist unstuck assist: village spawn
                 {
                     if(player1 && player1->state == CS_ALIVE)
