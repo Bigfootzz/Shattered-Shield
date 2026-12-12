@@ -1,2 +1,2 @@
-Shattered Shield v0.1.188-test is out!
-GM Jarvis fix: bug reports and GM chat now confirm in game the moment you submit, and GM Jarvis replies land in the support window. Tickets escalate to Ed in Discord as private threads.
+Shattered Shield v0.1.189-test is out!
+GM Jarvis: replies ask if that fixed it, CLOSE TICKET button in the support window, tickets auto-close after 3 days with no reply unless Ed is working the bug.
