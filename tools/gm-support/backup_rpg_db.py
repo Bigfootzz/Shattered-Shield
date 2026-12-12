@@ -8,7 +8,7 @@ GM_BACKUP_DIR, DISCORD_BOT_TOKEN, DISCORD_GM_STAFF_CHANNEL_ID,
 DISCORD_ED_USER_ID. VPS paths: /opt/ss/game/data/rpg.db (verify at
 deploy; override GM_VPS_DB), backups /opt/ss/backups.
 """
-import datetime, json, os, sqlite3, subprocess, sys, urllib.request
+import base64, datetime, json, os, sqlite3, subprocess, sys, urllib.request
 
 ENV = os.environ.get
 TARGET = ENV("GM_SSH_TARGET", "root@135.126.196.208")
@@ -52,7 +52,7 @@ def main():
         "print(c.execute('SELECT COUNT(*) FROM characters').fetchone()[0]);"
         "print(c.execute('SELECT COUNT(*) FROM accounts').fetchone()[0])"
         % (VPS_DIR, VPS_DIR, name, VPS_DIR, name, VPS_DB, VPS_DIR, name, VPS_DIR, name))
-    out = ssh(f"python3 -c \"{remote_py}\"").splitlines()
+    out = ssh("echo " + base64.b64encode(remote_py.encode()).decode() + " | base64 -d | python3").splitlines()
     if not out or out[0].strip() != "ok":
         raise RuntimeError(f"VPS integrity check failed: {out}")
     chars, accounts = out[1].strip(), out[2].strip()
