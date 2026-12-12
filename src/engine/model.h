@@ -21,6 +21,8 @@ struct model
     virtual BIH *setBIH() { return 0; }
     virtual bool envmapped() { return false; }
     virtual bool skeletal() const { return false; }
+    // Godot item 15: does this model define a clip for anim index?
+    virtual bool hasanim(int anim) { return false; }
 
     virtual void setshader(Shader *shader) {}
     virtual void setenvmap(float envmapmin, float envmapmax, Texture *envmap) {}

@@ -59,6 +59,7 @@ namespace ui_frame
     // release topmost is the topmost frame at release (this frame only,
     // read by the emitter's click_delivers() before it is cleared).
     static UIFrame *s_hoverFrame = NULL;
+    static UIFrame *s_focusFrame = NULL; // Godot item 24 keyboard focus
     static UIFrame *s_pressFrame = NULL;
     static UIFrame *s_releaseTopmost = NULL;
     static int s_pressSpace = 0; // 0 panel, 1 modal, 2 HUD (which root space the press is in)
@@ -1200,7 +1201,7 @@ namespace ui_frame
                     if(spaces > 0) minw = int(spaces + 0.5f);
                 }
                 settextscale(f->getTextScale());
-                int ret = g.button(f->getText(), f->getColor(), NULL, minw, true, f->getHasFillColor() ? f->getFillColor() : 0, modal_allows(f), f->getSubText()[0] ? f->getSubText() : NULL, f->getSubColor()); // framed
+                int ret = g.button(f->getText(), f->getColor(), NULL, minw, true, f == s_focusFrame ? lighten_fill(f->getHasFillColor() ? f->getFillColor() : 0x23232E) : (f->getHasFillColor() ? f->getFillColor() : 0), modal_allows(f), f->getSubText()[0] ? f->getSubText() : NULL, f->getSubColor()); // framed; focused = lightened fill
                 settextscale(1.0f);
                 if(ret&G3D_UP)
                 {
@@ -1366,7 +1367,7 @@ namespace ui_frame
                 // fill, so the hover is visible (the proof panel's status
                 // text records it too).
                 g.pushlist();
-                g.background(f == hover_frame() && f->getOnHoverRef() >= 0 ? lighten_fill(f->getFillColor()) : f->getFillColor());
+                g.background((f == hover_frame() && f->getOnHoverRef() >= 0) || f == s_focusFrame ? lighten_fill(f->getFillColor()) : f->getFillColor());
                 emitRows(g, f);
                 g.poplist();
                 break;
@@ -1640,6 +1641,7 @@ namespace ui_frame
         // test toggle tracks its own panel, not whichever panel is open.
         if(panel != s_panel) s_panelOpen = false;
         s_openPanel = panel;
+        s_focusFrame = NULL;
         s_openTime = totalmillis;
         s_overlapWarned = false;
         // Retained state: the root frame persists across close/reopen,
@@ -1660,6 +1662,7 @@ namespace ui_frame
         for(std::map<std::string, UIFrame*>::iterator it = registry.begin(); it != registry.end(); ++it)
             if(it->second->isModal()) it->second->setVisible(false);
         s_openPanel = NULL;
+        s_focusFrame = NULL;
         s_panelOpen = false;
         // Phase 3: drop any press/drag/hover state so a press held
         // across a close cannot deliver to a reopened panel.
@@ -1669,6 +1672,44 @@ namespace ui_frame
     bool panel_open() { return s_openPanel != NULL; }
     const char *open_panel_name() { return s_openPanel ? s_openPanel->getName() : ""; }
     UIFrame *open_panel_frame() { return s_openPanel; }
+
+
+    static void collect_focusable(UIFrame *f, std::vector<UIFrame*> &out)
+    {
+        if(!f || !f->isVisible()) return;
+        UIFrameKind k = f->getKind();
+        if((k == FRAME_BUTTON || k == FRAME_CHECKBOX || k == FRAME_RECT) && f->getOnClickRef() >= 0)
+            out.push_back(f);
+        const std::vector<UIFrame*> &kids = f->getChildren();
+        for(size_t i = 0; i < kids.size(); i++) collect_focusable(kids[i], out);
+    }
+    const char *focus_name() { return s_focusFrame ? s_focusFrame->getName() : ""; }
+    bool focus_key(int code)
+    {
+        if(!s_openPanel) return false;
+        const int KEY_TAB = 9, KEY_RETURN = 13, KEY_SPACE = 32;
+        const int KEY_UP = 1073741906, KEY_DOWN = 1073741905, KEY_KP_ENTER = 1073741912;
+        bool next = (code == KEY_TAB || code == KEY_DOWN);
+        bool prev = (code == KEY_UP);
+        bool act = (code == KEY_RETURN || code == KEY_KP_ENTER || code == KEY_SPACE);
+        if(!next && !prev && !act) return false;
+        std::vector<UIFrame*> list;
+        collect_focusable(s_openPanel, list);
+        if(list.empty()) return false;
+        int idx = -1;
+        for(size_t i = 0; i < list.size(); i++) if(list[i] == s_focusFrame) idx = (int)i;
+        if(act)
+        {
+            if(idx < 0) return false; // nothing focused: Enter stays game input
+            queue_frame_event(s_focusFrame, s_focusFrame->getOnClickRef(), 1);
+            return true;
+        }
+        idx = next ? (idx + 1) % (int)list.size()
+                   : (idx <= 0 ? (int)list.size() - 1 : idx - 1);
+        s_focusFrame = list[idx];
+        alias("guifocusname", s_focusFrame->getName());
+        return true;
+    }
 
     void queue_frame_event(UIFrame *f, int ref, int value)
     {
@@ -1831,3 +1872,6 @@ ICOMMAND(ui_frame_dump, "s", (char *path), ui_frame::testpanel_dump(path));
 ICOMMAND(ui_frame_input, "s", (char *path), ui_frame::input_dump(path));
 ICOMMAND(ui_frame_panel, "s", (char *name), ui_frame::open_panel(name));
 ICOMMAND(ui_frame_close, "", (), ui_frame::close_panel());
+ICOMMAND(uifocusnext, "", (), ui_frame::focus_key(9));
+ICOMMAND(uifocusprev, "", (), ui_frame::focus_key(1073741906));
+ICOMMAND(uifocusactivate, "", (), ui_frame::focus_key(13));

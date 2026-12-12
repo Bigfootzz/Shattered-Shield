@@ -737,6 +737,13 @@ namespace game
 
     VARP(smoothmove, 0, 75, 100);
     VARP(smoothdist, 0, 32, 64);
+    // Godot item 23 (Dec 11): adaptive snapshot smoothing. 0 = old
+    // fixed smoothmove window (default, bit-identical). 1 = window
+    // follows the measured N_POS interval EMA (jitter buffer lite:
+    // render ~1.25 intervals behind the newest snapshot, clamped
+    // 50..200 ms). Full snapshot ring + server hit rewind NOT done:
+    // needs 100-150 ms latency testing, not localhost.
+    VARP(snapinterp, 0, 0, 1);
 
     void predictplayer(fpsent *d, bool move)
     {
@@ -749,7 +756,9 @@ namespace game
             moveplayer(d, 1, false);
             d->newpos = d->o;
         }
-        float k = 1.0f - float(lastmillis - d->smoothmillis)/smoothmove;
+        float window = snapinterp && d->snapinterval > 0
+            ? clamp(d->snapinterval*1.25f, 50.0f, 200.0f) : float(smoothmove);
+        float k = 1.0f - float(lastmillis - d->smoothmillis)/window;
         if(k>0)
         {
             d->o.add(vec(d->deltapos).mul(k));
@@ -2343,6 +2352,7 @@ namespace game
         // Rewrite exactly that stale value to the public default; any
         // other user-set mastername is left alone.
         execute("if (=s $mastername \"100.99.77.23\") [mastername \"" RR_MASTER_HOST "\"]");
+        execute("if (=s $mastername \"216.49.129.38\") [mastername \"" RR_MASTER_HOST "\"]");
         if(!rpg_tryautoconnect())
         {
             execute("updatefrommaster");

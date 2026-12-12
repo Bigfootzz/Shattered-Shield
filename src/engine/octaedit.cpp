@@ -1088,6 +1088,8 @@ int brush[MAXBRUSH][MAXBRUSH];
 VAR(brushx, 0, MAXBRUSH2, MAXBRUSH);
 VAR(brushy, 0, MAXBRUSH2, MAXBRUSH);
 bool paintbrush = 0;
+VAR(sculptstrength, 1, 1, 4); // Terrain3D phase 3: brush strength multiplier
+VAR(sculptmode, 0, 0, 2);     // 0 raise/lower, 1 smooth, 2 flatten to center height
 int brushmaxx = 0, brushminx = MAXBRUSH;
 int brushmaxy = 0, brushminy = MAXBRUSH;
 
@@ -1336,8 +1338,18 @@ namespace hmap
 
     void paint()
     {
+        if(sculptmode == 2) // flatten toward brush-center height, weighted by falloff
+        {
+            int target = map[MAXBRUSH2][MAXBRUSH2];
+            loopbrush(1)
+            {
+                int w = brush[x][y]; if(!w) continue;
+                map[x][y] += (target - map[x][y]) * w * sculptstrength / 8;
+            }
+            return;
+        }
         loopbrush(1)
-            map[x][y] -= dr * brush[x][y];
+            map[x][y] -= dr * brush[x][y] * sculptstrength;
     }
 
     void smooth()
@@ -1371,7 +1383,7 @@ namespace hmap
         br = dir>0 ? 0x08080808 : 0;
      //   biasup = mode == dir<0;
         biasup = dir<0;
-        bool paintme = paintbrush;
+        bool paintme = paintbrush && sculptmode != 1;
         int cx = (sel.corner&1 ? 0 : -1);
         int cy = (sel.corner&2 ? 0 : -1);
         hws= (worldsize>>gridpower);

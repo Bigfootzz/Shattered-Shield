@@ -29,7 +29,7 @@
 local defaults = {
     fov = 100, sensitivity = 6, soundvol = 255,
     musicvol = 60, sfxvol = 255, ambiencevol = 255,
-    fullscreen = 0, showfps = 1,
+    fullscreen = 0, showfps = 1, shadowmap = 0,
     rpg_camfollow = 1,
 }
 
@@ -143,8 +143,22 @@ local function build_settings_panel()
         return cb
     end
 
-    checkbox_row("Fullscreen", "fullscreen")
-    checkbox_row("Show FPS", "showfps")
+    -- Checkboxes two per row (same top edge, Reset/Back precedent):
+    -- one-per-row overflowed the panel into the hotbar once Glow
+    -- (Godot 27) and Shadows (Godot 32) were added (proof Dec 11).
+    local function checkbox_beside(anchor, label, var)
+        local cb = CreateFrame("CheckBox", "LuaSettingsCheck_" .. var, panel)
+        cb:SetText(label)
+        cb:SetColor(0xFFFFFF)
+        cb:SetCVar(var)
+        cb:SetPoint("LEFT", anchor, "RIGHT", 6.0, 0)
+        cb:SetScript("OnValueChanged", function(self, value) record_event(var, value) end)
+        return cb
+    end
+    local fullscreen_cb = checkbox_row("Fullscreen", "fullscreen")
+    checkbox_beside(fullscreen_cb, "Show FPS", "showfps")
+    local glow_cb = checkbox_row("Glow", "glare")
+    checkbox_beside(glow_cb, "Shadows", "shadowmap")
 
     local reset = CreateFrame("Button", "LuaSettingsReset", panel)
     reset:SetText("RESET TO DEFAULTS")

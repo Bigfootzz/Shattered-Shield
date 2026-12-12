@@ -126,6 +126,10 @@ enum
     ANIM_GUN_IDLE, ANIM_GUN_SHOOT,
     ANIM_VWEP_IDLE, ANIM_VWEP_SHOOT, ANIM_SHIELD, ANIM_POWERUP,
     ANIM_MAPMODEL, ANIM_TRIGGER,
+    // Godot item 15 (Dec 11): BlendSpace1D locomotion nodes. Appended at
+    // the end so every existing anim index is unchanged; client-side
+    // only, never sent over the network, so no protocol change.
+    ANIM_WALK, ANIM_RUN,
     NUMANIMS
 };
 
@@ -140,7 +144,8 @@ static const char * const animnames[] =
     "edit", "lag", "taunt", "win", "lose",
     "gun idle", "gun shoot",
     "vwep idle", "vwep shoot", "shield", "powerup",
-    "mapmodel", "trigger"
+    "mapmodel", "trigger",
+    "walk", "run"
 };
 
 #define ANIM_ALL         0x7F
@@ -208,6 +213,28 @@ struct dynent : physent                         // animated characters, or chara
         animblendbasetime = basetime;
         animblendweight = weight<0 ? 0 : weight>1 ? 1 : weight;
     }
+    // Godot item 18 (Dec 11): additive layer. The clip's delta from its
+    // own first frame (reference pose) is applied on top of the base
+    // pose, scaled by weight. Weight 0 = unused, pose bit-identical.
+    int animaddanim, animaddbasetime;
+    float animaddweight;
+    void setanimadd(int anim, int basetime, float weight)
+    {
+        animaddanim = anim;
+        animaddbasetime = basetime;
+        animaddweight = weight<0 ? 0 : weight>1 ? 1 : weight;
+    }
+    // Godot item 15: shared gait phase 0..1 for walk/run clips, advanced
+    // by ground speed in renderclient so both BlendSpace nodes stay
+    // cyclically synced at any blend weight. -1 = off (cfg fps timing).
+    float animphase;
+    int animphasemillis;
+    // Godot item 19: animation-event playhead tracking (cosmetic only).
+    // Last evaluated primary anim + normalized phase + millis, so an
+    // event fires once per playhead crossing even if the model renders
+    // several times in one frame (shadow/ghost/reflection passes).
+    int animeventanim, animeventmillis;
+    float animeventphase;
     ragdolldata *ragdoll;
     occludequery *query;
     int occluded, lastrendered;
@@ -240,6 +267,13 @@ struct dynent : physent                         // animated characters, or chara
         loopi(MAXANIMPARTS) animinterp[i].reset();
         animblendanim = animblendbasetime = 0;
         animblendweight = 0;
+        animaddanim = animaddbasetime = 0;
+        animaddweight = 0;
+        animphase = -1;
+        animphasemillis = 0;
+        animeventanim = -1;
+        animeventmillis = 0;
+        animeventphase = 0;
         burnmillis = 0;
     }
 

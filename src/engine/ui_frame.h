@@ -422,6 +422,12 @@ namespace ui_frame
     bool panel_open();
     const char *open_panel_name();
     UIFrame *open_panel_frame();
+    // Godot item 24: keyboard focus navigation. Tab/Down next,
+    // Up prev, Enter/Space activate focused button/checkbox.
+    // Returns true when the key was consumed. Focus resets on
+    // panel open/close; highlight reuses hover lighten + alias.
+    bool focus_key(int code);
+    const char *focus_name();
 
     // Phase 2 — deferred Lua event queue. The emitter queues one entry
     // per widget activation (button click, slider change, checkbox

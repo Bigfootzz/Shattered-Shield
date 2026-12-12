@@ -5,6 +5,7 @@
 add_library(rpg STATIC
     rpg.cpp
     events.cpp
+    systems.cpp
     abilities.cpp
     stats.cpp
     items.cpp

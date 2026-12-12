@@ -525,6 +525,7 @@ VAR(scattermodel, 0, 27, 1024); // default 27 = vegetation/tree00 (slots 0-26 re
 VAR(scattercount, 1, 12, 64);
 VAR(scatterradius, 8, 64, 512);
 VAR(scatterminspace, 0, 8, 64);
+VAR(scatterslope, 0, 24, 256); // Terrain3D phase 5: max floor height delta over 8u, 0 = any slope
 int gizmohit = -1;       // hovered gizmo part: -1 none, 0 X, 1 Y, 2 Z, 3 yaw ring
 int gizmodragaxis = -1;  // latched axis for the current drag
 static float gizmo_prev = 0;      // previous axis param / ring angle (incremental drag)
@@ -1271,6 +1272,14 @@ ICOMMAND(scatter, "", (),
             pos = vec(center.x + cosf(ang)*r, center.y + sinf(ang)*r, center.z);
             ok = true;
             loopv(placed) if(placed[i].dist(pos) < scatterminspace) { ok = false; break; }
+            if(ok && scatterslope > 0) // reject steep ground: floor height delta over 8u
+            {
+                vec top(pos.x, pos.y, pos.z + 512);
+                float h0 = 512 - raycube(top, vec(0,0,-1), 1024);
+                float hx = 512 - raycube(vec(pos.x+8, pos.y, pos.z+512), vec(0,0,-1), 1024);
+                float hy = 512 - raycube(vec(pos.x, pos.y+8, pos.z+512), vec(0,0,-1), 1024);
+                if(fabsf(hx-h0) > scatterslope || fabsf(hy-h0) > scatterslope) ok = false;
+            }
             if(ok) break;
         }
         if(!ok) continue;

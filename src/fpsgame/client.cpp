@@ -1378,6 +1378,7 @@ namespace game
     // mapactive gate so turning/steering can be exercised on stock maps when
     // the RPG maps won't load in the harness environment.
     ICOMMAND(rpgteststrafe, "i", (int *v), { if(player1) player1->strafe = *v; });
+    ICOMMAND(rpgtestmove, "i", (int *v), { if(player1) player1->move = *v; });
     // TEST-ONLY (harness): place the player at an exact position (radar proofs).
     ICOMMAND(rpgtestteleport, "fff", (float *x, float *y, float *z), { if(player1) { player1->o = vec(*x, *y, *z); player1->resetinterp(); player1->vel = vec(0, 0, 0); } });
     // TEST-ONLY: set the RPG monster target by clientnum (headless
@@ -4613,6 +4614,15 @@ namespace game
                 updatepos(d);
                 if(smoothmove && d->smoothmillis>=0 && oldpos.dist(d->o) < smoothdist)
                 {
+                    // Godot item 23: track snapshot interval (EMA).
+                    if(d->snaplastmillis > 0)
+                    {
+                        float interval = float(lastmillis - d->snaplastmillis);
+                        if(interval >= 5 && interval <= 500)
+                            d->snapinterval = d->snapinterval > 0
+                                ? d->snapinterval*0.75f + interval*0.25f : interval;
+                    }
+                    d->snaplastmillis = lastmillis;
                     d->newpos = d->o;
                     d->newyaw = d->yaw;
                     d->newpitch = d->pitch;
@@ -4629,7 +4639,7 @@ namespace game
                     d->deltaroll = oldroll - d->newroll;
                     d->smoothmillis = lastmillis;
                 }
-                else d->smoothmillis = 0;
+                else { d->smoothmillis = 0; d->snaplastmillis = 0; d->snapinterval = 0; }
                 if(d->state==CS_LAGGED || d->state==CS_SPAWNING) d->state = CS_ALIVE;
                 break;
             }

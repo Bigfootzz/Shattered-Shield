@@ -5,6 +5,8 @@ VARFP(envmapmodels, 0, 1, 1, preloadmodelshaders());
 VARFP(glowmodels, 0, 1, 1, preloadmodelshaders());
 VARFP(bumpmodels, 0, 1, 1, preloadmodelshaders());
 VARP(fullbrightmodels, 0, 0, 200);
+// Godot item 19 proof hook: log every animation event as it fires.
+VAR(testanimevents, 0, 0, 1);
 
 struct animmodel : model
 {
@@ -19,10 +21,17 @@ struct animmodel : model
     {
         int anim, fr1, fr2;
         float t;
+        // Godot items 15/18/19: clip frame window + normalized playhead
+        // phase 0..1, for gait sync, additive reference frame, events.
+        int frame0, range;
+        float phase;
 
         void setframes(const animinfo &info)
         {
             anim = info.anim;
+            frame0 = info.frame;
+            range = info.range;
+            phase = 0;
             if(info.range<=1) 
             {
                 fr1 = 0;
@@ -45,11 +54,28 @@ struct animmodel : model
                 fr1 = min(fr1, info.range-1)+info.frame;
                 fr2 = min(fr1+1, info.frame+info.range-1);
             }
+            if(info.range>1) phase = ((fr1-info.frame)+t)/float(info.range);
             if(info.anim&ANIM_REVERSE)
             {
                 fr1 = (info.frame+info.range-1)-(fr1-info.frame);
                 fr2 = (info.frame+info.range-1)-(fr2-info.frame);
+                phase = 1-phase;
             }
+        }
+
+        // Force the playhead to a normalized phase (looping clips only):
+        // cyclic sync for BlendSpace gait nodes (item 15).
+        void setphase(float ph)
+        {
+            if(range<=1) return;
+            ph -= floorf(ph);
+            phase = ph;
+            float f = ph*range;
+            int i = int(f);
+            t = f-i;
+            fr1 = frame0 + i%range;
+            fr2 = fr1+1;
+            if(fr2>=frame0+range) fr2 = frame0;
         }
 
         bool operator==(const animpos &a) const { return fr1==a.fr1 && fr2==a.fr2 && (fr1==fr2 || t==a.t); }
@@ -67,10 +93,14 @@ struct animmodel : model
         // bones with continuous weight 0..1 (0 = unused, old pose exact).
         animpos blend;
         float blendweight;
+        // Godot item 18: additive clip; its delta from its first frame
+        // is applied over the base pose (0 = unused, old pose exact).
+        animpos add;
+        float addweight;
 
-        animstate() : owner(NULL), interp(1), blendweight(0) {}
+        animstate() : owner(NULL), interp(1), blendweight(0), addweight(0) {}
 
-        bool operator==(const animstate &a) const { return cur==a.cur && (interp<1 ? interp==a.interp && prev==a.prev : a.interp>=1) && (blendweight>0 ? blendweight==a.blendweight && blend==a.blend : a.blendweight<=0); }
+        bool operator==(const animstate &a) const { return cur==a.cur && (interp<1 ? interp==a.interp && prev==a.prev : a.interp>=1) && (blendweight>0 ? blendweight==a.blendweight && blend==a.blend : a.blendweight<=0) && (addweight>0 ? addweight==a.addweight && add==a.add : a.addweight<=0); }
         bool operator!=(const animstate &a) const { return !(*this==a); }
     };
 
@@ -574,13 +604,24 @@ struct animmodel : model
         vector<linkedpart> links;
         vector<skin> skins;
         vector<animspec> *anims[MAXANIMPARTS];
+        // Godot item 17: per-anim crossfade override in ms (-1 = global
+        // animationinterpolationtime). Destination anim's fade is used.
+        int animfades[MAXANIMPARTS][NUMANIMS];
+        // Godot item 19: per-anim event markers at normalized phase.
+        struct animevent { int anim; float phase; char name[32]; };
+        vector<animevent> animevents[MAXANIMPARTS];
         int numanimparts;
         float pitchscale, pitchoffset, pitchmin, pitchmax;
         vec translate;
 
         part() : meshes(NULL), numanimparts(1), pitchscale(1), pitchoffset(0), pitchmin(0), pitchmax(0), translate(0, 0, 0)
         {
-            loopk(MAXANIMPARTS) anims[k] = NULL;
+            loopk(MAXANIMPARTS) { anims[k] = NULL; loopj(NUMANIMS) animfades[k][j] = -1; }
+        }
+
+        bool hasspec(int animpart, int anim) const
+        {
+            return animpart>=0 && animpart<MAXANIMPARTS && anim>=0 && anim<NUMANIMS && anims[animpart] && anims[animpart][anim].length()>0;
         }
         virtual ~part()
         {
@@ -699,13 +740,14 @@ struct animmodel : model
             else 
             {
                 animspec *spec = NULL;
+                int specidx = -1;
                 if(anims[animpart])
                 {
                     int primaryidx = anim&ANIM_INDEX;
                     if(primaryidx < NUMANIMS)
                     {
                         vector<animspec> &primary = anims[animpart][primaryidx];
-                        if(primary.length()) spec = &primary[uint(varseed + basetime)%primary.length()];
+                        if(primary.length()) { spec = &primary[uint(varseed + basetime)%primary.length()]; specidx = primaryidx; }
                     }
                     if((anim>>ANIM_SECONDARY)&(ANIM_INDEX|ANIM_DIR))
                     {
@@ -719,6 +761,7 @@ struct animmodel : model
                                 if(!spec || spec2.priority > spec->priority)
                                 {
                                     spec = &spec2;
+                                    specidx = secondaryidx;
                                     info.anim >>= ANIM_SECONDARY;
                                     info.basetime = basetime2;
                                 }
@@ -731,6 +774,8 @@ struct animmodel : model
                     info.frame = spec->frame;
                     info.range = spec->range;
                     if(spec->speed>0) info.speed = 1000.0f/spec->speed;
+                    // Item 17: destination anim's cfg fade override.
+                    if(specidx>=0 && animfades[animpart][specidx]>=0) aitime = animfades[animpart][specidx];
                 }
                 else getdefaultanim(info, anim, uint(varseed + info.basetime), d);
             }
@@ -802,24 +847,47 @@ struct animmodel : model
                 p.cur.setframes(info);
                 p.interp = 1;
                 p.blendweight = 0;
-                if(d && d->animblendweight>0)
+                p.addweight = 0;
+                // Item 15: gait clips follow the shared speed-driven
+                // phase instead of cfg fps, so walk/run stay synced.
+                if(d && d->animphase>=0 && ((info.anim&ANIM_INDEX)==ANIM_WALK || (info.anim&ANIM_INDEX)==ANIM_RUN))
+                    p.cur.setphase(d->animphase);
+                if(d && d->animblendweight>0 && hasspec(i, d->animblendanim&ANIM_INDEX))
                 {
                     // interp -1: blend clip must not disturb prev/cur
-                    // transition tracking in d->animinterp.
+                    // transition tracking in d->animinterp. Missing spec
+                    // in this animpart = no blend (never frame-0 pose).
                     animinfo binfo;
                     int baitime = aitime;
                     if(calcanim(i, d->animblendanim, d->animblendbasetime, 0, d, -1, binfo, baitime))
                     {
                         p.blend.setframes(binfo);
+                        if(d->animphase>=0 && ((binfo.anim&ANIM_INDEX)==ANIM_WALK || (binfo.anim&ANIM_INDEX)==ANIM_RUN))
+                            p.blend.setphase(d->animphase);
                         p.blendweight = d->animblendweight;
                     }
                 }
+                if(d && d->animaddweight>0 && hasspec(i, d->animaddanim&ANIM_INDEX))
+                {
+                    animinfo ainfo;
+                    int aaitime = aitime;
+                    if(calcanim(i, d->animaddanim, d->animaddbasetime, 0, d, -1, ainfo, aaitime))
+                    {
+                        p.add.setframes(ainfo);
+                        p.addweight = d->animaddweight;
+                    }
+                }
+                // Item 19: events on the primary resolved clip, animpart
+                // 0 only (split parts mirror the same cfg lines).
+                if(d && i==0 && animevents[0].length()) evalanimevents(d, info, p.cur.phase);
                 if(interp>=0 && d->animinterp[interp].prev.range>0)
                 {
                     int diff = lastmillis-d->animinterp[interp].lastswitch;
                     if(diff<aitime)
                     {
                         p.prev.setframes(d->animinterp[interp].prev);
+                        if(d->animphase>=0 && ((p.prev.anim&ANIM_INDEX)==ANIM_WALK || (p.prev.anim&ANIM_INDEX)==ANIM_RUN))
+                            p.prev.setphase(d->animphase);
                         p.interp = diff/float(aitime);
                     }
                 }
@@ -922,6 +990,54 @@ struct animmodel : model
             spec.range = range;
             spec.speed = speed;
             spec.priority = priority;
+        }
+
+        void setanimfade(int animpart, int num, int fadetime)
+        {
+            if(animpart<0 || animpart>=MAXANIMPARTS || num<0 || num>=NUMANIMS) return;
+            animfades[animpart][num] = fadetime<0 ? -1 : fadetime;
+        }
+
+        void setanimevent(int animpart, int num, float phase, const char *name)
+        {
+            if(animpart<0 || animpart>=MAXANIMPARTS || num<0 || num>=NUMANIMS || !name || !name[0]) return;
+            animevent &e = animevents[animpart].add();
+            e.anim = num;
+            e.phase = phase<0 ? 0 : phase>=1 ? 0.999f : phase;
+            copystring(e.name, name, sizeof(e.name));
+        }
+
+        // Item 19 dispatch: cosmetic/client-side only (sound/VFX/script
+        // hook), never damage timing -- that stays server-authoritative.
+        // Fires once per playhead crossing; looping wrap handled; an
+        // anim change re-arms without firing. Script hook: define an
+        // alias named "animevent" and it is called with the event name
+        // as $arg1. testanimevents logs every firing.
+        void evalanimevents(dynent *d, const animinfo &info, float phase)
+        {
+            int idx = info.anim&ANIM_INDEX;
+            if(d->animeventmillis==lastmillis && d->animeventanim==idx) return;
+            float prev = d->animeventphase;
+            bool same = d->animeventanim==idx;
+            d->animeventanim = idx;
+            d->animeventmillis = lastmillis;
+            d->animeventphase = phase;
+            if(!same) return;
+            loopv(animevents[0])
+            {
+                animevent &e = animevents[0][i];
+                if(e.anim!=idx) continue;
+                bool crossed = prev<=phase ? (e.phase>prev && e.phase<=phase)
+                                            : (e.phase>prev || e.phase<=phase);
+                if(!crossed) continue;
+                if(testanimevents) conoutf("animevent: %s (anim %s phase %.3f)", e.name, animnames[idx], phase);
+                ident *id = getident("animevent");
+                if(id && id->type==ID_ALIAS)
+                {
+                    defformatstring(cmd)("animevent \"%s\"", e.name);
+                    execute(cmd);
+                }
+            }
         }
     };
 
@@ -1153,6 +1269,11 @@ struct animmodel : model
     }
 
     const char *name() const { return loadname; }
+    bool hasanim(int anim)
+    {
+        loopv(parts) loopj(parts[i]->numanimparts) if(parts[i]->hasspec(j, anim)) return true;
+        return false;
+    }
 
     void cleanup()
     {

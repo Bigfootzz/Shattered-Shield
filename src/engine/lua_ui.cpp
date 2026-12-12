@@ -198,6 +198,92 @@ namespace lua_ui
     }
 
     // ------------------------------------------------------------------
+    // Godot item 25 (Dec 11): signal bus. Panels/addons Connect to a
+    // named event instead of polling in OnUpdate. Slice scope: the
+    // bus + panel_opened/panel_closed producers (social/journal/
+    // inventory). Existing polling panels are untouched; migrating
+    // them onto events is follow-up, one panel at a time.
+    //   local h = C_Events.Connect("panel_opened", function(name) end)
+    //   C_Events.Disconnect(h); C_Events.Emit("x", arg); C_Events.Count("x")
+    // ------------------------------------------------------------------
+    struct EventSub { char event[64]; int ref; int handle; };
+    static vector<EventSub> event_subs;
+    static int event_next_handle = 1;
+
+    static int l_events_connect(lua_State *L)
+    {
+        const char *event = luaL_checkstring(L, 1);
+        luaL_checktype(L, 2, LUA_TFUNCTION);
+        lua_pushvalue(L, 2);
+        EventSub &sub = event_subs.add();
+        copystring(sub.event, event, sizeof(sub.event));
+        sub.ref = luaL_ref(L, LUA_REGISTRYINDEX);
+        sub.handle = event_next_handle++;
+        lua_pushinteger(L, sub.handle);
+        return 1;
+    }
+    static int l_events_disconnect(lua_State *L)
+    {
+        int handle = (int)luaL_checkinteger(L, 1);
+        loopv(event_subs) if(event_subs[i].handle == handle)
+        {
+            luaL_unref(L, LUA_REGISTRYINDEX, event_subs[i].ref);
+            event_subs.remove(i);
+            lua_pushboolean(L, 1);
+            return 1;
+        }
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+    static void emit_event(lua_State *L, const char *event, const char *arg)
+    {
+        // Snapshot refs first: a handler may Connect/Disconnect.
+        int refs[64]; int n = 0;
+        loopv(event_subs)
+            if(!strcmp(event_subs[i].event, event) && n < 64) refs[n++] = event_subs[i].ref;
+        loopi(n)
+        {
+            lua_rawgeti(L, LUA_REGISTRYINDEX, refs[i]);
+            if(arg) lua_pushstring(L, arg); else lua_pushnil(L);
+            if(pcall_budgeted(L, 1, 0) != 0)
+            {
+                conoutf(CON_ERROR, "lua_ui: event %s handler error: %s", event, lua_tostring(L, -1));
+                lua_pop(L, 1);
+            }
+        }
+    }
+    static int l_events_emit(lua_State *L)
+    {
+        const char *event = luaL_checkstring(L, 1);
+        const char *arg = lua_isnoneornil(L, 2) ? NULL : luaL_checkstring(L, 2);
+        // Copy: handler calls may move the Lua string.
+        string ev, av; copystring(ev, event); copystring(av, arg ? arg : "");
+        emit_event(L, ev, arg ? av : NULL);
+        return 0;
+    }
+    static int l_events_count(lua_State *L)
+    {
+        const char *event = luaL_checkstring(L, 1);
+        int n = 0;
+        loopv(event_subs) if(!strcmp(event_subs[i].event, event)) n++;
+        lua_pushinteger(L, n);
+        return 1;
+    }
+    static const luaL_Reg events_funcs[] =
+    {
+        { "Connect", l_events_connect },
+        { "Disconnect", l_events_disconnect },
+        { "Emit", l_events_emit },
+        { "Count", l_events_count },
+        { NULL, NULL }
+    };
+    // C++ producer entry (panel open/close). No-op before init.
+    static void emit_panel_event(const char *event, const char *panel)
+    {
+        if(L) emit_event(L, event, panel);
+    }
+
+    // ------------------------------------------------------------------
     // Phase 2 — frame userdata + CreateFrame API (raw LuaJIT C API).
     // Frames are owned by the C++ registry (ui_frame::create reuses by
     // name); Lua only holds a pointer, so __gc does nothing.
@@ -1155,6 +1241,9 @@ namespace lua_ui
         lua_newtable(L);
         luaL_register(L, NULL, craft_funcs);
         lua_setglobal(L, "C_Craft");
+        lua_newtable(L);
+        luaL_register(L, NULL, events_funcs);
+        lua_setglobal(L, "C_Events");
         lua_pushcfunction(L, l_uitextwidth); lua_setglobal(L, "UITextWidth");
         // Phase 2 globals.
         lua_pushcfunction(L, l_createframe); lua_setglobal(L, "CreateFrame");
@@ -1543,6 +1632,7 @@ namespace lua_ui
         if(ui_frame::panel_open() && !strcmp(ui_frame::open_panel_name(), "LuaSocialPanel"))
         {
             ui_frame::close_panel();
+            emit_panel_event("panel_closed", "LuaSocialPanel");
             return true;
         }
         if(!init()) { conoutf(CON_ERROR, "lua_ui: could not create Lua state"); return false; }
@@ -1553,6 +1643,7 @@ namespace lua_ui
             conoutf(CON_ERROR, "lua_ui: open_frame_social not defined in social_frame.lua");
             return false;
         }
+        emit_panel_event("panel_opened", "LuaSocialPanel");
         return true;
     }
 
@@ -1567,6 +1658,7 @@ namespace lua_ui
         if(ui_frame::panel_open() && !strcmp(ui_frame::open_panel_name(), "LuaJournalPanel"))
         {
             ui_frame::close_panel();
+            emit_panel_event("panel_closed", "LuaJournalPanel");
             return true;
         }
         if(!init()) { conoutf(CON_ERROR, "lua_ui: could not create Lua state"); return false; }
@@ -1577,6 +1669,7 @@ namespace lua_ui
             conoutf(CON_ERROR, "lua_ui: open_frame_journal not defined in journal_frame.lua");
             return false;
         }
+        emit_panel_event("panel_opened", "LuaJournalPanel");
         return true;
     }
 
@@ -1592,6 +1685,7 @@ namespace lua_ui
         if(ui_frame::panel_open() && !strcmp(ui_frame::open_panel_name(), "LuaInventoryPanel"))
         {
             ui_frame::close_panel();
+            emit_panel_event("panel_closed", "LuaInventoryPanel");
             return true;
         }
         if(!init()) { conoutf(CON_ERROR, "lua_ui: could not create Lua state"); return false; }
@@ -1602,6 +1696,7 @@ namespace lua_ui
             conoutf(CON_ERROR, "lua_ui: open_frame_inventory not defined in inventory_frame.lua");
             return false;
         }
+        emit_panel_event("panel_opened", "LuaInventoryPanel");
         return true;
     }
 

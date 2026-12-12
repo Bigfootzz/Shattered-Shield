@@ -1056,13 +1056,29 @@ struct skelmodel : animmodel
             { \
                 d.accumulate(f.bfr1[bone], (1-s.blend.t)*bw); \
                 d.accumulate(f.bfr2[bone], s.blend.t*bw); \
+            } \
+            if(s.addweight>0) \
+            { \
+                /* Item 18 additive: delta = ref^-1 * addpose, scaled by \
+                   weight, applied in bone-local space: d = d * delta. \
+                   ref is the additive clip's first frame. */ \
+                dualquat a; \
+                (a = f.afr1[bone]).mul(1-s.add.t); \
+                a.accumulate(f.afr2[bone], s.add.t); \
+                a.normalize(); \
+                dualquat delta; \
+                delta.mul(dualquat(f.aref[bone]).invert(), a); \
+                dualquat ident(quat(0, 0, 0, 1)), scaled; \
+                scaled.lerp(ident, delta, s.addweight); \
+                d.normalize(); \
+                d.mul(scaled); \
             }
 
         #define INTERPBONES(outbody, rotbody) \
             sc.nextversion(); \
             struct framedata \
             { \
-                const dualquat *fr1, *fr2, *pfr1, *pfr2, *bfr1, *bfr2; \
+                const dualquat *fr1, *fr2, *pfr1, *pfr2, *bfr1, *bfr2, *afr1, *afr2, *aref; \
             } partframes[MAXANIMPARTS]; \
             loopi(numanimparts) \
             { \
@@ -1077,6 +1093,12 @@ struct skelmodel : animmodel
                 { \
                     partframes[i].bfr1 = &framebones[as[i].blend.fr1*numbones]; \
                     partframes[i].bfr2 = &framebones[as[i].blend.fr2*numbones]; \
+                } \
+                if(as[i].addweight>0) \
+                { \
+                    partframes[i].afr1 = &framebones[as[i].add.fr1*numbones]; \
+                    partframes[i].afr2 = &framebones[as[i].add.fr2*numbones]; \
+                    partframes[i].aref = &framebones[as[i].add.frame0*numbones]; \
                 } \
             } \
             loopv(pitchdeps) \
@@ -2361,6 +2383,34 @@ template<class MDL> struct skelcommands : modelcommands<MDL, struct MDL::skelmes
         }
     }
     
+    // Godot item 17: <prefix>animfade "anim" ms  (ms < 0 = global fade)
+    static void setanimfade(char *anim, int *fadetime)
+    {
+        if(!MDL::loading || MDL::loading->parts.empty()) { conoutf("not loading an %s", MDL::formatname()); return; }
+        vector<int> anims;
+        findanims(anim, anims);
+        if(anims.empty()) conoutf("could not find animation %s", anim);
+        else
+        {
+            part *p = (part *)MDL::loading->parts.last();
+            loopv(anims) p->setanimfade(p->numanimparts-1, anims[i], *fadetime);
+        }
+    }
+
+    // Godot item 19: <prefix>animevent "anim" phase0to1 "name"
+    static void setanimevent(char *anim, float *phase, char *name)
+    {
+        if(!MDL::loading || MDL::loading->parts.empty()) { conoutf("not loading an %s", MDL::formatname()); return; }
+        vector<int> anims;
+        findanims(anim, anims);
+        if(anims.empty()) conoutf("could not find animation %s", anim);
+        else
+        {
+            part *p = (part *)MDL::loading->parts.last();
+            loopv(anims) p->setanimevent(p->numanimparts-1, anims[i], *phase, name);
+        }
+    }
+
     static void setanimpart(char *maskstr)
     {
         if(!MDL::loading || MDL::loading->parts.empty()) { conoutf("not loading an %s", MDL::formatname()); return; }
@@ -2406,6 +2456,8 @@ template<class MDL> struct skelcommands : modelcommands<MDL, struct MDL::skelmes
         if(MDL::animated())
         {
             this->modelcommand(setanim, "anim", "ssfiii");
+            this->modelcommand(setanimfade, "animfade", "si");
+            this->modelcommand(setanimevent, "animevent", "sfs");
             this->modelcommand(setanimpart, "animpart", "s");
             this->modelcommand(setadjust, "adjust", "sffffff");
         }

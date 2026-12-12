@@ -7,6 +7,7 @@
 // --- RPG: Shattered Shield persistence (milestone steps 1+2, additive; see src/rpg) ---
 #include "rpg/rpg.h"
 #include "rpg/events.h"
+#include "rpg/systems.h"
 #include "rpg/abilities.h"
 #include "rpg/stats.h"
 #include "rpg/crafting.h"
@@ -8834,6 +8835,14 @@ namespace server
         // --- RPG: Shattered Shield persistence (milestone steps 1+2, additive; see src/rpg) ---
         // --- RPG: Shattered Shield ability layer (milestone step 3, additive; see src/rpg) ---
         rpg::regen(totalmillis); // session mana regen; cheap, runs every tick
+        {   // Godot 20/21/22/26: fixed 20Hz systems tick (triggers/groups/deferred frees)
+            rpg::systems::occupant occ[64]; int nocc = 0;
+            loopv(clients) { clientinfo *cq = clients[i];
+                if(cq->state.ai.type != ai::AI_TYPE_NONE || cq->state.state != CS_ALIVE || nocc >= 64) continue;
+                occ[nocc].id = cq->clientnum; occ[nocc].name = cq->name;
+                occ[nocc].x = cq->state.o.x; occ[nocc].y = cq->state.o.y; occ[nocc].z = cq->state.o.z; nocc++; }
+            rpg::systems::tick(totalmillis, occ, nocc);
+        }
         // --- RPG: projectile spells (Oct 21, additive) ---
         rpg_projectiletick(); // moves bolts, applies hits/fizzles; no-op when empty
         // --- RPG: damage-over-time (v0.1.8, additive) ---

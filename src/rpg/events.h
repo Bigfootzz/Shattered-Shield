@@ -47,6 +47,8 @@ namespace rpg
                                 // target = channel/target name, a = chat type,
                                 // text = message (non-owning, valid only
                                 // during the emit)
+            EV_TRIGGER_ENTER,   // actor = character, target = trigger name, a = id, xyz = pos
+            EV_TRIGGER_EXIT,    // same payload as ENTER
             EV_COUNT
         };
 

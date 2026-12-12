@@ -1885,6 +1885,7 @@ bool menukey(int code, bool isdown, int cooked)
         // sends the cancel and returns true here, so the MOUSE1 attack
         // bind never fires for a button click. Menus, console, and
         // field editing all run before this point and still win.
+        if(isdown && ui_frame::focus_key(code)) return true; // Godot 24
         if(code==-1 && isdown && game::bgqueuecancelclick()) return true;
 
         return false;

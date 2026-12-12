@@ -915,7 +915,7 @@ static const int msgsizes[] =               // size inclusive message token, 0 f
 // DDNS hostname once Ed picks one; until then update on change. Defaults
 // only: mastername / masterport remain user-overridable, and
 // rpg_autoconnect migrates a saved tailnet mastername to this default.
-#define RR_MASTER_HOST "216.49.129.38"
+#define RR_MASTER_HOST "135.126.196.208"
 
 #define PROTOCOL_VERSION 279            // bump when protocol changes (279: quest pools + abandon — N_RPG_QUEST grew a pool int, N_RPG_QABANDON added, Dec 11; 278: battleground instances, Dec 8; an old client refuses a newer server at N_SERVINFO, and the dedicated server must be rebuilt for it)
 #define DEMO_VERSION 1                  // bump when demo format changes
@@ -1183,6 +1183,8 @@ struct fpsent : dynent, fpsstate
     editinfo *edit;
     float deltayaw, deltapitch, deltaroll, newyaw, newpitch, newroll;
     int smoothmillis;
+    // Godot item 23: snapshot-interval EMA for adaptive smoothing.
+    int snaplastmillis; float snapinterval;
 
     int initialSpeed;
     
@@ -1206,7 +1208,7 @@ struct fpsent : dynent, fpsstate
         frags(0), flags(0), deaths(0), totaldamage(0), totalshots(0),
         edit(NULL),
         deltayaw(0), deltapitch(0), newyaw(0), newpitch(0),
-        smoothmillis(-1),
+        smoothmillis(-1), snaplastmillis(0), snapinterval(0),
         
         initialSpeed(-1),
         
