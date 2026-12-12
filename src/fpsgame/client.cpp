@@ -1653,6 +1653,10 @@ namespace game
     ICOMMAND(rpgsocial_setranksel, "i", (int *v), { rpg::rpg_social_setrank_sel(*v); });
     // GUI state accessors (called as functions from rpg.cfg).
     ICOMMAND(rpgsocial_inclan, "", (), { intret(rpg::rpg_social_inclan() ? 1 : 0); });
+    // Clan-create result push (SOC_CLANRESULT): message + ok flag for
+    // the clan window's visible result line.
+    ICOMMAND(rpgsocial_clanresult, "", (), { char b[256]; rpg::rpg_social_clanresult(b, sizeof(b), NULL); result(b); });
+    ICOMMAND(rpgsocial_clanresultok, "", (), { int ok = 0; rpg::rpg_social_clanresult(NULL, 0, &ok); intret(ok); });
     ICOMMAND(rpgsocial_tab, "", (), { intret(rpg::rpg_social_tab()); });
     ICOMMAND(rpgsocial_mode, "", (), { intret(rpg::rpg_social_mode()); });
     ICOMMAND(rpgsocial_showoff, "", (), { intret(rpg::rpg_social_showoff() ? 1 : 0); });
@@ -1943,8 +1947,7 @@ namespace game
         bool handled = rpg_chatslash(s);
         if(!handled)
         {
-            conoutf(CON_CHAT, "%s:\f0 %s", colorname(player1), s);
-            addmsg(N_TEXT, "rcs", player1, s);
+            addmsg(N_RPG_CHAT, "riss", CHAT_MSG_SAY, "", s); // typed, server copy echoes
         }
         conoutf("rpgtestchatsend: [%s] handled=%d tab %d -> %d (parser probe: no hardware gate, no throttle)", s, handled ? 1 : 0, tabbefore, rpg_chattabval());
     });
@@ -1980,7 +1983,13 @@ namespace game
             case 3: putint(p, N_RPG_WHISPER); putint(p, scn); sendstring("harness whisper probe", p); putint(p, 0); tab = RPG_CHAT_WHISPER; break;
             case 4: putint(p, N_RPG_WHISPER); putint(p, scn); sendstring("harness whisper-inform probe", p); putint(p, 1); tab = RPG_CHAT_WHISPER; break;
             case 5: putint(p, N_RPG_QMSG); sendstring("harness system probe", p); tab = RPG_CHAT_SYSTEM; break;
-            default: conoutf("rpgtestchatrecv: unknown kind %d (0..5)", *kind); return;
+            // Chat Phase B typed kinds 6..10: SAY/GUILD/WHISPER/INFORM/SYSTEM
+            case 6: putint(p, N_RPG_CHAT); putint(p, CHAT_MSG_SAY); putint(p, scn); sendstring("", p); sendstring("harness typed world probe", p); putint(p, 0); tab = RPG_CHAT_WORLD; break;
+            case 7: putint(p, N_RPG_CHAT); putint(p, CHAT_MSG_GUILD); putint(p, scn); sendstring("TAG", p); sendstring("harness typed clan probe", p); putint(p, 0); tab = RPG_CHAT_CLAN; break;
+            case 8: putint(p, N_RPG_CHAT); putint(p, CHAT_MSG_WHISPER); putint(p, scn); sendstring("", p); sendstring("harness typed whisper probe", p); putint(p, 0); tab = RPG_CHAT_WHISPER; break;
+            case 9: putint(p, N_RPG_CHAT); putint(p, CHAT_MSG_WHISPER_INFORM); putint(p, scn); sendstring("", p); sendstring("harness typed whisper-inform probe", p); putint(p, 1); tab = RPG_CHAT_WHISPER; break;
+            case 10: putint(p, N_RPG_CHAT); putint(p, CHAT_MSG_SYSTEM); putint(p, -1); sendstring("", p); sendstring("harness typed system probe", p); putint(p, 0); tab = RPG_CHAT_SYSTEM; break;
+            default: conoutf("rpgtestchatrecv: unknown kind %d (0..10)", *kind); return;
         }
         ucharbuf q(buf, p.length());
         parsemessages(-1, NULL, q);
@@ -4257,12 +4266,12 @@ namespace game
         // no local echo: the server sends the inform packet back (the
         // CHAT_MSG_WHISPER_INFORM copy), so the sender's line is a real
         // server packet too. Errors come back as System-tab rpg_qmsg lines.
-        addmsg(N_RPG_WHISPER, "rss", target, text);
+        addmsg(N_RPG_CHAT, "riss", CHAT_MSG_WHISPER, target, text);
     }
     static void rpg_sendclan(const char *text) // raw send only: server inform copy echoes on confirm (Dec 11, mirror whisper)
     {
         if(!text || !text[0]) return;
-        addmsg(N_RPG_CLANSAY, "rs", text);
+        addmsg(N_RPG_CHAT, "riss", CHAT_MSG_GUILD, "", text);
     }
     // Dec 11: System tab input is blocked with a visible note, never broadcast.
     ICOMMAND(rpgchatblocked, "", (), { conoutf("rpg: The System tab is read-only. Switch to World, Clan or Whisper to chat."); });
@@ -4319,8 +4328,7 @@ namespace game
         {
             rpg_chatsettab(RPG_CHAT_WORLD);
             if(!rest[0]) return true; // bare alias: switch tab only
-            conoutf(CON_CHAT, "%s:\f0 %s", colorname(player1), rest);
-            addmsg(N_TEXT, "rcs", player1, rest);
+            addmsg(N_RPG_CHAT, "riss", CHAT_MSG_SAY, "", rest); // server copy echoes (Phase B)
             return true;
         }
         if(!strcmp(cmd, "/clan"))
@@ -4358,10 +4366,10 @@ namespace game
     // sandbox counter), so scripts, quests and timers cannot flood chat.
     // The edit-box Enter handler and key binds run at depth > 0.
     static bool rpg_chatempty(char *text) { if(!text) return true; while(*text == ' ') text++; return !text[0]; } // Dec 11 empty-send guard (also trims in place via caller copy)
-    void toserver(char *text) { if(!require_hardware_event("say")) return; if(rpg_chatempty(text)) return; while(*text == ' ') text++; if(!rpg_chatthrottle()) return; if(rpg_gps(text)) return; if(rpg_chatslash(text)) return; conoutf(CON_CHAT, "%s:\f0 %s", colorname(player1), text); addmsg(N_TEXT, "rcs", player1, text); }
+    void toserver(char *text) { if(!require_hardware_event("say")) return; if(rpg_chatempty(text)) return; while(*text == ' ') text++; if(!rpg_chatthrottle()) return; if(rpg_gps(text)) return; if(rpg_chatslash(text)) return; addmsg(N_RPG_CHAT, "riss", CHAT_MSG_SAY, "", text); } // Phase B typed; server copy echoes, no local echo
     COMMANDN(say, toserver, "C");
 
-    void sayteam(char *text) { if(!require_hardware_event("sayteam")) return; if(rpg_chatempty(text)) return; while(*text == ' ') text++; if(!rpg_chatthrottle()) return; if(rpg_gps(text)) return; if(rpg_chatslash(text)) return; conoutf(CON_TEAMCHAT, "%s:\f1 %s", colorname(player1), text); addmsg(N_SAYTEAM, "rcs", player1, text); }
+    void sayteam(char *text) { if(!require_hardware_event("sayteam")) return; if(rpg_chatempty(text)) return; while(*text == ' ') text++; if(!rpg_chatthrottle()) return; if(rpg_gps(text)) return; if(rpg_chatslash(text)) return; addmsg(N_RPG_CHAT, "riss", CHAT_MSG_GUILD, "", text); } // Phase B: team say is the Clan channel, typed
     COMMAND(sayteam, "C");
 
     // WoW chat Phase 3 (Nov 25): Clan-tab send. Same gate + throttle as
@@ -6057,7 +6065,26 @@ namespace game
                 }
                 break;
             }
-            case N_RPG_CLANCHAT:
+            case N_RPG_CHAT: // Chat Phase B typed delivery (type, sender cn, tag, text, inform)
+            {
+                int chattype = getint(p), scn = getint(p);
+                string tag, text;
+                getstring(tag, p);
+                getstring(text, p);
+                int inform = getint(p);
+                filtertext(text, text);
+                if(chattype == CHAT_MSG_SYSTEM) { rpg_chat_event(CHAT_MSG_SYSTEM, NULL, text); break; }
+                fpsent *d = getclient(scn);
+                if(!d) break;
+                if(chattype == CHAT_MSG_SAY && d->state!=CS_DEAD && d->state!=CS_SPECTATOR)
+                    particle_textcopy(d->abovehead(), text, PART_TEXT, 2000, 0x32FF64, 4.0f, -8);
+                if(chattype == CHAT_MSG_WHISPER || chattype == CHAT_MSG_WHISPER_INFORM)
+                    copystring(rpg_lastwhisperfrom, d->name); // sticky partner, in or out
+                rpg_chat_event(chattype, colorname(d), text, tag[0] ? tag : NULL);
+                (void)inform; // type already splits whisper in vs inform copy
+                break;
+            }
+            case N_RPG_CLANCHAT: // legacy receive (harness probe); server sends typed
             {
                 // clan channel: [TAG] Sender: text -> Clan tab (green)
                 int scn = getint(p);

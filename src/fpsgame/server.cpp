@@ -320,6 +320,7 @@ namespace server
         string clientid; // persistent per-install client id from N_RPG_HELLO / N_RPG_LOGIN ("" until it arrives; bots never send one). Pre-account characters are owned by this id and transfer into the account on login.
         string account; // account login (protocol 280): lower-case username, "" = not logged in. Character owner is "acct:<account>".
         int loginattempts, loginwindow; // account login rate limit: attempts in the current window (totalmillis start)
+        int chatcount, chatwindow, chatmuteduntil; // Chat Phase B server flood mute (totalmillis window/deadline)
         int botgeneration; // MMO ambient fix (Nov 28): bot-slot generation, stamped fresh by aiman::getFreeSlot on every addai; ambient records match on (clientnum, generation) so a recycled slot never binds to a stale record
         string name, team, mapvote;
         int modevote;
@@ -443,6 +444,7 @@ namespace server
             clientid[0] = '\0'; // no client id until N_RPG_HELLO / N_RPG_LOGIN arrives
             account[0] = '\0'; // account login (protocol 280): not logged in
             loginattempts = 0; loginwindow = 0;
+            chatcount = 0; chatwindow = 0; chatmuteduntil = 0;
             local = false;
             position.setsize(0);
             messages.setsize(0);
@@ -1326,6 +1328,86 @@ namespace server
         }
     }
 
+    // Chat Phase B (protocol 281): one typed delivery for every channel.
+    // type is a CHAT_MSG_* value; sender cn -1 = system line; tag rides
+    // only on clan lines; inform only distinguishes whisper in/out.
+    static void rpg_sendchat(clientinfo *to, int type, int sendercn, const char *tag, const char *text, int inform = 0)
+    {
+        if(!to || !text || !text[0]) return;
+        sendf(to->clientnum, 1, "ri3ssi", N_RPG_CHAT, type, sendercn, tag ? tag : "", text, inform);
+    }
+
+    // Chat Phase B server flood mute: the client throttle (3 per 2 s)
+    // is advisory, so the server enforces the same budget on every
+    // chat-bearing packet (typed chat, legacy whisper/clan/team, and
+    // N_TEXT world + slash lines on RPG maps). A 4th line inside the
+    // window mutes chat for 30 s; the player is told once, dropped
+    // lines during the mute get no reply (no flood amplification).
+    // Returns true when the line may proceed.
+    static bool rpg_chatfloodgate(clientinfo *cq)
+    {
+        if(!cq || cq->state.ai.type != ai::AI_TYPE_NONE) return true; // bots never chat
+        if(totalmillis < cq->chatmuteduntil) return false;
+        if(totalmillis - cq->chatwindow > 2000) { cq->chatwindow = totalmillis; cq->chatcount = 0; }
+        if(++cq->chatcount > 3)
+        {
+            cq->chatmuteduntil = totalmillis + 30000;
+            cq->chatcount = 0; cq->chatwindow = totalmillis;
+            rpg_sendchat(cq, CHAT_MSG_SYSTEM, -1, "", "You are sending messages too quickly. Chat muted for 30 seconds.");
+            conoutf("rpg: chat flood mute: %s muted 30s", cq->name);
+            return false;
+        }
+        return true;
+    }
+
+    // Chat Phase B: World fan-out, shared by the typed packet and the
+    // legacy N_TEXT path. Sender included (server inform copy, no
+    // local echo); per-recipient mute filtering as before.
+    static void rpg_worldsay(clientinfo *cq, const char *text)
+    {
+        if(!cq || !text || !text[0]) return;
+        loopv(clients)
+        {
+            clientinfo *t = clients[i];
+            if(t->state.ai.type != ai::AI_TYPE_NONE) continue;
+            if(t != cq && t->state.state == CS_SPECTATOR) continue;
+            if(t != cq && rpg::ismuted(t->name, cq->name)) continue;
+            rpg_sendchat(t, CHAT_MSG_SAY, cq->clientnum, "", text);
+        }
+    }
+
+    // Chat Phase B friend-online push: when a character enters the
+    // world (connect or character switch), every online player who
+    // has them friended gets a System-tab line plus a fresh friends
+    // sync, so an open Friends window flips them online live.
+    static void rpg_friendonline_push(clientinfo *cq)
+    {
+        if(!cq || !cq->name[0] || cq->state.ai.type != ai::AI_TYPE_NONE) return;
+        rpg::events::emit(rpg::events::EV_FRIEND_ONLINE, cq->name);
+        loopv(clients)
+        {
+            clientinfo *t = clients[i];
+            if(t == cq || t->connectionState != CONNECTION_STATE_CONNECTED) continue;
+            if(t->state.ai.type != ai::AI_TYPE_NONE || !t->name[0]) continue;
+            if(!rpg::friend_is(t->name, cq->name)) continue;
+            defformatstring(m)("%s has come online.", cq->name);
+            rpg_sendchat(t, CHAT_MSG_SYSTEM, -1, "", m);
+            rpg_social_sync(t, SOC_FRIENDS, "");
+        }
+    }
+
+    // Clan-create result: System-tab line (as before) plus a push into
+    // the clan window, so a rejection is visible where the player is
+    // looking instead of only in chat behind the window.
+    static void rpg_clanresult(clientinfo *cq, bool ok, const char *msg)
+    {
+        if(!cq || !msg) return;
+        rpg_qmsg(cq, msg);
+        string payload;
+        formatstring(payload)("%d\x1f%s", ok ? 1 : 0, msg);
+        rpg_social_send(cq, SOC_CLANRESULT, payload);
+    }
+
     // WoW chat Phase 3 (Nov 25): whisper delivery. Shared by the
     // N_RPG_WHISPER packet handler and the /w fallback in rpg_chatcmd (raw
     // N_TEXT "/w ..."). Delivers a real server packet to the target
@@ -1340,8 +1422,8 @@ namespace server
         if(!t) { defformatstring(m)("No player named '%s' is online.", target); rpg_qmsg(cq, m); return false; }
         if(t == cq) { rpg_qmsg(cq, "You can't whisper yourself."); return false; }
         if(rpg::ismuted(t->name, cq->name) || rpg::isblocked(t->name, cq->name)) { rpg_qmsg(cq, "That player is not accepting whispers from you."); return false; }
-        sendf(t->clientnum, 1, "riisi", N_RPG_WHISPER, cq->clientnum, text, 0);
-        sendf(cq->clientnum, 1, "riisi", N_RPG_WHISPER, t->clientnum, text, 1);
+        rpg_sendchat(t, CHAT_MSG_WHISPER, cq->clientnum, "", text, 0);
+        rpg_sendchat(cq, CHAT_MSG_WHISPER_INFORM, t->clientnum, "", text, 1);
         return true;
     }
 
@@ -1366,7 +1448,7 @@ namespace server
             clientinfo *t = rpg_findclient(names[i]);
             if(!t || t->state.state == CS_SPECTATOR) continue; // sender included: server inform copy
             if(rpg::ismuted(t->name, cq->name)) continue;
-            sendf(t->clientnum, 1, "riiss", N_RPG_CLANCHAT, cq->clientnum, ctag, text);
+            rpg_sendchat(t, CHAT_MSG_GUILD, cq->clientnum, ctag, text);
         }
         return true;
     }
@@ -4257,8 +4339,9 @@ namespace server
     // the objective server-side (no double turn-in).
     static void rpg_qmsg(clientinfo *cq, const char *line)
     {
-        if(!cq || !line || !line[0]) return;
-        sendf(cq->clientnum, 1, "ris", N_RPG_QMSG, line);
+        // Chat Phase B: system lines ride the typed packet (sender -1);
+        // the client routes them to the System tab exactly as QMSG did.
+        rpg_sendchat(cq, CHAT_MSG_SYSTEM, -1, "", line);
     }
 
     // Event bus proof subscriber (Godot item 5): the level-up
@@ -5911,22 +5994,64 @@ namespace server
         // ---- /clancreate ----
         if(!strcmp(cmd, "/clancreate"))
         {
-            // /clancreate <name> <tag>
+            // /clancreate <name> <tag>. The TAG is the last word and the
+            // name is everything before it, so multi-word names work:
+            // "/clancreate Broken Shield Broke" = name "Broken Shield",
+            // tag "Broke". (The old first-space split made the tag
+            // "Shield Broke" and rejected it as over 5 chars.) Runs of
+            // spaces collapse; every outcome also pushes a result into
+            // the clan window (rpg_clanresult), not just System chat.
+            // Fee: 1 gold = COPPER_PER_GOLD copper (100c = 1s, 100s =
+            // 1g), checked up front and deducted ONLY after the clan
+            // row exists, so a rejected create never charges.
             string cname, ctag;
-            const char *sp2 = strchr(args, ' ');
-            if(!sp2) { rpg_qmsg(cq, "Usage: /clancreate <name> <tag>  (tag 2-5 chars)"); return true; }
-            copystring(cname, args, min(int(sp2 - args) + 1, (int)sizeof(cname)));
-            copystring(ctag, sp2 + 1);
-            if(rpg::clan_of(cq->name) != 0) { rpg_qmsg(cq, "You are already in a clan."); return true; }
-            if(strlen(cname) < 3 || strlen(cname) > 32) { rpg_qmsg(cq, "Clan name must be 3-32 chars."); return true; }
-            if(strlen(ctag) < 2 || strlen(ctag) > 5) { rpg_qmsg(cq, "Clan tag must be 2-5 chars."); return true; }
+            {
+                string flat; int fi = 0; bool pendingspace = false;
+                for(const char *s = args; *s && fi < (int)sizeof(flat) - 1; s++)
+                {
+                    if(*s == ' ') { if(fi) pendingspace = true; continue; }
+                    if(pendingspace && fi < (int)sizeof(flat) - 1) flat[fi++] = ' ';
+                    pendingspace = false;
+                    if(fi < (int)sizeof(flat) - 1) flat[fi++] = *s;
+                }
+                flat[fi] = '\0';
+                const char *sp2 = strrchr(flat, ' ');
+                if(!sp2) { rpg_clanresult(cq, false, "Usage: /clancreate <name> <tag>  (name 3-32 chars, tag 2-5 chars, cost 1 gold)"); return true; }
+                copystring(cname, flat, min(int(sp2 - flat) + 1, (int)sizeof(cname)));
+                copystring(ctag, sp2 + 1);
+            }
+            if(rpg::clan_of(cq->name) != 0) { rpg_clanresult(cq, false, "You are already in a clan."); return true; }
+            if(strlen(cname) < 3 || strlen(cname) > 32) { rpg_clanresult(cq, false, "Clan name must be 3-32 characters (spaces allowed)."); return true; }
+            if(strlen(ctag) < 2 || strlen(ctag) > 5) { rpg_clanresult(cq, false, "Clan tag must be 2-5 characters."); return true; }
+            int copper = rpg::getcopper(cq->name);
+            if(copper < rpg::COPPER_PER_GOLD)
+            {
+                int have = copper < 0 ? 0 : copper;
+                defformatstring(m)("Creating a clan costs 1 gold. You have %dg %ds %dc.",
+                    have / rpg::COPPER_PER_GOLD,
+                    (have % rpg::COPPER_PER_GOLD) / rpg::COPPER_PER_SILVER,
+                    have % rpg::COPPER_PER_SILVER);
+                rpg_clanresult(cq, false, m);
+                return true;
+            }
             int id = rpg::clan_create(cname, ctag, cq->name);
-            if(id < 0) { rpg_qmsg(cq, "That clan name is taken."); return true; }
+            if(id < 0) { rpg_clanresult(cq, false, "That clan name is taken."); return true; }
+            if(!rpg::spendcopper(cq->name, rpg::COPPER_PER_GOLD))
+            {
+                // Cannot happen after the check above on this thread;
+                // if it ever does, undo the clan rather than keep a
+                // free one or charge for a failed create.
+                rpg::clan_disband(id);
+                rpg_clanresult(cq, false, "Creating a clan costs 1 gold. You do not have enough gold.");
+                return true;
+            }
+            sendf(cq->clientnum, 1, "ri2", N_RPG_GOLD, rpg::getcopper(cq->name));
             rpg::clan_log(id, cq->name, "created the clan", ""); // .148 log
-            defformatstring(m)("Clan %s [%s] founded. You are the Leader.", cname, ctag);
-            rpg_qmsg(cq, m);
+            defformatstring(m)("Clan %s [%s] founded for 1 gold. You are the Leader.", cname, ctag);
+            rpg_clanresult(cq, true, m);
             conoutf("rpg: clan #%d '%s' [%s] created by %s", id, cname, ctag, cq->name);
             rpg_syncclan(cq);
+            rpg_social_sync(cq, SOC_ROSTER, "");
             return true;
         }
         // ---- /claninvite ----
@@ -9518,6 +9643,7 @@ namespace server
         // account owner "acct:<username>" (gated at N_CONNECT).
         // Bots never reach finishConnect.
         { defformatstring(owner)("acct:%s", ci->account); rpg::onconnect(ci->name, owner); }
+        rpg_friendonline_push(ci); // Chat Phase B: friends see the login live
         // RPG character connect (Nov 15, Note 116/117 Warrior model):
         // the server is the authority on appearance. On a FRESH launch the
         // client is not connected yet when rpg_enterworld calls switchname,
@@ -10464,20 +10590,50 @@ namespace server
                 if(cq) rpg_talk(cq, npcidx);
                 break;
             }
-            case N_RPG_WHISPER: // WoW chat Phase 3: whisper send (target, text)
+            case N_RPG_CHAT: // Chat Phase B: typed send (type, target, text)
+            {
+                int chattype = getint(p);
+                string target, text;
+                getstring(target, p);
+                getstring(text, p);
+                filtertext(text, text);
+                if(!cq || !text[0]) break;
+                if(!rpg_chatfloodgate(cq)) break;
+                switch(chattype)
+                {
+                    case CHAT_MSG_SAY:
+                        // Slash lines keep the command dispatcher (the
+                        // client parser owns /w /g /r; the rest land here).
+                        if(text[0] == '/' && rpg::mapactive(smapname)) rpg_chatcmd(cq, text);
+                        else rpg_worldsay(cq, text);
+                        break;
+                    case CHAT_MSG_GUILD:
+                        if(!rpg_clansay(cq, text)) rpg_qmsg(cq, "You are not in a clan. (/clancreate <name> <tag>)");
+                        break;
+                    case CHAT_MSG_WHISPER:
+                    case CHAT_MSG_WHISPER_INFORM:
+                        rpg_whisper(cq, target, text);
+                        break;
+                    default: // SYSTEM is read-only; unknown types refused
+                        rpg_qmsg(cq, "The System tab is read-only. Switch to World, Clan or Whisper to chat.");
+                        break;
+                }
+                break;
+            }
+            case N_RPG_WHISPER: // legacy whisper send (target, text); delivery is typed
             {
                 string target, text;
                 getstring(target, p);
                 getstring(text, p);
                 filtertext(text, text);
-                if(cq) rpg_whisper(cq, target, text);
+                if(cq && rpg_chatfloodgate(cq)) rpg_whisper(cq, target, text);
                 break;
             }
-            case N_RPG_CLANSAY: // WoW chat Phase 3: clan send (text)
+            case N_RPG_CLANSAY: // legacy clan send (text); delivery is typed
             {
                 getstring(text, p);
                 filtertext(text, text);
-                if(cq && !rpg_clansay(cq, text)) rpg_qmsg(cq, "You are not in a clan. (/clancreate <name> <tag>)");
+                if(cq && rpg_chatfloodgate(cq) && !rpg_clansay(cq, text)) rpg_qmsg(cq, "You are not in a clan. (/clancreate <name> <tag>)");
                 break;
             }
             case N_RPG_SOCREQ: // social window v1 (.148): data request (kind, arg)
@@ -10700,24 +10856,14 @@ namespace server
                 filtertext(text, text);
                 // RPG: '/' chat commands (party + safety v1). Handled here and
                 // never broadcast. Non-RPG maps keep stock behavior below.
-                if(text[0] == '/' && rpg::mapactive(smapname))
-                {
-                    rpg_chatcmd(cq, text);
-                    break;
-                }
                 if(rpg::mapactive(smapname))
                 {
-                    // RPG: World-tab broadcast with per-recipient mute filtering.
-                    // Mirrors the stock worldstate fan-out (sender gets no echo;
-                    // they already saw the line via the local conoutf in say).
-                    loopv(clients)
-                    {
-                        clientinfo *t = clients[i];
-                        if(t == cq || t->state.ai.type != ai::AI_TYPE_NONE) continue;
-                        if(t->state.state == CS_SPECTATOR) continue;
-                        if(rpg::ismuted(t->name, cq->name)) continue; // muted: line never reaches them
-                        sendf(t->clientnum, 1, "riis", N_TEXT, cq->clientnum, text);
-                    }
+                    // Chat Phase B: server flood gate covers slash
+                    // commands and World lines alike; delivery is the
+                    // typed packet (sender copy included, no local echo).
+                    if(!rpg_chatfloodgate(cq)) break;
+                    if(text[0] == '/') { rpg_chatcmd(cq, text); break; }
+                    rpg_worldsay(cq, text);
                     break;
                 }
                 QUEUE_MSG;
@@ -10733,8 +10879,9 @@ namespace server
                 // members only (with [TAG]); non-members keep stock team behavior.
                 if(rpg::mapactive(smapname))
                 {
-                    // WoW chat Phase 3: the shared clan fan-out (sender
-                    // skipped — they already saw the local echo).
+                    // Chat Phase B: flood gate, then the shared clan
+                    // fan-out (typed, sender copy included).
+                    if(!rpg_chatfloodgate(cq)) break;
                     if(rpg_clansay(cq, text)) break;
                     // no clan: fall through to stock team chat
                 }
@@ -10845,6 +10992,7 @@ namespace server
                 rpg_applyspawnhealth(cq);
                 if(rpg::mapactive(smapname)) sendf(cq->clientnum, 1, "ri2", N_RPG_HPMAX, cq->state.maxhealth);
                 rpg_syncinv(cq);
+                rpg_friendonline_push(cq); // Chat Phase B: switched character came online
                 break;
             }
 

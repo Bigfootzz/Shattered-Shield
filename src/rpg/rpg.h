@@ -718,6 +718,9 @@ namespace rpg
     void rpg_social_sync(int kind, const char *payload);
     int rpg_social_tab(); void rpg_social_settab(int tab); // 0 Friends, 1 Clan, 2 Who
     bool rpg_social_inclan(); // client clan cache OR synced roster header
+    // Clan-create result (SOC_CLANRESULT push): last outcome message
+    // for the clan window; ok 1 = founded, 0 = rejected ("" = none yet).
+    void rpg_social_clanresult(char *buf, int buflen, int *ok);
     int rpg_social_mode(); void rpg_social_setmode(int mode); // 0 Player Status, 1 Guild Status
     bool rpg_social_showoff(); void rpg_social_setshowoff(bool on);
     bool rpg_social_control(); void rpg_social_setcontrol(bool on);

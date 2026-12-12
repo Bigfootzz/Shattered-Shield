@@ -603,6 +603,123 @@ namespace game
     VAR(renderBall, 0, 1, 1);
     #endif
     
+
+    // Quest markers (Dec 12): "!" over a quest giver with an AVAILABLE
+    // quest (the server-derived pool cached from N_RPG_QUEST), "?" when
+    // this NPC's dialogue can advance or complete an in-progress quest
+    // right now. Turn-in readiness is read from the dialogue data
+    // itself (quests.cfg is loaded client-side): a response whose
+    // actions completequest, reset the quest (setstage 0, the
+    // repeatable turn-in), or advance its stage, with the node's
+    // when-clauses and the response's conditions all holding in the
+    // client caches (stage / hasitem / questdone / objready).
+    // Conditions the client cannot evaluate (level, recipes, cooldown)
+    // count as unmet, so "?" never promises a turn-in the server would
+    // refuse; entry-node shadowing is not modelled (the same semantics
+    // the pool API documents for "!"). Display only: the server
+    // re-validates everything on talk. "?" wins over "!" when both
+    // apply, so a ready turn-in is never hidden behind a new offer.
+    static bool rpg_marker_cmp(int op, int a, int b)
+    {
+        switch(op)
+        {
+            case rpg::CMP_EQ: return a == b;
+            case rpg::CMP_GE: return a >= b;
+            case rpg::CMP_LE: return a <= b;
+            case rpg::CMP_LT: return a < b;
+            case rpg::CMP_GT: return a > b;
+        }
+        return false;
+    }
+    static int rpg_marker_itemcount(const char *id)
+    {
+        int iid = rpg::finditem(id);
+        if(iid < 0) return 0;
+        rpg::itemstack inv[64];
+        int n = 0, eq[rpg::SLOT_COUNT];
+        if(!rpg::getclientinv(inv, 64, n, eq)) return 0;
+        int c = 0;
+        loopi(n) if(inv[i].item == iid) c += inv[i].count;
+        return c;
+    }
+    static bool rpg_marker_objready(int qid)
+    {
+        const rpg::questdef *qd = rpg::questdefbyid(qid);
+        int st = rpg::clientqueststate(qid);
+        if(!qd || st <= 0 || st == qd->finalstage) return false;
+        const rpg::queststage *qs = rpg::queststageof(qd, st);
+        if(!qs) return false;
+        if(qs->objtype == rpg::QOBJ_TALK) return true; // talking IS the turn-in (server objready)
+        // Kill/fetch/battleground progress rides the journal rows,
+        // rebuilt on every N_RPG_QUEST sync (setclientquest).
+        loopi(rpg::rpg_journal_rows())
+        {
+            const rpg::journalrow *r = rpg::rpg_journal_row(i);
+            if(r && r->qid == qid) return r->need > 0 && r->have >= r->need;
+        }
+        return false;
+    }
+    static bool rpg_marker_cond(const rpg::dlgcond &c)
+    {
+        switch(c.verb)
+        {
+            case rpg::CND_STAGE:
+            {
+                int st = rpg::clientqueststate(c.qid);
+                return rpg_marker_cmp(c.op, st < 0 ? 0 : st, c.n);
+            }
+            case rpg::CND_HASITEM: return rpg_marker_cmp(c.op, rpg_marker_itemcount(c.item), c.n);
+            case rpg::CND_QUESTDONE:
+            {
+                const rpg::questdef *qd = rpg::questdefbyid(c.qid);
+                return qd && (rpg::clientquestpool(c.qid) == rpg::QUESTPOOL_COMPLETED ||
+                              rpg::clientqueststate(c.qid) == qd->finalstage);
+            }
+            case rpg::CND_OBJREADY: return rpg_marker_objready(c.qid);
+            default: return false; // level / recipes / cooldown: not client-evaluable
+        }
+    }
+    static bool rpg_npc_turninready(const rpg::npcdef *nd)
+    {
+        const rpg::dlggraph *g = rpg::questgraph(nd->dialogue);
+        if(!g) return false; // vendors and ambient NPCs have no graph
+        loopi(g->nnodes)
+        {
+            const rpg::dlgnode &node = g->nodes[i];
+            bool ok = true;
+            loopj(node.nwhen) if(!rpg_marker_cond(node.when[j])) { ok = false; break; }
+            if(!ok) continue;
+            loopj(node.nresp)
+            {
+                const rpg::dlgresponse &resp = node.resp[j];
+                bool rok = true;
+                loopk(resp.ncond) if(!rpg_marker_cond(resp.cond[k])) { rok = false; break; }
+                if(!rok) continue;
+                loopk(resp.nact)
+                {
+                    const rpg::dlgaction &act = resp.act[k];
+                    if(act.qid <= 0) continue;
+                    const rpg::questdef *qd = rpg::questdefbyid(act.qid);
+                    int st = rpg::clientqueststate(act.qid);
+                    if(!qd || st <= 0 || st >= qd->finalstage) continue; // offers (stage 0) are "!", not "?"
+                    if(act.verb == rpg::ACT_COMPLETEQUEST) return true;
+                    if(act.verb == rpg::ACT_SETSTAGE && (act.n == 0 || act.n > st)) return true;
+                }
+            }
+        }
+        return false;
+    }
+    static const char *rpg_npc_questmarker(int ni, const rpg::npcdef *nd)
+    {
+        if(rpg_npc_turninready(nd)) return "?";
+        loopi(rpg::questdefcount())
+        {
+            const rpg::questdef *qd = rpg::questdefbyindex(i);
+            if(qd && qd->giver == ni && rpg::clientquestpool(qd->qid) == rpg::QUESTPOOL_AVAILABLE) return "!";
+        }
+        return NULL;
+    }
+
     void rendergame(bool mainpass)
     {
         if(mainpass) ai::render();
@@ -710,6 +827,19 @@ namespace game
                     particle_textcopy(vec(nd->x, nd->y, nd->z + 70), npclabel, PART_TEXT, 1, npccolor, 3.5f);
 
                     if(!nd->model[0]) regular_particle_splash(PART_EDIT, 2, 40, vec(nd->x, nd->y, nd->z + 10), 0xFF8000, 1.5f);
+                }
+                // Quest marker (Dec 12): "!" available / "?" turn-in
+                // over the giver in play (edit mode keeps its label
+                // above instead). Main pass only, so it never doubles
+                // in a shadow pass; particle_text distance-gates it
+                // like the nameplates. Humanoid feet are at nd->z and
+                // the edit label sits at z+70; the Call to Arms board's
+                // z is its model centre (npcs_rpg_01.cfg), so its
+                // marker sits just over the board top.
+                if(mainpass && !editmode)
+                {
+                    const char *marker = rpg_npc_questmarker(ni, nd);
+                    if(marker) particle_text(vec(nd->x, nd->y, nd->z + (!strcmp(nd->id, "board") ? 16 : 70)), marker, PART_TEXT, 1, 0xFFD700, 3.5f);
                 }
                 if(!nd->model[0]) continue;
                 if(editmode && !layerspawners) continue; // Spawners layer off: hide the model in edit mode

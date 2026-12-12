@@ -46,6 +46,7 @@ local panes = {} -- [0]=friends [1]=clan [2]=who
 local tabBtns = {}
 local W = {} -- named widgets per pane
 local lastSig = nil
+local clanLocalError = "" -- client-side create validation, shown in-window
 local lastCheck = 0
 local lastBeat = 0
 
@@ -386,14 +387,27 @@ local function build()
     W.cNameField = mkfield(cp, "LuaSocialCNameField", "rpgsoc_clanname", 22)
     W.cTagLabel = mktext(cp, "LuaSocialCTagLabel", 0.62, UITheme.color.faint)
     W.cTagField = mkfield(cp, "LuaSocialCTagField", "rpgsoc_clantag", 5)
+    W.cReq = mktext(cp, "LuaSocialCReq", 0.62, UITheme.color.faint)
+    W.cResult = mktext(cp, "LuaSocialCResult", 0.72, UITheme.color.white)
     W.cCreate = mkbtn(cp, "LuaSocialCCreate", "Create Clan", 0.85,
         UITheme.button.mainFill, function()
-            exec("rpgsocialcmd /clancreate " ..
-                (C_Engine.GetCVar("rpgsoc_clanname") or "") .. " " ..
-                (C_Engine.GetCVar("rpgsoc_clantag") or ""))
-            C_Engine.SetCVar("rpgsoc_clanname", "")
-            C_Engine.SetCVar("rpgsoc_clantag", "")
-            exec('rpgsocialreq 0 ""')
+            -- Validate here for an instant in-window error; the server
+            -- re-validates everything (incl. the 1 gold fee) and pushes
+            -- its own result back into this window. Fields are NOT
+            -- cleared on click, so a rejection keeps the typed name/tag.
+            local name = (C_Engine.GetCVar("rpgsoc_clanname") or "")
+                :gsub("^%s+", ""):gsub("%s+$", ""):gsub("%s+", " ")
+            local tag = (C_Engine.GetCVar("rpgsoc_clantag") or "")
+                :gsub("^%s+", ""):gsub("%s+$", "")
+            if #name < 3 or #name > 32 then
+                clanLocalError = "Clan name must be 3-32 characters (spaces allowed)."
+            elseif #tag < 2 or #tag > 5 or tag:find("%s") then
+                clanLocalError = "Clan tag must be 2-5 characters, no spaces."
+            else
+                clanLocalError = ""
+                exec("rpgsocialcmd /clancreate " .. name .. " " .. tag)
+                exec('rpgsocialreq 0 ""')
+            end
             lastSig = nil
         end)
 
@@ -529,6 +543,8 @@ local function signature()
         C_Social.GetClanInfo(0), C_Social.GetClanInfo(3),
         C_Social.GetClanInfoInt(5), C_Social.GetClanInfoInt(6),
         C_Social.GetClanInfoInt(7), selname(),
+        C_Social.GetClanResult(), C_Social.GetClanResultOk(),
+        clanLocalError,
     }
     local tab = C_Social.GetTab()
     for i = 0, math.min(C_Social.GetRows(tab), MAX_ROWS) - 1 do
@@ -641,8 +657,17 @@ function refresh_social()
     elseif tab == 1 and inclan then
         local cp = panes[1]
         for _, f in ipairs({ W.cNoClan, W.cNoClanSub, W.cNameLabel,
-            W.cNameField, W.cTagLabel, W.cTagField, W.cCreate }) do
+            W.cNameField, W.cTagLabel, W.cTagField, W.cCreate,
+            W.cReq, W.cResult }) do
             f:SetVisible(false)
+        end
+        if C_Social.GetClanResultOk() == 1 then
+            if (C_Engine.GetCVar("rpgsoc_clanname") or "") ~= "" then
+                C_Engine.SetCVar("rpgsoc_clanname", "")
+            end
+            if (C_Engine.GetCVar("rpgsoc_clantag") or "") ~= "" then
+                C_Engine.SetCVar("rpgsoc_clantag", "")
+            end
         end
         local y = 0
         y = y + center_text(W.cName, cp,
@@ -760,7 +785,8 @@ function refresh_social()
         end
         W.cList.list:SetVisible(false)
         for _, f in ipairs({ W.cNoClan, W.cNoClanSub, W.cNameLabel,
-            W.cNameField, W.cTagLabel, W.cTagField, W.cCreate }) do
+            W.cNameField, W.cTagLabel, W.cTagField, W.cCreate,
+            W.cReq, W.cResult }) do
             f:SetVisible(true)
         end
         y = y + center_text(W.cNoClan, cp, "You are not in a clan.", 0.9, y) + 0.15
@@ -779,6 +805,22 @@ function refresh_social()
         }, y)
         y = y + 1.0 + 0.5
         center_row(cp, { btn_item(W.cCreate, "Create Clan", 0.85) }, y)
+        y = y + 0.85 + 0.5
+        y = y + center_text(W.cReq, cp,
+            "Name 3-32 characters (spaces allowed). Tag 2-5 characters. Cost: 1 gold.",
+            0.62, y) + 0.3
+        local result = clanLocalError
+        local resultOk = 0
+        if result == "" then
+            result = C_Social.GetClanResult() or ""
+            resultOk = C_Social.GetClanResultOk()
+        end
+        if result ~= "" then
+            center_text(W.cResult, cp,
+                (resultOk == 1 and "\f0" or "\f3") .. result, 0.72, y)
+        else
+            W.cResult:SetText("")
+        end
     else
         local wp = panes[2]
         local actY = PANE_H - 1.1

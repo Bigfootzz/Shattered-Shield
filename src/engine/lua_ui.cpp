@@ -1019,6 +1019,8 @@ namespace lua_ui
     static int l_social_ranksel(lua_State *L) { return l_exec_int(L, "rpgsocial_ranksel"); }
     static int l_social_rankprivs(lua_State *L) { return l_exec_int(L, "rpgsocial_rankprivs_sel"); }
     static int l_social_logrows(lua_State *L) { return l_exec_int(L, "rpgsocial_logrows"); }
+    static int l_social_clanresult(lua_State *L) { return l_exec_str(L, "rpgsocial_clanresult"); }
+    static int l_social_clanresultok(lua_State *L) { return l_exec_int(L, "rpgsocial_clanresultok"); }
     static int l_social_rankcell(lua_State *L)
     {
         char buf[64]; snprintf(buf, sizeof(buf), "rpgsocial_rankcell %d %d", (int)luaL_checkinteger(L, 1), (int)luaL_checkinteger(L, 2));
@@ -1053,6 +1055,8 @@ namespace lua_ui
         { "GetRankPrivsSel", l_social_rankprivs },
         { "GetLogRows", l_social_logrows },
         { "GetLogLine", l_social_logline },
+        { "GetClanResult", l_social_clanresult },
+        { "GetClanResultOk", l_social_clanresultok },
         { NULL, NULL }
     };
 

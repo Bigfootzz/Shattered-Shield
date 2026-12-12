@@ -685,11 +685,11 @@ enum
 // persistence apply unchanged.
 enum
 {
-    CHAT_MSG_SAY = 0,            // World channel (N_TEXT)
-    CHAT_MSG_GUILD,              // Clan channel (N_SAYTEAM / N_RPG_CLANCHAT)
-    CHAT_MSG_WHISPER,            // incoming whisper (N_RPG_WHISPER, inform 0)
-    CHAT_MSG_WHISPER_INFORM,     // outgoing whisper copy (N_RPG_WHISPER, inform 1)
-    CHAT_MSG_SYSTEM              // system lines (N_RPG_QMSG, "rpg: " prefix)
+    CHAT_MSG_SAY = 0,            // World channel (typed N_RPG_CHAT)
+    CHAT_MSG_GUILD,              // Clan channel (typed N_RPG_CHAT)
+    CHAT_MSG_WHISPER,            // incoming whisper (typed, inform 0)
+    CHAT_MSG_WHISPER_INFORM,     // outgoing whisper copy (typed, inform 1)
+    CHAT_MSG_SYSTEM              // system lines (typed, sender cn -1)
 };
 
 enum
@@ -848,6 +848,18 @@ enum
     // 279). c->s: abandon an active quest by id; server validates
     // and re-syncs quest state either way.
     N_RPG_QABANDON, // c->s: abandon quest (qid)
+    // Chat Phase B (protocol 281): one typed chat packet for every
+    // channel, appended last so no existing wire value moves.
+    // c->s: type int (CHAT_MSG_SAY/GUILD/WHISPER; SYSTEM is read-only
+    // and refused), target string (whisper name, else ""), text string.
+    // s->c: type int (CHAT_MSG_*), sender cn int (-1 = system), tag
+    // string (clan tag for GUILD, else ""), text string, inform int
+    // (whisper 0 = incoming / 1 = outgoing copy, else 0). The sender
+    // receives the server copy on every channel (no local echo), so a
+    // flood-muted or rejected line never shows as sent. Legacy
+    // N_TEXT/N_SAYTEAM/N_RPG_WHISPER/N_RPG_CLANSAY sends stay accepted
+    // server-side (slash commands ride N_TEXT) and fan out typed.
+    N_RPG_CHAT,
     NUMSV
 };
 
@@ -859,7 +871,8 @@ enum
     SOC_WHO,        // online-player list (arg = zone filter substring, "" = all)
     SOC_LOG,        // clan action log (newest first)
     SOC_RANKS,      // clan rank list (rank, name, privs)
-    SOC_IGNORE      // ignore list (mute/block rows)
+    SOC_IGNORE,     // ignore list (mute/block rows)
+    SOC_CLANRESULT  // clan-create result push (ok int field, message); s->c only, no request
 };
 
 static const int msgsizes[] =               // size inclusive message token, 0 for variable or not-checked sizes
@@ -904,6 +917,7 @@ static const int msgsizes[] =               // size inclusive message token, 0 f
     N_RPG_HELLO, 0, N_RPG_CHARLIST, 0, N_RPG_CHARLISTRES, 0, N_RPG_CHARCREATE, 0, N_RPG_CHARCREATERES, 0, N_RPG_CHARDELETE, 0, N_RPG_CHARDELETERES, 0,
     N_BG_REDIRECT, 3,
     N_RPG_QABANDON, 2,
+    N_RPG_CHAT, 0,
     -1
 };
 
@@ -922,7 +936,7 @@ static const int msgsizes[] =               // size inclusive message token, 0 f
 // rpg_autoconnect migrates a saved tailnet mastername to this default.
 #define RR_MASTER_HOST "135.126.196.208"
 
-#define PROTOCOL_VERSION 280            // bump when protocol changes (280: account login reusing N_RPG_LOGIN/LOGINOK/LOGINFAIL, online-only characters owned by acct:<user>, Dec 12; 279: quest pools + abandon — N_RPG_QUEST grew a pool int, N_RPG_QABANDON added, Dec 11; 278: battleground instances, Dec 8; an old client refuses a newer server at N_SERVINFO, and the dedicated server must be rebuilt for it)
+#define PROTOCOL_VERSION 281            // bump when protocol changes (281: Chat Phase B typed N_RPG_CHAT + SOC_CLANRESULT clan-create result, Dec 12; 280: account login reusing N_RPG_LOGIN/LOGINOK/LOGINFAIL, online-only characters owned by acct:<user>, Dec 12; 279: quest pools + abandon — N_RPG_QUEST grew a pool int, N_RPG_QABANDON added, Dec 11; 278: battleground instances, Dec 8; an old client refuses a newer server at N_SERVINFO, and the dedicated server must be rebuilt for it)
 #define DEMO_VERSION 1                  // bump when demo format changes
 #define DEMO_MAGIC "REVREV_DEMO"
 

@@ -14,6 +14,19 @@
 -- change. The abandon confirm is a Lua pane in this panel (same
 -- wording as rpgabandonconfirm); Keep returns to the list.
 --
+-- Quest board (Dec 12): this panel is also the board - Available /
+-- Active / Completed sections from the pool rows, Abandon on active
+-- rows (existing rpgquestabandon), and an Accept button on available
+-- rows. There is no accept-by-qid command and no talk-by-NPC command
+-- a panel click may send (rpgtalknear is hardware-gated, rpgtalk
+-- talks to the selected/picked NPC, which may not be the giver), so
+-- Accept cannot honestly accept from here: it opens a pane naming
+-- the giver to speak with (the "!" marker over their head, Dec 12
+-- render markers). Active rows whose objective count is met carry
+-- the matching "?" prefix and a ready-to-turn-in meta line; talk
+-- objectives report need 0, so their "?" lives on the NPC marker
+-- only, not on the board row.
+--
 -- Layout: panel 48 wide, content column 44 at a 2 FONTW margin,
 -- height sized to the measured content (capped, then the list
 -- scrolls) so short logs do not leave an empty lower panel. Detail
@@ -35,6 +48,7 @@ local POOL_ACTIVE, POOL_AVAILABLE, POOL_COMPLETED = 2, 1, 3
 local panel = nil
 local W = {}
 local confirmQid, confirmName = nil, ""
+local acceptQid, acceptName, acceptGiver = nil, "", ""
 local lastSig = nil
 local lastCheck = 0
 
@@ -134,10 +148,19 @@ local function build()
     end
     W.btns = {}
     for i = 1, MAX_BTNS do
-        local b = mkbtn(W.list, "LuaJournalAbandon" .. i, "Abandon", 0.72, nil,
+        -- One pool for both row actions: Abandon (active rows) and
+        -- Accept (available rows); text/action are set per row in
+        -- refresh_journal.
+        local b = mkbtn(W.list, "LuaJournalRowBtn" .. i, "Abandon", 0.72, nil,
             function(self)
-                confirmQid = tonumber(self:GetState("qid", "0"))
-                confirmName = self:GetState("qname", "")
+                if self:GetState("action", "") == "accept" then
+                    acceptQid = tonumber(self:GetState("qid", "0"))
+                    acceptName = self:GetState("qname", "")
+                    acceptGiver = self:GetState("qgiver", "")
+                else
+                    confirmQid = tonumber(self:GetState("qid", "0"))
+                    confirmName = self:GetState("qname", "")
+                end
                 lastSig = nil
                 refresh_journal()
             end)
@@ -163,10 +186,16 @@ local function build()
         lastSig = nil
         refresh_journal()
     end)
+    -- Accept pane's only button (same confirm pane, accept wording).
+    W.cBack = mkbtn(W.confirm, "LuaJournalCBack", "Back", 0.85, nil, function()
+        acceptQid = nil
+        lastSig = nil
+        refresh_journal()
+    end)
 end
 
 local function signature()
-    local parts = { tostring(confirmQid) }
+    local parts = { tostring(confirmQid), tostring(acceptQid) }
     local rows = C_Quests.GetRows()
     parts[#parts + 1] = rows
     for i = 0, rows - 1 do
@@ -192,19 +221,30 @@ function refresh_journal()
     if sig == lastSig then return end
     lastSig = sig
 
-    if confirmQid then
+    if confirmQid or acceptQid then
         W.list:SetVisible(false)
         W.confirm:SetVisible(true)
         set_panel_height(6.4)
         local y = 0.6
-        local t = "Abandon " .. confirmName .. "?"
+        local t, body1, body2
+        if acceptQid then
+            t = "Accept " .. acceptName .. "?"
+            body1 = acceptGiver ~= ""
+                and ("Speak with " .. acceptGiver .. " to accept this quest.")
+                or "Speak with the quest giver to accept this quest."
+            body2 = "Look for the ! marker over their head."
+        else
+            t = "Abandon " .. confirmName .. "?"
+            body1 = "Progress is lost."
+            body2 = "You can take it again from the quest giver."
+        end
         W.cTitle:SetText(t)
         UIContainer.centerText(W.confirm, W.cTitle, t, 0.9,
             { y = y, width = COL_W })
         y = y + 0.9 + 0.4
         for _, item in ipairs({
-            { W.cBody1, "Progress is lost." },
-            { W.cBody2, "You can take it again from the quest giver." },
+            { W.cBody1, body1 },
+            { W.cBody2, body2 },
         }) do
             item[1]:SetText(item[2])
             UIContainer.centerText(W.confirm, item[1], item[2], 0.62,
@@ -212,11 +252,21 @@ function refresh_journal()
             y = y + 0.62 + 0.2
         end
         y = y + 0.5
-        UIContainer.centerRow(W.confirm, {
-            { frame = W.cAbandon, w = UIContainer.buttonWidth("Abandon", 0.85) },
-            { frame = W.cKeep, w = UIContainer.buttonWidth("Keep", 0.85) },
-        }, { y = y, spacing = 1.5, width = COL_W })
-        record_event("confirm", confirmQid)
+        W.cAbandon:SetVisible(not acceptQid)
+        W.cKeep:SetVisible(not acceptQid)
+        W.cBack:SetVisible(acceptQid ~= nil)
+        if acceptQid then
+            UIContainer.centerRow(W.confirm, {
+                { frame = W.cBack, w = UIContainer.buttonWidth("Back", 0.85) },
+            }, { y = y, spacing = 1.5, width = COL_W })
+            record_event("accept", acceptQid)
+        else
+            UIContainer.centerRow(W.confirm, {
+                { frame = W.cAbandon, w = UIContainer.buttonWidth("Abandon", 0.85) },
+                { frame = W.cKeep, w = UIContainer.buttonWidth("Keep", 0.85) },
+            }, { y = y, spacing = 1.5, width = COL_W })
+            record_event("confirm", confirmQid)
+        end
         return
     end
 
@@ -289,16 +339,29 @@ function refresh_journal()
                             and UITheme.color.title
                             or (sec.pool == POOL_AVAILABLE
                                 and UITheme.color.white or UITheme.color.faint)
+                        -- "?" mirrors the NPC turn-in marker when the
+                        -- objective count is met (talk objectives
+                        -- report need 0; see header note).
+                        local ready = sec.pool == POOL_ACTIVE
+                            and need > 0 and have >= need
                         local prefix = sec.pool == POOL_AVAILABLE and "! "
-                            or (sec.pool == POOL_COMPLETED and "* " or "")
+                            or (ready and "? "
+                                or (sec.pool == POOL_COMPLETED and "* " or ""))
                         local nameY = y
                         line(prefix .. name, 0.8, nameColor, 0.5)
-                        if sec.pool == POOL_ACTIVE and bi < MAX_BTNS then
+                        if (sec.pool == POOL_ACTIVE
+                            or sec.pool == POOL_AVAILABLE)
+                            and bi < MAX_BTNS then
                             bi = bi + 1
                             local b = W.btns[bi]
+                            local action = sec.pool == POOL_ACTIVE
+                                and "Abandon" or "Accept"
+                            b:SetText(action)
+                            b:SetState("action", string.lower(action))
                             b:SetState("qid", tostring(qid))
                             b:SetState("qname", name)
-                            local bw = UIContainer.buttonWidth("Abandon", 0.72)
+                            b:SetState("qgiver", giver)
+                            local bw = UIContainer.buttonWidth(action, 0.72)
                             place(b, W.list, COL_W - bw, nameY)
                             b:SetVisible(true)
                         end
@@ -309,8 +372,14 @@ function refresh_journal()
                             if need > 0 then
                                 meta[#meta + 1] = have .. "/" .. need
                             end
+                            if ready then
+                                meta[#meta + 1] = "Ready to turn in"
+                            end
                         end
-                        if giver ~= "" then meta[#meta + 1] = "from " .. giver end
+                        if giver ~= "" then
+                            meta[#meta + 1] = (sec.pool == POOL_AVAILABLE
+                                and "Accept from " or "from ") .. giver
+                        end
                         if #meta > 0 then
                             line(table.concat(meta, "  -  "), 0.62,
                                 UITheme.color.faint, 1.2)
@@ -345,6 +414,7 @@ function open_frame_journal()
     -- Same sync request + rebuild rpgjournal made on open.
     exec("rpgjournalreq")
     confirmQid = nil
+    acceptQid = nil
     lastSig = nil
     local count = OpenFramePanel("LuaJournalPanel")
     if panel and count then

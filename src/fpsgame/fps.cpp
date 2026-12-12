@@ -1,6 +1,7 @@
 #include "game.h"
 #include "diaglog.h"
 #include "rpg/rpg.h"
+#include "rpg/events.h" // Chat Phase B: EV_CHAT_MESSAGE
 #include "rpg/stats.h"
 #include "rpg/abilities.h"
 #include "rpg/items.h"
@@ -3392,6 +3393,7 @@ namespace game
     // starts when the player first sees the line); stamp = "[HH:MM]"
     // wall-clock prefix at arrival ("" for replayed history).
     struct rpg_chatline { string text; string stamp; int millis; };
+    struct rpg_chatrow { string text; int millis; }; // wrapped visual row (Phase B)
     static vector<rpg_chatline> rpg_chatbuf[RPG_CHAT_NTABS];
     // WoW chat Phase 1 (Nov 14): scrollback cap 500/tab (was 50), and a
     // per-tab scroll offset for wheel scrolling. 0 = locked to the newest
@@ -3503,6 +3505,18 @@ namespace game
     void rpg_chat_event(int ev, const char *sender, const char *text, const char *tag)
     {
         if(!text) return;
+        // Chat Phase B: typed event for subscribers (actor = sender
+        // without colour codes, target = clan tag, a = CHAT_MSG_*).
+        {
+            char plain[64]; int pi = 0;
+            for(const char *s = sender ? sender : ""; *s && pi < (int)sizeof(plain) - 1; s++)
+            {
+                if(*s == '\f' && s[1]) { s++; continue; }
+                plain[pi++] = *s;
+            }
+            plain[pi] = '\0';
+            rpg::events::emit(rpg::events::EV_CHAT_MESSAGE, plain, tag ? tag : "", ev, 0, 0, 0, 0, text);
+        }
         switch(ev)
         {
             case CHAT_MSG_SAY: // World
@@ -3626,18 +3640,92 @@ namespace game
         rpg_hudtexta(str, left+1, top+1, pxh, ai);
         rpg_hudtexta(str, left, top, pxh, ai);
     }
-    // conservative fit: chop lines that would overflow the message area
-    static void rpg_chatfit(string &dst, const char *src, float maxw, float pxh)
+    // Chat Phase B line wrapping: word-wrap one logical line into
+    // visual rows that fit the message area (the old rpg_chatfit
+    // truncated at the right edge, losing the tail of long lines).
+    // Colour codes (\fX) count as zero width; continuation rows are
+    // indented two spaces and re-apply the last colour code seen, so
+    // a wrapped whisper/clan line keeps its channel colour. Words
+    // longer than a row hard-split.
+    static int rpg_chatvislen(const char *s)
     {
-        copystring(dst, src);
-        int maxchars = int(maxw/(pxh*0.5f)) - 2;
-        if(maxchars < 8) maxchars = 8;
-        if(int(strlen(dst)) > maxchars)
-        {
-            dst[maxchars] = 0;
-            if(dst[maxchars-1] == '\f') dst[maxchars-1] = 0; // don't leave a dangling color code
-        }
+        int n = 0;
+        for(; *s; s++) { if(*s == '\f' && s[1]) { s++; continue; } n++; }
+        return n;
     }
+    static void rpg_chatwrap(const char *src, int maxchars, int millis, vector<rpg_chatrow> &out)
+    {
+        if(maxchars < 8) maxchars = 8;
+        string cur; cur[0] = '\0';
+        int curvis = 0;          // visible chars in cur (indent counts)
+        bool hasword = false;    // cur holds a word (join with a space)
+        char lastcolor = 0;
+        const char *p = src ? src : "";
+        while(*p)
+        {
+            while(*p == ' ') p++;
+            if(!*p) break;
+            const char *wend = p;
+            while(*wend && *wend != ' ') wend++;
+            int wlen = int(wend - p);
+            char word[260];
+            if(wlen > (int)sizeof(word) - 1) wlen = (int)sizeof(word) - 1;
+            memcpy(word, p, wlen); word[wlen] = '\0';
+            int wvis = rpg_chatvislen(word);
+            if(hasword && curvis + 1 + wvis > maxchars)
+            {
+                { rpg_chatrow r; copystring(r.text, cur); r.millis = millis; out.add(r); }
+                if(lastcolor) formatstring(cur)("  \f%c", lastcolor);
+                else copystring(cur, "  ");
+                curvis = 2; hasword = false;
+            }
+            if(curvis + (hasword ? 1 : 0) + wvis <= maxchars)
+            {
+                if(hasword) { concatstring(cur, " "); curvis++; }
+                concatstring(cur, word);
+                curvis += wvis; hasword = true;
+                for(const char *s = word; *s; s++) if(*s == '\f' && s[1]) lastcolor = *++s;
+            }
+            else
+            {
+                // hard-split an over-long word across rows
+                const char *s = word;
+                while(*s)
+                {
+                    if(hasword) { concatstring(cur, " "); curvis++; hasword = false; }
+                    int room = maxchars - curvis;
+                    if(room < 1) room = 1;
+                    int added = 0;
+                    while(*s && added < room)
+                    {
+                        int cl = (int)strlen(cur);
+                        if(*s == '\f' && s[1])
+                        {
+                            lastcolor = s[1];
+                            if(cl < (int)sizeof(cur) - 3) { cur[cl] = *s; cur[cl+1] = s[1]; cur[cl+2] = '\0'; }
+                            s += 2;
+                            continue;
+                        }
+                        if(cl < (int)sizeof(cur) - 2) { cur[cl] = *s; cur[cl+1] = '\0'; }
+                        s++; added++;
+                    }
+                    curvis += added; hasword = added > 0;
+                    if(*s)
+                    {
+                        { rpg_chatrow r; copystring(r.text, cur); r.millis = millis; out.add(r); }
+                        if(lastcolor) formatstring(cur)("  \f%c", lastcolor);
+                        else copystring(cur, "  ");
+                        curvis = 2; hasword = false;
+                    }
+                }
+            }
+            p = wend;
+        }
+        { rpg_chatrow r; copystring(r.text, cur); r.millis = millis; out.add(r); }
+    }
+    // Visual-row totals from the last draw, per tab (wheel scroll cap:
+    // scroll offsets count visual rows now, not logical lines).
+    static int rpg_chatvisrows[RPG_CHAT_NTABS] = { 0, 0, 0, 0 };
 
     bool rpg_chattabclick(float vx, float vy)
     {
@@ -3765,7 +3853,8 @@ namespace game
         if(vx < rpg_chatboxrect[0] || vx >= rpg_chatboxrect[2] ||
            vy < rpg_chatboxrect[1] || vy >= rpg_chatboxrect[3]) return false;
         int tab = rpg_chattab;
-        int maxscroll = max(0, (int)rpg_chatbuf[tab].length() - RPG_CHAT_VISIBLE);
+        int totalrows = rpg_chatvisrows[tab] > 0 ? rpg_chatvisrows[tab] : (int)rpg_chatbuf[tab].length();
+        int maxscroll = max(0, totalrows - RPG_CHAT_VISIBLE);
         rpg_chatscroll[tab] += (dir > 0) ? 1 : -1;
         if(rpg_chatscroll[tab] < 0) rpg_chatscroll[tab] = 0;
         if(rpg_chatscroll[tab] > maxscroll) rpg_chatscroll[tab] = maxscroll;
@@ -3825,20 +3914,20 @@ namespace game
         float X = w*hudvirtualheight(h)/h;   // virtual width (hudV = virtual height)
         // strip right edge, same geometry as drawrpghud (sw=1500 centered)
         float stripr = (X + 1500.0f)/2;
-        float bw = min(704.0f, X - stripr - 48.0f);
-        if(bw < 352.0f) bw = 352.0f;
+        float bw = min(774.4f, X - stripr - 48.0f);
+        if(bw < 387.2f) bw = 387.2f;
         // WoW chat Phase 3 (Nov 25): dock anchor. Bottom-right is the v1
         // position; bottom-left mirrors it (the strip is centered, so the
         // free width is the same on both sides). rpg_chatdock persists.
         float bx0, bx1;
         if(rpg_chatdock == 1) { bx0 = 24.0f; bx1 = bx0 + bw; }
         else { bx1 = X - 24.0f; bx0 = bx1 - bw; }
-        float tabh = 50.6f, lineh = 33.0f, pad = 13.2f;
+        float tabh = 53.13f, lineh = 34.65f, pad = 13.86f;
         int nlines = RPG_CHAT_VISIBLE;
         // framed in-panel input field (MMO layout): the panel grows by the
         // field's height while a chat input is open, history above it.
         bool inputopen = consoleinputisbox();
-        float fieldh = inputopen ? 61.6f : 0.0f;
+        float fieldh = inputopen ? 64.68f : 0.0f;
         float bh = tabh + pad + nlines*lineh + pad + fieldh;
         float by1 = hudvirtualheight(h) - 24.0f, by0 = by1 - bh;
         float msgby1 = by1 - fieldh; // message area bottom (above the field)
@@ -3874,39 +3963,45 @@ namespace game
             else if(rpg_chatunread[i] > 0 && (lastmillis/500)%2 == 0) { /* flash channel color */ }
             else { cr = cg = cb = 0.55f; }
             if(rpg_chatunread[i] > 0 && i != rpg_chattab)
-            { defformatstring(lbl)("%s (%d)", rpg_chatnames[i], rpg_chatunread[i]); rpg_chattextc(lbl, tx0 + tabw/2, by0 + tabh/2, 28.6f, cr, cg, cb); }
-            else rpg_chattextc(rpg_chatnames[i], tx0 + tabw/2, by0 + tabh/2, 28.6f, cr, cg, cb);
+            { defformatstring(lbl)("%s (%d)", rpg_chatnames[i], rpg_chatunread[i]); rpg_chattextc(lbl, tx0 + tabw/2, by0 + tabh/2, 30.03f, cr, cg, cb); }
+            else rpg_chattextc(rpg_chatnames[i], tx0 + tabw/2, by0 + tabh/2, 30.03f, cr, cg, cb);
         }
 
         rpg_chatunread[rpg_chattab] = 0; // active tab is read by definition
-        // messages, bottom-aligned above the input field, most recent first.
-        // WoW chat Phase 1 (Nov 14): the visible window ends scroll_offset
-        // lines before the newest line (0 = newest, auto-scroll). Clamped
-        // so the window never runs past the oldest buffered line.
+        // messages, bottom-aligned above the input field. Chat Phase B:
+        // logical lines word-wrap into visual rows (rpg_chatwrap) and
+        // the visible window + scroll offset count ROWS, so a long
+        // line shows in full over 2+ rows instead of truncating.
         vector<rpg_chatline> &b = rpg_chatbuf[rpg_chattab];
-        int maxscroll = max(0, b.length() - nlines);
-        if(rpg_chatscroll[rpg_chattab] > maxscroll) rpg_chatscroll[rpg_chattab] = maxscroll;
-        if(rpg_chatscroll[rpg_chattab] < 0) rpg_chatscroll[rpg_chattab] = 0;
-        int end = b.length() - rpg_chatscroll[rpg_chattab];
-        int shown = min(nlines, end);
-        loopi(shown)
+        vector<rpg_chatrow> rows;
+        int maxchars = int((bw - 2*pad)/(lineh*0.9f*0.5f)) - 2;
+        loopv(b)
         {
-            rpg_chatline &cl = b[end-shown+i];
+            rpg_chatline &cl = b[i];
             // WoW chat Phase 2 (Nov 23): replayed history is stamped on
             // first draw, so its fade clock starts when the player sees it.
             if(cl.millis < 0) cl.millis = lastmillis;
-            float alpha = rpg_chatfadealpha(cl.millis);
-            if(alpha <= 0.0f) continue; // fully faded: slot stays blank
-            // WoW chat Phase 2 (Nov 23): inline [HH:MM] prefix when the
-            // toggle is on. The prefix is part of the fitted string so it
-            // counts against the message-area width like the rest of the line.
+            // Inline [HH:MM] prefix when the toggle is on; it counts
+            // against the wrap width like the rest of the line.
             string disp;
             if(rpg_chattimestamps && cl.stamp[0]) formatstring(disp)("%s %s", cl.stamp, cl.text);
             else copystring(disp, cl.text);
-            string fit; rpg_chatfit(fit, disp, bw - 2*pad, lineh*0.9f);
+            rpg_chatwrap(disp, maxchars, cl.millis, rows);
+        }
+        rpg_chatvisrows[rpg_chattab] = rows.length();
+        int maxscroll = max(0, rows.length() - nlines);
+        if(rpg_chatscroll[rpg_chattab] > maxscroll) rpg_chatscroll[rpg_chattab] = maxscroll;
+        if(rpg_chatscroll[rpg_chattab] < 0) rpg_chatscroll[rpg_chattab] = 0;
+        int end = rows.length() - rpg_chatscroll[rpg_chattab];
+        int shown = min(nlines, end);
+        loopi(shown)
+        {
+            rpg_chatrow &r = rows[end-shown+i];
+            float alpha = rpg_chatfadealpha(r.millis);
+            if(alpha <= 0.0f) continue; // fully faded: slot stays blank
             float ly = msgby1 - pad - (shown-i)*lineh;
-            // lines carry their own \f color codes; the default tint covers plain lines
-            rpg_chattextf(fit, int(bx0+pad), int(ly), lineh*0.9f, alpha);
+            // rows carry their own \f color codes; default tint covers plain lines
+            rpg_chattextf(r.text, int(bx0+pad), int(ly), lineh*0.9f, alpha);
         }
 
         // framed in-panel input field (user design, Oct 19): a real text-entry
@@ -3925,7 +4020,7 @@ namespace game
             defformatstring(is)("%s %s", consoleinputprompt(), consoleinputbuf());
             int cpos = consoleinputpos();
             int cursor = cpos >= 0 ? cpos + 1 + (int)strlen(consoleinputprompt()) : (int)strlen(is);
-            float pxh = 28.6f;
+            float pxh = 30.03f;
             float save = gtextscale;
             float baseh = (curfont && curfont->scale > 0) ? float(curfont->scale) : 59.0f;
             settextscale(pxh/baseh);

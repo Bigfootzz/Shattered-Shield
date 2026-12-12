@@ -5177,6 +5177,8 @@ namespace rpg
     static int soc_clancount = 0, soc_clanonline = 0, soc_myprivs = 0;
     static int soc_tab = 0, soc_mode = 0, soc_sel = -1, soc_ranksel = -1;
     static bool soc_showoff = true, soc_control = false, soc_infoopen = false;
+    static string soc_clanresult; // clan-create outcome for the window ("" = none)
+    static int soc_clanresultok = 0;
     // Split one \x1f-field line into fields, preserving empty fields.
     // Returns the field count (max 10).
     static int soc_split(char *line, char *fields[], int maxfields)
@@ -5226,6 +5228,7 @@ namespace rpg
                 case 3: soc_log.clear(); break;
                 case 4: soc_ranks.clear(); break;
                 case 5: soc_ignore.clear(); break;
+                case 6: soc_clanresult[0] = '\0'; soc_clanresultok = 0; break;
                 default: break;
             }
             return;
@@ -5307,6 +5310,9 @@ namespace rpg
                 case 5: // ignore: "name\x1fkind"
                     if(nf >= 2) soc_ignore.push_back(std::string(line));
                     break;
+                case 6: // clan-create result: "ok\x1fmessage"
+                    if(nf >= 2) { soc_clanresultok = atoi(f[0]) ? 1 : 0; copystring(soc_clanresult, f[1], sizeof(soc_clanresult)); }
+                    break;
                 default: break;
             }
             line = nl ? nl + 1 : NULL;
@@ -5320,6 +5326,11 @@ namespace rpg
     // with roster synced), hiding the whole Clan pane. Roster header is
     // server-synced presentation data, so it is a safe fallback gate.
     bool rpg_social_inclan() { int id, rank; return getclientclan(id, rank, NULL, NULL) || soc_clanname[0]; }
+    void rpg_social_clanresult(char *buf, int buflen, int *ok)
+    {
+        if(buf && buflen > 0) copystring(buf, soc_clanresult, buflen);
+        if(ok) *ok = soc_clanresultok;
+    }
     void rpg_social_settab(int tab) { if(tab >= 0 && tab <= 2) { soc_tab = tab; soc_sel = -1; soc_control = false; soc_infoopen = false; } }
     int rpg_social_mode() { return soc_mode; }
     void rpg_social_setmode(int mode) { if(mode == 0 || mode == 1) soc_mode = mode; }
