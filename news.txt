@@ -1,5 +1,2 @@
-Shattered Shield v0.1.180-test is out!
-- Online play now runs on the public VPS master by default. No tailnet needed.
-- Smoother locomotion animation blending, crossfades and footstep events.
-- Editor terrain sculpting, heightmap import and foliage scatter.
-- Glow and shadows settings, focus navigation, tonemapping options.
+Shattered Shield v0.1.181-test is out!
+Character list fix and 60 second menu timeout.
