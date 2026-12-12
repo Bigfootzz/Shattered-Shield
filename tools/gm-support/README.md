@@ -1,6 +1,6 @@
-# Shattered Shield GM support (Phase 1)
+# Shattered Shield GM Jarvis support (Phase 1)
 
-Support icon in game (below minimap) opens the GM Support window.
+Support icon in game (below minimap) opens the GM Jarvis window.
 Question or Bug Report creates a ticket. The bot answers from game data
 (quests/items/abilities/news/FAQ, source named), verifies bug reports
 against server logs + snapshot (verified / not seen / needs Ed), runs

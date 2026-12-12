@@ -1648,15 +1648,15 @@ namespace game
     static int rpg_gm_ticket = 0;
     static void rpg_gm_addline(const char *who, const char *text)
     {
-        // wrap at 44 chars on word boundaries for the support panel
+        // wrap at 48 chars on word boundaries for the support panel
         char buf[1024]; formatstring(buf)("%s: %s", who, text ? text : "");
         char *cur = buf;
         while(*cur)
         {
             int len = (int)strlen(cur);
-            if(len <= 44) { rpg_gm_lines.add(newstring(cur)); break; }
-            int cut = 44; while(cut > 20 && cur[cut] != ' ') cut--;
-            if(cur[cut] != ' ') cut = 44;
+            if(len <= 48) { rpg_gm_lines.add(newstring(cur)); break; }
+            int cut = 48; while(cut > 20 && cur[cut] != ' ') cut--;
+            if(cur[cut] != ' ') cut = 48;
             char save = cur[cut]; cur[cut] = '\0';
             rpg_gm_lines.add(newstring(cur));
             cur[cut] = save; cur += cut; while(*cur == ' ') cur++;
@@ -1675,7 +1675,7 @@ namespace game
     ICOMMAND(rpgsupport_ticket, "", (), intret(rpg_gm_ticket));
     // TEST-ONLY: seed support lines for headless screenshot proof.
     ICOMMAND(rpgtestgm, "is", (int *ticket, char *text),
-        { rpg_gm_ticket = *ticket; rpg_gm_addline("GM", text); });
+        { rpg_gm_ticket = *ticket; rpg_gm_addline("GM Jarvis", text); });
     ICOMMAND(rpgsocialcmd, "C", (char *s), {
         if(!s || !s[0] || s[0] != '/') { conoutf("rpgsocialcmd: expected a /command"); return; }
         addmsg(N_TEXT, "rcs", player1, s);
@@ -6131,12 +6131,12 @@ namespace game
                         findplayerspawn(player1);
                         player1->vel = vec(0, 0, 0);
                     }
-                    rpg_gm_addline("GM", text);
+                    rpg_gm_addline("GM Jarvis", text);
                 }
                 else if(kind == 2)
                 {
                     if(ticket > 0) rpg_gm_ticket = ticket;
-                    rpg_gm_addline("GM", text);
+                    rpg_gm_addline("GM Jarvis", text);
                     rpg_chat_event(CHAT_MSG_SYSTEM, NULL, text);
                 }
                 break;

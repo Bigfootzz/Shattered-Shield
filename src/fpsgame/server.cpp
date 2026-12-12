@@ -1644,7 +1644,7 @@ namespace server
         if(!cq || !cq->account[0])
         {
             if(cq) sendf(cq->clientnum, 1, "ri2s", N_RPG_GM, 2, 0,
-                         "Log in first, then use GM support.");
+                         "Log in first, then speak to GM Jarvis.");
             return;
         }
         int level = 0, xp = 0; rpg::getstats(cq->name, level, xp);

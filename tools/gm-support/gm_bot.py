@@ -43,7 +43,7 @@ ASSISTS = {  # whitelist only; server re-validates the action name
     "unstuck_village": ("stuck", "can't move", "cannot move", "fell through", "under the world"),
     "refresh_quest": ("quest objective", "objective not updating", "quest stuck", "quest won't update"),
 }
-STOP = set("the a an is are do does how what where when can i my me to of in on for and or it this that with from get got".split())
+STOP = set("the a an is are do does how what where when can i my me to of in on for and or it this that with from get got tell about there please".split())
 
 def db():
     os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
@@ -94,19 +94,58 @@ def load_sources():
     faq = read("tools/gm-support/faq.md") or read("data/rpg/gm_faq.md")
     for block in re.split(r"\n##\s+", faq):
         lines = [l for l in block.splitlines() if l.strip() and not l.startswith("#")]
-        if len(lines) >= 2: add(lines[0], " ".join(lines[1:]), "GM FAQ")
+        if len(lines) >= 2: add(lines[0], " ".join(lines[1:]), "GM Jarvis FAQ")
+    # Site + docs: docs/index.html sections and README, cited by heading.
+    html = read("docs/index.html")
+    for m in re.finditer(r"<h[23][^>]*>(.*?)</h[23]>(.*?)(?=<h[23][ >]|</main>|$)", html, re.S):
+        head = re.sub(r"<[^>]+>", " ", m.group(1)).replace("&amp;", "&").strip()
+        body = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", m.group(2))).strip()
+        if head and len(body) > 40: add(head, body[:600], f"Site: {head}")
+    for block in re.split(r"\n#{1,3}\s+", read("README.md")):
+        lines = [l for l in block.splitlines() if l.strip()]
+        if len(lines) >= 2: add(lines[0].strip("# "), " ".join(lines[1:]), "Docs: README")
+    # Wiki: fetched outbound at startup (PC host), cited by page+heading.
+    # Any fetch failure just skips that page; local sources still answer.
+    wiki_base = ENV("GM_WIKI_BASE", "https://raw.githubusercontent.com/wiki/Bigfootzz/Shattered-Shield")
+    pages = [p.strip() for p in ENV("GM_WIKI_PAGES", "Home,Classes,Stats,Crafting,Enhancement,Buffs,World-Rules").split(",") if p.strip()]
+    fetched = {}
+    def fetch(page):
+        try:
+            with urllib.request.urlopen(f"{wiki_base}/{page}.md", timeout=5) as r:
+                fetched[page] = r.read().decode("utf-8", "ignore")
+        except Exception:
+            pass
+    threads = [threading.Thread(target=fetch, args=(p,)) for p in pages]
+    for t in threads: t.start()
+    for t in threads: t.join(6)
+    for page in pages:
+        text = fetched.get(page)
+        if not text: continue
+        for block in re.split(r"\n#{1,3}\s+", text):
+            lines = [l.strip(" -*") for l in block.splitlines() if l.strip()]
+            if len(lines) >= 2:
+                add(lines[0].strip("# "), " ".join(lines[1:])[:600], f"Wiki: {page} - {lines[0].strip(chr(35)+chr(32))}")
+            elif lines and len(lines[0]) > 60:
+                add(page, lines[0][:600], f"Wiki: {page}")
     return docs
 
 SOURCES = load_sources()
 
 def answer_from_sources(text):
     words = [w for w in re.findall(r"[a-z0-9']+", text.lower()) if w not in STOP and len(w) > 2]
-    best, score = None, 0
+    # Never guess: answer only on a strong source match (exact name
+    # phrase, or 2+ distinct question words hitting with score >= 4).
+    # Anything weaker returns None and the ticket escalates to Ed.
+    q = text.lower()
+    best, score, matched = None, 0, 0
     for name, body, source in SOURCES:
         hay = (name + " " + body).lower()
-        s = sum(3 if w in name.lower() else 1 for w in words if w in hay)
-        if s > score: best, score = (name, body, source), s
-    if best and score >= 3:
+        hits = [w for w in set(words) if w in hay]
+        s = sum(3 if w in name.lower() else 1 for w in hits)
+        if name.lower().strip("?") in q and (" " in name.strip() or len(name) > 8): s += 6
+        if s > score: best, score, matched = (name, body, source), s, len(hits)
+    topic = len(set(words)) <= 2 and any(w in best[0].lower() and len(w) >= 5 for w in words) if best else False
+    if best and ((score >= 4 and matched >= 2) or topic):
         return f"{best[1][:400]} (Source: {best[2]})"
     return None
 
@@ -297,7 +336,7 @@ def handle_ticket(pkt):
 def escalate(tid, pkt, verdict, evidence, urgent, note=""):
     snap = pkt.get("snapshot") or {}
     ping = f"<@{ED_ID}> " if urgent and ED_ID else ""
-    body = (f"{ping}**GM ticket #{tid}** ({'URGENT' if urgent else 'routine'}, {verdict})\n"
+    body = (f"{ping}**GM Jarvis ticket #{tid}** ({'URGENT' if urgent else 'routine'}, {verdict})\n"
             f"Account `{pkt.get('account')}` character `{pkt.get('character')}` on `{pkt.get('server')}`\n"
             f"Snapshot: `{json.dumps(snap)[:600]}`\n> {str(pkt.get('text',''))[:500]}\n"
             + (f"{note}\n" if note else "")
@@ -318,7 +357,7 @@ def digest():
     rows = c.execute("SELECT * FROM tickets WHERE escalated=1 AND urgent=0 AND digest_sent=0 "
                      "AND status='open'").fetchall()
     if rows and (STAFF_CH or MOCK):
-        lines = [f"**GM digest**: {len(rows)} routine open ticket(s)", metrics(c)]
+        lines = [f"**GM Jarvis digest**: {len(rows)} routine open ticket(s)", metrics(c)]
         lines += [f"#{r['id']} {r['character']} ({r['verdict']}, x{r['dupes']+1}): {r['text'][:120]}" for r in rows]
         post(STAFF_CH or "mock-staff", "\n".join(lines))
         c.execute("UPDATE tickets SET digest_sent=1 WHERE id IN (%s)" % ",".join(str(r["id"]) for r in rows))
