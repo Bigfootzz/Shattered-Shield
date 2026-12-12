@@ -9071,7 +9071,7 @@ namespace server
         if(smode) smode->updateRaw();
 
         while(bannedips.length() && bannedips[0].expire-totalmillis <= 0) bannedips.remove(0);
-        loopv(connects) if(totalmillis-connects[i]->connectmillis>15000) disconnect_client(connects[i]->clientnum, DISC_TIMEOUT);
+        loopv(connects) if(totalmillis-connects[i]->connectmillis>45000) disconnect_client(connects[i]->clientnum, DISC_TIMEOUT); // 45s menu window (Ed, Dec 12): autoconnect fires at menu load, character pick comes later
 
 
         if(nextexceeded && gamemillis > nextexceeded && (!m_timed || gamemillis < gamelimit))
@@ -9844,6 +9844,7 @@ namespace server
                             valid = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '-' || ch == '_';
                         }
                         if(valid) copystring(ci->clientid, text);
+                        ci->connectmillis = totalmillis; // menu activity refreshes the 45s pre-N_CONNECT window
                     }
                     break;
 
@@ -9853,6 +9854,7 @@ namespace server
                         char cid[64]; cid[0] = '\0';
                         getstring(cid, p);
                         string localnames; getstring(localnames, p);
+                        ci->connectmillis = totalmillis; // PLAY click refreshes the 45s pre-N_CONNECT window
                         rpg_handle_charlist(ci, cid, localnames);
                     }
                     break;
