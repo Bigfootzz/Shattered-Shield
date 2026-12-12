@@ -1,2 +1,2 @@
-Shattered Shield v0.1.191-test is out!
-Connection drop fix: brief network stalls no longer disconnect you, and reconnecting cleanly replaces a stale session instead of leaving a ghost holding your character.
+Shattered Shield v0.1.192-test is out!
+GM Jarvis long answers no longer disconnect you: replies are sent in chunks and the client reads long support text safely.
