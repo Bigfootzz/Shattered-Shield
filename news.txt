@@ -1,2 +1,2 @@
-Shattered Shield v0.1.182-test is out!
-Local characters now import to the server automatically.
+Shattered Shield v0.1.183-test is out!
+Account login is here: log in first, characters follow your account to any PC.
