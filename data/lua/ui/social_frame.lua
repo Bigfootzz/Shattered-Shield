@@ -387,7 +387,7 @@ local function build()
     W.cNameField = mkfield(cp, "LuaSocialCNameField", "rpgsoc_clanname", 22)
     W.cTagLabel = mktext(cp, "LuaSocialCTagLabel", 0.62, UITheme.color.faint)
     W.cTagField = mkfield(cp, "LuaSocialCTagField", "rpgsoc_clantag", 5)
-    W.cReq = mktext(cp, "LuaSocialCReq", 0.62, UITheme.color.faint)
+    W.cReq = mktext(cp, "LuaSocialCReq", 0.85, UITheme.color.white)
     W.cResult = mktext(cp, "LuaSocialCResult", 0.72, UITheme.color.white)
     W.cCreate = mkbtn(cp, "LuaSocialCCreate", "Create Clan", 0.85,
         UITheme.button.mainFill, function()
@@ -792,23 +792,24 @@ function refresh_social()
         y = y + center_text(W.cNoClan, cp, "You are not in a clan.", 0.9, y) + 0.15
         y = y + center_text(W.cNoClanSub, cp,
             "Create one to use clan chat, ranks and the roster.", 0.62, y) + 1.0
+        -- Shared label column: both fields start at the same x,
+        -- group centered as one block (name row defines the width).
+        local labelW = UITextWidth("Clan name", 0.62)
+        local formX = (COL_W - (labelW + 1.0 + 23)) / 2
+        local fieldX = formX + labelW + 1.0
         W.cNameLabel:SetText("Clan name")
-        center_row(cp, {
-            { frame = W.cNameLabel, w = UITextWidth("Clan name", 0.62) },
-            { frame = W.cNameField, w = 23 },
-        }, y)
+        place(W.cNameLabel, cp, formX, y)
+        place(W.cNameField, cp, fieldX, y)
         y = y + 1.0 + 0.3
         W.cTagLabel:SetText("Tag")
-        center_row(cp, {
-            { frame = W.cTagLabel, w = UITextWidth("Tag", 0.62) },
-            { frame = W.cTagField, w = 6 },
-        }, y)
+        place(W.cTagLabel, cp, formX, y)
+        place(W.cTagField, cp, fieldX, y)
         y = y + 1.0 + 0.5
         center_row(cp, { btn_item(W.cCreate, "Create Clan", 0.85) }, y)
         y = y + 0.85 + 0.5
         y = y + center_text(W.cReq, cp,
-            "Name 3-32 characters (spaces allowed). Tag 2-5 characters. Cost: 1 gold.",
-            0.62, y) + 0.3
+            "Name 3-32 chars. Tag 2-5 chars. Cost: 1 gold.",
+            0.85, y) + 0.3
         local result = clanLocalError
         local resultOk = 0
         if result == "" then
