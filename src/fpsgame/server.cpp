@@ -1596,11 +1596,14 @@ namespace server
             rpg_gm_nexttry = totalmillis + 5000;
             ENetSocket s = enet_socket_create(ENET_SOCKET_TYPE_STREAM);
             if(s == ENET_SOCKET_NULL) return;
-            enet_socket_set_option(s, ENET_SOCKOPT_NONBLOCK, 1);
             ENetAddress addr;
             addr.host = ENET_HOST_TO_NET_32(0x7F000001);
             addr.port = atoi(rpg_gm_env("GM_BRIDGE_PORT", "17171"));
-            enet_socket_connect(s, &addr); // nonblocking: send/recv decide
+            // Blocking connect to localhost tunnel: instant success or instant
+            // refuse. Nonblocking connect + immediate send failed every time,
+            // destroying the socket and retrying every 5s forever (Dec 12).
+            if(enet_socket_connect(s, &addr) < 0) { enet_socket_destroy(s); return; }
+            enet_socket_set_option(s, ENET_SOCKOPT_NONBLOCK, 1);
             rpg_gm_sock = s;
             // hello so the bot learns this server name on this connection
             std::string hello = std::string("{\"type\":\"gm_hello\",\"server\":\"") +
@@ -1609,8 +1612,14 @@ namespace server
             rpg_gm_tx = hello + "\n" + rpg_gm_tx;
             loopv(rpg_gm_queue) { rpg_gm_tx += rpg_gm_queue[i]; rpg_gm_tx += '\n'; delete[] rpg_gm_queue[i]; }
             rpg_gm_queue.setsize(0);
-            conoutf("rpg: gm bridge connecting to 127.0.0.1:%d as %s",
-                    addr.port, rpg_gm_env("GM_SERVER_NAME", "world"));
+            // Server log only, throttled: dedicated stdout, never client System tab.
+            static int rpg_gm_lastlog = -300000;
+            if(totalmillis - rpg_gm_lastlog >= 300000)
+            {
+                rpg_gm_lastlog = totalmillis;
+                conoutf("rpg: gm bridge connecting to 127.0.0.1:%d as %s",
+                        addr.port, rpg_gm_env("GM_SERVER_NAME", "world"));
+            }
         }
         if(!rpg_gm_tx.empty())
         {
@@ -1619,6 +1628,10 @@ namespace server
             if(n > 0) rpg_gm_tx.erase(0, n);
             else if(n < 0) { enet_socket_destroy(rpg_gm_sock); rpg_gm_sock = ENET_SOCKET_NULL; rpg_gm_tx.clear(); return; }
         }
+        // ENet receive returns 0 on would-block too, so only recv when
+        // readable; 0 then really means the bot closed the connection.
+        enet_uint32 waitcond = ENET_SOCKET_WAIT_RECEIVE;
+        if(enet_socket_wait(rpg_gm_sock, &waitcond, 0) < 0 || !(waitcond & ENET_SOCKET_WAIT_RECEIVE)) return;
         char tmp[8192];
         ENetBuffer buf; buf.data = tmp; buf.dataLength = sizeof(tmp);
         int n = enet_socket_receive(rpg_gm_sock, NULL, &buf, 1);
@@ -9212,7 +9225,11 @@ namespace server
         rpg_aoetick(); // lands delayed bursts, ticks lingering zones; no-op when empty
         // --- Battlegrounds (v0.1.40): queue + start-countdown tick ---
         bg_tick();
-        rpg_gm_tick(); // GM support bridge poll (Dec 12)
+#ifdef STANDALONE
+        rpg_gm_tick(); // GM bridge: dedicated server only. Client embeds a local
+                       // server; ticking there retries 127.0.0.1 on the player's
+                       // PC and spams the System tab (Dec 12).
+#endif
         // --- RPG: Shattered Shield inventory (milestone step 4, additive; see src/rpg) ---
         // Loot: server-validated walk-over pickup + expiry, RPG maps only.
         if(rpg::connected() && rpg::mapactive(smapname))

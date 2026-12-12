@@ -5230,10 +5230,11 @@ namespace game
             float coff = 0.5f*hudvirtualheight(h)/h; // half a screen pixel each side
             rpg_hudtextc(tbuf, compx + 0.4992f*comp - coff, compy + 0.0862f*comp, cpxh);
             rpg_hudtextc(tbuf, compx + 0.4992f*comp + coff, compy + 0.0862f*comp, cpxh);
-            // GM support icon (Dec 12, Ed): below the minimap cluster,
-            // right aligned, same size as cluster icons.
-            float supz = 0.82f*0.1435f*comp;
-            float supx = compx + comp - supz - 8.0f, supy = compy + comp + 10.0f;
+            // GM support icon (Dec 12, Ed): next to the clock, left of the
+            // time inset. Below the minimap it hid behind the active
+            // quest tracker plates.
+            float supz = 0.09f*comp;
+            float supx = compx + 0.16f*comp, supy = compy + 0.015f*comp;
             rpg_support_rect[0] = supx; rpg_support_rect[1] = supy;
             rpg_support_rect[2] = supx + supz; rpg_support_rect[3] = supy + supz;
             glBindTexture(GL_TEXTURE_2D, rpg_loadtex("packages/ui/rpg/hud/icon_support.png")->id);
