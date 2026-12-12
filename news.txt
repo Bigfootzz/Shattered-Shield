@@ -1,2 +1,2 @@
-Shattered Shield v0.1.187-test is out!
-GM Jarvis support: click the support icon in game to chat with GM Jarvis or report a bug. Tickets carry your account and character automatically, verified issues can be fixed on the spot, and anything unknown escalates to Ed.
+Shattered Shield v0.1.188-test is out!
+GM Jarvis fix: bug reports and GM chat now confirm in game the moment you submit, and GM Jarvis replies land in the support window. Tickets escalate to Ed in Discord as private threads.
