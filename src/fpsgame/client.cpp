@@ -1666,8 +1666,9 @@ namespace game
     ICOMMAND(rpgsupport, "", (), { showgui("rpgsupport"); });
     ICOMMAND(rpgsupport_send, "is", (int *kind, char *text), {
         if(!text || !text[0]) return;
-        rpg_gm_addline("You", text);
+        if(*kind != 2) rpg_gm_addline("You", text); // close: no echo line
         addmsg(N_RPG_GM, "riis", *kind, rpg_gm_ticket, text);
+        if(*kind == 2) rpg_gm_ticket = 0;
     });
     ICOMMAND(rpgsupport_lines, "", (), intret(rpg_gm_lines.length()));
     ICOMMAND(rpgsupport_line, "i", (int *i),

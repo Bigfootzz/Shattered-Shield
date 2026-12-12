@@ -63,6 +63,11 @@ def db():
     CREATE TABLE IF NOT EXISTS cursors(channel TEXT PRIMARY KEY, last_id TEXT);
     CREATE TABLE IF NOT EXISTS ratelimit(account TEXT, ts INT);
     """)
+    cols = [r[1] for r in c.execute("PRAGMA table_info(tickets)")]
+    for col in ("last_player_ts", "last_staff_ts", "closed_ts"):
+        if col not in cols:
+            c.execute(f"ALTER TABLE tickets ADD COLUMN {col} INT DEFAULT 0")
+    c.commit()
     return c
 
 # ---------- source answers: game data only, source named ----------
@@ -358,6 +363,43 @@ def rate_limited(account):
     c.execute("INSERT INTO ratelimit VALUES(?,?)", (account, now)); c.commit(); c.close()
     return n >= 5  # 5 tickets / 10 min / account
 
+FIXED_PROMPT = " Did that fix it? Reply here if not, or press CLOSE TICKET if you are all set."
+AUTO_CLOSE_DAYS = 3
+
+def close_ticket(tid, why):
+    c = db()
+    row = c.execute("SELECT * FROM tickets WHERE id=?", (tid,)).fetchone()
+    if not row or row["status"] == "closed":
+        c.close(); return None
+    c.execute("UPDATE tickets SET status='closed', closed_ts=? WHERE id=?",
+              (int(time.time()), tid))
+    c.execute("INSERT INTO messages(ticket,ts,who,text) VALUES(?,?,?,?)",
+              (tid, int(time.time()), "GM Jarvis", f"closed: {why}"))
+    c.commit(); c.close()
+    if row["discord_thread"]:
+        post(row["discord_thread"], f"Ticket #{tid} closed ({why}).")
+    print(f"ticket #{tid} closed ({why})", flush=True)
+    return row
+
+def lifecycle():
+    """Auto-close after 3 days with no player reply, unless Ed is working
+    the bug (status='working', set when staff replies in the thread)."""
+    cutoff = int(time.time()) - AUTO_CLOSE_DAYS * 86400
+    c = db()
+    rows = c.execute(
+        "SELECT * FROM tickets WHERE status IN ('open','answered') "
+        "AND COALESCE(NULLIF(last_player_ts,0), created) < ?", (cutoff,)).fetchall()
+    c.close()
+    n = 0
+    for r in rows:
+        row = close_ticket(r["id"], f"no reply in {AUTO_CLOSE_DAYS} days")
+        if row:
+            n += 1
+            send_to_server(row["server"], {"type": "gm_reply",
+                "character": row["character"], "ticket": row["id"],
+                "text": f"Ticket #{row['id']} auto-closed after {AUTO_CLOSE_DAYS} days with no reply. Open a new one any time."})
+    return n
+
 def handle_ticket(pkt):
     account = str(pkt.get("account", ""))[:64]
     character = str(pkt.get("character", ""))[:64]
@@ -370,6 +412,48 @@ def handle_ticket(pkt):
         send_to_server(server, {"type": "gm_reply", "character": character, "ticket": 0,
             "text": "Support is rate limited for a few minutes. Your open ticket still stands."})
         return
+    # Player pressed CLOSE TICKET in game (kind=close).
+    if kind == "close":
+        tid = int(pkt.get("ticket") or 0)
+        row = close_ticket(tid, "closed by player") if tid else None
+        send_to_server(server, {"type": "gm_reply", "character": character,
+            "ticket": tid,
+            "text": (f"Ticket #{tid} closed. Thanks for reporting." if row
+                     else "No open ticket to close.")})
+        return
+    # Follow-up message on the player's open ticket: append, reopen,
+    # GM/Gemini answers again; Ed only sees it in the existing thread.
+    open_tid = int(pkt.get("ticket") or 0)
+    if open_tid and kind == "question":
+        c = db()
+        row = c.execute("SELECT * FROM tickets WHERE id=? AND account=? "
+                        "AND status IN ('open','answered','working')",
+                        (open_tid, account)).fetchone()
+        if row:
+            c.execute("INSERT INTO messages(ticket,ts,who,text) VALUES(?,?,?,?)",
+                      (open_tid, int(time.time()), character or account, text))
+            c.execute("UPDATE tickets SET last_player_ts=?, "
+                      "status=CASE WHEN status='answered' THEN 'open' ELSE status END "
+                      "WHERE id=?", (int(time.time()), open_tid))
+            thread = row["discord_thread"]; c.commit(); c.close()
+            if thread:
+                post(thread, f"Player reply on ticket #{open_tid}: {text[:800]}")
+            ans = answer_from_sources(text) or gemini_answer(text)
+            if ans:
+                c = db(); c.execute("UPDATE tickets SET status='answered' WHERE id=? "
+                                    "AND status='open'", (open_tid,)); c.commit(); c.close()
+                reply = f"Ticket #{open_tid}: {ans}" + FIXED_PROMPT
+            else:
+                reply = (f"Ticket #{open_tid}: noted, passed to Ed. "
+                         "Replies will appear here.")
+                if not thread:
+                    escalate(open_tid, pkt, row["verdict"], [], row["urgent"],
+                             note="Follow-up the GM could not answer.")
+            send_to_server(server, {"type": "gm_reply", "character": character,
+                                    "ticket": open_tid, "text": reply})
+            print(f"ticket #{open_tid} follow-up answered={bool(ans)}", flush=True)
+            return
+        c.close()
     fp = hashlib.sha1((account + "|" + re.sub(r"\W+", " ", text.lower())).encode()).hexdigest()
     c = db()
     dup = c.execute("SELECT * FROM tickets WHERE fingerprint=? AND status='open' AND created>?",
@@ -389,6 +473,8 @@ def handle_ticket(pkt):
     tid = cur.lastrowid
     c.execute("INSERT INTO messages(ticket,ts,who,text) VALUES(?,?,?,?)",
               (tid, int(time.time()), character or account, text))
+    c.execute("UPDATE tickets SET last_player_ts=? WHERE id=?",
+              (int(time.time()), tid))
     c.commit(); c.close()
 
     ans = (answer_from_sources(text) or gemini_answer(text)) if kind == "question" else None
@@ -396,7 +482,7 @@ def handle_ticket(pkt):
     if grant:
         send_to_server(server, {"type": "gm_assist", "character": character,
                                 "ticket": tid, **grant})
-        reply = f"Ticket #{tid}: verified in audit logs. Granting now (one time, capped)."
+        reply = f"Ticket #{tid}: verified in audit logs. Granting now (one time, capped)." + FIXED_PROMPT
         c = db(); c.execute("UPDATE tickets SET action=? WHERE id=?", (str(grant), tid)); c.commit(); c.close()
         escalate(tid, pkt, "verified in logs", gevidence, urgent,
                  note=f"Autonomous verified grant: {grant}")
@@ -412,7 +498,7 @@ def handle_ticket(pkt):
                     else "Refreshing your quest objective now."))
         escalate(tid, pkt, verdict, evidence, urgent, note=f"Whitelist assist executed: {assist}")
     elif ans:
-        reply = f"Ticket #{tid}: {ans}"
+        reply = f"Ticket #{tid}: {ans}" + FIXED_PROMPT
         c = db(); c.execute("UPDATE tickets SET status='answered' WHERE id=?", (tid,)); c.commit(); c.close()
     else:
         reply = (f"Ticket #{tid} created ({verdict}). I don't know that one yet, "
@@ -494,15 +580,21 @@ def on_staff_thread(m):
     if not row: return
     text = m.get("content", "").strip()
     if text.lower() in ("close", "/close"):
-        c = db(); c.execute("UPDATE tickets SET status='closed' WHERE id=?", (row["id"],)); c.commit(); c.close()
+        close_ticket(row["id"], "closed by Ed")
         send_to_server(row["server"], {"type": "gm_reply", "character": row["character"],
             "ticket": row["id"], "text": f"Ticket #{row['id']} closed by Ed. Thanks for reporting."})
         return
+    # Ed is working this ticket: exempt from 3-day auto-close.
+    c = db(); c.execute("UPDATE tickets SET status='working', last_staff_ts=? WHERE id=?",
+                        (int(time.time()), row["id"])); c.commit(); c.close()
     send_to_server(row["server"], {"type": "gm_reply", "character": row["character"],
         "ticket": row["id"], "text": f"Ed (ticket #{row['id']}): {text[:800]}"})
 
 def discord_loop():
     last_digest_day = None
+    last_lifecycle = 0
+    try: lifecycle()
+    except Exception as e: print("lifecycle error:", e, flush=True)
     while True:
         try:
             poll_channel(HELP_CH, on_help)
@@ -512,6 +604,8 @@ def discord_loop():
             now = time.localtime()
             if now.tm_hour == DIGEST_HOUR and last_digest_day != now.tm_yday:
                 digest(); last_digest_day = now.tm_yday
+            if time.time() - last_lifecycle > 3600:
+                last_lifecycle = time.time(); lifecycle()
         except Exception as e:
             print("discord loop error:", e, flush=True)
         time.sleep(5)

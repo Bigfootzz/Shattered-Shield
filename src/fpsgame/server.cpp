@@ -1684,7 +1684,7 @@ namespace server
             "\",\"secret\":\"" + rpg_gm_jsonesc(rpg_gm_env("GM_SHARED_SECRET", "")) +
             "\",\"account\":\"" + rpg_gm_jsonesc(cq->account) +
             "\",\"character\":\"" + rpg_gm_jsonesc(cq->name) +
-            "\",\"kind\":\"" + (kind == 1 ? "bug" : "question") +
+            "\",\"kind\":\"" + (kind == 1 ? "bug" : kind == 2 ? "close" : "question") +
             "\",\"ticket\":" + std::to_string(ticket) +
             ",\"text\":\"" + rpg_gm_jsonesc(text) +
             "\",\"snapshot\":" + snap + "}";
@@ -1693,6 +1693,7 @@ namespace server
         // submit landed even before GM Jarvis replies with a ticket #.
         if(!queued) sendf(cq->clientnum, 1, "ri3s", N_RPG_GM, 2, ticket,
                          kind == 1 ? "Bug report received. GM Jarvis is filing your ticket now."
+                         : kind == 2 ? "Closing your ticket..."
                                    : "Message received. GM Jarvis is on it.");
         rpg_gm_sendline(j);
         conoutf("rpg: gm ticket from %s/%s kind=%d queued=%d", cq->account, cq->name, kind, queued ? 1 : 0);
