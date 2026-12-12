@@ -37,7 +37,7 @@ DIGEST_HOUR = int(ENV("GM_DIGEST_HOUR", "9"))  # local hour, non-urgent digest
 # Gemini (JustJarvis104 Google account): key lives ONLY in PC gm.env,
 # never in repo/client/chat. Empty key = disabled, rule answers only.
 GEMINI_KEY = ENV("GEMINI_API_KEY", "")
-GEMINI_MODEL = ENV("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_MODEL = ENV("GEMINI_MODEL", "gemini-3.5-flash-lite")
 MOCK = not TOKEN
 
 URGENT = ("stuck", "can't move", "cannot move", "lost item", "lost gold",
