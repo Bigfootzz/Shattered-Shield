@@ -19,7 +19,7 @@ LOCAL_DIR = ENV("GM_BACKUP_DIR", os.path.join(os.path.dirname(__file__), "backup
 KEEP_DAYS = 30
 
 def ssh(cmd, timeout=120):
-    args = ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15"]
+    args = ["ssh", "-n", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15"]
     if KEY: args += ["-i", KEY]
     args += [TARGET, cmd]
     r = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
