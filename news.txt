@@ -1,2 +1,2 @@
-Shattered Shield v0.1.183-test is out!
-Account login is here: log in first, characters follow your account to any PC.
+Shattered Shield v0.1.184-test is out!
+Chat Phase B, readable create character, clan creation fix with 1 gold cost, quest markers.
