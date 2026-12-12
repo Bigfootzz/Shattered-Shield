@@ -2231,14 +2231,19 @@ namespace game
     // for this client. Direct packet (pre-N_CONNECT safe).
     static void rpg_charlist_server()
     {
-        char names[3][64]; int levels[3]; char archs[3][32]; char models[3][64];
-        loopi(3) { names[i][0] = '\0'; levels[i] = 0; archs[i][0] = '\0'; models[i][0] = '\0'; }
-        int n = rpg::charlist(names, levels, archs, models, 3);
-        string localnames; localnames[0] = '\0';
+        char names[3][64]; int levels[3]; int xps[3]; int coppers[3]; int embers[3]; char archs[3][32]; char models[3][64]; char hotbars[3][128];
+        loopi(3) { names[i][0] = '\0'; levels[i] = 0; xps[i] = 0; coppers[i] = 0; embers[i] = 0; archs[i][0] = '\0'; models[i][0] = '\0'; hotbars[i][0] = '\0'; }
+        int n = rpg::charlist_details(names, levels, xps, coppers, embers, archs, models, hotbars, 3);
+        // Behind-scenes local import (Dec 12): each entry carries the
+        // local row details so the server can register local-only
+        // characters silently. Name-only entries from older clients
+        // still claim legacy rows server-side.
+        char localnames[1024]; localnames[0] = '\0';
         loopi(n)
         {
-            if(i) concatstring(localnames, "\x1f");
-            concatstring(localnames, names[i]);
+            if(i) concatstring(localnames, "\x1f", sizeof(localnames));
+            defformatstring(entry)("%s|%d|%d|%d|%d|%s|%s|%s", names[i], levels[i], xps[i], coppers[i], embers[i], archs[i], models[i], hotbars[i]);
+            concatstring(localnames, entry, sizeof(localnames));
         }
         // Mark the request in flight BEFORE sending: the local listen
         // server answers synchronously inside sendclientpacket

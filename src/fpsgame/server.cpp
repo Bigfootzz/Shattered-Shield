@@ -9717,9 +9717,9 @@ namespace server
         if(!ci) return;
         char names[3][64]; int levels[3]; char archs[3][32]; char models[3][64];
         loopi(3) { names[i][0] = '\0'; levels[i] = 0; archs[i][0] = '\0'; models[i][0] = '\0'; }
-        // Split localnames (\x1f-separated) for the legacy claim.
+        // Split localnames (\x1f-separated) for legacy claim/import.
         const char *ln[3]; int nln = 0;
-        char localbuf[256];
+        char localbuf[1024];
         if(localnames && localnames[0])
         {
             copystring(localbuf, localnames, sizeof(localbuf));
@@ -9733,6 +9733,29 @@ namespace server
                 s = sep+1;
             }
         }
+        // Behind-scenes local import (Dec 12): detailed entries
+        // name|level|xp|copper|embers|arch|model|hotbar register
+        // local-only characters; name-only legacy entries claim.
+        if(rpg::connected()) loopi(nln)
+        {
+            char entry[512]; copystring(entry, ln[i], sizeof(entry));
+            char *f[7]; char *cur = entry; bool detailed = true;
+            loopj(7) { f[j] = strchr(cur, '|'); if(!f[j]) { detailed = false; break; } *f[j] = '\0'; cur = f[j]+1; }
+            if(detailed)
+            {
+                // Validate model/hotbar character sets before storing.
+                bool valid = strlen(entry) <= 32 && strlen(f[5]+1) < 64 && strlen(cur) < 128;
+                for(const char *m = f[5]+1; valid && *m; m++) if(!((*m>='a'&&*m<='z')||(*m>='A'&&*m<='Z')||(*m>='0'&&*m<='9')||*m=='_'||*m=='-'||*m=='/')) valid = false;
+                for(const char *h = cur; valid && *h; h++) if(!((*h>='0'&&*h<='9')||*h==','||*h=='-')) valid = false;
+                if(valid) rpg::charimport_owner(entry, atoi(f[0]+1), atoi(f[1]+1), atoi(f[2]+1), atoi(f[3]+1), f[4]+1, f[5]+1, cur, clientid);
+                ln[i] = entry; // claimed/imported already; harmless re-claim below uses plain name
+                // ln points into entry which dies each iteration, so
+                // copy name back into localbuf segment is unnecessary:
+                // charlist_owner claim is idempotent and import done.
+                // Prevent dangling pointer use by clearing slot.
+                ln[i] = "";
+            }
+        }
         int n = 0;
         if(rpg::connected()) n = rpg::charlist_owner(clientid, ln, nln, names, levels, archs, models, 3);
         string payload; payload[0] = '\0';
@@ -9742,6 +9765,7 @@ namespace server
             defformatstring(entry)("%s|%d|%s|%s", names[i], levels[i], archs[i], models[i]);
             concatstring(payload, entry);
         }
+        conoutf("rpg: charlist -> %d character(s)", n);
         sendf(ci->clientnum, 1, "ris", N_RPG_CHARLISTRES, payload);
     }
     static void rpg_handle_charcreate(clientinfo *ci, const char *name, const char *arch, const char *model, const char *clientid)

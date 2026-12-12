@@ -3800,6 +3800,36 @@ namespace rpg
         sqlite3_close(cdb);
         return n;
     }
+    int charlist_details(char names[][64], int *levels, int *xps, int *coppers, int *embers, char archetypes[][32], char models[][64], char hotbars[][128], int max)
+    {
+        if(max <= 0) return 0;
+        sqlite3 *cdb = chardb_open();
+        if(!cdb) return 0;
+        sqlite3_stmt *st = NULL;
+        if(sqlite3_prepare_v2(cdb, "SELECT name, level, xp, copper, embers, archetype, appearance, hotbar, bot FROM characters ORDER BY last_seen DESC", -1, &st, NULL) != SQLITE_OK)
+        {
+            sqlite3_close(cdb);
+            return charlist(names, levels, archetypes, models, max);
+        }
+        int n = 0;
+        while(n < max && sqlite3_step(st) == SQLITE_ROW)
+        {
+            const char *nm = (const char *)sqlite3_column_text(st, 0);
+            if(sqlite3_column_int(st, 8) != 0 || charlist_isbot(nm)) continue;
+            copystring(names[n], nm, 64);
+            if(levels) levels[n] = sqlite3_column_int(st, 1);
+            if(xps) xps[n] = sqlite3_column_int(st, 2);
+            if(coppers) coppers[n] = sqlite3_column_int(st, 3);
+            if(embers) embers[n] = sqlite3_column_int(st, 4);
+            if(archetypes) copystring(archetypes[n], (const char *)sqlite3_column_text(st, 5), 32);
+            if(models) copystring(models[n], (const char *)sqlite3_column_text(st, 6), 64);
+            if(hotbars) copystring(hotbars[n], (const char *)sqlite3_column_text(st, 7), 128);
+            n++;
+        }
+        sqlite3_finalize(st);
+        sqlite3_close(cdb);
+        return n;
+    }
     // Server-side character list (v0.1.162): this client's characters
     // only (owner = clientid, bot rows excluded). Before listing,
     // legacy rows named in localnames (the client's own local DB) are
@@ -4245,6 +4275,45 @@ namespace rpg
             sqlite3_finalize(st);
         }
         sqlite3_close(cdb);
+        return ok;
+    }
+    bool charimport_owner(const char *name, int level, int xp, int copper, int embers, const char *archetype, const char *model, const char *hotbar, const char *clientid)
+    {
+        if(!name || !name[0] || strlen(name) > 32 || !clientid || !clientid[0] || charlist_isbot(name)) return false;
+        char owner[64]; owner[0] = '\0';
+        if(charowner(name, owner, sizeof(owner)))
+        {
+            if(owner[0]) return !strcmp(owner, clientid); // mine: keep server progress; other's: conflict, never steal
+            return claimchar_owner(clientid, name); // legacy unclaimed: claim as-is, do not overwrite
+        }
+        if(charcount_owner(clientid) >= 3) return false;
+        if(level < 1) level = 1; if(level > MAX_LEVEL) level = MAX_LEVEL;
+        if(xp < 0) xp = 0; if(xp > 100000000) xp = 100000000;
+        if(copper < 0) copper = 0; if(copper > 1000000000) copper = 1000000000;
+        if(embers < 0) embers = 0; if(embers > 1000000000) embers = 1000000000;
+        const char *arch = archetype ? archetype : "";
+        if(strcmp(arch, "Warrior") && strcmp(arch, "Ranger") && strcmp(arch, "Magi") && strcmp(arch, "Wizard") && strcmp(arch, "Sorceress")) arch = "";
+        sqlite3 *cdb = chardb_open();
+        if(!cdb) return false;
+        bool ok = false;
+        sqlite3_stmt *st = NULL;
+        if(sqlite3_prepare_v2(cdb, "INSERT INTO characters(name, level, xp, copper, embers, archetype, appearance, hotbar, created_at, last_seen, owner) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10)", -1, &st, NULL) == SQLITE_OK)
+        {
+            sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int(st, 2, level);
+            sqlite3_bind_int(st, 3, xp);
+            sqlite3_bind_int(st, 4, copper);
+            sqlite3_bind_int(st, 5, embers);
+            sqlite3_bind_text(st, 6, arch, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(st, 7, model ? model : "", -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(st, 8, hotbar ? hotbar : "", -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int64(st, 9, (sqlite3_int64)time(NULL));
+            sqlite3_bind_text(st, 10, clientid, -1, SQLITE_TRANSIENT);
+            ok = sqlite3_step(st) == SQLITE_DONE;
+            sqlite3_finalize(st);
+        }
+        sqlite3_close(cdb);
+        if(ok) conoutf("rpg: local character '%s' imported for client", name);
         return ok;
     }
     // Server-side character creation (v0.1.162, WoW-style name check):

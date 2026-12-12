@@ -66,6 +66,11 @@ namespace rpg
     int charcreate_owner(const char *name, const char *archetype, const char *model, const char *clientid, int &reason);
     bool chardelete_owner(const char *name, const char *clientid);
     int charlist_owner(const char *clientid, const char **localnames, int nlocal, char names[][64], int *levels, char archetypes[][32], char models[][64], int max);
+    // Behind-scenes local import (Dec 12): register a local-only
+    // character for this client, preserving supplied progression.
+    // Never steals or overwrites an existing row; unclaimed rows are
+    // claimed as-is. Returns true when the row is owned by clientid.
+    bool charimport_owner(const char *name, int level, int xp, int copper, int embers, const char *archetype, const char *model, const char *hotbar, const char *clientid);
     // Battlegrounds (v0.1.40, Slice 3): set a character's archetype row
     // (bots are created by onconnect with an empty archetype; the class
     // gate in rpg_cast reads this column). No-op when the row is missing.
@@ -723,6 +728,7 @@ namespace rpg
     // comes from the server instead (charlist_owner via N_RPG_CHARLIST),
     // so the server's registry is the authority there.
     int charlist(char names[][64], int *levels, char archetypes[][32], char models[][64], int max);
+    int charlist_details(char names[][64], int *levels, int *xps, int *coppers, int *embers, char archetypes[][32], char models[][64], char hotbars[][128], int max);
     bool charexists(const char *name); // true if a character row with this name exists
     bool chararchetype(const char *name, char *out, int max); // archetype for one character ("" if unknown)
     bool charmodel(const char *name, char *out, int max); // model dir for one character ("" if unknown)
