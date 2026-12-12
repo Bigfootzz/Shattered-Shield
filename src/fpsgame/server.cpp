@@ -9071,7 +9071,7 @@ namespace server
         if(smode) smode->updateRaw();
 
         while(bannedips.length() && bannedips[0].expire-totalmillis <= 0) bannedips.remove(0);
-        loopv(connects) if(totalmillis-connects[i]->connectmillis>45000) disconnect_client(connects[i]->clientnum, DISC_TIMEOUT); // 45s menu window (Ed, Dec 12): autoconnect fires at menu load, character pick comes later
+        loopv(connects) if(totalmillis-connects[i]->connectmillis>60000) disconnect_client(connects[i]->clientnum, DISC_TIMEOUT); // 60s menu window (Ed, Dec 12): autoconnect fires at menu load, character pick comes later
 
 
         if(nextexceeded && gamemillis > nextexceeded && (!m_timed || gamemillis < gamelimit))
