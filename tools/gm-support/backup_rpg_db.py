@@ -44,14 +44,14 @@ def main():
     name = f"rpg-{stamp}.db"
     # 1. Online backup on VPS (sqlite backup API, safe while servers run)
     remote_py = (
-        "import sqlite3,os; os.makedirs('%s',exist_ok=True);"
+        "import sqlite3,os; os.makedirs('%s',exist_ok=True); [os.remove('%s/%s'+x) for x in ('','-wal','-shm') if os.path.exists('%s/%s'+x)];"
         "src=sqlite3.connect('file:%s?mode=ro',uri=True);"
         "dst=sqlite3.connect('%s/%s'); src.backup(dst); dst.close(); src.close();"
         "c=sqlite3.connect('file:%s/%s?mode=ro',uri=True);"
         "print(c.execute('PRAGMA integrity_check').fetchone()[0]);"
         "print(c.execute('SELECT COUNT(*) FROM characters').fetchone()[0]);"
         "print(c.execute('SELECT COUNT(*) FROM accounts').fetchone()[0])"
-        % (VPS_DIR, VPS_DB, VPS_DIR, name, VPS_DIR, name))
+        % (VPS_DIR, VPS_DIR, name, VPS_DIR, name, VPS_DB, VPS_DIR, name, VPS_DIR, name))
     out = ssh(f"python3 -c \"{remote_py}\"").splitlines()
     if not out or out[0].strip() != "ok":
         raise RuntimeError(f"VPS integrity check failed: {out}")
