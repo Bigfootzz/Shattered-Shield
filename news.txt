@@ -1,2 +1,2 @@
-Shattered Shield v0.1.190-test is out!
-GM Jarvis now answers in real time in the support window: grounded replies or an escalation notice right away, ticket confirmations distinct from GM replies, chat text wraps and the input stays inside its box. Bridge messages are acked and retried so nothing is silently lost.
+Shattered Shield v0.1.191-test is out!
+Connection drop fix: brief network stalls no longer disconnect you, and reconnecting cleanly replaces a stale session instead of leaving a ghost holding your character.
