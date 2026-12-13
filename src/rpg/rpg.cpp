@@ -2409,19 +2409,20 @@ namespace rpg
         { "imp"   , 2000.0f, 3000.0f, 2124.0f, "northwest field" }, // Nov 18: was 2116, feet 4u embedded (lived, but on the edge)
         // Forest Giants (Nov 17, Ed): 4 in the clearing just outside the
         // village, reached by a cave path. GPS from Ed's playtest (Notes
-        // 168-171) put his eye at z 2191, but the ground AT THE SPAWN
-        // POINTS is 2128, not 2176 (Dec 7 fix: the giants settled at
-        // o.z 2178 = ground + eyeheight 50, and the old 2226 anchor was
-        // 48u high, so the Z safety net teleported them home every 5s
-        // - 2,516 lines in diaglog.txt). z = 2176, so the spawn (z + 2)
-        // lands at the settled eye position 2178. Level 14, so the
+        // 168-171) put his eye at z 2191 = ground 2176 + player eyeheight,
+        // and the .ogz octree top at all four anchors is flat 2176
+        // (measured Dec 13). The Dec 7 anchor 2176 buried the giants:
+        // eye 2178, feet 2128, 48u inside the solid clearing terrain, so
+        // they sank/fell through and were invisible. z = 2224, so the
+        // spawn (z + 2) lands the eye at 2226 with feet on the ground.
+        // Level 14, so the
         // stock AI hunts on sight (AGGRESSIVE, Ed's call) - rpgthink only
         // runs for level <= 10. They respawn on the 60s ambient timer like
         // the other mobs; quest 12 (Corvin) needs 3 giant kills.
-        { "forest giant", 1419.0f, 3554.0f, 2176.0f, "giant clearing 1" },
-        { "forest giant", 1568.0f, 3764.0f, 2176.0f, "giant clearing 2" },
-        { "forest giant", 1715.0f, 3765.0f, 2176.0f, "giant clearing 3" },
-        { "forest giant", 1719.0f, 3634.0f, 2176.0f, "giant clearing 4" },
+        { "forest giant", 1419.0f, 3554.0f, 2224.0f, "giant clearing 1" },
+        { "forest giant", 1568.0f, 3764.0f, 2224.0f, "giant clearing 2" },
+        { "forest giant", 1715.0f, 3765.0f, 2224.0f, "giant clearing 3" },
+        { "forest giant", 1719.0f, 3634.0f, 2224.0f, "giant clearing 4" },
     };
     static const int FALLBACK_SPAWN_COUNT = sizeof(FALLBACK_SPAWNS)/sizeof(FALLBACK_SPAWNS[0]);
 
@@ -4663,6 +4664,33 @@ namespace rpg
         };
         for(int i = 0; alters[i]; i++) { err = NULL; sqlite3_exec(cdb, alters[i], NULL, NULL, &err); sqlite3_free(err); }
     }
+    // Shared accounts DB (Dec 13 BG login fix): world + battleground
+    // instances are separate processes with separate per-instance
+    // rpg.db files (BG copies are empty/stale by design, Step E).
+    // Accounts must NOT live there: a token issued by the world was
+    // unknown to the BG instance, so every BG redirect token login
+    // failed badtoken and dumped the player at the login screen.
+    // When SS_ACCOUNTS_DB is set, all instances open that one file
+    // for account rows only; character state stays per-instance.
+    // Unset (single server / client local import) keeps the legacy
+    // accounts-in-rpg.db behaviour.
+    static sqlite3 *acctdb_open()
+    {
+        const char *path = getenv("SS_ACCOUNTS_DB");
+        if(!path || !path[0]) return chardb_open();
+        sqlite3 *cdb = NULL;
+        if(sqlite3_open(path, &cdb) != SQLITE_OK)
+        {
+            conoutf(CON_ERROR, "rpg: could not open shared accounts database '%s': %s", path, cdb ? sqlite3_errmsg(cdb) : "out of memory");
+            if(cdb) sqlite3_close(cdb);
+            return NULL;
+        }
+        sqlite3_busy_timeout(cdb, 5000);
+        char *err = NULL;
+        sqlite3_exec(cdb, "PRAGMA journal_mode=WAL", NULL, NULL, &err);
+        sqlite3_free(err);
+        return cdb;
+    }
     static bool acct_valid_username(const char *user, char lower[32])
     {
         if(!user) return false;
@@ -4736,7 +4764,7 @@ namespace rpg
             if(reason && reasonmax > 0) copystring(reason, "badcredentials", reasonmax);
             return 0;
         }
-        sqlite3 *cdb = chardb_open();
+        sqlite3 *cdb = acctdb_open();
         if(!cdb) return 0;
         acct_ensure_schema(cdb);
         // Load the row (if any).
@@ -4851,7 +4879,7 @@ namespace rpg
     {
         char user[32];
         if(!acct_valid_username(username, user)) return false;
-        sqlite3 *cdb = chardb_open();
+        sqlite3 *cdb = acctdb_open();
         if(!cdb) return false;
         acct_ensure_schema(cdb);
         bool ok = false;

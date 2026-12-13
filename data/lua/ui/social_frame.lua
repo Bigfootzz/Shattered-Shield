@@ -387,7 +387,11 @@ local function build()
     W.cNameField = mkfield(cp, "LuaSocialCNameField", "rpgsoc_clanname", 22)
     W.cTagLabel = mktext(cp, "LuaSocialCTagLabel", 0.62, UITheme.color.faint)
     W.cTagField = mkfield(cp, "LuaSocialCTagField", "rpgsoc_clantag", 5)
-    W.cReq = mktext(cp, "LuaSocialCReq", 0.85, UITheme.color.white)
+    W.cReq = mktext(cp, "LuaSocialCReq", 0.85, UITheme.color.title)
+    W.cReq2 = mktext(cp, "LuaSocialCReq2", 0.8, UITheme.color.text)
+    W.cReq3 = mktext(cp, "LuaSocialCReq3", 0.8, UITheme.color.text)
+    -- No fit-width: it double-shrinks long lines (clan cells lesson).
+    W.cReq:SetFitWidth(0); W.cReq2:SetFitWidth(0); W.cReq3:SetFitWidth(0)
     W.cResult = mktext(cp, "LuaSocialCResult", 0.72, UITheme.color.white)
     W.cCreate = mkbtn(cp, "LuaSocialCCreate", "Create Clan", 0.85,
         UITheme.button.mainFill, function()
@@ -658,7 +662,7 @@ function refresh_social()
         local cp = panes[1]
         for _, f in ipairs({ W.cNoClan, W.cNoClanSub, W.cNameLabel,
             W.cNameField, W.cTagLabel, W.cTagField, W.cCreate,
-            W.cReq, W.cResult }) do
+            W.cReq, W.cReq2, W.cReq3, W.cResult }) do
             f:SetVisible(false)
         end
         if C_Social.GetClanResultOk() == 1 then
@@ -774,7 +778,7 @@ function refresh_social()
             }, barY)
         end
     elseif tab == 1 then
-        local cp, y = panes[1], 2.0
+        local cp, y = panes[1], 0.6
         for _, f in ipairs({ W.cName, W.cLeader, W.cMotd, W.cMode,
             W.cShowOff, W.cCardName, W.cCardDetail, W.cMotdLabel,
             W.cMotdText, W.cHint, W.cWhisper, W.cInvite, W.cPromote,
@@ -786,12 +790,20 @@ function refresh_social()
         W.cList.list:SetVisible(false)
         for _, f in ipairs({ W.cNoClan, W.cNoClanSub, W.cNameLabel,
             W.cNameField, W.cTagLabel, W.cTagField, W.cCreate,
-            W.cReq, W.cResult }) do
+            W.cReq, W.cReq2, W.cReq3, W.cResult }) do
             f:SetVisible(true)
         end
         y = y + center_text(W.cNoClan, cp, "You are not in a clan.", 0.9, y) + 0.15
         y = y + center_text(W.cNoClanSub, cp,
-            "Create one to use clan chat, ranks and the roster.", 0.62, y) + 1.0
+            "Create one to use clan chat, ranks and the roster.", 0.62, y) + 0.6
+        -- Requirements ABOVE the form, prominent (Ed Dec 13: the small
+        -- line under the button was missed; people must see the cost
+        -- and name/tag rules before they try).
+        y = y + center_text(W.cReq, cp, "Clan requirements", 0.85, y) + 0.15
+        y = y + center_text(W.cReq2, cp,
+            "Name: 3-32 characters, spaces allowed", 0.8, y) + 0.1
+        y = y + center_text(W.cReq3, cp,
+            "Tag: 2-5 characters   |   Cost: 1 gold", 0.8, y) + 0.8
         -- Shared label column: both fields start at the same x,
         -- group centered as one block (name row defines the width).
         local labelW = UITextWidth("Clan name", 0.62)
@@ -807,9 +819,6 @@ function refresh_social()
         y = y + 1.0 + 0.5
         center_row(cp, { btn_item(W.cCreate, "Create Clan", 0.85) }, y)
         y = y + 0.85 + 0.5
-        y = y + center_text(W.cReq, cp,
-            "Name 3-32 chars. Tag 2-5 chars. Cost: 1 gold.",
-            0.85, y) + 0.3
         local result = clanLocalError
         local resultOk = 0
         if result == "" then

@@ -1,2 +1,5 @@
-Shattered Shield v0.1.193-test is out!
-Battleground queue fix: entering a battleground no longer says your login expired. Blasque has a new goblin model, plus new merchant and warrior NPC models and medieval props for mappers.
+Shattered Shield v0.1.194-test is out!
+Blasque the goblin now faces the right way.
+Clan creation requirements now show on the Clan tab.
+Battleground login fixed for real: the instances now share the account login with the world.
+Forest giants now stand in their clearing instead of buried under it.
