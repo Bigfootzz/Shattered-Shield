@@ -9,6 +9,18 @@ Models:
     Sema (Celestia Studio): Skeleton Bow model and textures
     (packages/models/playermodels/vwep/ranger/skeleton_bow; Ranger PvP weapon;
     free to use with credit, same license as the staff, per the author's post)
+    RoboTopology: "Medieval Fantasy Merchant, Full Body Character" model
+    (packages/models/npcs/merchant; generated with Sloyd; CC BY 4.0,
+    https://www.sloyd.ai/free-3d-models/model/medieval-fantasy-merchant-full-body-character-qmk3o)
+    Anonymous: "Warrior" model (packages/models/npcs/warrior_npc;
+    generated with Sloyd; CC BY 4.0,
+    https://www.sloyd.ai/free-3d-models/model/warrior-plhat)
+    a Sloyd creator: "Goblin Warrior" model
+    (packages/models/npcs/goblin_blasque; Blasque; generated with Sloyd;
+    CC BY 4.0, https://www.sloyd.ai/free-3d-models/model/goblin-warrior-wqxyp0wj)
+    Clint Bellanger and Lamoot: "Medieval Props textured" models
+    (packages/models/oga/medieval_props; CC-BY 3.0, OpenGameArt,
+    https://opengameart.org/content/medieval-props-textured)
 	
 Textures:
    Snipergoth

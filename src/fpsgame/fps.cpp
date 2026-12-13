@@ -2399,7 +2399,10 @@ namespace game
         if(!isconnected(false, false)) return false; // local listen server: no account flow
         rpg_account_load();
         rpg_account_aliases();
-        if(rpg_account_name[0] && rpg_account_token[0] && !rpg_account_loggedin)
+        // SERVINFO means a brand-new server connection: any
+        // loggedin flag is stale from the previous server (BG
+        // redirect), so always token-login when a token is saved.
+        if(rpg_account_name[0] && rpg_account_token[0])
             return rpg_send_login(2, rpg_account_name, rpg_account_token, "");
         if(!rpg_account_loggedin && !rpg_introsent()) execute("showgui login");
         return false;
@@ -2519,7 +2522,19 @@ namespace game
         execute("alias rpg_charlist_pending 0");
         rpg_server_n = 0;
         rpg_charlist_empty();
-        if(bgredirect) return;
+        if(bgredirect)
+        {
+            // BG redirect fix (Dec 13): the old server's session is
+            // over, so we are NOT logged in on the new server yet.
+            // Keeping loggedin=true made rpg_send_hello skip the
+            // token re-login, and the SERVINFO handler then
+            // synthesized "saved login expired" and dumped the
+            // player at the login screen instead of the match.
+            // Clear it (token stays saved) so hello re-logs-in.
+            rpg_account_loggedin = false;
+            rpg_account_aliases();
+            return;
+        }
         bool wasloggedin = rpg_account_loggedin;
         rpg_account_loggedin = false;
         rpg_account_aliases();

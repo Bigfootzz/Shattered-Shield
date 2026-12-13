@@ -1,2 +1,2 @@
-Shattered Shield v0.1.192-test is out!
-GM Jarvis long answers no longer disconnect you: replies are sent in chunks and the client reads long support text safely.
+Shattered Shield v0.1.193-test is out!
+Battleground queue fix: entering a battleground no longer says your login expired. Blasque has a new goblin model, plus new merchant and warrior NPC models and medieval props for mappers.
