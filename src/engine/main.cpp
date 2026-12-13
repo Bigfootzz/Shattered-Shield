@@ -1022,12 +1022,12 @@ void checkinput()
                     screenres(&event.window.data1, &event.window.data2);
                 }
                 #endif
-                // FIX (queue mouse, Nov 14): do not re-grab the mouse on
-                // focus gain while a battleground queue is active. The
-                // queue overlay freed the cursor so the player can click
-                // Cancel; re-grabbing here re-enables relative mode,
+                // Do not re-grab the mouse on
+                // focus gain while the freed-OS-cursor HUD is active. It
+                // freed the cursor so the player can click the HUD;
+                // re-grabbing here re-enables relative mode,
                 // which warps the cursor to screen center and pins it
-                // there until the queue ends or Cancel is clicked.
+                // there. (The BG queue no longer frees the cursor: Dec 13.)
                 if(event.window.event == SDL_WINDOWEVENT_FOCUS_GAINED && !game::freezecursor())
                     inputgrab(grabinput = true);
                 else if(event.window.event == SDL_WINDOWEVENT_FOCUS_LOST)
@@ -1076,17 +1076,14 @@ void checkinput()
                 else if(game::freezecursor())
                 {
                     // Phase 4 freed-OS-cursor HUD (see ui_frame.h:
-                    // hud_free_cursor): the OS cursor is free (BG queue
-                    // overlay, or a HUD frame with no panel open), so no
+                    // hud_free_cursor): the OS cursor is free (a HUD frame
+                    // with no panel open), so no
                     // relative deltas drive the virtual cursor any more.
                     // Drive it from the ABSOLUTE pointer position instead,
                     // so the HUD gui's windowhit/hit-test see the real
                     // cursor - and keep the world cursor tracking the same
                     // motion, so gameplay clicks still land where the OS
-                    // cursor is. Mouse-look stays off here (allowmouselook
-                    // is false on RPG maps); on non-RPG maps freezecursor
-                    // only holds for the BG queue, whose overlay owns the
-                    // cursor and ignores the world cursor.
+                    // cursor is. Mouse-look stays off here.
                     g3d_setcursor(float(event.motion.x)/float(scr_w), float(event.motion.y)/float(scr_h));
                     game::cursormove(event.motion.xrel, event.motion.yrel);
                     mousemoved = true;

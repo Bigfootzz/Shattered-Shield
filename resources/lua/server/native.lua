@@ -84,6 +84,29 @@ ffi.cdef [[
     int         get_bg_match_active();
     int         get_bg_match_starting();
 
+    // Battleground load balancing (Dec 13, 2026): reservation channel
+    // (world reserves a pool instance when a queue forms), release
+    // channel (dissolved queue hands its instance back), and the
+    // assigned mode/map the instance preloads. Auto-generated FFI
+    // accessors for the VARs in server.cpp.
+    int         get_bg_reserve_state();
+    void        set_bg_reserve_go(int go);
+    int         get_bg_reserve_go();
+    void        set_bg_reserve_ip(const char *ip);
+    const char *get_bg_reserve_ip();
+    void        set_bg_reserve_port(int port);
+    int         get_bg_reserve_port();
+    void        set_bg_reserve_id(int id);
+    int         get_bg_reserve_id();
+    void        set_bg_reserve_failed(int failed);
+    int         get_bg_reserve_failed();
+    void        set_bg_release_id(int id);
+    int         get_bg_release_id();
+    void        set_bg_assign_mode(int mode);
+    int         get_bg_assign_mode();
+    void        set_bg_assign_map(const char *map);
+    const char *get_bg_assign_map();
+
     // Battleground instances (Step D test-only, Dec 8, 2026): join a
     // named client to the BG queue from Lua (the bgtest module). The live
     // test cannot drive Lady Abbott's dialogue from a scripted client.

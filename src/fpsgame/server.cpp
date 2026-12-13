@@ -53,12 +53,37 @@ namespace server
     static const int DEATHMILLIS = 300;
 
     // Battlegrounds queue/match state (v0.1.40, Slices 2+3).
-    // All server-side, single listen-server game at a time; the
-    // bot fill runs at queue-end minus 10s (bg_fillbots, Slice 3).
-    static bool bg_queue_active = false;
-    static int bg_queue_mode = 0;        // gamemode (7 = CTF)
-    static int bg_queue_until = 0;       // totalmillis deadline
-    static vector<int> bg_queue_members; // clientnums
+    // Load balancing (Ed, Dec 13, 2026): queues are a list, not one
+    // global queue. A queue forms per mode/map selection, reserves an
+    // idle instance from the pool as soon as it forms (the instance
+    // loads that mode/map while the countdown runs), and redirects its
+    // members at queue end. A different mode forms its own queue and
+    // reserves another instance; a queue that fills (bg_bot_teamsize*2
+    // humans) closes early and the next joiner of that mode forms a
+    // new queue on another instance. If no instance is idle the queue
+    // keeps retrying (forming, then waiting) instead of dissolving.
+    struct bg_queue
+    {
+        int mode;                  // gamemode (7/17/18)
+        int until;                 // totalmillis queue-end deadline
+        vector<int> members;       // clientnums
+        bool waiting;              // countdown over, no instance yet
+        int wait_until;            // give up waiting at this totalmillis
+        int reserve_id;            // reserved instance id (0 = none)
+        std::string reserve_ip;    // reserved instance address
+        int reserve_port;
+        int reserve_retry;         // next reservation attempt (totalmillis)
+        int overlay_refresh;       // next waiting-overlay refresh
+        bool wait_notified;
+        bg_queue(int m, int u) : mode(m), until(u), waiting(false), wait_until(0),
+            reserve_id(0), reserve_port(0), reserve_retry(0), overlay_refresh(0),
+            wait_notified(false) {}
+    };
+    static vector<bg_queue *> bg_queues;
+    static bg_queue *bg_reserve_for = NULL; // queue with a reservation request in flight
+    static int bg_reserve_until = 0;        // Lua answer deadline for that request
+    static vector<int> bg_release_pending;  // instance ids to hand back to the pool
+    static int bg_release_until = 0;        // Lua ack deadline for the raised release
     static bool bg_botfilled = false;    // BOTS SLICE hook point
     static vector<int> bg_bots;          // clientnums of battleground bots (Slice 3)
     VAR(bg_bot_teamsize, 1, 10, 10);      // players per team a full game targets (10v10 standard, Ed Nov 6)
@@ -524,16 +549,15 @@ namespace server
     SVAR(startmap, "");
     VAR(startmode, MIN_GAMEMODE, 0, MAX_GAMEMODE);
     // --- Battleground instances (Step D, Dec 8): queue -> redirect ---
-    // The world server's queue no longer changemaps into a BG. At queue
-    // end bg_tick snapshots the members and raises bg_redirect_state;
-    // the Lua bginstances module polls it, picks the oldest idle
-    // instance of that type from the master, and answers with the
-    // instance address (bg_redirect_go) or a no-instance failure
-    // (bg_redirect_failed). The instance arms its match start when its
-    // Lua module sees the master list it as queueing, and starts the
-    // match once the redirected players arrive (grace window, then the
-    // normal changemap load-completion path). All of these are VARs so
-    // the Lua side gets FFI get_/set_ accessors for free.
+    // The world server's queue no longer changemaps into a BG. The
+    // bg_redirect_* vars are the original queue-end assignment channel;
+    // load balancing (Dec 13, below) supersedes it with reservation at
+    // queue formation, but the vars stay so an older Lua module still
+    // answers instead of hanging a queue. The instance arms its match
+    // start when its Lua module sees the master list it as queueing,
+    // and starts the match once the redirected players arrive (grace
+    // window, then the normal changemap load-completion path). All of
+    // these are VARs so the Lua side gets FFI get_/set_ accessors.
     static bool bg_isinstance() { return startmap[0] != 0; } // only instances start on a BG map
     VAR(bg_redirect_state, 0, 0, 18);   // 0 idle, else queued mode awaiting assignment (world)
     VAR(bg_redirect_count, 0, 0, 128);  // queued members at queue end (world)
@@ -545,6 +569,28 @@ namespace server
     VAR(bg_redirect_armed, 0, 0, 1);     // Lua sets 1 on assignment (instance); C++ clears on start/expire
     SVAR(bg_world_ip, "");              // world return address (Lua, from master)
     VAR(bg_world_port, 0, 0, 65535);     // world return port (Lua)
+    // Load balancing (Dec 13, 2026): reservation channel (world). C++
+    // raises bg_reserve_state = mode when a queue forms (and retries
+    // while no instance is idle); the Lua module picks ANY idle pool
+    // instance (preferring one already on that bg_type, else retyping
+    // another idle instance in the master: status=queueing plus
+    // bg_type/map/mode in one POST), then answers go+ip/port/id or
+    // failed. bg_release_id hands a reserved instance back (queue
+    // dissolved); Lua POSTs status=idle and clears it. On the instance,
+    // bg_assign_mode/bg_assign_map carry the assigned mode/map from the
+    // master entry (Lua sets them when arming); C++ preloads that
+    // map/mode while the queue countdown runs and starts the match on
+    // it, so a pool instance is never stuck on its startup type.
+    VAR(bg_reserve_state, 0, 0, 18);     // 0 idle, else mode awaiting a reservation (world)
+    VAR(bg_reserve_go, 0, 0, 1);         // Lua sets 1 when the reserved address is ready
+    SVAR(bg_reserve_ip, "");             // reserved instance ip (Lua)
+    VAR(bg_reserve_port, 0, 0, 65535);   // reserved instance port (Lua)
+    VAR(bg_reserve_id, 0, 0, 1000000);   // reserved instance id (Lua)
+    VAR(bg_reserve_failed, 0, 0, 1);     // Lua sets 1 when no instance is idle
+    VAR(bg_release_id, 0, 0, 1000000);   // instance id to release; Lua clears after POST (world)
+    VAR(bg_assign_mode, 0, 0, 18);       // assigned mode (instance, from master via Lua)
+    SVAR(bg_assign_map, "");             // assigned map (instance, from master via Lua)
+    static bool bg_assign_loaded = false; // assigned map/mode already preloaded this arm
     static vector<int> bg_redirect_members;        // clientnums at queue end (world)
     static vector<std::string> bg_redirect_names;  // character names at queue end (world)
     static int bg_redirect_until = 0;      // totalmillis deadline for the Lua answer
@@ -4813,15 +4859,14 @@ namespace server
     }
 
     // --- Battlegrounds (v0.1.40): queue + match flow, server side ---
-    // Queue flow (Ed, Oct 30): Abbott dialogue -> 45s on-screen queue
-    // countdown -> (bots fill in the last ~10s: BOTS SLICE, stub below)
-    // -> changemap to the mode's map -> 10s start countdown (game
-    // paused) -> match (10-min timer or 3 captures) -> 30s scoreboard
-    // intermission -> changemap back to rpg_01 (the client spawns in
-    // front of Abbott by prev-map inference, no new message).
-    // Server-wide changemap moves EVERYONE (fake-it MVP: single player
-    // + bots later); multi-player separation is a later online-play
-    // problem, not this slice.
+    // Queue flow: Abbott dialogue -> queue forms (45s countdown, or
+    // 10s once full) and reserves a pool instance immediately; the
+    // instance loads the mode/map during the countdown -> members are
+    // redirected at queue end -> 10s start countdown on the instance
+    // -> match -> 30s scoreboard -> redirect back to the world.
+    // Concurrent queues (different modes, or overflow past full) each
+    // reserve their own instance; no idle instance = the queue waits
+    // and retries instead of dissolving (load balancing, Dec 13).
     // Queue/match state is declared near the top of this file (before
     // checkpausegame/changemap, which reference it).
 
@@ -5401,6 +5446,60 @@ namespace server
         bg_points_sync();
     }
 
+    // Load balancing (Dec 13, 2026): queue helpers. One queue per
+    // forming group: same-mode joiners share the oldest forming queue
+    // with room; a full queue closes early and overflow forms a new
+    // queue; a different mode always forms its own queue. Each queue
+    // reserves a pool instance on formation (bg_tick drives the Lua
+    // reservation channel) so the instance loads the mode/map during
+    // the countdown.
+    static int bg_queue_capacity() { return bg_bot_teamsize*2; }
+    static bg_queue *bg_find_queue(int clientnum)
+    {
+        loopv(bg_queues) loopvj(bg_queues[i]->members)
+            if(bg_queues[i]->members[j] == clientnum) return bg_queues[i];
+        return NULL;
+    }
+    static void bg_queue_send_overlay(bg_queue *q, clientinfo *ci)
+    {
+        int secs = q->waiting ? 15 : (q->until - totalmillis + 999) / 1000;
+        if(secs < 1) secs = 1;
+        sendf(ci->clientnum, 1, "ri3", N_BG_QUEUE, q->mode, secs);
+    }
+    // Dissolve a queue without a match: hand its reserved instance
+    // back to the pool (Lua POSTs status=idle; the instance disarms).
+    static void bg_queue_dissolve(bg_queue *q, bool notify)
+    {
+        if(q->reserve_id > 0) bg_release_pending.add(q->reserve_id);
+        if(bg_reserve_for == q) bg_reserve_for = NULL; // in-flight answer releases itself in bg_tick
+        loopv(q->members)
+        {
+            clientinfo *ci = getinfo(q->members[i]);
+            if(!ci || ci->connectionState != CONNECTION_STATE_CONNECTED) continue;
+            sendf(ci->clientnum, 1, "ri3", N_BG_QUEUE, 0, 0);
+            if(notify) sendf(ci->clientnum, 1, "ris", N_SERVMSG, "No battleground instance is available right now. Please try again in a moment.");
+        }
+        bg_queues.removeobj(q);
+        delete q;
+    }
+    // Redirect every member to the queue's reserved instance and drop
+    // the queue. Names are checked at redirect time so a reused
+    // clientnum cannot redirect the wrong player (the member list was
+    // pruned to live clients in bg_tick; a name is required).
+    static void bg_queue_redirect(bg_queue *q)
+    {
+        loopv(q->members)
+        {
+            clientinfo *ci = getinfo(q->members[i]);
+            if(!ci || !ci->name[0] || ci->connectionState != CONNECTION_STATE_CONNECTED) continue;
+            sendf(ci->clientnum, 1, "risii", N_BG_REDIRECT, q->reserve_ip.c_str(), q->reserve_port, q->reserve_id);
+            conoutf("bg: redirecting '%s' to instance %d (%s:%d)", ci->name, q->reserve_id, q->reserve_ip.c_str(), q->reserve_port);
+        }
+        if(bg_reserve_for == q) bg_reserve_for = NULL;
+        bg_queues.removeobj(q);
+        delete q;
+    }
+
     static bool bg_queue_join(clientinfo *cq, const char *modestr)
     {
         if(!cq) return false;
@@ -5420,24 +5519,35 @@ namespace server
             sendf(cq->clientnum, 1, "ris", N_SERVMSG, "A battleground is already in progress. Talk to Lady Abbott when it ends.");
             return false;
         }
-        if(bg_queue_active && bg_queue_mode != mode)
+        bg_queue *q = bg_find_queue(cq->clientnum);
+        if(q) { bg_queue_send_overlay(q, cq); return true; } // already queued (any mode)
+        // Oldest forming queue for this mode with room wins; a waiting
+        // queue (countdown over) takes no new members, and a full
+        // queue overflows into a new one on another instance.
+        loopv(bg_queues)
+            if(bg_queues[i]->mode == mode && !bg_queues[i]->waiting &&
+               bg_queues[i]->members.length() < bg_queue_capacity()) { q = bg_queues[i]; break; }
+        if(!q)
         {
-            sendf(cq->clientnum, 1, "ris", N_SERVMSG, "A queue is already forming for another battleground.");
-            return false;
+            q = new bg_queue(mode, totalmillis + 45000);
+            bg_queues.add(q);
+            conoutf("bg: queue formed for mode %d (reserving an instance)", mode);
         }
-        if(!bg_queue_active)
+        q->members.add(cq->clientnum);
+        if(q->members.length() >= bg_queue_capacity() && q->until > totalmillis + 10000)
         {
-            bg_queue_active = true;
-            bg_queue_mode = mode;
-            bg_queue_until = totalmillis + 45000;
-            bg_botfilled = false;
-            bg_queue_members.shrink(0);
+            // Full: no reason to wait out the gather countdown. Close
+            // in 10s (reservation + travel headroom); the next joiner
+            // of this mode forms a new queue on another instance.
+            q->until = totalmillis + 10000;
+            loopv(q->members)
+            {
+                clientinfo *ci = getinfo(q->members[i]);
+                if(ci && ci->connectionState == CONNECTION_STATE_CONNECTED) bg_queue_send_overlay(q, ci);
+            }
+            conoutf("bg: queue for mode %d is full (%d), closing in 10s", mode, q->members.length());
         }
-        loopv(bg_queue_members) if(bg_queue_members[i] == cq->clientnum) return true; // already queued
-        bg_queue_members.add(cq->clientnum);
-        int secs = (bg_queue_until - totalmillis + 999) / 1000;
-        if(secs < 0) secs = 0;
-        sendf(cq->clientnum, 1, "ri3", N_BG_QUEUE, mode, secs);
+        bg_queue_send_overlay(q, cq);
         sendf(cq->clientnum, 1, "ris", N_SERVMSG, "You joined the battleground queue.");
         return true;
     }
@@ -5568,103 +5678,121 @@ namespace server
     // acks with N_BG_QUEUE 0,0 so the client clears its overlay; the
     // ack is sent even if the client was not in the list, so a
     // client/server disagreement still clears. If the queue empties,
-    // dissolve immediately (same two lines as bg_tick's empty path)
-    // so bots never linger. If the queue is already gone (cancel raced
-    // the changemap tick), ignore: the client is in the match, and
+    // dissolve immediately and release its reserved instance. If the
+    // queue is already gone (cancel raced the redirect), ignore: the
+    // client is in the match, and
     // leaving a match is separate work. Queue join changes no RPG
     // state (no teleport, no flag), so cancel needs no
     // position/inventory restore.
     static void bg_queue_cancel(clientinfo *cq)
     {
-        if(!cq || !bg_queue_active) return;
-        loopvrev(bg_queue_members) if(bg_queue_members[i] == cq->clientnum) bg_queue_members.remove(i);
+        if(!cq) return;
+        bg_queue *q = bg_find_queue(cq->clientnum);
+        if(!q) return;
+        loopvrev(q->members) if(q->members[i] == cq->clientnum) q->members.remove(i);
         sendf(cq->clientnum, 1, "ri3", N_BG_QUEUE, 0, 0);
-        if(bg_queue_members.empty())
-        {
-            bg_queue_active = false;
-            bg_deletebots();
-        }
+        if(q->members.empty()) bg_queue_dissolve(q, false);
     }
 
     static void bg_tick()
     {
-        if(bg_queue_active)
+        // Load balancing (Dec 13, 2026): drive every queue. Prune dead
+        // members, dissolve empty queues (releasing their instance),
+        // close queues at countdown end, redirect queues that hold a
+        // reservation, and keep retrying reservations for the rest.
+        loopvrev(bg_queues)
         {
-            loopvrev(bg_queue_members) if(!bg_clientlive(bg_queue_members[i])) bg_queue_members.remove(i);
-            if(bg_queue_members.empty())
+            bg_queue *q = bg_queues[i];
+            for(int j = q->members.length()-1; j >= 0; j--) if(!bg_clientlive(q->members[j])) q->members.remove(j);
+            if(q->members.empty()) { bg_queue_dissolve(q, false); continue; }
+            if(!q->waiting && totalmillis >= q->until)
             {
-                bg_queue_active = false;
-                bg_deletebots(); // queue dissolved: no match, so no bots (fill runs after the BG map loads now, so this is normally a no-op)
+                q->waiting = true;
+                q->wait_until = totalmillis + 300000; // wait up to 5 min for an instance to free up
+                q->overlay_refresh = 0;
+                conoutf("bg: queue for mode %d closed with %d member(s)%s", q->mode,
+                        q->members.length(), q->reserve_id > 0 ? ", instance reserved" : ", waiting for an instance");
             }
-            else
+            if(q->waiting && q->reserve_id > 0) { bg_queue_redirect(q); continue; }
+            if(q->waiting && totalmillis >= q->wait_until)
             {
-                if(totalmillis >= bg_queue_until)
+                conoutf("bg: queue for mode %d dissolved, no instance freed up in 5 minutes", q->mode);
+                bg_queue_dissolve(q, true);
+                continue;
+            }
+            if(q->waiting && totalmillis >= q->overlay_refresh)
+            {
+                q->overlay_refresh = totalmillis + 10000;
+                loopvj(q->members)
                 {
-                    bg_queue_active = false;
-                    bg_botfilled = false; // fresh fill guard for this match; the fill now runs after the BG map loads, not in the queue
-                    // Battleground instances (Step D): the world no longer
-                    // changemaps into the BG. Snapshot the queue and wait
-                    // for the Lua bginstances module to pick a registered
-                    // instance from the master. The module answers with
-                    // bg_redirect_go (address ready) or bg_redirect_failed
-                    // (no instance); a 15s silence auto-fails so players
-                    // are never stuck in a dead queue. Names are snapped
-                    // alongside clientnums so a reused clientnum cannot
-                    // redirect the wrong player.
-                    bg_redirect_members.shrink(0);
-                    bg_redirect_names.shrink(0);
-                    loopv(bg_queue_members)
-                    {
-                        clientinfo *ci = getinfo(bg_queue_members[i]);
-                        if(ci && ci->name[0])
-                        {
-                            bg_redirect_members.add(bg_queue_members[i]);
-                            bg_redirect_names.add(ci->name);
-                        }
-                    }
-                    bg_redirect_count = bg_redirect_members.length();
-                    bg_redirect_state = bg_queue_mode;
-                    bg_redirect_until = totalmillis + 15000;
+                    clientinfo *ci = getinfo(q->members[j]);
+                    if(!ci || ci->connectionState != CONNECTION_STATE_CONNECTED) continue;
+                    bg_queue_send_overlay(q, ci);
+                    if(!q->wait_notified)
+                        sendf(ci->clientnum, 1, "ris", N_SERVMSG, "All battleground instances are busy. Waiting for one to free up...");
                 }
+                q->wait_notified = true;
             }
         }
-        // Battleground instances (Step D): answer the pending assignment.
-        if(bg_redirect_state)
+        // Reservation channel: one request in flight. Answer first,
+        // then raise the next queue that needs an instance (waiting
+        // queues before forming ones, oldest first within each).
+        if(bg_reserve_state)
         {
-            if(bg_redirect_go)
+            if(bg_reserve_go)
             {
-                // Lua handed back an instance: redirect every queued member.
-                loopv(bg_redirect_members)
+                if(bg_reserve_for && bg_queues.find(bg_reserve_for) >= 0 && bg_reserve_for->reserve_id == 0)
                 {
-                    clientinfo *ci = getinfo(bg_redirect_members[i]);
-                    if(!ci || !ci->name[0] || ci->connectionState != CONNECTION_STATE_CONNECTED) continue;
-                    if(strcmp(ci->name, bg_redirect_names[i].c_str())) continue; // clientnum reused: not our queuer
-                    sendf(ci->clientnum, 1, "risii", N_BG_REDIRECT, bg_redirect_ip, bg_redirect_port, bg_redirect_id);
-                    conoutf("bg: redirecting '%s' to instance %d (%s:%d)", ci->name, bg_redirect_id, (const char *)bg_redirect_ip, bg_redirect_port);
+                    bg_reserve_for->reserve_id = bg_reserve_id;
+                    bg_reserve_for->reserve_ip = bg_reserve_ip;
+                    bg_reserve_for->reserve_port = bg_reserve_port;
+                    conoutf("bg: queue mode %d reserved instance %d (%s:%d)", bg_reserve_for->mode,
+                            bg_reserve_id, (const char *)bg_reserve_ip, bg_reserve_port);
+                    if(bg_reserve_for->waiting) bg_queue_redirect(bg_reserve_for);
                 }
-                bg_redirect_state = 0;
-                bg_redirect_go = 0;
-                bg_redirect_members.shrink(0);
-                bg_redirect_names.shrink(0);
+                else if(bg_reserve_id > 0) bg_release_pending.add(bg_reserve_id); // queue dissolved meanwhile
+                bg_reserve_for = NULL;
+                bg_reserve_state = 0;
+                bg_reserve_go = 0;
             }
-            else if(bg_redirect_failed || totalmillis >= bg_redirect_until)
+            else if(bg_reserve_failed || totalmillis >= bg_reserve_until)
             {
-                // No instance (or the Lua module never answered): dissolve
-                // the queue and tell the players. Never changemap the world.
-                loopv(bg_redirect_members)
-                {
-                    clientinfo *ci = getinfo(bg_redirect_members[i]);
-                    if(!ci || !ci->name[0] || ci->connectionState != CONNECTION_STATE_CONNECTED) continue;
-                    if(strcmp(ci->name, bg_redirect_names[i].c_str())) continue;
-                    sendf(ci->clientnum, 1, "ri3", N_BG_QUEUE, 0, 0);
-                    sendf(ci->clientnum, 1, "ris", N_SERVMSG, "No battleground instance is available right now. Please try again in a moment.");
-                }
-                conoutf("bg: queue dissolved, no instance available for mode %d", bg_redirect_state);
-                bg_redirect_state = 0;
-                bg_redirect_failed = 0;
-                bg_redirect_members.shrink(0);
-                bg_redirect_names.shrink(0);
+                if(bg_reserve_for && bg_queues.find(bg_reserve_for) >= 0)
+                    bg_reserve_for->reserve_retry = totalmillis + 10000; // an instance may free up; keep trying
+                bg_reserve_for = NULL;
+                bg_reserve_state = 0;
+                bg_reserve_failed = 0;
             }
+        }
+        if(!bg_reserve_state)
+        {
+            bg_queue *next = NULL;
+            loopv(bg_queues)
+            {
+                bg_queue *q = bg_queues[i];
+                if(q->reserve_id > 0 || totalmillis < q->reserve_retry) continue;
+                if(!next || (q->waiting && !next->waiting)) next = q;
+            }
+            if(next)
+            {
+                bg_reserve_for = next;
+                bg_reserve_state = next->mode;
+                bg_reserve_until = totalmillis + 15000;
+            }
+        }
+        // Release channel: hand dissolved queues' instances back, one
+        // at a time; Lua clears bg_release_id after the POST. A 15s
+        // silence drops the release (the instance's arm expiry is the
+        // backstop that returns it to idle).
+        if(bg_release_id)
+        {
+            if(totalmillis >= bg_release_until) bg_release_id = 0;
+        }
+        else if(!bg_release_pending.empty())
+        {
+            bg_release_id = bg_release_pending[0];
+            bg_release_pending.remove(0);
+            bg_release_until = totalmillis + 15000;
         }
         // Battleground instances (Step D): instance match start. The
         // instance arms when its Lua module sees the master list it as
@@ -5674,19 +5802,36 @@ namespace server
         // whoever is here and bots fill the rest. The changemap reuses
         // the whole existing load-completion path (bot fill, 10s
         // countdown, N_BG_START); the only new piece is setting
-        // bg_match_starting before it. No humans within 60s of arming
-        // = an expired assignment.
+        // bg_match_starting before it. No humans within 240s of arming
+        // = an expired assignment (the reservation is made when the
+        // queue forms, so the arm must outlive the 45s countdown plus
+        // redirect travel; a dissolved queue releases explicitly).
         if(bg_isinstance() && bg_redirect_armed)
         {
-            if(!bg_redirect_arm_time) bg_redirect_arm_time = totalmillis;
+            if(!bg_redirect_arm_time) { bg_redirect_arm_time = totalmillis; bg_assign_loaded = false; }
             int humans = 0;
             loopv(clients) if(clients[i] && clients[i]->connectionState == CONNECTION_STATE_CONNECTED && clients[i]->state.ai.type == ai::AI_TYPE_NONE && clients[i]->state.state != CS_SPECTATOR) humans++;
+            // Load balancing: preload the assigned mode/map while the
+            // queue countdown runs, so a retyped pool instance is on
+            // the right battleground before anyone is redirected.
+            // Only with nobody connected: arriving players must not be
+            // bounced through a reload (the match-start changemap
+            // below loads the assigned map for them anyway).
+            if(!bg_assign_loaded && humans <= 0 && bg_isbgmode(bg_assign_mode) && bg_assign_map[0] &&
+               (bg_assign_mode != gamemode || strcmp(bg_assign_map, smapname)))
+            {
+                bg_assign_loaded = true;
+                conoutf("bg: loading assigned battleground %s mode %d", (const char *)bg_assign_map, bg_assign_mode);
+                changemap(bg_assign_map, bg_assign_mode);
+            }
             if(humans <= 0)
             {
-                if(totalmillis >= bg_redirect_arm_time + 60000)
+                if(totalmillis >= bg_redirect_arm_time + 240000)
                 {
                     bg_redirect_armed = 0;
                     bg_redirect_arm_time = 0;
+                    bg_assign_mode = 0;
+                    DELETEA(bg_assign_map); bg_assign_map = newstring("");
                     conoutf("bg: redirect assignment expired, no players arrived");
                 }
             }
@@ -5699,10 +5844,22 @@ namespace server
                     bg_redirect_arm_time = 0;
                     bg_redirect_first_seen = 0;
                     bg_match_starting = true;
+                    bg_botfilled = false; // fresh fill for this match (runs at load completion)
                     conoutf("bg: starting match on instance (%d players arrived)", humans);
-                    changemap(smapname, gamemode);
+                    if(bg_isbgmode(bg_assign_mode) && bg_assign_map[0]) changemap(bg_assign_map, bg_assign_mode);
+                    else changemap(smapname, gamemode);
+                    bg_assign_mode = 0;
+                    DELETEA(bg_assign_map); bg_assign_map = newstring("");
                 }
             }
+        }
+        else if(bg_isinstance())
+        {
+            // Disarmed from outside (queue dissolved -> Lua released
+            // the instance): forget the arm clock so the next
+            // assignment starts a fresh expiry window.
+            bg_redirect_arm_time = 0;
+            bg_redirect_first_seen = 0;
         }
         if(bg_start_active && totalmillis >= bg_start_until)
         {

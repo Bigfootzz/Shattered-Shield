@@ -602,9 +602,131 @@ namespace rpg
     bool claimchar_owner(const char *clientid, const char *name);
     int charcount_owner(const char *clientid);
 
+
+    // Battleground instances (Dec 13, 2026): character snapshot from the
+    // world database. Instance rpg.db files start empty (Step E: an
+    // instance must never write world state), so without this a
+    // redirected player loaded as a fresh level 1 with starter gear and
+    // an empty bag ("naked, inventory gone"). When SS_WORLD_DB is set
+    // (BG instances only; never on the world itself), onconnect first
+    // copies the character row (minus map/position), inventory and
+    // equipment from the world DB, opened read-only, into this
+    // instance's DB. All instance writes stay local and are discarded;
+    // Embers still bank back through the master (Step E). The copy
+    // overwrites any stale local-import row for the same name.
+    static void snapshot_from_world(const char *name)
+    {
+        const char *path = getenv("SS_WORLD_DB");
+        if(!path || !path[0] || !db || !name || !name[0]) return;
+        char uri[1024];
+        snprintf(uri, sizeof(uri), "file:%s?mode=ro", path);
+        sqlite3 *wdb = NULL;
+        if(sqlite3_open_v2(uri, &wdb, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, NULL) != SQLITE_OK)
+        {
+            conoutf(CON_ERROR, "rpg: could not open world database '%s' for BG snapshot: %s", path, wdb ? sqlite3_errmsg(wdb) : "out of memory");
+            if(wdb) sqlite3_close(wdb);
+            return;
+        }
+        sqlite3_busy_timeout(wdb, 5000);
+        sqlite3_stmt *st = NULL;
+        bool found = false;
+        if(sqlite3_prepare_v2(wdb, "SELECT level, xp, copper, embers, archetype, appearance, hotbar, owner FROM characters WHERE name=?1", -1, &st, NULL) == SQLITE_OK)
+        {
+            sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
+            if(sqlite3_step(st) == SQLITE_ROW)
+            {
+                found = true;
+                int level = sqlite3_column_int(st, 0), xp = sqlite3_column_int(st, 1);
+                int copper = sqlite3_column_int(st, 2), embers = sqlite3_column_int(st, 3);
+                const char *arch = (const char *)sqlite3_column_text(st, 4);
+                const char *appear = (const char *)sqlite3_column_text(st, 5);
+                const char *hotbar = (const char *)sqlite3_column_text(st, 6);
+                const char *owner = (const char *)sqlite3_column_text(st, 7);
+                char archbuf[64], appearbuf[128], hotbarbuf[256], ownerbuf[64];
+                copystring(archbuf, arch ? arch : "", sizeof(archbuf));
+                copystring(appearbuf, appear ? appear : "", sizeof(appearbuf));
+                copystring(hotbarbuf, hotbar ? hotbar : "", sizeof(hotbarbuf));
+                copystring(ownerbuf, owner ? owner : "", sizeof(ownerbuf));
+                sqlite3_finalize(st); st = NULL;
+                execsql("BEGIN");
+                if(sqlite3_prepare_v2(db, "INSERT INTO characters(name, level, xp, copper, embers, archetype, appearance, hotbar, owner, created_at, last_seen) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10) ON CONFLICT(name) DO UPDATE SET level=?2, xp=?3, copper=?4, embers=?5, archetype=?6, appearance=?7, hotbar=?8, owner=?9", -1, &st, NULL) == SQLITE_OK)
+                {
+                    sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
+                    sqlite3_bind_int(st, 2, level); sqlite3_bind_int(st, 3, xp);
+                    sqlite3_bind_int(st, 4, copper); sqlite3_bind_int(st, 5, embers);
+                    sqlite3_bind_text(st, 6, archbuf, -1, SQLITE_TRANSIENT);
+                    sqlite3_bind_text(st, 7, appearbuf, -1, SQLITE_TRANSIENT);
+                    sqlite3_bind_text(st, 8, hotbarbuf, -1, SQLITE_TRANSIENT);
+                    sqlite3_bind_text(st, 9, ownerbuf, -1, SQLITE_TRANSIENT);
+                    sqlite3_bind_int64(st, 10, (sqlite3_int64)time(NULL));
+                    stepdone(db, st, "snapshot character");
+                    sqlite3_finalize(st); st = NULL;
+                }
+                // Inventory + equipment: replace local rows with the world's.
+                const char *tables[2] = { "rpg_inventory", "rpg_equipment" };
+                loopi(2)
+                {
+                    defformatstring(del)("DELETE FROM %s WHERE name=?1", tables[i]);
+                    if(sqlite3_prepare_v2(db, del, -1, &st, NULL) == SQLITE_OK)
+                    {
+                        sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
+                        stepdone(db, st, "snapshot clear");
+                        sqlite3_finalize(st); st = NULL;
+                    }
+                }
+                if(sqlite3_prepare_v2(wdb, "SELECT item, count, ord FROM rpg_inventory WHERE name=?1", -1, &st, NULL) == SQLITE_OK)
+                {
+                    sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
+                    while(sqlite3_step(st) == SQLITE_ROW)
+                    {
+                        const char *item = (const char *)sqlite3_column_text(st, 0);
+                        char itembuf[128]; copystring(itembuf, item ? item : "", sizeof(itembuf));
+                        int count = sqlite3_column_int(st, 1), ord = sqlite3_column_int(st, 2);
+                        sqlite3_stmt *ins = NULL;
+                        if(sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO rpg_inventory(name, item, count, ord) VALUES(?1,?2,?3,?4)", -1, &ins, NULL) == SQLITE_OK)
+                        {
+                            sqlite3_bind_text(ins, 1, name, -1, SQLITE_TRANSIENT);
+                            sqlite3_bind_text(ins, 2, itembuf, -1, SQLITE_TRANSIENT);
+                            sqlite3_bind_int(ins, 3, count); sqlite3_bind_int(ins, 4, ord);
+                            stepdone(db, ins, "snapshot inventory");
+                            sqlite3_finalize(ins);
+                        }
+                    }
+                    sqlite3_finalize(st); st = NULL;
+                }
+                if(sqlite3_prepare_v2(wdb, "SELECT slot, item FROM rpg_equipment WHERE name=?1", -1, &st, NULL) == SQLITE_OK)
+                {
+                    sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
+                    while(sqlite3_step(st) == SQLITE_ROW)
+                    {
+                        int slot = sqlite3_column_int(st, 0);
+                        const char *item = (const char *)sqlite3_column_text(st, 1);
+                        char itembuf[128]; copystring(itembuf, item ? item : "", sizeof(itembuf));
+                        sqlite3_stmt *ins = NULL;
+                        if(sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO rpg_equipment(name, slot, item) VALUES(?1,?2,?3)", -1, &ins, NULL) == SQLITE_OK)
+                        {
+                            sqlite3_bind_text(ins, 1, name, -1, SQLITE_TRANSIENT);
+                            sqlite3_bind_int(ins, 2, slot);
+                            sqlite3_bind_text(ins, 3, itembuf, -1, SQLITE_TRANSIENT);
+                            stepdone(db, ins, "snapshot equipment");
+                            sqlite3_finalize(ins);
+                        }
+                    }
+                    sqlite3_finalize(st); st = NULL;
+                }
+                execsql("COMMIT");
+                conoutf("rpg: BG snapshot for '%s' from world database (level %d, xp %d)", name, level, xp);
+            }
+        }
+        if(st) sqlite3_finalize(st);
+        if(!found) conoutf("rpg: BG snapshot: '%s' not in world database, keeping local row", name);
+        sqlite3_close(wdb);
+    }
+
     bool onconnect(const char *name, const char *clientid)
     {
         if(!db || !name || !name[0]) return false;
+        snapshot_from_world(name); // BG instances only (SS_WORLD_DB); no-op elsewhere
         // Load-path profiling (Oct 22, fix-list item 1): gated, silent by default.
 #ifdef CLIENT
         int t0 = game::rpg_loadprofile ? SDL_GetTicks() : 0;

@@ -2,21 +2,33 @@
 -- assignment + redirect. One module, two roles, decided by the
 -- instanceId config key (0 or absent = the RPG world server):
 --
--- WORLD (instanceId 0): polls get_bg_redirect_state() every 1s. When a
--- queue has ended (state != 0, the value is the queued mode), GETs the
--- master list, picks the oldest idle instance of that bg_type whose
--- parent_uuid is this server's uuid, POSTs status=queueing for it (the
--- register token comes from MASTERSERVER_REGISTER_TOKEN), and hands the
--- address to C++ via set_bg_redirect_ip/port/id + set_bg_redirect_go(1).
--- If no instance is idle, set_bg_redirect_failed(1). C++ clears the
--- state once it has answered, so the module never re-picks an answered
--- queue (self._assigning guards the window between the answer and the
--- clear). A queue the module never answers auto-fails in C++ after 15s.
+-- WORLD (instanceId 0): load balancing (Ed, Dec 13, 2026). Polls the
+-- C++ channels every 1s. When a queue forms, C++ raises
+-- bg_reserve_state = mode; the module GETs the master list and picks
+-- an idle pool instance whose parent_uuid is this server's uuid --
+-- preferring one already on that bg_type (map already loaded), else
+-- ANY idle instance, retyping it in the master with one POST
+-- (status=queueing + bg_type/map/mode; the register token comes from
+-- MASTERSERVER_REGISTER_TOKEN) -- and hands the address to C++ via
+-- set_bg_reserve_ip/port/id + set_bg_reserve_go(1). The instance
+-- loads the assigned mode/map during the queue countdown. No idle
+-- instance: set_bg_reserve_failed(1) and C++ retries every 10s (the
+-- queue waits instead of dissolving). bg_release_id hands a reserved
+-- instance back when its queue dissolves (POST status=idle, clear the
+-- var). The original queue-end channel (bg_redirect_state) is still
+-- answered the same way so an older C++ binary keeps working. C++
+-- clears each state once answered; the _reserving/_assigning/
+-- _releasing guards cover the window between answer and clear, and a
+-- request the module never answers auto-fails in C++ after 15s.
 --
 -- INSTANCE (instanceId > 0): polls the master list every 5s for its own
--- entry (by instance_id). On status queueing it arms the match start
--- (set_bg_redirect_armed(1)) and records the world's address
--- (parent_uuid lookup) in set_bg_world_ip/port. It polls
+-- entry (by instance_id). On status queueing it copies the assigned
+-- mode/map from its master entry into set_bg_assign_mode/map (C++
+-- preloads that battleground, so a retyped pool instance is never
+-- stuck on its startup type), arms the match start
+-- (set_bg_redirect_armed(1)), and records the world's address
+-- (parent_uuid lookup) in set_bg_world_ip/port. If the world releases
+-- it (status back to idle with no match), it disarms. It polls
 -- get_bg_match_active()/get_bg_match_starting() to flip the master
 -- status: queueing -> in_progress when the match starts, in_progress ->
 -- idle when it ends, queueing -> idle when the assignment expires with
@@ -38,6 +50,28 @@ local Module = BaseModule:extend()
 
 -- Battleground mode ids (game.h): CTF 7, KOTH 17, TFF 18.
 local MODE_BG_TYPE = { [7] = "ctf", [17] = "koth", [18] = "tff" }
+local BG_TYPE_MODE = { ctf = 7, koth = 17, tff = 18 }
+-- One map per mode today; the assignment carries the map through the
+-- master entry, so a second map per mode only needs the queue to name
+-- it -- the pool/instance side already loads whatever it is assigned.
+local MODE_BG_MAP = { [7] = "ctf_twinkeeps_b1", [17] = "koth_riverbend_b1", [18] = "tff_craterbattlefield_b1" }
+
+-- Pick an idle pool instance for bgtype from a master list: oldest
+-- idle instance already on that type first (its map is loaded), else
+-- the oldest idle instance of any type (it gets retyped by the
+-- assignment POST and preloads the assigned map). Only instances
+-- parented to this world count. Pure function of the list so the
+-- load-balancing test harness can drive it directly.
+local function pickInstance(list, ownUuid, bgtype)
+    local fallback = nil
+    for _, e in ipairs(list) do
+        if e.instance_id and e.status == "idle" and e.parent_uuid == ownUuid then
+            if e.bg_type == bgtype then return e end
+            if not fallback then fallback = e end
+        end
+    end
+    return fallback
+end
 
 function Module:load(config)
     config = config or {}
@@ -46,7 +80,9 @@ function Module:load(config)
     self._instanceId = tonumber(config.instanceId) or 0
     self._token = os.getenv("MASTERSERVER_REGISTER_TOKEN") or ""
     self._port = tonumber(self.serverHandle:getPort()) or 0
-    self._assigning = false -- world: an answer is out, waiting for C++ to clear the state
+    self._assigning = false -- world: a legacy redirect answer is out, waiting for C++ to clear the state
+    self._reserving = false -- world: a reservation answer is out
+    self._releasing = false -- world: a release POST is in flight
     self._armed = false    -- instance: this module armed the match start
     self._inMatch = false  -- instance: a match is active on this instance
     if self._token == "" then
@@ -95,8 +131,10 @@ end
 -- POST a status change for one master entry (refresh path: only the
 -- provided fields change). cb(true) on HTTP 200/201, cb(false, err) on failure.
 -- Logs failures; callers log success in their callback.
-function Module:setStatus(entry, status, cb)
-    local body = json.stringify({ ip = tostring(entry.ip), port = tonumber(entry.port), status = status })
+function Module:setStatus(entry, status, cb, fields)
+    local payload = { ip = tostring(entry.ip), port = tonumber(entry.port), status = status }
+    if fields then for k, v in pairs(fields) do payload[k] = v end end
+    local body = json.stringify(payload)
     local req = http.request({
         host = self.masterHost,
         port = self.masterPort,
@@ -258,30 +296,21 @@ function Module:applyResult(result)
     req:done(body)
 end
 
--- WORLD: answer a queue end (state = queued mode) with an instance.
-function Module:worldTick()
-    -- Step E: claim pending match results every 15s (independent of
-    -- the queue state, so banking is not gated on a queue forming).
-    self._resultTicks = (self._resultTicks or 0) + 1
-    if self._resultTicks >= 15 then
-        self._resultTicks = 0
-        self:claimResults()
-    end
-    local state = native.get_bg_redirect_state()
-    if state == 0 then self._assigning = false; return end
-    if self._assigning then return end
-    self._assigning = true
-    local mode = state
+-- WORLD: assign a pool instance to a mode. cb(pick) with the master
+-- entry on success (already POSTed queueing + bg_type/map/mode, so the
+-- instance sees its assignment on its next poll), cb(nil) when no
+-- instance is idle or the master cannot be reached/reserved.
+function Module:assignInstance(mode, cb)
     local bgtype = MODE_BG_TYPE[mode]
     if not bgtype then
-        self.serverHandle:printError(("[bginstances] unknown queue mode %d, dissolving queue"):format(mode))
-        native.set_bg_redirect_failed(1)
+        self.serverHandle:printError(("[bginstances] unknown queue mode %d"):format(mode))
+        cb(nil)
         return
     end
     self:getList(function(list, err)
         if not list then
             self.serverHandle:printError(("[bginstances] master list failed: %s"):format(tostring(err)))
-            native.set_bg_redirect_failed(1)
+            cb(nil)
             return
         end
         local own = nil
@@ -290,34 +319,109 @@ function Module:worldTick()
         end
         if not own then
             self.serverHandle:printError("[bginstances] own server not in master list, cannot pick an instance")
-            native.set_bg_redirect_failed(1)
+            cb(nil)
             return
         end
-        -- Oldest first: the master list is in registration order, so the
-        -- first idle instance of this type under this world wins.
-        local pick = nil
-        for _, e in ipairs(list) do
-            if e.bg_type == bgtype and e.status == "idle" and e.parent_uuid == own.uuid then
-                pick = e break
-            end
-        end
+        local pick = pickInstance(list, own.uuid, bgtype)
         if not pick then
-            self.serverHandle:print(("[bginstances] no idle %s instance for mode %d"):format(bgtype, mode))
-            native.set_bg_redirect_failed(1)
+            self.serverHandle:print(("[bginstances] no idle instance for mode %d (%s); queue keeps waiting"):format(mode, bgtype))
+            cb(nil)
             return
         end
+        -- One POST reserves AND retypes: status queueing plus the
+        -- assigned bg_type/map/mode. The instance reads the assignment
+        -- off its own master entry and preloads that battleground.
         self:setStatus(pick, "queueing", function(ok, err2)
             if not ok then
                 self.serverHandle:printError(("[bginstances] could not reserve instance %d: %s"):format(tonumber(pick.instance_id), tostring(err2)))
-                native.set_bg_redirect_failed(1)
+                cb(nil)
                 return
             end
+            self.serverHandle:print(("[bginstances] mode %d (%s) -> instance %d (%s:%d)%s"):format(
+                mode, bgtype, tonumber(pick.instance_id), tostring(pick.ip), tonumber(pick.port),
+                pick.bg_type == bgtype and "" or (" (retyped from " .. tostring(pick.bg_type) .. ")")))
+            cb(pick)
+        end, { bg_type = bgtype, map = MODE_BG_MAP[mode], mode = bgtype })
+    end)
+end
+
+-- WORLD: hand a reserved instance back to the pool (its queue
+-- dissolved). Only a queueing entry is idled -- never an in_progress
+-- match. Clears bg_release_id when done; on a failed POST it leaves
+-- the var set and retries next tick (C++ drops it after 15s, and the
+-- instance arm expiry is the final backstop).
+function Module:releaseInstance(id)
+    self:getList(function(list, err)
+        if not list then
+            self.serverHandle:printError(("[bginstances] release %d: master list failed: %s"):format(id, tostring(err)))
+            self._releasing = false
+            return
+        end
+        local entry = nil
+        for _, e in ipairs(list) do
+            if tonumber(e.instance_id) == id then entry = e break end
+        end
+        if not entry or entry.status ~= "queueing" then
+            native.set_bg_release_id(0)
+            self._releasing = false
+            return
+        end
+        self:setStatus(entry, "idle", function(ok, err2)
+            if ok then
+                self.serverHandle:print(("[bginstances] released instance %d back to the pool"):format(id))
+                native.set_bg_release_id(0)
+            else
+                self.serverHandle:printError(("[bginstances] release instance %d failed: %s"):format(id, tostring(err2)))
+            end
+            self._releasing = false
+        end)
+    end)
+end
+
+-- WORLD: answer the C++ channels (release, reserve, legacy redirect).
+function Module:worldTick()
+    -- Step E: claim pending match results every 15s (independent of
+    -- the queue state, so banking is not gated on a queue forming).
+    self._resultTicks = (self._resultTicks or 0) + 1
+    if self._resultTicks >= 15 then
+        self._resultTicks = 0
+        self:claimResults()
+    end
+    local releaseId = native.get_bg_release_id()
+    if releaseId ~= 0 and not self._releasing then
+        self._releasing = true
+        self:releaseInstance(releaseId)
+    end
+    local reserveState = native.get_bg_reserve_state()
+    if reserveState == 0 then
+        self._reserving = false
+    elseif not self._reserving then
+        self._reserving = true
+        self:assignInstance(reserveState, function(pick)
+            if pick then
+                native.set_bg_reserve_ip(tostring(pick.ip))
+                native.set_bg_reserve_port(tonumber(pick.port))
+                native.set_bg_reserve_id(tonumber(pick.instance_id))
+                native.set_bg_reserve_go(1)
+            else
+                native.set_bg_reserve_failed(1)
+            end
+        end)
+    end
+    -- Legacy queue-end channel (pre-load-balancing C++): same pick.
+    local state = native.get_bg_redirect_state()
+    if state == 0 then self._assigning = false; return end
+    if self._assigning then return end
+    self._assigning = true
+    self:assignInstance(state, function(pick)
+        if pick then
             native.set_bg_redirect_ip(tostring(pick.ip))
             native.set_bg_redirect_port(tonumber(pick.port))
             native.set_bg_redirect_id(tonumber(pick.instance_id))
             native.set_bg_redirect_go(1)
-            self.serverHandle:print(("[bginstances] queue mode %d -> instance %d (%s:%d)"):format(mode, tonumber(pick.instance_id), tostring(pick.ip), tonumber(pick.port)))
-        end)
+        else
+            native.set_bg_redirect_failed(1)
+        end
     end)
 end
 
@@ -351,6 +455,11 @@ function Module:instanceTick()
             self._inMatch = false
             self:setStatusLogged(me, "idle", "match ended, status idle")
         elseif me.status == "queueing" and not self._armed and not active and not starting then
+            -- Copy the assignment off our master entry: C++ preloads
+            -- this mode/map during the queue countdown.
+            local assignMode = BG_TYPE_MODE[me.bg_type] or 0
+            native.set_bg_assign_mode(assignMode)
+            native.set_bg_assign_map(tostring(me.map or MODE_BG_MAP[assignMode] or ""))
             local world = nil
             for _, e in ipairs(list) do
                 if e.uuid == me.parent_uuid then world = e break end
@@ -363,7 +472,22 @@ function Module:instanceTick()
             end
             native.set_bg_redirect_armed(1)
             self._armed = true
-            self.serverHandle:print("[bginstances] armed for queueing assignment")
+            self.serverHandle:print(("[bginstances] armed for queueing assignment (%s on %s)"):format(
+                tostring(me.bg_type), tostring(me.map or MODE_BG_MAP[assignMode] or "?")))
+        elseif me.status == "queueing" and self._armed and armed and not active and not starting then
+            -- Still reserved: keep the assignment vars current (the
+            -- world may have retyped us after we armed).
+            local assignMode = BG_TYPE_MODE[me.bg_type] or 0
+            native.set_bg_assign_mode(assignMode)
+            native.set_bg_assign_map(tostring(me.map or MODE_BG_MAP[assignMode] or ""))
+        elseif me.status == "idle" and self._armed and not active and not starting then
+            -- The world released us (queue dissolved): disarm so no
+            -- stray connect can start a match nobody queued for.
+            self._armed = false
+            native.set_bg_redirect_armed(0)
+            native.set_bg_assign_mode(0)
+            native.set_bg_assign_map("")
+            self.serverHandle:print("[bginstances] released by the world, disarmed")
         elseif self._armed and not armed and not active and not starting then
             -- C++ cleared the arm with no match starting: the assignment
             -- expired (no players arrived in 60s). Give the slot back.
@@ -376,5 +500,7 @@ function Module:instanceTick()
         end
     end)
 end
+
+Module._pickInstance = pickInstance -- load-balancing test hook (pure pick)
 
 return Module

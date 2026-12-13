@@ -19,22 +19,22 @@ namespace game
     // 0 = inactive), queue mode, prev map/mode for the Abbott return spawn.
     int bgqueue_until = 0, bgqueue_mode = 0, bgstart_until = 0, bgprevmode = 0;
     // Battlegrounds (v0.1.41): Cancel button state. cancel_sent blocks
-    // double-sends for the current queue (re-armed by N_BG_QUEUE);
-    // cursorfreed tracks that this client freed the cursor for the
-    // button, so queue end restores the grab exactly once.
+    // double-sends for the current queue (re-armed by N_BG_QUEUE).
     bool bgqueue_cancel_sent = false;
-    static bool bgqueue_cursorfreed = false;
-    // FIX (queue mouse, Nov 14): true while a battleground queue is
-    // active. The engine uses it to stop re-grabbing the mouse (and
-    // re-enabling relative mode, which warps the cursor to center) on
-    // window focus gain while the queue overlay has freed the cursor.
-    // Phase 4: also true while a Lua HUD frame is active with no panel
-    // open (ui_frame::hud_free_cursor) — the freed-OS-cursor HUD frees
-    // the cursor the same way, so the focus-gain handler must not
-    // re-grab it there either. The SDL motion handler drives the
-    // virtual cursor from the absolute pointer position while this
-    // holds (see main.cpp).
-    bool freezecursor() { return bgqueue_until > lastmillis || ui_frame::hud_free_cursor(); }
+    // FIX (queue mouse, Dec 13): the battleground queue no longer
+    // frees the OS cursor. Freeing it showed the native pointer
+    // alongside the in-game RPG cursor, starting from a different
+    // spot, so clicks landed where the other pointer was and nothing
+    // could be clicked reliably. The queue overlay's Cancel button
+    // now hit-tests the in-game cursor like every other RPG click,
+    // and the mouse stays grabbed (relative mode, OS pointer hidden)
+    // for the whole queue. freezecursor() is therefore only the
+    // Phase 4 freed-OS-cursor HUD condition: while a Lua HUD frame
+    // is active with no panel open (ui_frame::hud_free_cursor), the
+    // focus-gain handler must not re-grab the cursor, and the SDL
+    // motion handler drives the virtual cursor from the absolute
+    // pointer position (see main.cpp).
+    bool freezecursor() { return ui_frame::hud_free_cursor(); }
     string bgprevmap;
     int respawnent = -1;
     int lasthit = 0, lastspawnattempt = 0;
@@ -5476,7 +5476,7 @@ namespace game
     // the client is in the match anyway — leaving a match is separate
     // work, out of scope.
     // Shared queue-cancel core (FIX, queue mouse, Nov 14): the state
-    // reset + input restore + N_BG_CANCEL send, used by both the Cancel
+    // reset + N_BG_CANCEL send, used by both the Cancel
     // button click (which first checks the mouse is over the button)
     // and the Escape key (which cancels unconditionally). Returns true
     // if a live queue was cancelled.
@@ -5485,7 +5485,6 @@ namespace game
         if(bgqueue_until <= lastmillis || bgqueue_cancel_sent) return false;
         bgqueue_cancel_sent = true;
         bgqueue_until = 0; bgqueue_mode = 0;
-        if(bgqueue_cursorfreed) { bgqueue_cursorfreed = false; grabinput = true; inputgrab(true); }
         addmsg(N_BG_CANCEL, "r");
         return true;
     }
@@ -5494,8 +5493,13 @@ namespace game
     bool bgqueuecancelclick()
     {
         if(bgqueue_until <= lastmillis || bgqueue_cancel_sent) return false;
-        int mx = 0, my = 0;
-        SDL_GetMouseState(&mx, &my);
+        // Dec 13: hit-test the in-game RPG cursor (screen px, same
+        // space drawrpgcursor draws in), not SDL_GetMouseState: the
+        // OS pointer stays hidden/grabbed during the queue, so the
+        // in-game cursor is the only pointer and the one the player
+        // aims with.
+        float mx = 0, my = 0;
+        rpg::cursorget(mx, my);
         int ww = 0, hh = 0;
         if(screen) SDL_GetWindowSize(screen, &ww, &hh);
         if(!ww || !hh) return false;
@@ -5570,12 +5574,9 @@ namespace game
         // the server's N_BG_QUEUE / N_BG_START receipt time.
         if(bgqueue_until > lastmillis)
         {
-            // The button needs a real cursor: free input while queued
-            // (mouse-look pauses for the 45s; WASD still moves). The
-            // engine re-grabs on window focus gain, so re-assert every
-            // frame; the else-branch below restores on queue end.
-            if(grabinput) { grabinput = false; inputgrab(false); }
-            bgqueue_cursorfreed = true;
+            // Dec 13: the mouse stays grabbed while queued; the
+            // in-game RPG cursor is the only pointer and clicks the
+            // Cancel button (bgqueuecancelclick hit-tests it).
             float X = w*hudvirtualheight(h)/h;
             int secs = (bgqueue_until - lastmillis + 999)/1000;
             // v0.1.41 prep (Ed, Oct 31): the overlay reads as off-center in
@@ -5616,7 +5617,7 @@ namespace game
             bgcancelrect(X, bx, by, bw, bh);
             bool bgcancel_hover = false;
             {
-                int hmx = 0, hmy = 0; SDL_GetMouseState(&hmx, &hmy);
+                float hmx = 0, hmy = 0; rpg::cursorget(hmx, hmy);
                 float hvx = hmx*hudvirtualheight(h)/h, hvy = hmy*hudvirtualheight(h)/h;
                 bgcancel_hover = hvx >= bx && hvx <= bx+bw && hvy >= by && hvy <= by+bh;
             }
@@ -5634,13 +5635,6 @@ namespace game
             text_bounds("CANCEL", btw, bth);
             draw_textx("CANCEL", X/2.0f, by + (bh + bth)/2.0f, 255, 255, 255, 255, TEXT_CENTER_UP|TEXT_SHADOW); // TEXT_CENTER_UP subtracts height, so the passed y is the text BOTTOM: (bh + bth)/2 centers it in the box (Ed, .46 note 1)
             settextscale(1.f); popfont();
-        }
-        else if(bgqueue_cursorfreed)
-        {
-            // Queue ended (ack, changemap, or timer expiry): hand the
-            // mouse back exactly as it was.
-            bgqueue_cursorfreed = false;
-            grabinput = true; inputgrab(true);
         }
         if(bgstart_until > lastmillis)
         {
