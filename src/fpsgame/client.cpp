@@ -5048,6 +5048,21 @@ namespace game
                 s->respawn(gamemode);
                 parsestate(s, p);
                 s->state = CS_ALIVE;
+                // Getting Started tutorial (Ed, Dec 13): a just-created
+                // character's first spawn in the RPG world opens the
+                // photo tutorial, unless the player checked "don't
+                // show again" on a previous character. Name match is
+                // the guard: respawns and battleground returns also
+                // arrive here, but closing the panel clears the
+                // pending name, so it fires once per new character.
+                if(s == player1 && gamemode == 16 && !strcmp(getclientmap(), "rpg_01"))
+                {
+                    extern int rpg_tutorial_dontshow;
+                    extern char *rpg_tutorial_pending;
+                    if(!rpg_tutorial_dontshow && rpg_tutorial_pending && rpg_tutorial_pending[0]
+                       && !strcmp(rpg_tutorial_pending, s->name))
+                        execute("lua_ui_frame_tutorial");
+                }
                 // Battlegrounds (v0.1.40): first spawn after a battleground
                 // return lands IN FRONT OF Lady Abbott in the RPG world
                 // (Ed, Oct 30). This handler is the real spawn path:
@@ -6191,6 +6206,16 @@ namespace game
                 getstring(cname, p);
                 getstring(ctag, p);
                 rpg::setclientclan(id, rank, cname, ctag);
+                break;
+            }
+            case N_RPG_NAMEPLATE: // nameplate clan line (Dec 13): clientnum, clan name ("" = none)
+            {
+                int cn = getint(p);
+                string cname;
+                getstring(cname, p);
+                filtertext(cname, cname);
+                fpsent *d = getclient(cn);
+                if(d) copystring(d->clanname, cname);
                 break;
             }
             case N_RPG_SOCSYNC: // social window v1 (.148): chunked data sync

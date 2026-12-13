@@ -866,6 +866,11 @@ enum
     // ticket id, display-only text. Server bridges to the VPS GM
     // service on localhost; Discord token never reaches a client.
     N_RPG_GM,
+    // Nameplates (protocol 283, Dec 13, Ed): s->c clan name for one
+    // client (clientnum, clan name string; "" = no clan), so every
+    // client can draw "<name>\n<clan>" over other players. Appended
+    // last so no existing wire value moves.
+    N_RPG_NAMEPLATE,
     NUMSV
 };
 
@@ -925,6 +930,7 @@ static const int msgsizes[] =               // size inclusive message token, 0 f
     N_RPG_QABANDON, 2,
     N_RPG_CHAT, 0,
     N_RPG_GM, 0,
+    N_RPG_NAMEPLATE, 0,
     -1
 };
 
@@ -943,7 +949,7 @@ static const int msgsizes[] =               // size inclusive message token, 0 f
 // rpg_autoconnect migrates a saved tailnet mastername to this default.
 #define RR_MASTER_HOST "135.126.196.208"
 
-#define PROTOCOL_VERSION 282            // bump when protocol changes (282: GM support N_RPG_GM ticket chat, Dec 12; 281: Chat Phase B typed N_RPG_CHAT + SOC_CLANRESULT clan-create result, Dec 12; 280: account login reusing N_RPG_LOGIN/LOGINOK/LOGINFAIL, online-only characters owned by acct:<user>, Dec 12; 279: quest pools + abandon — N_RPG_QUEST grew a pool int, N_RPG_QABANDON added, Dec 11; 278: battleground instances, Dec 8; an old client refuses a newer server at N_SERVINFO, and the dedicated server must be rebuilt for it)
+#define PROTOCOL_VERSION 283            // bump when protocol changes (283: nameplate clan sync N_RPG_NAMEPLATE, Dec 13; 282: GM support N_RPG_GM ticket chat, Dec 12; 281: Chat Phase B typed N_RPG_CHAT + SOC_CLANRESULT clan-create result, Dec 12; 280: account login reusing N_RPG_LOGIN/LOGINOK/LOGINFAIL, online-only characters owned by acct:<user>, Dec 12; 279: quest pools + abandon — N_RPG_QUEST grew a pool int, N_RPG_QABANDON added, Dec 11; 278: battleground instances, Dec 8; an old client refuses a newer server at N_SERVINFO, and the dedicated server must be rebuilt for it)
 #define DEMO_VERSION 1                  // bump when demo format changes
 #define DEMO_MAGIC "REVREV_DEMO"
 
@@ -1216,6 +1222,7 @@ struct fpsent : dynent, fpsstate
     
     int follow;
     string name, team, info;
+    string clanname; // nameplate clan line (Dec 13, Ed): synced per client via N_RPG_NAMEPLATE, "" = no clan
     int ownernum, lastnode;
 
     vec muzzle;
@@ -1243,7 +1250,7 @@ struct fpsent : dynent, fpsstate
         muzzle(-1, -1, -1),
         pvpglowpos(-1, -1, -1)
     {
-        name[0] = team[0] = info[0] = 0;
+        name[0] = team[0] = info[0] = clanname[0] = 0;
         respawn(0);
     }
     ~fpsent()

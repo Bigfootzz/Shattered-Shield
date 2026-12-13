@@ -348,6 +348,7 @@ namespace server
         int chatcount, chatwindow, chatmuteduntil; // Chat Phase B server flood mute (totalmillis window/deadline)
         int botgeneration; // MMO ambient fix (Nov 28): bot-slot generation, stamped fresh by aiman::getFreeSlot on every addai; ambient records match on (clientnum, generation) so a recycled slot never binds to a stale record
         string name, team, mapvote;
+        string clanname; // nameplate clan line cache (Dec 13): last clan name broadcast via N_RPG_NAMEPLATE, "" = none
         int modevote;
         int privilege;
         int connectionState;
@@ -463,7 +464,7 @@ namespace server
 
         void reset()
         {
-            name[0] = team[0] = 0;
+            name[0] = team[0] = clanname[0] = 0;
             privilege = PRIV_NONE;
             connectionState = CONNECTION_STATE_NONE;
             clientid[0] = '\0'; // no client id until N_RPG_HELLO / N_RPG_LOGIN arrives
@@ -1114,6 +1115,15 @@ namespace server
         cname[0] = ctag[0] = '\0';
         if(id > 0) rpg::clan_info(id, cname, ctag, NULL);
         sendf(cq->clientnum, 1, "ri3ss", N_RPG_CLAN, id, rank, cname, ctag);
+        // Nameplates (Dec 13, Ed): everyone else needs this client's
+        // clan name for the second line over their head. Broadcast
+        // only on change (rpg_syncclan also rides every inventory
+        // sync); clientinfo.clanname is the cache.
+        if(strcmp(cq->clanname, cname))
+        {
+            copystring(cq->clanname, cname);
+            sendf(-1, 1, "riis", N_RPG_NAMEPLATE, cq->clientnum, cname);
+        }
     }
     static void rpg_clan_broadcast(int clan_id, const char *line, clientinfo *except = NULL)
     {
@@ -1808,12 +1818,10 @@ namespace server
         }
         else conoutf("rpg: gm bridge unacked queue FULL, ticket from %s not retryable", cq->account);
         bool queued = rpg_gm_sock == ENET_SOCKET_NULL;
-        // Immediate visible confirmation (Dec 12): player must see the
-        // submit landed even before GM Jarvis replies with a ticket #.
-        if(!queued) sendf(cq->clientnum, 1, "ri3s", N_RPG_GM, 4, ticket,
-                         kind == 1 ? "Bug report received. GM Jarvis is filing your ticket now."
-                         : kind == 2 ? "Closing your ticket..."
-                                   : "Message received. GM Jarvis is on it.");
+        // No immediate auto-ack (Ed Dec 13): GM Jarvis replies
+        // instantly, so a "Message received" line before every reply
+        // was pure fluff. The offline/queued notice below stays --
+        // that one tells the player something they don't know.
         rpg_gm_sendline(j);
         conoutf("rpg: gm ticket from %s/%s kind=%d queued=%d", cq->account, cq->name, kind, queued ? 1 : 0);
         if(queued) sendf(cq->clientnum, 1, "ri3s", N_RPG_GM, 4, ticket,
@@ -10178,6 +10186,10 @@ namespace server
             if(other == ci) continue;
             const char *path = rpg::equippedvwep(other->name);
             sendf(ci->clientnum, 1, "riis", N_RPG_VWEP, other->clientnum, path ? path : "");
+            // Nameplates (Dec 13): the newcomer learns everyone
+            // else's clan name (their own went out via rpg_syncclan
+            // in rpg_syncinv above).
+            if(other->clanname[0]) sendf(ci->clientnum, 1, "riis", N_RPG_NAMEPLATE, other->clientnum, other->clanname);
             static const int aslots[6] = { rpg::SLOT_HEAD, rpg::SLOT_TORSO, rpg::SLOT_LEGS, rpg::SLOT_FEET, rpg::SLOT_CAPE, rpg::SLOT_SHOULDER };
             loopj(6)
             {

@@ -2613,7 +2613,14 @@ namespace game
         if(ok)
         {
             if(rpg_create_pending_name[0])
+            {
                 rpg::charcreate(rpg_create_pending_name, rpg_create_pending_arch, rpg_create_pending_model);
+                // Arm the Getting Started tutorial for this new
+                // character's first load (Ed, Dec 13). writecfg so a
+                // crash before first entry doesn't lose it.
+                setsvar("rpg_tutorial_pending", rpg_create_pending_name);
+                execute("writecfg");
+            }
             rpg_create_pending_name[0] = '\0'; rpg_create_pending_arch[0] = '\0'; rpg_create_pending_model[0] = '\0';
             execute("rpg_charlist; showgui characters");
         }
@@ -3401,6 +3408,14 @@ namespace game
     // WoW chat Phase 2 (Nov 23): substring filter — a line containing this
     // text is blocked from all tabs. Empty = no filtering. Persists.
     SVARP(rpg_chatfilter, "");
+    // Getting Started tutorial (Ed, Dec 13): rpg_tutorial_pending
+    // holds the name of a just-created character awaiting its first
+    // load into the world; the spawn handler (client.cpp) opens the
+    // tutorial for that character unless rpg_tutorial_dontshow (the
+    // panel's checkbox) is set. Both persist in config.cfg, so the
+    // checkbox applies to the next new character on this PC.
+    VARP(rpg_tutorial_dontshow, 0, 0, 1);
+    SVARP(rpg_tutorial_pending, "");
 
     // Tab ids live in game.h (shared with the slash parser, client.cpp).
     // WoW chat Phase 2 (Nov 23): millis = lastmillis at arrival (fade age),

@@ -80,6 +80,12 @@ namespace lua_ui
     // rpgcraft definition stays intact.
     bool open_frame_craft();
 
+    // Dec 13: the Getting Started tutorial panel
+    // (data/lua/ui/tutorial_frame.lua). Fired on a new character's
+    // first spawn in rpg_01 (client.cpp N_SPAWNSTATE); also open
+    // manually with lua_ui_frame_tutorial.
+    bool open_frame_tutorial();
+
     // Phase 4 — list the loaded add-ons (lua_ui_addons).
     void list_addons();
 

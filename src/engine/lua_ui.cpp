@@ -74,6 +74,7 @@ namespace lua_ui
     static bool shop_script_loaded = false;      // data/lua/ui/shop_frame.lua (Dec 11)
     static bool clan_script_loaded = false;      // data/lua/ui/clan_frame.lua (Dec 11)
     static bool craft_script_loaded = false;     // data/lua/ui/craft_frame.lua (Dec 11)
+    static bool tutorial_script_loaded = false;  // data/lua/ui/tutorial_frame.lua (Dec 13)
     static bool theme_script_loaded = false;  // data/lua/ui/theme.lua (Godot item 11)
     static bool addons_loaded = false;        // data/addons/*/ (Phase 4)
 
@@ -1802,6 +1803,25 @@ namespace lua_ui
         return true;
     }
 
+    // Dec 13: open the Getting Started tutorial panel
+    // (data/lua/ui/tutorial_frame.lua), photo pages for a new
+    // character's first load. No toggle: the spawn trigger and the
+    // console command both always open at page 1.
+    bool open_frame_tutorial()
+    {
+        ScopedHardwareEvent hwe;
+        if(!init()) { conoutf(CON_ERROR, "lua_ui: could not create Lua state"); return false; }
+        if(!ensure_script("data/lua/ui/theme.lua", theme_script_loaded)) return false;
+        if(!ensure_script("data/lua/ui/tutorial_frame.lua", tutorial_script_loaded)) return false;
+        if(!run_global("open_frame_tutorial"))
+        {
+            conoutf(CON_ERROR, "lua_ui: open_frame_tutorial not defined in tutorial_frame.lua");
+            return false;
+        }
+        emit_panel_event("panel_opened", "LuaTutorialPanel");
+        return true;
+    }
+
     void list_addons()
     {
         if(!init()) return;
@@ -1898,6 +1918,7 @@ ICOMMAND(lua_ui_frame_shop_pvp, "", (), lua_ui::open_frame_shop(true));
 ICOMMAND(lua_ui_frame_clancontrol, "", (), lua_ui::open_frame_clancontrol());
 ICOMMAND(lua_ui_frame_claninfo, "", (), lua_ui::open_frame_claninfo());
 ICOMMAND(lua_ui_frame_craft, "", (), lua_ui::open_frame_craft());
+ICOMMAND(lua_ui_frame_tutorial, "", (), lua_ui::open_frame_tutorial());
 ICOMMAND(lua_ui_addons, "", (), lua_ui::list_addons());
 ICOMMAND(lua_ui_call, "s", (char *name), lua_ui::call(name));
 ICOMMAND(lua_ui_sandbox, "s", (char *file), lua_ui::run_test_script(file));

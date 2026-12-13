@@ -28,6 +28,26 @@ namespace game
     static const int allplayermodels = 0;
 #endif
     VARP(hidedead, 0, 0, 1);
+    // Nameplates (Dec 13, Ed): character name on one line, clan name
+    // under it, over every player's head (own included). V key and
+    // Options > Graphics toggle it; off = no one's plate shows.
+    // Persisted via VARP (config.cfg), default on.
+    VARP(rpgnameplates, 0, 1, 1);
+
+    // One nameplate: name line above, clan line (gold, slightly
+    // smaller) under it, both over the head. clan "" = name only,
+    // at the stock height.
+    static void rpg_drawnameplate(fpsent *d, const char *name, const char *clan, int namecolor)
+    {
+        if(!rpgnameplates) return;
+        vec pos = d->abovehead();
+        if(clan && clan[0])
+        {
+            particle_textcopy(vec(pos).add(vec(0, 0, 7)), name, PART_TEXT, 1, namecolor, 2.0f);
+            particle_textcopy(pos, clan, PART_TEXT, 1, 0xFFD700, 1.6f);
+        }
+        else particle_textcopy(pos, name, PART_TEXT, 1, namecolor, 2.0f);
+    }
 
     vector<fpsent *> ragdolls;
 
@@ -449,6 +469,11 @@ namespace game
         // clients, so other players and bots render their armor too.
         // Boot paths must outlive the loop: modelattach keeps the pointer.
         hiddenplayermeshes = 0;
+        // Boot path buffers live in THIS scope, not the if block below:
+        // modelattach keeps the raw pointer and renderclient runs after
+        // the block closes (Dec 13 crash suspect: dangling bootl/bootr
+        // handed loadmodel() garbage stack bytes every frame).
+        string bootl, bootr;
         if(rpg::mapactive(getclientmap()))
         {
             static const struct { int slot; const char *tag; int hidden; } armorslots[] =
@@ -459,7 +484,6 @@ namespace game
                 { rpg::SLOT_FEET,  "tag_boot_l", 8 },
                 { rpg::SLOT_FEET,  "tag_boot_r", 8 },
             };
-            string bootl, bootr;
             loopi(sizeof(armorslots)/sizeof(armorslots[0]))
             {
                 const char *path = rpg::armorfor(d->clientnum, armorslots[i].slot);
@@ -757,7 +781,7 @@ namespace game
             renderplayer(d, getplayermodelinfo(d), team, 1, mainpass);
             copystring(d->info, colorname(d));
             if (d->isInfected()) concatstring(d->info, "  infected");
-            if(d->state!=CS_DEAD && d->ai.type != ai::AI_TYPE_MONSTER) particle_text(d->abovehead(), d->info, PART_TEXT, 1, team ? (team==1 ? 0x6496FF : 0xFF4B19) : 0x1EC850, 2.0f);
+            if(d->state!=CS_DEAD && d->ai.type != ai::AI_TYPE_MONSTER) rpg_drawnameplate(d, d->info, d->clanname, team ? (team==1 ? 0x6496FF : 0xFF4B19) : 0x1EC850);
             // Step 4 (Dec 3, 2026): edit-mode mob labels. Monsters get no
             // name label in play; in edit mode label them "<type> #<nearest
             // spawn>" so Ed can tell them apart and see which spawn point
@@ -798,6 +822,17 @@ namespace game
         // "untextured" or "missing skin". Render fully opaque on RPG maps.
         float playerfade = (rpg::mapactive(getclientmap()) || player1->state==CS_DEAD) ? 1 : 0.3;
         if(isthirdperson() && !followingplayer() && (player1->state!=CS_DEAD || !hidedead)) renderplayer(player1, getplayermodelinfo(player1), (teamskins || m_teammode) && !player1->isInfected() ? 1 : 0, playerfade, mainpass);
+        // Own nameplate (Dec 13, Ed): same two lines over your own
+        // head on RPG maps. Clan comes from the authoritative own-
+        // clan cache (N_RPG_CLAN), falling back to the nameplate
+        // sync copy. V / Graphics toggle hides it with everyone
+        // else's (rpg_drawnameplate checks rpgnameplates).
+        if(mainpass && player1->state!=CS_DEAD && rpg::mapactive(getclientmap()))
+        {
+            int cid, crank; string cname, ctag;
+            const char *clan = rpg::getclientclan(cid, crank, cname, ctag) ? cname : player1->clanname;
+            rpg_drawnameplate(player1, colorname(player1), clan, 0x1EC850);
+        }
         // --- RPG: Shattered Shield quest chain v1 (additive) ---
         // NPC quest givers are static data (src/rpg), not entities: idle each
         // one's model at its map position on RPG maps only. NULL light gets

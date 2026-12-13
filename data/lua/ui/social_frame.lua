@@ -826,10 +826,15 @@ function refresh_social()
             resultOk = C_Social.GetClanResultOk()
         end
         if result ~= "" then
+            W.cResult:SetVisible(true)
             center_text(W.cResult, cp,
                 (resultOk == 1 and "\f0" or "\f3") .. result, 0.72, y)
         else
+            -- Hide, don't just blank: a visible unanchored frame
+            -- defaults to pane-centered and overlaps the form rows
+            -- (Dec 13 LuaSocialPane1 overlapping-children error).
             W.cResult:SetText("")
+            W.cResult:SetVisible(false)
         end
     else
         local wp = panes[2]

@@ -1,5 +1,6 @@
-Shattered Shield v0.1.195-test is out!
-Battlegrounds now load their own maps instead of dropping you at the village player start.
-Your character arrives in battlegrounds with level, gear and inventory intact.
-Queue mouse fixed: one cursor while queued, and clicks land where it points.
-Battleground queues now load-balance: a server is picked and loaded for your game mode.
+Shattered Shield v0.1.196-test is out!
+New characters now get a Getting Started tutorial on first load: move, orbs and action bar, map icons, quests and panels. Flip through it, X to close, or check Don't show again.
+Nameplates: your name and clan show over your head. Press V or use Options > Graphics to toggle all nameplates on or off.
+Fixed a crash suspect: boot armor paths could point at dead memory every frame.
+Fixed the Social clan tab layout error.
+GM Jarvis no longer sends a "message received" line before every reply.
