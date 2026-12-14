@@ -34,19 +34,26 @@ namespace game
     // Persisted via VARP (config.cfg), default on.
     VARP(rpgnameplates, 0, 1, 1);
 
-    // One nameplate: name line above, clan line (gold, slightly
-    // smaller) under it, both over the head. clan "" = name only,
-    // at the stock height.
+    // One nameplate (Dec 14, Ed): WoW-style, much smaller and with
+    // the lines tight together -- name above, <clan> under it, both
+    // in the same color. Blue for everyone in the RPG world and for
+    // your own battleground team; red only for the battleground
+    // opposition. clan "" = name only.
     static void rpg_drawnameplate(fpsent *d, const char *name, const char *clan, int namecolor)
     {
         if(!rpgnameplates) return;
+        bool opposition = rpg::bgmap(getclientmap()) && d != player1 &&
+            d->team[0] && player1->team[0] && strcmp(d->team, player1->team);
+        int color = opposition ? 0xFF4B19 :
+            (rpg::mapactive(getclientmap()) ? 0x6496FF : namecolor);
         vec pos = d->abovehead();
         if(clan && clan[0])
         {
-            particle_textcopy(vec(pos).add(vec(0, 0, 7)), name, PART_TEXT, 1, namecolor, 2.0f);
-            particle_textcopy(pos, clan, PART_TEXT, 1, 0xFFD700, 1.6f);
+            defformatstring(clanline)("<%s>", clan);
+            particle_textcopy(vec(pos).add(vec(0, 0, -0.7f)), name, PART_TEXT, 1, color, 0.9f);
+            particle_textcopy(vec(pos).add(vec(0, 0, -2.0f)), clanline, PART_TEXT, 1, color, 0.8f);
         }
-        else particle_textcopy(pos, name, PART_TEXT, 1, namecolor, 2.0f);
+        else particle_textcopy(vec(pos).add(vec(0, 0, -1.6f)), name, PART_TEXT, 1, color, 0.9f);
     }
 
     vector<fpsent *> ragdolls;
