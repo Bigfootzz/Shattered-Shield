@@ -117,11 +117,13 @@ namespace game
         bool rpgmap = rpg::mapactive(getincomingmapname());
         // Load-time fix (Nov 18, stdout.txt profiling): the armor preload
         // below used to queue EVERY item's attach (both sexes, all three
-        // classes) - 37 models, ~30s of the ~60s load. On the RPG world
-        // map (rpg_01) the player is solo and can only wear their own
+        // classes) - 37 models, ~30s of the ~60s load. Offline on the
+        // RPG world map (rpg_01) the player can only wear their own
         // class's armor, so preload only that class + the player's sex.
-        // Battleground maps keep the old behavior (bots wear random
-        // models), as does multiplayer or an unknown class.
+        // Online the world is a shared MMO map now (Dec 13, Ed:
+        // players visible), so multiplayer preloads every class/sex -
+        // another player's armor must not load synchronously on first
+        // sight. Battleground maps and unknown class do the same.
         bool bgmap = rpg::bgmap(getincomingmapname());
         const char *playerclass = NULL; // "Ranger"|"Warrior"|"Magi", NULL = unknown
         bool playermale = true;
@@ -156,7 +158,7 @@ namespace game
                 const rpg::itemdef &def = rpg::item(i);
                 // Armor attach (female default) and male variant (.132):
                 // boots split into _l/_r, same as the render code.
-                // When filterarmor is set (RPG world, solo, known class),
+                // When filterarmor is set (offline RPG world, known class),
                 // skip other classes' armor (armorclass gate) and preload
                 // only the player's sex variant; otherwise both variants.
                 if(filterarmor && def.armorclass && def.armorclass[0] && strcmp(def.armorclass, playerclass)) continue;
@@ -225,10 +227,14 @@ namespace game
             // selectable models, and their first rendered frame then loaded
             // those bodies + vweps synchronously and froze the RPG world
             // for ~10s at fill time. On RPG maps (rpg_01, krpg,
-            // ctf_twinkeeps_b1 — the whole queue flow), warm all selectable
-            // models at world entry so the cost lands on the loading screen
-            // (with progress) instead. FPS solo maps keep the old behavior.
-            if(i != playermodel && ((!multiplayer(false) && !rpgmap) || forceplayermodels || (!mdl->selectable && !allplayermodels) || (rpgmap && !bgmap))) continue;
+            // ctf_twinkeeps_b1), warm all selectable models at map entry
+            // so the cost lands on the loading screen (with progress)
+            // instead. This used to skip other models on the RPG world
+            // map because it was solo; since Dec 13 (Ed) the world is a
+            // shared MMO map with players visible, so their bodies must
+            // be warm too or the first player met freezes the frame.
+            // FPS solo maps keep the old behavior.
+            if(i != playermodel && ((!multiplayer(false) && !rpgmap) || forceplayermodels || (!mdl->selectable && !allplayermodels))) continue;
             diaglog("preloadplayermodel: model i=%d ffa='%s' vwep='%s'", i, mdl->ffa ? mdl->ffa : "", mdl->vwep ? mdl->vwep : "");
             if(m_teammode)
             {
@@ -759,23 +765,18 @@ namespace game
         startmodelbatches();
 
         fpsent *exclude = isthirdperson() ? NULL : followingplayer();
-        // Solo-world filter (Dec 7, Ed): the RPG world is solo -
-        // other players are visible only in dungeons or
-        // battlegrounds. True on the open world map (RPG mode, RPG
-        // map, not a battleground map). No dungeon map exists yet -
-        // rpg_01 is the only non-BG RPG map today - so when a
-        // dungeon map lands it must exempt itself here (e.g. an
-        // rpg::dungeonmap() check) or its party will be invisible.
-        bool soloworld = m_check(gamemode, M_RPG) && rpg::mapactive(getclientmap()) && !rpg::bgmap(getclientmap());
+        // Shared world (Dec 13, Ed, reversing the Dec 7 solo world):
+        // testers want a traditional MMO, so other players render on
+        // the RPG map too, nameplates included. The no-PvP rule
+        // outside battlegrounds is enforced server-side in dodamage()
+        // and by the targeting gates in client.cpp (players are never
+        // selectable targets in the world), not by hiding anyone here.
         loopv(players)
         {
             fpsent *d = players[i];
             if(d == player1 || d->state==CS_SPECTATOR || d->state==CS_SPAWNING || d->lifesequence < 0 || d == exclude || (d->state==CS_DEAD && hidedead)) continue;
             // Step 4: Spawners layer off hides mobs in edit mode (MMO tab).
             if(editmode && !layerspawners && d->ai.type == ai::AI_TYPE_MONSTER) continue;
-            // Solo-world filter (Dec 7, Ed): skip other real players
-            // in the open world. Mobs (AI_TYPE_MONSTER) still render.
-            if(soloworld && d->ai.type != ai::AI_TYPE_MONSTER) continue;
             int team = 0;
             if((teamskins || m_teammode) && !(m_infection && d->isInfected())) team = !strcmp(d->team, TEAM_0) ? 1 : 2; // player1->team experimental
             renderplayer(d, getplayermodelinfo(d), team, 1, mainpass);
@@ -805,11 +806,8 @@ namespace game
         loopv(ragdolls)
         {
             fpsent *d = ragdolls[i];
-            // Solo-world filter (Dec 7, Ed): a dead other player's
-            // ragdoll is still that player - hide it in the open
-            // world. Mob ragdolls still render (ragdoll copies keep
-            // ai.type).
-            if(soloworld && d->ai.type != ai::AI_TYPE_MONSTER) continue;
+            // Dead players' ragdolls render in the shared world too
+            // (Dec 13); same visibility as the living player above.
             int team = 0;
             if(teamskins || m_teammode) team = d->isInfected() ? 0 : !strcmp(hudplayer()->team, TEAM_0) ? 1 : 2;
             float fade = 1.0f;

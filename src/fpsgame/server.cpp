@@ -4124,8 +4124,34 @@ namespace server
         return true;
     }
 
+    // --- RPG: no PvP outside battlegrounds (Dec 13, Ed) ---
+    // The RPG world is a shared MMO map now (players visible), and
+    // the standing rule is players cannot kill players outside
+    // battlegrounds. True when a player-side actor (human or BG bot,
+    // i.e. not a monster) would hurt another player-side target on
+    // an RPG map that is not in a battleground mode. Same BG
+    // definition as the ability targeting gates (bg_pvp in
+    // rpg_findtarget / rpg_cast / projectiles): RPG map + CTF/KOTH/
+    // TFF mode. Self-damage, monster damage either way, and FPS
+    // maps are untouched.
+    static bool rpg_worldnopvp(clientinfo *target, clientinfo *actor)
+    {
+        return target && actor && target != actor &&
+               target->state.ai.type != ai::AI_TYPE_MONSTER &&
+               actor->state.ai.type != ai::AI_TYPE_MONSTER &&
+               rpg::mapactive(smapname) && !(m_ctf || m_koth || m_tff);
+    }
+
     void dodamage(clientinfo *target, clientinfo *actor, int damage, int gun, const vec &hitpush, bool special)
     {
+        // No PvP outside battlegrounds (Dec 13, Ed): drop the hit
+        // entirely - no damage, no N_DAMAGE, no hitpush, no combat
+        // stamp. Every damage source funnels through here (ability
+        // casts, projectiles, DoT ticks, AoE, stock guns, explosives,
+        // flame burn ticks), so this one gate covers them all; the
+        // ability targeting gates already refuse player targets in
+        // the world, this is the backstop for everything else.
+        if(damage > 0 && rpg_worldnopvp(target, actor)) return;
         // --- RPG: Shattered Shield ambient spawns (additive) ---
         // No friendly fire between monsters on RPG maps. Ambient monsters crowd
         // the player and their bites land on each other; the stock "infight if
@@ -11891,7 +11917,11 @@ namespace server
                 clientinfo *ti = getinfo(cattacker);
                 clientinfo *vi = getinfo(cvictim);
 
-                if(on && ti && vi && ti->state.state==CS_ALIVE && vi->state.state==CS_ALIVE && (ti==cq || ti->ownernum==cq->clientnum) && vi->state.burnmillis<(gamemillis-200))
+                // No PvP outside battlegrounds (Dec 13, Ed): a player
+                // cannot set another player on fire in the RPG world
+                // either - the burn damage is already dropped in
+                // dodamage(), this stops the flames themselves.
+                if(on && ti && vi && !rpg_worldnopvp(vi, ti) && ti->state.state==CS_ALIVE && vi->state.state==CS_ALIVE && (ti==cq || ti->ownernum==cq->clientnum) && vi->state.burnmillis<(gamemillis-200))
                 {
                     vi->state.onfire = true;
                     vi->state.lastburnpain = 0;
