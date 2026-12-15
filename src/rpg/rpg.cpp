@@ -3051,6 +3051,7 @@ namespace rpg
 
     bool repeatableget(const char *name, int qid, char *item, int itemlen, int *amount)
     {
+        if(!name || !name[0] || !item || itemlen <= 0) return false;
         std::map<int, rprow> &m = rpcache[std::string(name)];
         std::map<int, rprow>::iterator it = m.find(qid);
         if(it == m.end()) return false;

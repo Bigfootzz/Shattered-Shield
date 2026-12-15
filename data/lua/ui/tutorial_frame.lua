@@ -102,10 +102,10 @@ local function center(f, text, scale, y)
 end
 
 local function close_tutorial()
-    -- Consume the pending flag only on close: crash with the
-    -- tutorial open and it comes back on next entry.
-    C_Engine.Execute('rpg_tutorial_pending ""')
-    C_Engine.Execute("writecfg")
+    -- Consume only this character's pending flag on close (pending
+    -- is a per-character list now): crash with the tutorial open
+    -- and it comes back on next entry. Manual opens consume nothing.
+    C_Engine.Execute("rpg_tutorial_closed")
     CloseFramePanel()
 end
 

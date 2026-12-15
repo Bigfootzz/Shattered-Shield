@@ -1577,6 +1577,7 @@ namespace game
     extern void rpg_on_charlistres(const char *payload);
     extern void rpg_on_charcreateres(int ok, const char *reason);
     extern void rpg_on_chardeleteres(int ok);
+    extern void rpg_tutorial_maybe_show(const char *name); // spawn handler: open tutorial for a pending new character
     extern bool rpg_introsent();
     extern void rpg_drawaoe(); // Magi AoE (Nov 29): draw live AoE discs + the placing ring (client.cpp); called from render.cpp's RPG block
     extern void sendmapinfo();

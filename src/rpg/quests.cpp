@@ -528,10 +528,11 @@ namespace rpg
     int questdefcount() { return nqdefs; }
     int dlgnode_selectentry(const dlggraph *g, const char *name)
     {
-        if(!g || g->nnodes < 1) return -1;
+        if(!g || !name || !name[0] || g->nnodes < 1 || g->nnodes > 48) return -1;
         loopi(g->nnodes)
         {
             const dlgnode &nd = g->nodes[i];
+            if(nd.nwhen < 0 || nd.nwhen > 4) continue;
             if(nd.nwhen == 0)
             {
                 // Goto-only nodes never match at entry; the fallback (last
@@ -570,6 +571,7 @@ namespace rpg
     }
     bool dlgcondmet(const char *name, const dlgcond &c)
     {
+        if(!name || !name[0]) return false;
         switch(c.verb)
         {
             case CND_STAGE:      return cmpapply(c.op, queststate(name, c.qid), c.n);
@@ -659,7 +661,7 @@ namespace rpg
                 else if(!strncmp(p, "$target", 7))   { rep = target;   replen = 7; }
                 else if(!strncmp(p, "$amount", 7))   { rep = amount;   replen = 7; }
                 else if(!strncmp(p, "$item", 5))     { rep = item;     replen = 5; }
-                else if(!strncmp(p, "$name", 5))     { rep = name;     replen = 5; }
+                else if(!strncmp(p, "$name", 5))     { rep = name ? name : ""; replen = 5; }
             }
             if(rep)
             {

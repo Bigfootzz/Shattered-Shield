@@ -1,3 +1,4 @@
-Shattered Shield v0.1.198-test is out!
-Nameplates are fixed: much smaller, lines tight together, clan in <angle brackets> like WoW.
-Blue for everyone in the world and for your battleground team. Red is the battleground opposition.
+Shattered Shield v0.1.199-test is out!
+Shared-world fixes: monsters now show and fight correctly for every player.
+Notice-board dialogue, new-character tutorial, and launcher catch-up updates are fixed.
+Download the big zip only. The small patch zip is for the launcher auto-update.

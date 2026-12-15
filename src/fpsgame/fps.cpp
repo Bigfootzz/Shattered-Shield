@@ -2450,6 +2450,93 @@ namespace game
         rpg_setcharlist(names, levels, archs, models, 0);
     }
 
+
+    // --- Getting Started tutorial pending/seen (Dec 15 fix) ---
+    // rpg_tutorial_pending was a SINGLE name slot: creating a second
+    // character overwrote the first one's pending tutorial, and a
+    // create reply that never arrived (disconnect/import/claim path)
+    // never armed it at all -- Ed's father-in-law's brand-new account
+    // got no tutorial. Both vars are now '|'-separated name lists.
+    // Arming happens on create success AND on character-list receipt
+    // for level-1 characters not yet seen, so a missed arm self-heals
+    // at next login; closing moves the name pending -> seen.
+    extern int rpg_tutorial_dontshow;
+    extern char *rpg_tutorial_pending;
+    extern char *rpg_tutorial_seen;
+    static char rpg_tutorial_showing[64] = "";
+    static bool rpg_tut_contains(const char *list, const char *name)
+    {
+        if(!list || !name || !name[0]) return false;
+        size_t nlen = strlen(name);
+        const char *s = list;
+        while(*s)
+        {
+            const char *sep = strchr(s, '|');
+            size_t len = sep ? (size_t)(sep - s) : strlen(s);
+            if(len == nlen && !strncasecmp(s, name, len)) return true;
+            if(!sep) break;
+            s = sep + 1;
+        }
+        return false;
+    }
+    static void rpg_tut_add(const char *varname, const char *list, const char *name)
+    {
+        if(!name || !name[0] || rpg_tut_contains(list, name)) return;
+        char buf[512];
+        if(list && list[0]) formatstring(buf)("%s|%s", list, name);
+        else copystring(buf, name, sizeof(buf));
+        setsvar(varname, buf);
+    }
+    static void rpg_tut_remove(const char *varname, const char *list, const char *name)
+    {
+        if(!list || !name || !name[0]) return;
+        char buf[512]; buf[0] = '\0';
+        size_t nlen = strlen(name);
+        const char *s = list;
+        while(*s)
+        {
+            const char *sep = strchr(s, '|');
+            size_t len = sep ? (size_t)(sep - s) : strlen(s);
+            if(!(len == nlen && !strncasecmp(s, name, len)))
+            {
+                if(buf[0]) concatstring(buf, "|", sizeof(buf));
+                char entry[64];
+                if(len >= sizeof(entry)) len = sizeof(entry) - 1;
+                memcpy(entry, s, len); entry[len] = '\0';
+                concatstring(buf, entry, sizeof(buf));
+            }
+            if(!sep) break;
+            s = sep + 1;
+        }
+        setsvar(varname, buf);
+    }
+    static void rpg_tutorial_arm(const char *name)
+    {
+        if(!name || !name[0]) return;
+        if(rpg_tut_contains(rpg_tutorial_seen, name)) return;
+        rpg_tut_add("rpg_tutorial_pending", rpg_tutorial_pending, name);
+    }
+    void rpg_tutorial_maybe_show(const char *name)
+    {
+        if(!name || !name[0] || rpg_tutorial_dontshow) return;
+        if(!rpg_tut_contains(rpg_tutorial_pending, name)) return;
+        copystring(rpg_tutorial_showing, name, sizeof(rpg_tutorial_showing));
+        conoutf("rpg: tutorial: opening for new character '%s'", name);
+        execute("lua_ui_frame_tutorial");
+    }
+    // Called by the tutorial panel on close (X or DONE). Manual opens
+    // have no showing name and consume nothing.
+    ICOMMAND(rpg_tutorial_closed, "", (),
+    {
+        if(rpg_tutorial_showing[0])
+        {
+            rpg_tut_remove("rpg_tutorial_pending", rpg_tutorial_pending, rpg_tutorial_showing);
+            rpg_tut_add("rpg_tutorial_seen", rpg_tutorial_seen, rpg_tutorial_showing);
+            rpg_tutorial_showing[0] = '\0';
+            execute("writecfg");
+        }
+    });
+
     // Server character list: client id + our local character
     // details (\x1f-separated) so the server can import local
     // rows into the account / claim legacy rows for it. Direct
@@ -2594,6 +2681,10 @@ namespace game
             copystring(rpg_server_models[i], models[i], 64);
         }
         rpg_server_n = n;
+        // Tutorial catch-up: a level-1 character that has not seen
+        // the tutorial gets armed here even if its create reply was
+        // missed or it arrived via import/claim.
+        loopi(n) if(levels[i] <= 1) rpg_tutorial_arm(names[i]);
         rpg_setcharlist(names, levels, archs, models, n);
         conoutf("rpg: character list from server: %d character(s)", n);
     }
@@ -2616,9 +2707,10 @@ namespace game
             {
                 rpg::charcreate(rpg_create_pending_name, rpg_create_pending_arch, rpg_create_pending_model);
                 // Arm the Getting Started tutorial for this new
-                // character's first load (Ed, Dec 13). writecfg so a
-                // crash before first entry doesn't lose it.
-                setsvar("rpg_tutorial_pending", rpg_create_pending_name);
+                // character's first load (Ed, Dec 13). Append, never
+                // overwrite another character's pending tutorial.
+                // writecfg so a crash before first entry doesn't lose it.
+                rpg_tutorial_arm(rpg_create_pending_name);
                 execute("writecfg");
             }
             rpg_create_pending_name[0] = '\0'; rpg_create_pending_arch[0] = '\0'; rpg_create_pending_model[0] = '\0';
@@ -2647,7 +2739,11 @@ namespace game
     {
         // Ignore a reply with no request in flight (stray/duplicate).
         if(!rpg_delete_pending) return;
-        if(ok && rpg_delete_pending_name[0]) rpg::chardelete(rpg_delete_pending_name);
+        if(ok && rpg_delete_pending_name[0])
+        {
+            rpg::chardelete(rpg_delete_pending_name);
+            rpg_tut_remove("rpg_tutorial_pending", rpg_tutorial_pending, rpg_delete_pending_name);
+        }
         if(!ok) conoutf("rpg: character delete refused by the server");
         rpg_delete_pending_name[0] = '\0';
         rpg_delete_pending = false;
@@ -3416,6 +3512,7 @@ namespace game
     // checkbox applies to the next new character on this PC.
     VARP(rpg_tutorial_dontshow, 0, 0, 1);
     SVARP(rpg_tutorial_pending, "");
+    SVARP(rpg_tutorial_seen, "");
 
     // Tab ids live in game.h (shared with the slash parser, client.cpp).
     // WoW chat Phase 2 (Nov 23): millis = lastmillis at arrival (fade age),

@@ -91,14 +91,14 @@ namespace ai
 
     void DummyAi::destroy(fpsent *d)
     {
-        create(d);
         d->ai.local = false;
+        d->ai.data = NULL;
     }
 
     void DummyAi::create(fpsent *d)
     {
-        d->ai.local = true;
-        d->ai.type = ai::AI_TYPE_BOT;
+        d->ai.local = false;
+        d->ai.type = ai::AI_TYPE_NONE;
         d->ai.data = NULL;
     }
 
@@ -110,6 +110,9 @@ namespace ai
 
     AiInterface * const getAiType(AiType type)
     {
+        // Wire values are validated in init(), but never index the
+        // table with an unchecked type (destructor/clearState paths).
+        if(type < AI_TYPE_NONE || type >= AI_TYPE_NUM) type = AI_TYPE_NONE;
         return aiTypes[type];
     }
 
@@ -125,11 +128,16 @@ namespace ai
 
     static void create(fpsent *d, AiType type)
     {
-        if(d->ai.type != type)
+        // Re-acquiring ownership of an ent whose type is already set
+        // (non-owner replication, below) must still allocate the local
+        // AI state; the old type-change-only check left it frozen.
+        if(d->ai.type != type && d->ai.local) destroy(d);
+        d->ai.type = type;
+        if(type == AI_TYPE_NONE) { d->ai.local = false; d->ai.data = NULL; return; }
+        if(!d->ai.local)
         {
-            destroy(d);
-            d->ai.type = type;
             getAiType(type)->create(d);
+            d->ai.type = type; // DummyAi::create stamps AI_TYPE_BOT
         }
     }
 
@@ -231,13 +239,26 @@ namespace ai
     {
         loadwaypoints();
 
+        if(aiType < AI_TYPE_NONE || aiType >= AI_TYPE_NUM) aiType = AI_TYPE_NONE;
         fpsent *o = newclient(ocn);
+        int prevownernum = d->ownernum;
 
         d->ownernum = ocn;
         d->plag = 0;
         d->ai.skill = max(1, sk);
-        d->playermodel = (pm < 0) ? chooserandomplayermodel(rand()) : pm;
-        d->playerclass = (pc < 0) ? rand()%NUMPCS : pc;
+        // Monsters render from infectedType, never a playable model:
+        // randomizing one here is what made imps look like player
+        // characters on non-owner clients (Dec 15 two-client test).
+        if(aiType == AI_TYPE_MONSTER)
+        {
+            d->playermodel = pm >= 0 ? pm : 0;
+            d->playerclass = pc >= 0 ? pc : 0;
+        }
+        else
+        {
+            d->playermodel = (pm < 0) ? chooserandomplayermodel(rand()) : pm;
+            d->playerclass = (pc < 0) ? rand()%NUMPCS : pc;
+        }
 
         if(!name[0])
         {
@@ -254,7 +275,7 @@ namespace ai
         }
         else
         {
-            if(d->ownernum != ocn)
+            if(prevownernum != ocn)
             {
                 if(aidebug) conoutf("%s reassigned to %s", colorname(d, name), o ? colorname(o) : "?");
                 resetthisguy = true;
@@ -269,11 +290,21 @@ namespace ai
         if(aidebug && *name) conoutf("server let us pick bot name: %s (before:%s)", colorname(d, d->name), colorname(d, name));
 
         if(resetthisguy) removeweapons(d);
+        // ai.type is replication state, not ownership state: EVERY
+        // client must know a mob is a monster (targeting, nameplates,
+        // model choice all key off it), not just the owner running
+        // its AI. Only the local AI allocation is owner-only.
         if(d->ownernum >= 0 && player1->clientnum == d->ownernum)
         {
             create(d, aiType);
         }
-        else if(d->ai.local) destroy(d);
+        else
+        {
+            if(d->ai.local) destroy(d);
+            d->ai.type = aiType;
+            d->ai.local = false;
+            d->ai.data = NULL;
+        }
     }
 
     void update()

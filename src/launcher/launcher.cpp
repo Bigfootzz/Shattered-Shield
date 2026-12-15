@@ -13,10 +13,20 @@
 //      and the news from .../news.txt (plain text). 15 second timeouts.
 //      Play stays disabled while checking.
 //   2. If local == remote, status says up to date and Play is enabled.
-//   3. If they differ, the patch zip is downloaded from
-//      https://github.com/Bigfootzz/Shattered-Shield/releases/download/v<remote>/shattered-shield-v<remote>-patch.zip
-//      (progress bar shown), extracted over the game dir, version.txt is
-//      verified, then Play is enabled.
+//   3. If remote is newer, patches are CHAINED: every intermediate
+//      patch from local+1 up to remote is downloaded from
+//      https://github.com/Bigfootzz/Shattered-Shield/releases/download/v<ver>/shattered-shield-v<ver>-patch.zip
+//      and applied in order, verifying version.txt after each. A
+//      patch is a single-step diff, so applying only the latest (the
+//      old behaviour) silently skipped every asset/data change in
+//      between while version.txt claimed current (Dec 15: old
+//      Blasque model on a "latest" install).
+//   3b. Cumulative catch-up fallback: if any chain step is missing
+//      or fails, or the install is stamped current but sentinel
+//      files are stale/missing (already-damaged installs), the full
+//      latest zip is downloaded and extracted over the game dir
+//      (ShatteredShield/ wrapper stripped, running launcher and
+//      rpg.db skipped), then version.txt is verified.
 //   4. Any failure (no network, bad version, download or install failure)
 //      leaves Play enabled so the game can still launch as-is. The launcher
 //      never blocks Play on a failed update.
@@ -232,6 +242,80 @@ static bool validVersion(const std::string &v)
     return false;
 }
 
+
+// Parse "0.1.198" / "0.1.198-test" into numeric parts for ordering.
+// Returns false for anything validVersion() would reject.
+static bool parseVersion(const std::string &v, int parts[3], bool &test)
+{
+    test = false;
+    if (!validVersion(v))
+        return false;
+    std::string core = v;
+    if (core.size() > 5 && core.substr(core.size() - 5) == "-test")
+    {
+        test = true;
+        core = core.substr(0, core.size() - 5);
+    }
+    size_t a = core.find('.');
+    size_t b = core.find('.', a + 1);
+    if (a == std::string::npos || b == std::string::npos)
+        return false;
+    parts[0] = atoi(core.substr(0, a).c_str());
+    parts[1] = atoi(core.substr(a + 1, b - a - 1).c_str());
+    parts[2] = atoi(core.substr(b + 1).c_str());
+    return true;
+}
+
+static std::string formatVersion(int major, int minor, int patch, bool test)
+{
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%d.%d.%d%s", major, minor, patch, test ? "-test" : "");
+    return std::string(buf);
+}
+
+static bool fileExists(const std::string &path)
+{
+    DWORD attr = GetFileAttributesA(path.c_str());
+    return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+static bool fileContains(const std::string &path, const std::string &needle)
+{
+    FILE *f = fopen(path.c_str(), "rb");
+    if (!f)
+        return false;
+    std::string body;
+    char buf[8192];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
+        body.append(buf, n);
+    fclose(f);
+    return body.find(needle) != std::string::npos;
+}
+
+// Sentinel check for installs stamped current by the old latest-only
+// launcher while intermediate data never arrived. Keep this list to
+// files whose absence/staleness is a known skipped-patch symptom.
+static bool installLooksStale(const std::string &gameDir, std::string &why)
+{
+    if (!fileContains(gameDir + "\\data\\rpg\\npcs_rpg_01.cfg", "npcs/goblin_blasque"))
+    {
+        why = "Blasque NPC data";
+        return true;
+    }
+    if (!fileExists(gameDir + "\\packages\\models\\npcs\\goblin_blasque\\char.iqm"))
+    {
+        why = "Blasque model";
+        return true;
+    }
+    if (!fileExists(gameDir + "\\data\\lua\\ui\\tutorial_frame.lua"))
+    {
+        why = "tutorial";
+        return true;
+    }
+    return false;
+}
+
 // Edit controls want CRLF line endings; the news file uses LF.
 static std::string toCRLF(const std::string &s)
 {
@@ -439,7 +523,8 @@ static bool makeDirsFor(const std::string &filePath)
 }
 
 static bool extractZip(const std::string &zipPath, const std::string &destDir,
-                       int *extractedOut, int *skippedOut)
+                       int *extractedOut, int *skippedOut,
+                       bool stripWrapper = false, bool skipProtected = false)
 {
     unzFile zf = unzOpen(zipPath.c_str());
     if (!zf)
@@ -467,6 +552,29 @@ static bool extractZip(const std::string &zipPath, const std::string &destDir,
         if (entry.find("..") != std::string::npos)
             bad = true;
         if (bad)
+        {
+            skipped++;
+            rc = unzGoToNextFile(zf);
+            continue;
+        }
+
+        // Full-zip catch-up: entries live under ShatteredShield/;
+        // strip that wrapper so files land in the game dir itself.
+        if (stripWrapper)
+        {
+            const std::string wrap = "ShatteredShield/";
+            if (entry.compare(0, wrap.size(), wrap) == 0)
+                entry = entry.substr(wrap.size());
+            if (entry.empty())
+            {
+                rc = unzGoToNextFile(zf);
+                continue;
+            }
+        }
+        // Never overwrite the running launcher or the player DB.
+        if (skipProtected &&
+            (entry == "ShatteredShieldLauncher.exe" || entry == "rpg.db" ||
+             entry == "patch-download.zip" || entry == "catchup-download.zip"))
         {
             skipped++;
             rc = unzGoToNextFile(zf);
@@ -683,15 +791,12 @@ static DWORD WINAPI UpdateThread(LPVOID param)
     // News is independent of the update result; always show it.
     fetchNews(hwnd);
 
-    if (remoteVersion.empty() || remoteVersion == localVersion)
-    {
-        logLine("up to date");
-        postStatus(hwnd, "Version " + localVersion + " - up to date.");
-        PostMessageA(hwnd, WM_APP_ENABLE_PLAY, 0, 0);
-        return 0;
-    }
+    int localParts[3] = {0, 0, 0}, remoteParts[3] = {0, 0, 0};
+    bool localTest = false, remoteTest = false;
+    bool haveLocalParts = parseVersion(localVersion, localParts, localTest);
+    bool haveRemoteParts = parseVersion(remoteVersion, remoteParts, remoteTest);
 
-    if (!validVersion(remoteVersion))
+    if (remoteVersion.empty() || !haveRemoteParts)
     {
         logLine("remote version invalid: %s", remoteVersion.c_str());
         postStatus(hwnd, "Latest version looks invalid. You can still play.");
@@ -699,56 +804,129 @@ static DWORD WINAPI UpdateThread(LPVOID param)
         return 0;
     }
 
-    postStatus(hwnd, "Update available: " + localVersion + " -> " + remoteVersion + ". Downloading patch...");
-    logLine("update available %s -> %s", localVersion.c_str(), remoteVersion.c_str());
-
     std::string patchHost = envOr("SS_PATCH_HOST", "github.com");
     int patchPort = atoi(envOr("SS_PATCH_PORT", "443").c_str());
     bool patchHttps = envOr("SS_PATCH_HTTPS", "1") != "0";
     std::string prefix = envOr("SS_PATCH_PATH_PREFIX",
                                "/Bigfootzz/Shattered-Shield/releases/download/");
-    std::string patchPath = prefix + "v" + remoteVersion +
-                            "/shattered-shield-v" + remoteVersion + "-patch.zip";
-    std::string tmpZip = gameDir + "\\patch-download.zip";
 
-    PostMessageA(hwnd, WM_APP_SHOW_PROGRESS, 1, 0);
-    HttpResult dl;
-    bool ok = httpGet(patchHost, patchPort, patchHttps, patchPath, tmpZip, dl,
-                      downloadProgress, (void *)hwnd);
-    PostMessageA(hwnd, WM_APP_SHOW_PROGRESS, 0, 0);
-    if (!ok || dl.status != 200)
-    {
-        logLine("patch download failed (ok=%d status=%lu)", (int)ok, (unsigned long)dl.status);
+    // Download + extract one release asset. Patch assets extract
+    // as-is; the full zip strips its ShatteredShield/ wrapper and
+    // skips the running launcher / player DB.
+    auto installAsset = [&](const std::string &version, bool fullZip) -> bool {
+        std::string assetPath = prefix + "v" + version +
+            "/shattered-shield-v" + version + (fullZip ? ".zip" : "-patch.zip");
+        std::string tmpZip = gameDir + (fullZip ? "\\catchup-download.zip" : "\\patch-download.zip");
+        logLine("downloading %s", assetPath.c_str());
+        PostMessageA(hwnd, WM_APP_SHOW_PROGRESS, 1, 0);
+        HttpResult dl;
+        bool ok = httpGet(patchHost, patchPort, patchHttps, assetPath, tmpZip, dl,
+                          downloadProgress, (void *)hwnd);
+        PostMessageA(hwnd, WM_APP_SHOW_PROGRESS, 0, 0);
+        if (!ok || dl.status != 200)
+        {
+            logLine("download failed %s (ok=%d status=%lu)", assetPath.c_str(),
+                    (int)ok, (unsigned long)dl.status);
+            DeleteFileA(tmpZip.c_str());
+            return false;
+        }
+        postStatus(hwnd, fullZip ? "Installing catch-up package..." : "Installing patch...");
+        int extracted = 0, skipped = 0;
+        bool installed = extractZip(tmpZip, gameDir, &extracted, &skipped, fullZip, fullZip);
         DeleteFileA(tmpZip.c_str());
-        postStatus(hwnd, "Patch download failed. You can still play the current version.");
+        logLine("extracted %s: ok=%d files=%d skipped=%d", assetPath.c_str(),
+                (int)installed, extracted, skipped);
+        if (!installed)
+            return false;
+        std::string afterVersion;
+        return readFirstLine(localPath, afterVersion) && afterVersion == version;
+    };
+
+    auto finishWith = [&](const std::string &status) {
+        postStatus(hwnd, status);
         PostMessageA(hwnd, WM_APP_ENABLE_PLAY, 0, 0);
+    };
+
+    bool sameVersion = haveLocalParts &&
+        localParts[0] == remoteParts[0] && localParts[1] == remoteParts[1] &&
+        localParts[2] == remoteParts[2];
+    bool remoteNewer = !haveLocalParts ||
+        remoteParts[0] > localParts[0] ||
+        (remoteParts[0] == localParts[0] && remoteParts[1] > localParts[1]) ||
+        (remoteParts[0] == localParts[0] && remoteParts[1] == localParts[1] &&
+         remoteParts[2] > localParts[2]);
+
+    if (!remoteNewer && !sameVersion)
+    {
+        // Remote older than local: never patch backwards.
+        logLine("remote older than local, no downgrade");
+        finishWith("Version " + localVersion + " - up to date.");
         return 0;
     }
-    logLine("patch downloaded");
 
-    postStatus(hwnd, "Installing patch...");
-    int extracted = 0, skipped = 0;
-    bool installed = extractZip(tmpZip, gameDir, &extracted, &skipped);
-    DeleteFileA(tmpZip.c_str());
-    if (!installed)
+    if (sameVersion)
     {
-        logLine("patch install failed");
-        postStatus(hwnd, "Patch install failed. You can still play the current version.");
-        PostMessageA(hwnd, WM_APP_ENABLE_PLAY, 0, 0);
+        std::string why;
+        if (!installLooksStale(gameDir, why))
+        {
+            logLine("up to date");
+            finishWith("Version " + localVersion + " - up to date.");
+            return 0;
+        }
+        // Stamped current but missing intermediate data: cumulative
+        // catch-up from the full package of the same version.
+        logLine("stale install detected (%s), catch-up %s", why.c_str(), remoteVersion.c_str());
+        postStatus(hwnd, "Repairing missing game files (" + why + "). Downloading catch-up package...");
+        if (installAsset(remoteVersion, true))
+            finishWith("Repaired to version " + remoteVersion + ".");
+        else
+            finishWith("Repair download failed. You can still play the current version.");
         return 0;
     }
-    logLine("patch extracted: %d files, %d skipped", extracted, skipped);
 
-    std::string afterVersion;
-    if (readFirstLine(localPath, afterVersion) && afterVersion == remoteVersion)
+    postStatus(hwnd, "Update available: " + localVersion + " -> " + remoteVersion + ". Downloading patches...");
+    logLine("update available %s -> %s", localVersion.c_str(), remoteVersion.c_str());
+
+    // Chain every intermediate patch when the version line is a
+    // simple patch-number sequence. Any break falls back to the
+    // cumulative full package, which heals skipped data outright.
+    bool chained = false;
+    if (haveLocalParts && localParts[0] == remoteParts[0] &&
+        localParts[1] == remoteParts[1] && localTest == remoteTest &&
+        remoteParts[2] > localParts[2] && remoteParts[2] - localParts[2] <= 100)
     {
-        logLine("updated to %s", remoteVersion.c_str());
-        postStatus(hwnd, "Updated to version " + remoteVersion + ".");
+        chained = true;
+        for (int v = localParts[2] + 1; v <= remoteParts[2]; v++)
+        {
+            std::string step = formatVersion(remoteParts[0], remoteParts[1], v, remoteTest);
+            postStatus(hwnd, "Updating " + localVersion + " -> " + remoteVersion +
+                             " (patch " + step + ")...");
+            if (!installAsset(step, false))
+            {
+                logLine("patch chain broke at %s, cumulative fallback", step.c_str());
+                chained = false;
+                break;
+            }
+            localVersion = step;
+        }
+    }
+
+    if (chained)
+    {
+        logLine("updated to %s via patch chain", remoteVersion.c_str());
+        finishWith("Updated to version " + remoteVersion + ".");
+        return 0;
+    }
+
+    postStatus(hwnd, "Downloading catch-up package for " + remoteVersion + "...");
+    if (installAsset(remoteVersion, true))
+    {
+        logLine("updated to %s via cumulative catch-up", remoteVersion.c_str());
+        finishWith("Updated to version " + remoteVersion + ".");
     }
     else
     {
-        logLine("version.txt mismatch after patch (got '%s')", afterVersion.c_str());
-        postStatus(hwnd, "Patch installed, but the version is still " + afterVersion + ". You can still play.");
+        finishWith("Update download failed. You can still play the current version.");
     }
     PostMessageA(hwnd, WM_APP_ENABLE_PLAY, 0, 0);
     return 0;

@@ -3236,8 +3236,11 @@ namespace server
             putint(p, ci->ownernum);
             putint(p, ci->state.ai.type);
             putint(p, ci->state.ai.skill);
-            putint(p, ci->state.playerclass);
+            // Order is playermodel then playerclass, matching the
+            // client N_INITAI handler and aiman::reinitai. This was
+            // swapped, so welcome-snapshot AIs got model/class crossed.
             putint(p, ci->state.playermodel);
+            putint(p, ci->state.playerclass);
             sendstring(ci->name, p);
             sendstring(ci->team, p);
         }
@@ -3374,6 +3377,22 @@ namespace server
             }
             putint(p, -1);
             welcomeinitclient(p, ci ? ci->clientnum : -1);
+            // Pre-existing monsters: N_INFECT only ever fired at
+            // spawn/reinit, so a joining/reconnecting client never
+            // learned the monster type of mobs already in the world
+            // and rendered them as playable characters (Dec 15).
+            // Send it in the welcome snapshot, after N_INITAI.
+            loopv(clients)
+            {
+                clientinfo *oi = clients[i];
+                if(ci && oi->clientnum == ci->clientnum) continue;
+                if(oi->state.isInfected())
+                {
+                    putint(p, N_INFECT);
+                    putint(p, oi->clientnum);
+                    putint(p, oi->state.infectedType);
+                }
+            }
             loopv(clients)
             {
                 clientinfo *oi = clients[i];
@@ -3419,6 +3438,12 @@ namespace server
     {
         packetbuf p(MAXTRANS, ENET_PACKET_FLAG_RELIABLE);
         putinitclient(ci, p);
+        if(ci->state.isInfected())
+        {
+            putint(p, N_INFECT);
+            putint(p, ci->clientnum);
+            putint(p, ci->state.infectedType);
+        }
         sendpacket(-1, 1, p.finalize(), ci->clientnum);
     }
 
@@ -5942,7 +5967,13 @@ namespace server
     // Send one dialogue node to the client (filters responses by condition).
     static void rpg_senddialog(clientinfo *cq, const rpg::dlggraph *g, int nodeidx, int npcid)
     {
-        if(!cq || !g || nodeidx < 0 || nodeidx >= g->nnodes) return;
+        // Dec 15 board crash: this function segfaulted on the second
+        // board talk with two players online. Every count/string it
+        // walks is now bounds-checked before use, and a talker whose
+        // character has not finished loading (empty name) is refused
+        // instead of running condition/DB lookups for nobody.
+        if(!cq || !g || !cq->name[0]) return;
+        if(g->nnodes < 0 || g->nnodes > 48 || nodeidx < 0 || nodeidx >= g->nnodes) return;
         rpg_talksinit();
         rpg_talksession *t = rpg_findtalk(cq->clientnum);
         if(!t)
@@ -5952,27 +5983,40 @@ namespace server
             t->clientnum = cq->clientnum;
         }
         const rpg::dlgnode &nd = g->nodes[nodeidx];
+        if(nd.nsay < 0 || nd.nsay > 6 || nd.nresp < 0 || nd.nresp > 4)
+        {
+            diaglog("rpg: dlgdiag: senddialog REFUSED bad counts graph '%s' node %d nsay %d nresp %d",
+                    g->name, nodeidx, nd.nsay, nd.nresp);
+            t->clientnum = -1;
+            return;
+        }
         t->npcid = npcid;
         t->nodeidx = nodeidx;
         t->nsentresp = 0;
-        // DIAGNOSTIC ONLY (v0.1.128, Maren crash): log the node being sent.
-        diaglog("rpg: dlgdiag: senddialog graph '%s' node %d '%s' npcid %d", g->name, nodeidx, nd.id, npcid);
+        // Bounded copies: never trust a fixed array to be terminated.
+        char graphname[64], nodeid[64];
+        copystring(graphname, g->name, sizeof(graphname));
+        copystring(nodeid, nd.id, sizeof(nodeid));
+        diaglog("rpg: dlgdiag: senddialog graph '%s' node %d '%s' npcid %d player '%s'",
+                graphname, nodeidx, nodeid, npcid, cq->name);
         // join say lines with $var substitution
         char text[1024]; text[0] = '\0';
         loopi(nd.nsay)
         {
-            char sub[512];
-            rpg::questtextsubst(cq->name, nd.quest, nd.say[i], sub, sizeof(sub));
-            if(i > 0) concatstring(text, "\n");
-            concatstring(text, sub);
+            char say[256], sub[512];
+            copystring(say, nd.say[i], sizeof(say));
+            rpg::questtextsubst(cq->name, nd.quest, say, sub, sizeof(sub));
+            if(i > 0) concatstring(text, "\n", sizeof(text));
+            concatstring(text, sub, sizeof(text));
         }
-        diaglog("rpg: dlgdiag: senddialog node '%s' text '%s'", nd.id, text);
+        diaglog("rpg: dlgdiag: senddialog node '%s' text '%s'", nodeid, text);
         // response buttons: only those whose conditions all hold
         char r0[160] = "", r1[160] = "", r2[160] = "", r3[160] = "";
         char *rs[4] = { r0, r1, r2, r3 };
         loopi(nd.nresp)
         {
             const rpg::dlgresponse &r = nd.resp[i];
+            if(r.ncond < 0 || r.ncond > 2) continue;
             bool ok = true;
             loopj(r.ncond) if(!rpg::dlgcondmet(cq->name, r.cond[j])) { ok = false; break; }
             if(!ok) continue;
@@ -5982,8 +6026,10 @@ namespace server
             t->nsentresp++;
         }
         const rpg::npcdef *npc = rpg::npcat(npcid);
+        char npcname[64]; npcname[0] = '\0';
+        if(npc) copystring(npcname, npc->name, sizeof(npcname));
         sendf(cq->clientnum, 1, "riississss", N_RPG_DIALOG, nodeidx,
-              npc ? npc->name : "", text, t->nsentresp, r0, r1, r2, r3);
+              npcname, text, t->nsentresp, r0, r1, r2, r3);
     }
 
     // Execute one dialogue action server-side. xp_granted accumulates givexp
@@ -6111,7 +6157,7 @@ namespace server
     // alive and in range, and response conditions are re-checked.
     void rpg_respond(clientinfo *cq, int idx)
     {
-        if(!rpg::connected() || !cq) return;
+        if(!rpg::connected() || !cq || !cq->name[0]) return;
         if(cq->state.ai.type != ai::AI_TYPE_NONE) return;
         if(!rpg::mapactive(smapname)) return;
         rpg_talksession *t = rpg_findtalk(cq->clientnum);
@@ -6131,9 +6177,11 @@ namespace server
         if(idx < 0) { rpg_closetalk(cq); return; } // v0.1.8: client X button
         if(idx >= t->nsentresp) return; // forged index
         const rpg::dlgnode &node = g->nodes[t->nodeidx];
+        if(node.nresp < 0 || node.nresp > 4) { rpg_closetalk(cq); return; }
         int respidx = t->sentresp[idx];
         if(respidx < 0 || respidx >= node.nresp) return;
         const rpg::dlgresponse &r = node.resp[respidx];
+        if(r.ncond < 0 || r.ncond > 2 || r.nact < 0 || r.nact > 6) { rpg_closetalk(cq); return; }
         // DIAGNOSTIC ONLY (v0.1.128, Maren crash): bracket the whole response
         // path so the last line before a crash names the step that died.
         diaglog("rpg: dlgdiag: respond player '%s' npc '%s' node '%s' resp %d '%s' nact %d goto '%s' close %d",

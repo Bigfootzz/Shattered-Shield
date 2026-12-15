@@ -5056,13 +5056,7 @@ namespace game
                 // arrive here, but closing the panel clears the
                 // pending name, so it fires once per new character.
                 if(s == player1 && gamemode == 16 && !strcmp(getclientmap(), "rpg_01"))
-                {
-                    extern int rpg_tutorial_dontshow;
-                    extern char *rpg_tutorial_pending;
-                    if(!rpg_tutorial_dontshow && rpg_tutorial_pending && rpg_tutorial_pending[0]
-                       && !strcmp(rpg_tutorial_pending, s->name))
-                        execute("lua_ui_frame_tutorial");
-                }
+                    rpg_tutorial_maybe_show(s->name);
                 // Battlegrounds (v0.1.40): first spawn after a battleground
                 // return lands IN FRONT OF Lady Abbott in the RPG world
                 // (Ed, Oct 30). This handler is the real spawn path:

@@ -10,6 +10,20 @@ inside the patch zip.
 
 Usage:
     make_patch_zip.py <prev_stage> <new_stage> <new_version> <out_zip>
+                      [--include-prefix <relprefix>]... [--include-file <relpath>]...
+
+CUMULATIVE PATCHES (Dec 15, Blasque): a patch is only the diff from
+<prev_stage>. The launcher historically applied ONLY the latest
+patch, so any player who skipped versions permanently missed every
+asset/data change in between while version.txt claimed current.
+Two defences, use both for catch-up releases:
+  1. Point <prev_stage> at an OLD baseline stage (not the previous
+     release) so the patch carries every change since that baseline.
+  2. --include-prefix/--include-file force-include whole trees/files
+     from the new stage even when unchanged since <prev_stage>
+     (e.g. --include-prefix data/ --include-prefix
+     packages/models/npcs/ heals stale NPC data/models outright).
+Every patch embeds patch-manifest.txt (target, base, includes).
 
     <prev_stage>   e.g. ~/workspace/ss-stage-v172
     <new_stage>    e.g. ~/workspace/ss-stage-v173test
@@ -49,6 +63,10 @@ import zipfile
 # Filenames (basename) that must never be in a patch.
 EXCLUDE_BASENAMES = {
     "rpg.db",
+    # The launcher applies patches while running and cannot overwrite
+    # itself on Windows; including it would fail the whole extract.
+    # Launcher updates ride the full zip only.
+    "ShatteredShieldLauncher.exe",
 }
 
 # Directory names (any level) that must never be in a patch.
@@ -107,11 +125,25 @@ def walk_files(root):
 
 
 def main(argv):
-    if len(argv) != 5:
+    include_prefixes = []
+    include_files = []
+    positional = []
+    i = 1
+    while i < len(argv):
+        if argv[i] == "--include-prefix" and i + 1 < len(argv):
+            include_prefixes.append(argv[i + 1].replace("\\", "/").strip("/"))
+            i += 2
+        elif argv[i] == "--include-file" and i + 1 < len(argv):
+            include_files.append(argv[i + 1].replace("\\", "/").strip("/"))
+            i += 2
+        else:
+            positional.append(argv[i])
+            i += 1
+    if len(positional) != 4:
         print(__doc__)
         return 2
 
-    prev_stage, new_stage, new_version, out_zip = argv[1:5]
+    prev_stage, new_stage, new_version, out_zip = positional
 
     prev_root = os.path.join(prev_stage, "ShatteredShield")
     new_root = os.path.join(new_stage, "ShatteredShield")
@@ -127,10 +159,22 @@ def main(argv):
     for rel, full in sorted(new_files.items()):
         if excluded(rel):
             continue
-        if rel not in prev_files:
+        rel_fwd = rel.replace(os.sep, "/")
+        forced = rel_fwd in include_files or any(
+            rel_fwd == pre or rel_fwd.startswith(pre + "/")
+            for pre in include_prefixes)
+        if forced:
+            changed.append((rel, full, "cumulative"))
+        elif rel not in prev_files:
             changed.append((rel, full, "added"))
         elif md5_of(prev_files[rel]) != md5_of(full):
             changed.append((rel, full, "changed"))
+
+    missing_forced = [f for f in include_files
+                      if f.replace("/", os.sep) not in new_files]
+    if missing_forced:
+        print(f"error: --include-file not in new stage: {missing_forced}")
+        return 1
 
     # version.txt is always in the patch (it is the post-apply check).
     version_rel = "version.txt"
@@ -147,8 +191,24 @@ def main(argv):
 
     changed.sort(key=lambda c: c[0])
 
+    # Manifest: what this patch targets, what base it diffs from,
+    # and which trees were force-included for cumulative catch-up.
+    base_version = "unknown"
+    prev_version_file = os.path.join(prev_root, "version.txt")
+    if os.path.isfile(prev_version_file):
+        with open(prev_version_file, encoding="utf-8") as f:
+            base_version = f.readline().strip() or "unknown"
+    manifest = (
+        f"target={new_version}\n"
+        f"base={base_version}\n"
+        f"include_prefixes={','.join(include_prefixes)}\n"
+        f"include_files={','.join(include_files)}\n"
+        f"files={len(changed)}\n"
+    )
+
     total_bytes = 0
     with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+        z.writestr("patch-manifest.txt", manifest)
         for rel, full, why in changed:
             z.write(full, arcname=rel.replace(os.sep, "/"))
             total_bytes += os.path.getsize(full)
@@ -160,10 +220,13 @@ def main(argv):
     with zipfile.ZipFile(out_zip) as z:
         names = z.namelist()
     bad = [n for n in names if n.startswith("ShatteredShield/")]
-    if bad or "version.txt" not in names:
+    if bad or "version.txt" not in names or "patch-manifest.txt" not in names:
         print(f"error: patch zip layout wrong (wrapper entries: {bad}, "
-              f"version.txt at root: {'version.txt' in names})")
+              f"version.txt at root: {'version.txt' in names}, "
+              f"patch-manifest.txt at root: {'patch-manifest.txt' in names})")
         return 1
+    print(f"manifest: target={new_version} base={base_version} "
+          f"include_prefixes={include_prefixes} include_files={include_files}")
 
     print(f"patch zip: {out_zip}")
     print(f"files: {len(changed)}")
