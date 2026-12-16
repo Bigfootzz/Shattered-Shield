@@ -3627,6 +3627,18 @@ namespace rpg
         sqlite3_finalize(st);
         return n;
     }
+    bool resolvecharname(const char *name, char *out, int outlen)
+    {
+        if(out && outlen > 0) out[0] = '\0';
+        if(!db || !name || !name[0] || !out || outlen <= 0) return false;
+        sqlite3_stmt *st = NULL;
+        if(sqlite3_prepare_v2(db, "SELECT name FROM characters WHERE name=? COLLATE NOCASE", -1, &st, NULL) != SQLITE_OK) return false;
+        sqlite3_bind_text(st, 1, name, -1, SQLITE_STATIC);
+        bool ok = sqlite3_step(st) == SQLITE_ROW;
+        if(ok) copystring(out, (const char *)sqlite3_column_text(st, 0), outlen);
+        sqlite3_finalize(st);
+        return ok && out[0];
+    }
     bool friend_add(const char *owner, const char *target)
     {
         if(!db || !owner || !owner[0] || !target || !target[0] || !strcmp(owner, target)) return false;

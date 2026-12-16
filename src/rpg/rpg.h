@@ -701,8 +701,12 @@ namespace rpg
     // newest first.
     void clan_log(int id, const char *actor, const char *action, const char *target);
     int clan_loglist(int id, char lines[][256], int max);
-    // Friends (rpg_friends): no existence check on the target — an offline
-    // or mistyped name just shows as offline, WoW-style.
+    // Canonical character name for a typed name (case-insensitive,
+    // characters table); false when no such character exists. Dec 15:
+    // friend/clan commands resolve through this so a mistyped case
+    // cannot create a dead "never online" entry.
+    bool resolvecharname(const char *name, char *out, int outlen);
+    // Friends (rpg_friends): callers resolve the target first.
     bool friend_add(const char *owner, const char *target);
     bool friend_remove(const char *owner, const char *target);
     bool friend_is(const char *owner, const char *target);

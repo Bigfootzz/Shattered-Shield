@@ -6380,6 +6380,31 @@ namespace server
         }
         return NULL;
     }
+    // Dec 15 name resolver (friend/clan): typed names match real
+    // characters case-insensitively, online first then the DB, and
+    // callers store/use the canonical spelling. Ed typed Mario's
+    // name with different case: friend-add created a dead "never"
+    // row and clan invite found nobody, while Who-tab (exact name)
+    // worked.
+    static clientinfo *rpg_findclient_ci(const char *name)
+    {
+        if(!name || !name[0]) return NULL;
+        loopv(clients)
+        {
+            clientinfo *t = clients[i];
+            if(t->state.ai.type != ai::AI_TYPE_NONE) continue;
+            if(!strcasecmp(t->name, name)) return t;
+        }
+        return NULL;
+    }
+    static bool rpg_resolvename(const char *typed, char *out, int outlen)
+    {
+        if(out && outlen > 0) out[0] = '\0';
+        if(!typed || !typed[0]) return false;
+        clientinfo *t = rpg_findclient_ci(typed);
+        if(t) { copystring(out, t->name, outlen); return out[0] != '\0'; }
+        return rpg::resolvecharname(typed, out, outlen);
+    }
     static void rpg_party_say(rpg_party *p, const char *line, clientinfo *except = NULL)
     {
         if(!p || !line) return;
@@ -6428,6 +6453,9 @@ namespace server
         // target name server-side (normalizePlayerName); we trim here so
         // every command benefits, whatever client sent it.
         { const char *a = args; while(*a == ' ') a++; if(a != args) memmove(args, a, strlen(a) + 1); }
+        // Dec 15: trailing spaces too (typed names in the social
+        // window); name commands below resolve case-insensitively.
+        { int n = strlen(args); while(n > 0 && (args[n-1] == ' ' || args[n-1] == '\t')) args[--n] = '\0'; }
         // ---- /phelp ----
         if(!strcmp(cmd, "/phelp"))
         {
@@ -6625,7 +6653,7 @@ namespace server
             if(id <= 0) { rpg_qmsg(cq, "You are not in a clan."); return true; }
             // .148: invite is a privilege now, not a fixed Leader/Officer rule.
             if(!rpg::clan_haspriv(cq->name, rpg::CLAN_PRIV_INVITE)) { rpg_qmsg(cq, "Your rank cannot invite."); return true; }
-            clientinfo *t = rpg_findclient(args);
+            clientinfo *t = rpg_findclient_ci(args);
             if(!t) { defformatstring(m)("No player named '%s' is online.", args); rpg_qmsg(cq, m); return true; }
             if(rpg::clan_of(t->name) != 0) { rpg_qmsg(cq, "They are already in a clan."); return true; }
             loopv(rpg_claninvites) if(rpg_claninvites[i].clan_id == id && !strcmp(rpg_claninvites[i].target, t->name)) { rpg_qmsg(cq, "Invite already pending."); return true; }
@@ -6764,17 +6792,25 @@ namespace server
         if(!strcmp(cmd, "/friendadd"))
         {
             if(!args[0]) { rpg_qmsg(cq, "Usage: /friendadd <name>"); return true; }
-            if(!strcmp(args, cq->name)) { rpg_qmsg(cq, "You can't add yourself as a friend."); return true; }
-            if(rpg::friend_is(cq->name, args)) { rpg_qmsg(cq, "They are already on your friends list."); return true; }
-            if(!rpg::friend_add(cq->name, args)) { rpg_qmsg(cq, "Could not add them."); return true; }
-            defformatstring(m)("%s added to your friends list.", args); rpg_qmsg(cq, m);
+            // Dec 15: resolve to the real character (any case) or
+            // reject; never store a mistyped dead entry again.
+            string canon;
+            if(!rpg_resolvename(args, canon, sizeof(canon))) { defformatstring(m)("No character named '%s'.", args); rpg_qmsg(cq, m); return true; }
+            if(!strcmp(canon, cq->name)) { rpg_qmsg(cq, "You can't add yourself as a friend."); return true; }
+            if(rpg::friend_is(cq->name, canon)) { rpg_qmsg(cq, "They are already on your friends list."); return true; }
+            if(!rpg::friend_add(cq->name, canon)) { rpg_qmsg(cq, "Could not add them."); return true; }
+            defformatstring(m)("%s added to your friends list.", canon); rpg_qmsg(cq, m);
             return true;
         }
         if(!strcmp(cmd, "/friendremove"))
         {
             if(!args[0]) { rpg_qmsg(cq, "Usage: /friendremove <name>"); return true; }
-            if(!rpg::friend_remove(cq->name, args)) { rpg_qmsg(cq, "They are not on your friends list."); return true; }
-            defformatstring(m)("%s removed from your friends list.", args); rpg_qmsg(cq, m);
+            string canon;
+            bool resolved = rpg_resolvename(args, canon, sizeof(canon));
+            // Fall back to the raw typed name so pre-fix dead rows
+            // can still be removed exactly as stored.
+            if(!rpg::friend_remove(cq->name, resolved ? canon : args)) { rpg_qmsg(cq, "They are not on your friends list."); return true; }
+            defformatstring(m)("%s removed from your friends list.", resolved ? canon : args); rpg_qmsg(cq, m);
             return true;
         }
         if(!strcmp(cmd, "/friends"))
@@ -8931,8 +8967,9 @@ namespace server
                 sendf(cq->clientnum, 1, "ris", N_SERVMSG, "\f2Purchase failed.");
                 return;
             }
-            defformatstring(msg)("\f2%s \f7bought for %d Embers.", rpg::itemname(id), d.emberprice);
-            sendf(cq->clientnum, 1, "ris", N_SERVMSG, msg);
+            defformatstring(msg)("\f2Bought %s for %d Embers.", rpg::itemname(id), d.emberprice);
+            rpg_qmsg(cq, msg); // System chat line, item + cost
+            sendf(cq->clientnum, 1, "ris", N_RPG_NOTICE, msg); // on-screen pop-up while the shop is open
             conoutf("rpg: '%s' buys %s for %d Embers", cq->name, rpg::itemname(id), d.emberprice);
             rpg_syncinv(cq);
             return;
@@ -8969,8 +9006,9 @@ namespace server
             sendf(cq->clientnum, 1, "ris", N_SERVMSG, "\f2Purchase failed.");
             return;
         }
-        defformatstring(msg)("\f2%s \f7bought for %d copper.", rpg::itemname(id), price);
-        sendf(cq->clientnum, 1, "ris", N_SERVMSG, msg);
+        defformatstring(msg)("\f2Bought %s for %d copper.", rpg::itemname(id), price);
+        rpg_qmsg(cq, msg); // System chat line, item + cost
+        sendf(cq->clientnum, 1, "ris", N_RPG_NOTICE, msg); // on-screen pop-up while the shop is open
         conoutf("rpg: '%s' buys %s for %dc", cq->name, rpg::itemname(id), price);
         rpg_syncinv(cq);
     }

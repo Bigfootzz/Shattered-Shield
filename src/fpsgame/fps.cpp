@@ -4204,10 +4204,14 @@ namespace game
     // windows are open; y 192 sits above the centered shop window.
     static string rpg_noticestr;
     static int rpg_noticetime = 0;
+    static bool rpg_noticeok = false; // Dec 15: purchase success = yellow, failures stay red
     void rpg_shownotice(const char *str)
     {
         if(!str || !str[0]) return;
-        copystring(rpg_noticestr, str, sizeof(rpg_noticestr));
+        // Server success lines carry the \f2 (yellow) chat code;
+        // strip it for the HUD and draw yellow instead of red.
+        rpg_noticeok = str[0] == '\f' && str[1] == '2';
+        copystring(rpg_noticestr, rpg_noticeok ? str + 2 : str, sizeof(rpg_noticestr));
         rpg_noticetime = lastmillis;
     }
     void drawrpgnotice(int w, int h)
@@ -4223,7 +4227,7 @@ namespace game
         settextscale(pxh/baseh);
         float wpx = text_widthf(rpg_noticestr);
         int alpha = int(255*(1.0f - float(elapsed)/3000.0f));
-        draw_text(rpg_noticestr, int(X/2 - wpx/2), int(192 - pxh/2), 255, 0, 0, alpha, TEXT_SHADOW, -1, -1);
+        draw_text(rpg_noticestr, int(X/2 - wpx/2), int(192 - pxh/2), 255, rpg_noticeok ? 220 : 0, 0, alpha, TEXT_SHADOW, -1, -1);
         settextscale(save);
         popfont();
     }

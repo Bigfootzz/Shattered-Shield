@@ -1,4 +1,4 @@
-Shattered Shield v0.1.199-test is out!
-Shared-world fixes: monsters now show and fight correctly for every player.
-Notice-board dialogue, new-character tutorial, and launcher catch-up updates are fixed.
+Shattered Shield v0.1.200-test is out!
+Fixed a crash when another player killed a monster near you.
+Buying items now shows a pop-up with the item and cost, friend and clan invites accept any capitalization, and tutorial text is one steady size.
 Download the big zip only. The small patch zip is for the launcher auto-update.

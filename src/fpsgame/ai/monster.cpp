@@ -267,6 +267,10 @@ namespace ai
 
         void MonsterAi::collide(fpsent *d, physent *o, const vec &dir)
         {
+            // Dec 15: non-owner clients know the mob is a monster
+            // (.199 replication) but hold no MonsterAiInfo; only the
+            // owning client may touch it (mirrors BotAi::killed).
+            if(!d->ai.local || !d->ai.data) return;
             if(dir.z > 0)
             {
                 MonsterAiInfo *ai = getMonsterState(d);
@@ -311,7 +315,9 @@ namespace ai
 
         void MonsterAi::killed(fpsent *d, fpsent *e)
         {
-            if(d->ai.type == AI_TYPE_MONSTER)
+            // Dec 15: guard non-owners (ai.data is NULL there); the
+            // owner still runs guts/tag exactly as before .199.
+            if(d->ai.type == AI_TYPE_MONSTER && d->ai.local && d->ai.data)
             {
                 MonsterAiInfo *ai = getMonsterState(d);
                 const ::monster::MonsterType &monsterType = ::monster::getMonsterType(d->getMonsterType());

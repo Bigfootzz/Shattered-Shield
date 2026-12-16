@@ -178,7 +178,10 @@ local function build()
     for n = 1, 4 do
         local t = CreateFrame("Text", "LuaTutorialLine" .. n, panel)
         t:SetColor(UITheme.color.text)
-        t:SetFitWidth(PANEL_W - 2)
+        -- Dec 15: no SetFitWidth on body lines. Fit-width shrinks
+        -- each line individually, so longer lines rendered smaller
+        -- than shorter ones (Ed's screenshot). One shared scale,
+        -- block width from the widest line: constant font size.
         W.lines[n] = t
     end
 
