@@ -1717,8 +1717,8 @@ bool trystepdown(physent *d, vec &dir, float step, float xy, float z, bool init 
     stepdir.normalize();
 
     vec old(d->o);
-    d->o.add(vec(stepdir).mul(STAIRHEIGHT/fabs(stepdir.z))).z -= STAIRHEIGHT;
-    d->zmargin = -STAIRHEIGHT;
+    d->o.add(vec(stepdir).mul(d->stepheight/fabs(stepdir.z))).z -= d->stepheight;
+    d->zmargin = -d->stepheight;
     if(collide(d, vec(0, 0, -1), SLOPEZ))
     {
         d->o = old;
@@ -1764,8 +1764,8 @@ bool trystepdown(physent *d, vec &dir, bool init = false)
 {
     if(!game::allowmove(d) || (!d->move && !d->strafe)) return false;
     vec old(d->o);
-    d->o.z -= STAIRHEIGHT;
-    d->zmargin = -STAIRHEIGHT;
+    d->o.z -= d->stepheight;
+    d->zmargin = -d->stepheight;
     if(!collide(d, vec(0, 0, -1), SLOPEZ))
     {
         d->o = old;
@@ -1864,7 +1864,7 @@ bool tryfloorsnap(physent *d, vec &floor)
     // a floor means the surface is between the previous probe and
     // this one; settle at the previous probe, just above it.
     vec start(d->o);
-    for(float dist = FLOORSNAPSTEP; dist <= FLOORSNAP + 1e-4f; dist += FLOORSNAPSTEP)
+    for(float dist = FLOORSNAPSTEP; dist <= max(FLOORSNAP, d->stepheight) + 1e-4f; dist += FLOORSNAPSTEP)
     {
         d->o = start;
         d->o.z -= dist;
@@ -1898,13 +1898,13 @@ bool move(physent *d, vec &dir)
             obstacle = collidewall;
         }
         d->o = old;
-        d->o.z -= STAIRHEIGHT;
-        d->zmargin = -STAIRHEIGHT;
+        d->o.z -= d->stepheight;
+        d->zmargin = -d->stepheight;
         if(d->physstate == PHYS_SLOPE || d->physstate == PHYS_FLOOR || (collide(d, vec(0, 0, -1), SLOPEZ) && (d->physstate==PHYS_STEP_UP || d->physstate==PHYS_STEP_DOWN || collidewall.z>=FLOORZ)))
         {
             d->o = old;
             d->zmargin = 0;
-            if(trystepup(d, dir, obstacle, STAIRHEIGHT, d->physstate == PHYS_SLOPE || d->physstate == PHYS_FLOOR ? d->floor : vec(collidewall))) return true;
+            if(trystepup(d, dir, obstacle, d->stepheight, d->physstate == PHYS_SLOPE || d->physstate == PHYS_FLOOR ? d->floor : vec(collidewall))) return true;
         }
         else
         {
@@ -1919,7 +1919,7 @@ bool move(physent *d, vec &dir)
         if(collide(d, vec(0, 0, -1), SLOPEZ))
         {
             d->o = old;
-            if(trystepup(d, dir, vec(0, 0, 1), STAIRHEIGHT, vec(collidewall))) return true;
+            if(trystepup(d, dir, vec(0, 0, 1), d->stepheight, vec(collidewall))) return true;
             d->o.add(dir);
         }
     }
@@ -2444,7 +2444,7 @@ void updatephysstate(physent *d)
             break;
 
         case PHYS_STEP_UP:
-            d->o.z -= STAIRHEIGHT+0.15f;
+            d->o.z -= d->stepheight+0.15f;
             if(collide(d, vec(0, 0, -1), SLOPEZ))
                 d->floor = collidewall;
             break;

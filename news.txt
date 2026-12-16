@@ -1,4 +1,4 @@
-Shattered Shield v0.1.202-test is out!
-Party/group UI is here: party frames on the left with portrait, name, health and mana, group invites from friends, clan and Who, an invite prompt, and right-click a player to whisper or invite them to your group or clan.
-Leaders can kick from the target frame or with /pkick. Social actions now show toast notifications, and the character tooltip overlap is fixed.
+Shattered Shield v0.1.203-test is out!
+Mobs fight properly now: imps, puglins and giants aggro on sight, chase over hills and humps, call nearby allies for help, and evade back home and reset if you kite them too far. A threat table means groups can tank and heal properly.
+Corvin at the east homestead has a new model with his head on straight.
 Download the big zip only. The small patch zip is for the launcher auto-update.

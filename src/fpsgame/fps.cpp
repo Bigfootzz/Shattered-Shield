@@ -1030,7 +1030,7 @@ namespace game
         // actor==player1 presentation early-out below, because in local play
         // the attacker IS player1 on the client that owns the mob's AI.
         if(damage > 0 && d->ai.type == ai::AI_TYPE_MONSTER && d->ai.local && actor && actor != d && !actor->isInfected() && rpg::mapactive(getclientmap()))
-            ai::monster::notedamage(d, actor);
+            ai::monster::notedamage(d, actor, damage);
 
         if(local) damage = d->dodamage(damage);
         else if(actor==player1)

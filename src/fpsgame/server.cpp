@@ -4016,6 +4016,7 @@ namespace server
     void startintermission() { gamelimit = min(gamelimit, gamemillis); checkintermission(true); }
 
     static void rpg_behaviordamage(clientinfo *monster, clientinfo *player); // RPG mob behaviour (Oct 20), defined with the ambient spawner below
+    static bool rpg_mobevading(clientinfo *monster); // Phase 1 evade immunity, defined with the ambient spawner below
 
     // --- RPG: WoW-style attack table (v0.1.146) ---
     // One place gathers attacker/defender combat stats and rolls the table
@@ -4317,6 +4318,19 @@ namespace server
            actor && actor != target && actor->state.ai.type == ai::AI_TYPE_MONSTER)
         {
             damage = 0; // test godmode: monsters cannot hurt players
+        }
+        // --- RPG: Phase 1 evade immunity (Dec 16) ---
+        // A mob past its leash from home is evading by definition (the
+        // owning client entered EVADE at the same line): player damage
+        // does not land and does not re-engage or delay the reset.
+        // Foe-side evades (mob still inside its leash) cannot be told
+        // from a chase server-side, so those hits still land but the
+        // client ignores them for targeting (documented limit).
+        if(damage > 0 && target && actor && target != actor && rpg::connected() && rpg::mapactive(smapname)
+           && target->state.ai.type == ai::AI_TYPE_MONSTER && actor->state.ai.type == ai::AI_TYPE_NONE
+           && rpg_mobevading(target))
+        {
+            return; // evading: immune, no N_DAMAGE, no combat stamp
         }
         // --- RPG: Shattered Shield mob behaviour + regen bookkeeping (Oct 20) ---
         // Any real damage between a player and a monster stamps the
@@ -7446,9 +7460,9 @@ namespace server
     }
 
 
-    // --- RPG: Shattered Shield mob behaviour (Oct 20 design rules) ---
+    // --- RPG: Shattered Shield mob behaviour (Phase 1, Dec 16) ---
     // Server side of the behaviour rules. The client AI owns movement
-    // (passive / retaliate / leash walk-home, in MonsterAi::rpgthink);
+    // and threat (react/aggro/chase/flee/evade, in MonsterAi::rpgthink);
     // the server owns the RESET: once an engaged mob is back inside its
     // roam radius with the fight over — or hopelessly dragged out — the
     // fight is wiped: full health restored through the same reinit +
@@ -7500,6 +7514,30 @@ namespace server
         }
     }
 
+    // Phase 1: is this mob evading, as far as the server can tell?
+    // Engaged + past its per-type leash from home. The owning client
+    // uses the same table/line to enter EVADE, so the two agree.
+    static bool rpg_mobevading(clientinfo *monster)
+    {
+        if(!monster) return false;
+        const rpg::MobBehavior &beh = rpg::mobbehavior(monster->state.getMonsterType());
+        loopv(rpg_ambients) if(rpg_ambients[i].clientnum == monster->clientnum && monster->botgeneration == rpg_ambients[i].generation)
+        {
+            if(!rpg_ambients[i].engaged) return false;
+            const rpg::spawndef *sp = rpg::spawnpoint(i);
+            if(!sp) return false;
+            float dhome = vec(monster->state.o.x - sp->x, monster->state.o.y - sp->y, 0).magnitude();
+            return dhome > beh.leash;
+        }
+        if(monster->clientnum == rpg::championcn() && monster->botgeneration == rpg::championgen())
+        {
+            if(!rpg_champengaged) return false;
+            float dhome = vec(monster->state.o.x - rpg_champhome.x, monster->state.o.y - rpg_champhome.y, 0).magnitude();
+            return dhome > beh.leash;
+        }
+        return false;
+    }
+
     // One tracked mob's leash/reset evaluation; clears *engaged on a reset.
     static void rpg_behaveval(clientinfo *mi, const vec &home, int fullhp, int foecn, int lastfight, bool &engaged, const char *label)
     {
@@ -7511,22 +7549,29 @@ namespace server
         // carry a constant eyeheight bias.
         float dhome = vec(mi->state.o.x - home.x, mi->state.o.y - home.y, 0).magnitude();
         float foedist = foegone ? 1e9f : vec(foe->state.o.x - home.x, foe->state.o.y - home.y, 0).magnitude();
-        const float backstop = rpg::MOB_LEASH_RANGE + 15.0f; // the client leash (60) acts first; this is the authority net
-        if(!foegone && (dhome > backstop || foedist > backstop))
+        // Phase 1: mirror the client evade lines from the same per-type
+        // table (ambient leash 120 + foe extra 60; giant perimeter 60 +
+        // 0 — Phase 0 wrongly gave the giant the ambient backstop). The
+        // client enters EVADE first; this is the authority net (+15).
+        const rpg::MobBehavior &beh = rpg::mobbehavior(mi->state.getMonsterType());
+        const float backstop = beh.leash + 15.0f;
+        const float foebackstop = beh.leash + beh.foeextra + 15.0f;
+        if(!foegone && (dhome > backstop || foedist > foebackstop))
         {
             rpg_behavreset(mi, home);
             rpg_behavfixhp(mi, fullhp);
             engaged = false;
             conoutf("rpgbehav: %s '%s' leash reset (backstop): mob %.0f / foe %.0f from home", label, mi->name, dhome, foedist);
         }
-        else if(dhome <= rpg::MOB_ROAM_RADIUS && (foegone || (vec(foe->state.o.x - mi->state.o.x, foe->state.o.y - mi->state.o.y, 0).magnitude() > rpg::MOB_AGGRO_RANGE && totalmillis - lastfight > 5000)))
+        else if(dhome <= max(beh.roam, rpg::MOB_ROAM_RADIUS) && totalmillis - lastfight > 5000)
         {
-            // The mob broke off and walked home, its foe is gone, or the
-            // foe has genuinely disengaged (out of aggro range of the mob
-            // and no combat for 5s): the fight is over — wipe it back to
-            // a fresh, full-health mob. A foe still standing in range
-            // keeps the fight (and the mob's damage) alive no matter how
-            // long the bite cadence gaps.
+            // Evade/reset completion (Phase 1): the mob is home and no
+            // damage has been exchanged for 5s, so the fight is over —
+            // wipe it back to a fresh, full-health mob. The old foe-
+            // distance condition is dropped: a player camping the spawn
+            // must not block the reset forever, and a live fight keeps
+            // stamping lastfight with every landed hit either way, so
+            // an actively-biting mob at home never resets under a foe.
             rpg_behavreset(mi, home);
             rpg_behavfixhp(mi, fullhp);
             engaged = false;

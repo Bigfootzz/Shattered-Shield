@@ -212,17 +212,109 @@ namespace rpg
     bool spendmana(const char *name, int cost);  // false when mana < cost
     void regen(int now);                         // mana regen tick for all cached chars
 
-    // --- mob behaviour + player regen (Oct 20 design rules, additive) ---
+    // --- mob behaviour + player regen (Oct 20 design, Dec 16 revision) ---
     // World mobs on RPG maps are anchored to their spawn point: they stay
-    // within MOB_ROAM_RADIUS of home while idle, engage only when damaged
-    // (level <= 10 types), and break off + reset once a fight carries them
-    // or their foe past MOB_LEASH_RANGE from home. AGGRO is the design unit
-    // the leash derives from (leash = 2 x aggro, measured from the spawn
-    // point, per the user's rule). Shared by the client AI (movement) and
-    // the server (authoritative reset/regen), hence constants live here.
-    const float MOB_AGGRO_RANGE = 30.0f;  // combat-zone unit around a mob's home
-    const float MOB_LEASH_RANGE = 60.0f;  // 2 x aggro from the spawn point: break off + reset
+    // within MOB_ROAM_RADIUS of home while idle. Dec 16 (Ed): ALL mobs
+    // aggro on sight (reverses the Oct 20 passive rule) within
+    // MOB_AGGRO_RANGE of the mob itself, or MOB_AGGRO_FAR in its front
+    // cone, line of sight required. Ambient mobs (level <= 10) leash at
+    // MOB_LEASH_RANGE from home; the foe side is loosened by
+    // MOB_LEASH_FOE_EXTRA so ranged pulls work. The forest giant keeps
+    // its tighter MOB_PERIMETER_RANGE (Nov 18 rule). Shared by the
+    // client AI (movement) and the server (authoritative reset/regen),
+    // hence constants live here.
+    const float MOB_AGGRO_RANGE = 30.0f;  // sight aggro radius from the mob, any angle (equal level)
+    const float MOB_AGGRO_FAR = 48.0f;    // sight aggro in the front cone (angle < 135, equal level)
+    const float MOB_LEASH_RANGE = 120.0f; // ambient mob break-off distance from home
+    const float MOB_LEASH_FOE_EXTRA = 60.0f; // foe may be this much farther before leash
+    const float MOB_PERIMETER_RANGE = 60.0f; // forest giant perimeter (Nov 18 rule)
     const float MOB_ROAM_RADIUS = 12.0f;  // anchored home roam radius while idle
+
+    // --- Phase 1 MaNGOS behaviour layer (Dec 16, Ed authorized) ---
+    // Concepts reimplemented from MaNGOS-family design (GPL: no code
+    // copied): react state per type, level-scaled aggro radius, respawn
+    // aggro delay, threat table with 110/130 switch, evade state machine,
+    // call-for-assistance, flee-to-assistance, unreachable anti-kite.
+    // The table + pure helpers live here because BOTH sides need them:
+    // the owning client runs movement/threat (MonsterAi::rpgthink), the
+    // server owns HP/reset and must agree on leash/evade (server.cpp
+    // rpg_behaveval / evade immunity in dodamage).
+    enum MobReact { MOB_REACT_PASSIVE = 0, MOB_REACT_NEUTRAL, MOB_REACT_AGGRESSIVE };
+    enum MobFlags
+    {
+        MOB_FLAG_NO_AGGRO = 1<<0,    // never aggro on sight (retaliation still applies unless passive)
+        MOB_FLAG_NO_CALL_ASSIST = 1<<1, // never calls same-family help
+        MOB_FLAG_NO_JOIN_ASSIST = 1<<2, // never answers a same-family call
+        MOB_FLAG_FLEE_TO_ASSIST = 1<<3  // at low HP, flee toward same-family help once per fight
+    };
+    struct MobBehavior
+    {
+        int react;      // MobReact
+        int flags;      // MobFlags bitmask
+        int family;     // assist family id (0 = none; only same family assists)
+        float leash;    // mob break-off distance from home (evade trigger)
+        float foeextra; // foe may be this much farther from home before evade
+        float roam;     // idle roam radius around home (0 = stands at home)
+    };
+    // Parallel to monstertypes[] in src/fpsgame/ai/monster.cpp:
+    // zombie 1-7, rat, juggernaut, imp, puglin, forest giant. This table
+    // REPLACES the old level<=10 passive gate: react/leash/roam are data.
+    // Imps/puglins/giants aggressive (Ed, Dec 16); the rat is the neutral
+    // critter example; quest NPCs are not monsters and never reach here.
+    inline const MobBehavior &mobbehavior(int type)
+    {
+        static const MobBehavior table[] =
+        {
+            { MOB_REACT_AGGRESSIVE, 0, 1, MOB_LEASH_RANGE, MOB_LEASH_FOE_EXTRA, MOB_ROAM_RADIUS }, // zombie 1 (incl. Rotting Champion)
+            { MOB_REACT_AGGRESSIVE, 0, 1, MOB_LEASH_RANGE, MOB_LEASH_FOE_EXTRA, MOB_ROAM_RADIUS }, // zombie 2
+            { MOB_REACT_AGGRESSIVE, 0, 1, MOB_LEASH_RANGE, MOB_LEASH_FOE_EXTRA, MOB_ROAM_RADIUS }, // zombie 3
+            { MOB_REACT_AGGRESSIVE, 0, 1, MOB_LEASH_RANGE, MOB_LEASH_FOE_EXTRA, MOB_ROAM_RADIUS }, // zombie 4
+            { MOB_REACT_AGGRESSIVE, 0, 1, MOB_LEASH_RANGE, MOB_LEASH_FOE_EXTRA, MOB_ROAM_RADIUS }, // zombie 5
+            { MOB_REACT_AGGRESSIVE, 0, 1, MOB_LEASH_RANGE, MOB_LEASH_FOE_EXTRA, MOB_ROAM_RADIUS }, // zombie 6
+            { MOB_REACT_AGGRESSIVE, 0, 1, MOB_LEASH_RANGE, MOB_LEASH_FOE_EXTRA, MOB_ROAM_RADIUS }, // zombie 7
+            { MOB_REACT_NEUTRAL, MOB_FLAG_NO_CALL_ASSIST|MOB_FLAG_NO_JOIN_ASSIST, 2, MOB_LEASH_RANGE, MOB_LEASH_FOE_EXTRA, MOB_ROAM_RADIUS }, // rat
+            { MOB_REACT_AGGRESSIVE, MOB_FLAG_NO_CALL_ASSIST|MOB_FLAG_NO_JOIN_ASSIST, 3, MOB_LEASH_RANGE, MOB_LEASH_FOE_EXTRA, MOB_ROAM_RADIUS }, // juggernaut
+            { MOB_REACT_AGGRESSIVE, 0, 4, MOB_LEASH_RANGE, MOB_LEASH_FOE_EXTRA, MOB_ROAM_RADIUS }, // imp (pack: calls + joins)
+            { MOB_REACT_AGGRESSIVE, MOB_FLAG_FLEE_TO_ASSIST, 5, MOB_LEASH_RANGE, MOB_LEASH_FOE_EXTRA, MOB_ROAM_RADIUS }, // puglin (flees to help)
+            { MOB_REACT_AGGRESSIVE, MOB_FLAG_NO_CALL_ASSIST|MOB_FLAG_NO_JOIN_ASSIST, 6, MOB_PERIMETER_RANGE, 0, 0 }, // forest giant (perimeter, stands home)
+        };
+        if(type < 0 || type >= (int)(sizeof(table)/sizeof(table[0]))) type = 0;
+        return table[type];
+    }
+    const int MOB_RESPAWN_AGGRO_DELAY_MS = 5000; // no sight aggro for 5s after (re)spawn/reset
+    const float MOB_ASSIST_RADIUS = 48.0f;       // same-family call-for-assistance radius
+    const int MOB_ASSIST_DELAY_MS = 1500;        // helpers join this long after the call
+    const float MOB_FLEE_SEEK_RADIUS = 240.0f;   // fleeing mob looks this far for same-family help
+    const int MOB_FLEE_HP_PCT = 20;              // flee at/below this % HP (once per fight)
+    const int MOB_FLEE_MS = 7000;                // flee duration before turning back
+    const int MOB_UNREACHABLE_MS = 8000;         // no closing progress this long -> evade (anti-kite)
+    const float MOB_THREAT_INITIAL = 10.0f;      // threat seeded on sight/assist aggro
+    // Level-scaled aggro radius (MaNGOS concept: ~20yd equal level,
+    // +-1yd per level diff, floored). Adapted: 30u any-angle at equal
+    // level, +-1.5u per level of (mob - player), clamped [10, 60]; the
+    // front-cone radius is 1.6x that, clamped [16, 96]. Low-level
+    // players fear giants; high-level players walk past imps.
+    inline float mobaggroany(int moblevel, int playerlevel)
+    {
+        int diff = moblevel - playerlevel;
+        if(diff > 25) diff = 25;
+        if(diff < -25) diff = -25;
+        float r = MOB_AGGRO_RANGE + 1.5f*diff;
+        return r < 10.0f ? 10.0f : (r > 60.0f ? 60.0f : r);
+    }
+    inline float mobaggrofar(int moblevel, int playerlevel)
+    {
+        float r = mobaggroany(moblevel, playerlevel)*1.6f;
+        return r < 16.0f ? 16.0f : (r > 96.0f ? 96.0f : r);
+    }
+    // Threat switch rule (MaNGOS concept): a challenger must exceed the
+    // current target's threat by 10% in melee range, 30% at range, so
+    // the mob does not flip-flop between near-equal attackers.
+    inline bool mobthreatswitch(float current, float challenger, bool challengermelee)
+    {
+        if(current <= 0) return challenger > 0;
+        return challenger > current*(challengermelee ? 1.10f : 1.30f);
+    }
     // Out-of-combat regen: no damage dealt or taken for REGEN_DELAY_MS, then
     // health and mana climb at REGEN_RATE_PCT of max per second (min
     // REGEN_RATE_MIN points/s) back to full. Wisdom's in-combat mana regen
