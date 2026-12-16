@@ -40,7 +40,7 @@ local CELL_GAP = 0.25
 local EQUIP_Y = 3.95
 local EQUIP_H = 4 * CELL_H + 3 * CELL_GAP -- 7.75
 local BOTTOM_Y = EQUIP_Y + EQUIP_H + 0.3
-local STATS_Y = BOTTOM_Y + CELL_H + 0.85 -- below bottom labels
+local STATS_Y = BOTTOM_Y + CELL_H + 0.75 -- below bottom labels
 -- Equipment group centered as one block: left column, portrait
 -- (1:2 art, drawn width = EQUIP_H FONTW), right column, equal gaps.
 -- The image emitter now lays out the exact rect (imagebox), so no
@@ -204,13 +204,13 @@ local function build()
         label:SetFitWidth(UITextWidth(entry.label, 0.55) / 0.55 + 0.4)
         label:SetText(entry.label)
         local lw = UITextWidth(entry.label, 0.55)
-        place(label, panel, x + (CELL_W - lw) / 2, BOTTOM_Y + CELL_H + 0.08)
+        place(label, panel, x + (CELL_W - lw) / 2, BOTTOM_Y + CELL_H + 0.03)
     end
 
     local divider2 = CreateFrame("Rect", "LuaCharacterDivider2", panel)
     divider2:SetSize(COL_W, 0.08)
     divider2:SetFillColor(0x3A3A4A)
-    place(divider2, panel, MARGIN, STATS_Y - 0.15)
+    place(divider2, panel, MARGIN, STATS_Y - 0.17) -- > row tolerance from stats head
 
     W.statsHead = mktext(panel, "LuaCharacterStatsHead", 0.9,
         UITheme.color.text)
@@ -258,7 +258,7 @@ local function build()
     W.tipIcon:SetSize(2.2, 1.1)
     W.tipIcon:SetColor(0xFFFFFF)
     W.tipCol = CreateFrame("Rect", "LuaCharacterTipCol", panel)
-    W.tipCol:SetSize(COL_W - 3.1, 1.1)
+    W.tipCol:SetSize(COL_W - 3.1, 1.27) -- name 0.7 + gap + detail 0.55
     W.tipCol:SetFillColor(UITheme.color.panel)
     W.tipName = mktext(W.tipCol, "LuaCharacterTipName", 0.7,
         UITheme.color.white)
@@ -353,12 +353,12 @@ function refresh_character()
         rw = math.max(rw, UITextWidth(right[i], 0.68))
     end
     local groupX = (PANEL_W - (lw + 2.4 + rw)) / 2
-    W.statColL:SetSize(lw, 4 * 0.72)
+    W.statColL:SetSize(lw, 4 * 0.70)
     place(W.statColL, panel, groupX, STATS_Y + 0.95)
-    W.statColR:SetSize(rw, 4 * 0.72)
+    W.statColR:SetSize(rw, 4 * 0.70)
     place(W.statColR, panel, groupX + lw + 2.4, STATS_Y + 0.95)
     for i = 1, 4 do
-        local y = (i - 1) * 0.72
+        local y = (i - 1) * 0.70
         W.statL[i]:SetFitWidth(lw / 0.68 + 0.4)
         W.statR[i]:SetFitWidth(rw / 0.68 + 0.4)
         W.statL[i]:SetText(left[i])
@@ -371,13 +371,13 @@ function refresh_character()
     if gear ~= "" then
         local line = "Gear: " .. gear
         W.gearLine:SetText(line)
-        center(W.gearLine, line, 0.62, STATS_Y + 0.95 + 4 * 0.72)
+        center(W.gearLine, line, 0.62, STATS_Y + 0.95 + 4 * 0.70)
         W.gearLine:SetVisible(true)
     else
         W.gearLine:SetVisible(false)
     end
 
-    local tabY = PANEL_H - 3.3
+    local tabY = PANEL_H - 3.47
     local spellsOpen = tonumber(C_Engine.GetCVar("rpgshowspells")) == 1
     local pw = UITextWidth("Primary", 0.8)
     local sepw = UITextWidth("|", 0.8)
@@ -404,15 +404,15 @@ function refresh_character()
         if value > 0 then detail = detail .. " | Value " .. value end
         W.tipIcon:SetTexture(C_Character.GetEqCell(tip)
             or "packages/ui/rpg/slots/slot.png")
-        place(W.tipIcon, panel, MARGIN + 0.2, footY - 0.15)
+        place(W.tipIcon, panel, MARGIN + 0.2, footY - 0.235) -- centered on tipCol
         W.tipIcon:SetVisible(true)
-        place(W.tipCol, panel, MARGIN + 2.8, footY - 0.15)
+        place(W.tipCol, panel, MARGIN + 2.8, footY - 0.32) -- bottom at interior edge
         W.tipCol:SetVisible(true)
         W.tipName:SetText(C_Character.GetEqName(tip) or "")
         place(W.tipName, W.tipCol, 0, 0)
         W.tipName:SetVisible(true)
         W.tipDetail:SetText(detail)
-        place(W.tipDetail, W.tipCol, 0, 0.62)
+        place(W.tipDetail, W.tipCol, 0, 0.72) -- below name rect (0.7 high); 0.62 overlapped
         W.tipDetail:SetVisible(true)
         W.hint:SetVisible(false)
     else

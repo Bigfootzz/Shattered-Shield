@@ -1068,6 +1068,7 @@ namespace server
 
     static void rpg_syncinv(clientinfo *cq); // defined with the inventory ops below
     static void rpg_qmsg(clientinfo *cq, const char *line); // quest engine v2, defined below
+    static void rpg_toast(clientinfo *cq, bool ok, const char *msg); // social action toasts, defined below
     struct rpg_party;
     static rpg_party *rpg_findparty(const char *name);
     static clientinfo *rpg_findclient(const char *name);
@@ -1459,6 +1460,7 @@ namespace server
     {
         if(!cq || !msg) return;
         rpg_qmsg(cq, msg);
+        rpg_toast(cq, ok, msg);
         string payload;
         formatstring(payload)("%d\x1f%s", ok ? 1 : 0, msg);
         rpg_social_send(cq, SOC_CLANRESULT, payload);
@@ -4766,6 +4768,21 @@ namespace server
     // (range re-checked on respond), death/disconnect, or explicit close.
     // Quest state persists in rpg.db (write-through); turn-in re-validates
     // the objective server-side (no double turn-in).
+    // Social action toast (Dec 16, Ed): friend/clan/party/mute/block
+    // results were System-tab only, invisible while the social window
+    // is open. Same HUD notice as the purchase pop-up: yellow success
+    // (\f2), red failure. rpg_qtoast keeps the System line too.
+    static void rpg_toast(clientinfo *cq, bool ok, const char *msg)
+    {
+        if(!cq || !msg || !msg[0]) return;
+        if(ok) { defformatstring(m)("\f2%s", msg); sendf(cq->clientnum, 1, "ris", N_RPG_NOTICE, m); }
+        else sendf(cq->clientnum, 1, "ris", N_RPG_NOTICE, msg);
+    }
+    static void rpg_qtoast(clientinfo *cq, bool ok, const char *msg)
+    {
+        rpg_qmsg(cq, msg);
+        rpg_toast(cq, ok, msg);
+    }
     static void rpg_qmsg(clientinfo *cq, const char *line)
     {
         // Chat Phase B: system lines ride the typed packet (sender -1);
@@ -6414,6 +6431,67 @@ namespace server
             if(m && m != except) rpg_qmsg(m, line);
         }
     }
+    // Party frames sync (Dec 16, Ed): push the roster the left-side
+    // HUD frames draw. One payload per recipient: header line, then
+    // a line per member with live hp/mana. A pending invitee with no
+    // party gets the invite header so the client can prompt.
+    static void rpg_party_sync(clientinfo *cq)
+    {
+        if(!cq) return;
+        rpg_party *p = rpg_findparty(cq->name);
+        if(!p)
+        {
+            loopv(rpg_parties)
+            {
+                rpg_party &ip = rpg_parties[i];
+                if(rpg_pslot_find(ip.invites, ip.ninvites, cq->name) >= 0)
+                {
+                    defformatstring(payload)("invite\x1f%s", ip.leader);
+                    sendf(cq->clientnum, 1, "ris", N_RPG_PARTY, payload);
+                    return;
+                }
+            }
+            sendf(cq->clientnum, 1, "ris", N_RPG_PARTY, "");
+            return;
+        }
+        string payload;
+        formatstring(payload)("party\x1f%d\x1f%s", p->id, p->leader);
+        loopi(p->nmembers)
+        {
+            clientinfo *m = rpg_findclient(p->members[i]);
+            int hp = 0, maxhp = 0, mana = 0, maxmana = 0, level = 1, xp = 0;
+            if(m) { hp = max(m->state.health, 0); maxhp = max(m->state.maxhealth, 0); }
+            rpg::getmana(p->members[i], mana, maxmana);
+            rpg::getstats(p->members[i], level, xp);
+            string modeldir; modeldir[0] = '\0';
+            rpg::charmodel(p->members[i], modeldir, sizeof(modeldir));
+            defformatstring(line)("\n%s\x1f%d\x1f%d\x1f%d\x1f%d\x1f%d\x1f%d\x1f%s\x1f%d",
+                p->members[i], !strcmp(p->members[i], p->leader) ? 1 : 0,
+                hp, maxhp, mana, maxmana, level, modeldir, m ? 1 : 0);
+            concatstring(payload, line, sizeof(payload));
+        }
+        sendf(cq->clientnum, 1, "ris", N_RPG_PARTY, payload);
+    }
+    static void rpg_party_syncall(rpg_party *p)
+    {
+        if(!p) return;
+        // copy names first: a sync cannot mutate the party, but keep
+        // the loop honest if that ever changes
+        string names[RPG_PARTY_MAX]; int n = p->nmembers;
+        loopi(n) copystring(names[i], p->members[i]);
+        loopi(n) { clientinfo *m = rpg_findclient(names[i]); if(m) rpg_party_sync(m); }
+    }
+    // Solo party with nobody invited is dead weight (declined invite):
+    // drop it and clear the leader's frames.
+    static void rpg_party_prune(rpg_party *p)
+    {
+        if(!p || p->nmembers > 1 || p->ninvites > 0) return;
+        string leader; copystring(leader, p->leader);
+        int pid = p->id;
+        loopv(rpg_parties) if(rpg_parties[i].id == pid) { rpg_parties.remove(i); break; }
+        clientinfo *l = rpg_findclient(leader);
+        if(l) rpg_party_sync(l);
+    }
     static void rpg_party_roster(clientinfo *cq)
     {
         rpg_party *p = rpg_findparty(cq->name);
@@ -6434,8 +6512,11 @@ namespace server
         if(!p) return;
         defformatstring(msg)("Party #%d disbanded (%s).", p->id, reason ? reason : "leader left");
         rpg_party_say(p, msg);
+        string names[RPG_PARTY_MAX]; int n = p->nmembers;
+        loopi(n) copystring(names[i], p->members[i]);
         int pid = p->id;
         loopv(rpg_parties) if(rpg_parties[i].id == pid) { rpg_parties.remove(i); break; }
+        loopi(n) { clientinfo *m = rpg_findclient(names[i]); if(m) rpg_party_sync(m); }
     }
     // Chat command dispatcher. Returns true when the line was a command.
     static bool rpg_chatcmd(clientinfo *cq, const char *text)
@@ -6460,7 +6541,7 @@ namespace server
         if(!strcmp(cmd, "/phelp"))
         {
             rpg_qmsg(cq, "Chat: /w <name> <msg> (whisper) /r <msg> (reply) /g <msg> (clan) /world|/clan|/system <msg>");
-            rpg_qmsg(cq, "Party: /pinvite <name> /paccept /pdecline /pleave /proster");
+            rpg_qmsg(cq, "Party: /pinvite <name> /paccept /pdecline /pleave /pkick <name> /proster");
             rpg_qmsg(cq, "Safety: /mute <name> (toggle) /block <name> (toggle) /report <name> [reason]");
             rpg_qmsg(cq, "Clan: /clancreate <name> <tag> /claninvite <name> /clanaccept /clandecline");
             rpg_qmsg(cq, "Clan: /clanleave /clankick <name> /clanpromote|/clandemote <name> /clandisband /clanroster");
@@ -6496,13 +6577,19 @@ namespace server
         // ---- /pinvite ----
         if(!strcmp(cmd, "/pinvite"))
         {
-            if(!args[0]) { rpg_qmsg(cq, "Usage: /pinvite <name>"); return true; }
-            clientinfo *t = rpg_findclient(args);
-            if(!t) { defformatstring(m)("No player named '%s' is online.", args); rpg_qmsg(cq, m); return true; }
-            if(t == cq) { rpg_qmsg(cq, "You can't invite yourself."); return true; }
-            if(rpg::isblocked(t->name, cq->name)) { rpg_qmsg(cq, "That player is not accepting your invites."); return true; }
-            if(rpg_findparty(t->name)) { rpg_qmsg(cq, "They are already in a party."); return true; }
+            if(!args[0]) { rpg_qtoast(cq, false, "Usage: /pinvite <name>"); return true; }
+            clientinfo *t = rpg_findclient_ci(args);
+            if(!t) { defformatstring(m)("No player named '%s' is online.", args); rpg_qtoast(cq, false, m); return true; }
+            if(t == cq) { rpg_qtoast(cq, false, "You can't invite yourself."); return true; }
+            if(rpg::isblocked(t->name, cq->name)) { rpg_qtoast(cq, false, "That player is not accepting your invites."); return true; }
+            // MaNGOS HandleGroupInviteOpcode order: target already in
+            // a group OR already holding an invite is rejected first,
+            // then leader permission, then full.
+            if(rpg_findparty(t->name)) { rpg_qtoast(cq, false, "They are already in a party."); return true; }
+            loopv(rpg_parties) if(rpg_pslot_find(rpg_parties[i].invites, rpg_parties[i].ninvites, t->name) >= 0)
+                { rpg_qtoast(cq, false, "They already have a party invite pending."); return true; }
             rpg_party *p = rpg_findparty(cq->name);
+            if(p && strcmp(p->leader, cq->name)) { rpg_qtoast(cq, false, "You are not the party leader."); return true; }
             if(!p)
             {
                 rpg_party np; np.id = rpg_nextpartyid++;
@@ -6510,35 +6597,39 @@ namespace server
                 np.nmembers = 0; np.ninvites = 0;
                 rpg_pslot_add(np.members, np.nmembers, cq->name);
                 rpg_parties.add(np); p = &rpg_parties.last();
-                defformatstring(m)("Party #%d formed. You are the leader.", p->id); rpg_qmsg(cq, m);
+                defformatstring(m)("Party #%d formed. You are the leader.", p->id); rpg_qtoast(cq, true, m);
             }
-            if(p->nmembers >= RPG_PARTY_MAX) { rpg_qmsg(cq, "Party is full (5)."); return true; }
-            if(rpg_pslot_find(p->invites, p->ninvites, t->name) >= 0) { rpg_qmsg(cq, "Invite already pending."); return true; }
+            if(p->nmembers >= RPG_PARTY_MAX) { rpg_qtoast(cq, false, "Party is full (5)."); return true; }
+            if(rpg_pslot_find(p->invites, p->ninvites, t->name) >= 0) { rpg_qtoast(cq, false, "Invite already pending."); return true; }
             rpg_pslot_add(p->invites, p->ninvites, t->name);
-            defformatstring(m)("Party invite sent to %s.", t->name); rpg_qmsg(cq, m);
+            defformatstring(m)("Party invite sent to %s.", t->name); rpg_qtoast(cq, true, m);
             defformatstring(im)("%s invites you to Party #%d. (/paccept or /pdecline)", cq->name, p->id);
-            rpg_qmsg(t, im);
+            rpg_qtoast(t, true, im);
+            rpg_party_syncall(p);
+            rpg_party_sync(t);
             return true;
         }
         // ---- /paccept ----
         if(!strcmp(cmd, "/paccept"))
         {
-            if(rpg_findparty(cq->name)) { rpg_qmsg(cq, "You are already in a party."); return true; }
+            if(rpg_findparty(cq->name)) { rpg_qtoast(cq, false, "You are already in a party."); return true; }
             loopv(rpg_parties)
             {
                 rpg_party &p = rpg_parties[i];
                 if(rpg_pslot_find(p.invites, p.ninvites, cq->name) >= 0)
                 {
                     rpg_pslot_del(p.invites, p.ninvites, cq->name);
-                    if(p.nmembers >= RPG_PARTY_MAX) { rpg_qmsg(cq, "That party is full."); return true; }
+                    if(p.nmembers >= RPG_PARTY_MAX) { rpg_qtoast(cq, false, "That party is full."); return true; }
                     rpg_pslot_add(p.members, p.nmembers, cq->name);
                     defformatstring(m)("%s joined Party #%d.", cq->name, p.id);
                     rpg_party_say(&p, m);
+                    { defformatstring(tm)("You joined Party #%d.", p.id); rpg_toast(cq, true, tm); }
+                    rpg_party_syncall(&p);
                     rpg_party_roster(cq);
                     return true;
                 }
             }
-            rpg_qmsg(cq, "No pending party invite.");
+            rpg_qtoast(cq, false, "No pending party invite.");
             return true;
         }
         // ---- /pdecline ----
@@ -6552,33 +6643,77 @@ namespace server
                     rpg_pslot_del(p.invites, p.ninvites, cq->name);
                     defformatstring(m)("%s declined your party invite.", cq->name);
                     clientinfo *l = rpg_findclient(p.leader);
-                    if(l) rpg_qmsg(l, m);
-                    rpg_qmsg(cq, "Invite declined.");
+                    if(l) rpg_qtoast(l, false, m);
+                    rpg_qtoast(cq, true, "Invite declined.");
+                    rpg_party_sync(cq);
+                    rpg_party_prune(&p);
                     return true;
                 }
             }
-            rpg_qmsg(cq, "No pending party invite.");
+            rpg_qtoast(cq, false, "No pending party invite.");
             return true;
         }
         // ---- /pleave ----
         if(!strcmp(cmd, "/pleave"))
         {
             rpg_party *p = rpg_findparty(cq->name);
-            if(!p) { rpg_qmsg(cq, "You are not in a party."); return true; }
-            if(!strcmp(p->leader, cq->name)) { rpg_party_disband(p, "leader left"); return true; }
+            if(!p) { rpg_qtoast(cq, false, "You are not in a party."); return true; }
+            bool wasleader = !strcmp(p->leader, cq->name);
+            if(wasleader && p->nmembers <= 1) { rpg_toast(cq, true, "Party disbanded."); rpg_party_disband(p, "leader left"); return true; }
             defformatstring(m)("%s left the party.", cq->name);
             // remove member, then announce (p may be reallocated; find again)
             int pid = p->id;
             rpg_pslot_del(p->members, p->nmembers, cq->name);
             rpg_party *p2 = NULL;
             loopv(rpg_parties) if(rpg_parties[i].id == pid) { p2 = &rpg_parties[i]; break; }
-            if(p2) rpg_party_say(p2, m);
-            rpg_qmsg(cq, "You left the party.");
+            if(p2)
+            {
+                rpg_party_say(p2, m);
+                if(wasleader && p2->nmembers > 0)
+                {
+                    copystring(p2->leader, p2->members[0]);
+                    defformatstring(lm)("%s is now party leader.", p2->leader);
+                    rpg_party_say(p2, lm);
+                }
+                if(p2->nmembers <= 1 && p2->ninvites <= 0) rpg_party_prune(p2);
+                else rpg_party_syncall(p2);
+            }
+            rpg_party_sync(cq);
+            rpg_qtoast(cq, true, "You left the party.");
+            return true;
+        }
+        // ---- /pkick (Dec 16, Ed: menu invite flips to kick in party) ----
+        if(!strcmp(cmd, "/pkick"))
+        {
+            rpg_party *p = rpg_findparty(cq->name);
+            if(!p) { rpg_qtoast(cq, false, "You are not in a party."); return true; }
+            if(strcmp(p->leader, cq->name)) { rpg_qtoast(cq, false, "Only the party leader can kick."); return true; }
+            if(!args[0]) { rpg_qtoast(cq, false, "Usage: /pkick <name>"); return true; }
+            int slot = -1;
+            loopi(p->nmembers) if(!strcasecmp(p->members[i], args)) { slot = i; break; }
+            if(slot < 0) { defformatstring(m)("%s is not in your party.", args); rpg_qtoast(cq, false, m); return true; }
+            string kicked; copystring(kicked, p->members[slot]);
+            if(!strcmp(kicked, cq->name)) { rpg_qtoast(cq, false, "You can't kick yourself. (/pleave)"); return true; }
+            int pid = p->id;
+            rpg_pslot_del(p->members, p->nmembers, kicked);
+            defformatstring(m)("%s was removed from the party.", kicked);
+            rpg_party *p2 = NULL;
+            loopv(rpg_parties) if(rpg_parties[i].id == pid) { p2 = &rpg_parties[i]; break; }
+            if(p2)
+            {
+                rpg_party_say(p2, m);
+                if(p2->nmembers <= 1 && p2->ninvites <= 0) rpg_party_prune(p2);
+                else rpg_party_syncall(p2);
+            }
+            clientinfo *t = rpg_findclient(kicked);
+            if(t) { rpg_qtoast(t, false, "You were removed from the party."); rpg_party_sync(t); }
+            { defformatstring(tm)("Removed %s from the party.", kicked); rpg_qtoast(cq, true, tm); }
             return true;
         }
         // ---- /proster ----
         if(!strcmp(cmd, "/proster") || !strcmp(cmd, "/party"))
         {
+            rpg_party_sync(cq);
             rpg_party_roster(cq);
             return true;
         }
@@ -6648,41 +6783,41 @@ namespace server
         // ---- /claninvite ----
         if(!strcmp(cmd, "/claninvite"))
         {
-            if(!args[0]) { rpg_qmsg(cq, "Usage: /claninvite <name>"); return true; }
+            if(!args[0]) { rpg_qtoast(cq, false, "Usage: /claninvite <name>"); return true; }
             int id = rpg::clan_of(cq->name);
-            if(id <= 0) { rpg_qmsg(cq, "You are not in a clan."); return true; }
+            if(id <= 0) { rpg_qtoast(cq, false, "You are not in a clan."); return true; }
             // .148: invite is a privilege now, not a fixed Leader/Officer rule.
-            if(!rpg::clan_haspriv(cq->name, rpg::CLAN_PRIV_INVITE)) { rpg_qmsg(cq, "Your rank cannot invite."); return true; }
+            if(!rpg::clan_haspriv(cq->name, rpg::CLAN_PRIV_INVITE)) { rpg_qtoast(cq, false, "Your rank cannot invite."); return true; }
             clientinfo *t = rpg_findclient_ci(args);
-            if(!t) { defformatstring(m)("No player named '%s' is online.", args); rpg_qmsg(cq, m); return true; }
-            if(rpg::clan_of(t->name) != 0) { rpg_qmsg(cq, "They are already in a clan."); return true; }
-            loopv(rpg_claninvites) if(rpg_claninvites[i].clan_id == id && !strcmp(rpg_claninvites[i].target, t->name)) { rpg_qmsg(cq, "Invite already pending."); return true; }
+            if(!t) { defformatstring(m)("No player named '%s' is online.", args); rpg_qtoast(cq, false, m); return true; }
+            if(rpg::clan_of(t->name) != 0) { rpg_qtoast(cq, false, "They are already in a clan."); return true; }
+            loopv(rpg_claninvites) if(rpg_claninvites[i].clan_id == id && !strcmp(rpg_claninvites[i].target, t->name)) { rpg_qtoast(cq, false, "Invite already pending."); return true; }
             rpg_claninvite inv; inv.clan_id = id; copystring(inv.target, t->name); copystring(inv.inviter, cq->name);
             rpg_claninvites.add(inv);
             string cname, ctag; rpg::clan_info(id, cname, ctag, NULL);
-            defformatstring(m)("Clan invite sent to %s.", t->name); rpg_qmsg(cq, m);
+            defformatstring(m)("Clan invite sent to %s.", t->name); rpg_qtoast(cq, true, m);
             defformatstring(im)("%s invites you to clan %s [%s]. (/clanaccept or /clandecline)", cq->name, cname, ctag);
-            rpg_qmsg(t, im);
+            rpg_qtoast(t, true, im);
             return true;
         }
         // ---- /clanaccept ----
         if(!strcmp(cmd, "/clanaccept"))
         {
-            if(rpg::clan_of(cq->name) != 0) { rpg_qmsg(cq, "You are already in a clan."); return true; }
+            if(rpg::clan_of(cq->name) != 0) { rpg_qtoast(cq, false, "You are already in a clan."); return true; }
             loopv(rpg_claninvites) if(!strcmp(rpg_claninvites[i].target, cq->name))
             {
                 int id = rpg_claninvites[i].clan_id;
                 rpg_claninvites.remove(i);
-                if(!rpg::clan_addmember(id, cq->name, rpg::CLAN_RANK_MEMBER)) { rpg_qmsg(cq, "Could not join (already in a clan?)."); return true; }
+                if(!rpg::clan_addmember(id, cq->name, rpg::CLAN_RANK_MEMBER)) { rpg_qtoast(cq, false, "Could not join (already in a clan?)."); return true; }
                 string cname, ctag; rpg::clan_info(id, cname, ctag, NULL);
                 rpg::clan_log(id, cq->name, "joined", ""); // .148 log
                 defformatstring(m)("%s joined the clan.", cq->name);
                 rpg_clan_broadcast(id, m);
-                defformatstring(w)("Welcome to %s [%s]!", cname, ctag); rpg_qmsg(cq, w);
+                defformatstring(w)("Welcome to %s [%s]!", cname, ctag); rpg_qtoast(cq, true, w);
                 rpg_syncclan(cq);
                 return true;
             }
-            rpg_qmsg(cq, "No pending clan invite.");
+            rpg_qtoast(cq, false, "No pending clan invite.");
             return true;
         }
         // ---- /clandecline ----
@@ -6692,90 +6827,92 @@ namespace server
             {
                 clientinfo *inv = rpg_findclient(rpg_claninvites[i].inviter);
                 rpg_claninvites.remove(i);
-                if(inv) { defformatstring(m)("%s declined your clan invite.", cq->name); rpg_qmsg(inv, m); }
-                rpg_qmsg(cq, "Invite declined.");
+                if(inv) { defformatstring(m)("%s declined your clan invite.", cq->name); rpg_qtoast(inv, false, m); }
+                rpg_qtoast(cq, true, "Invite declined.");
                 return true;
             }
-            rpg_qmsg(cq, "No pending clan invite.");
+            rpg_qtoast(cq, false, "No pending clan invite.");
             return true;
         }
         // ---- /clanleave ----
         if(!strcmp(cmd, "/clanleave"))
         {
             int id = rpg::clan_of(cq->name);
-            if(id <= 0) { rpg_qmsg(cq, "You are not in a clan."); return true; }
+            if(id <= 0) { rpg_qtoast(cq, false, "You are not in a clan."); return true; }
             int rk = rpg::clan_rank(cq->name);
-            if(rk == rpg::CLAN_RANK_LEADER) { rpg_qmsg(cq, "Leaders cannot leave — /clandisband or promote someone first."); return true; }
+            if(rk == rpg::CLAN_RANK_LEADER) { rpg_qtoast(cq, false, "Leaders cannot leave — /clandisband or promote someone first."); return true; }
             rpg::clan_removemember(cq->name);
             rpg::clan_log(id, cq->name, "left", ""); // .148 log
             defformatstring(m)("%s left the clan.", cq->name);
             rpg_clan_broadcast(id, m);
-            rpg_qmsg(cq, "You left the clan.");
+            rpg_qtoast(cq, true, "You left the clan.");
             rpg_syncclan(cq);
             return true;
         }
         // ---- /clankick ----
         if(!strcmp(cmd, "/clankick"))
         {
-            if(!args[0]) { rpg_qmsg(cq, "Usage: /clankick <name>"); return true; }
+            if(!args[0]) { rpg_qtoast(cq, false, "Usage: /clankick <name>"); return true; }
             int id = rpg::clan_of(cq->name);
-            if(id <= 0) { rpg_qmsg(cq, "You are not in a clan."); return true; }
+            if(id <= 0) { rpg_qtoast(cq, false, "You are not in a clan."); return true; }
             int rk = rpg::clan_rank(cq->name);
             // .148: kick is a privilege + a rank-hierarchy rule (kicker must
             // outrank the target), not a fixed Leader/Officer check.
-            if(!rpg::clan_haspriv(cq->name, rpg::CLAN_PRIV_KICK)) { rpg_qmsg(cq, "Your rank cannot kick."); return true; }
-            if(rpg::clan_of(args) != id) { rpg_qmsg(cq, "They are not in your clan."); return true; }
+            if(!rpg::clan_haspriv(cq->name, rpg::CLAN_PRIV_KICK)) { rpg_qtoast(cq, false, "Your rank cannot kick."); return true; }
+            if(rpg::clan_of(args) != id) { rpg_qtoast(cq, false, "They are not in your clan."); return true; }
             int trk = rpg::clan_rank(args);
-            if(trk == rpg::CLAN_RANK_LEADER) { rpg_qmsg(cq, "You cannot kick the Leader."); return true; }
-            if(rk >= trk) { rpg_qmsg(cq, "You can only kick members below your rank."); return true; }
+            if(trk == rpg::CLAN_RANK_LEADER) { rpg_qtoast(cq, false, "You cannot kick the Leader."); return true; }
+            if(rk >= trk) { rpg_qtoast(cq, false, "You can only kick members below your rank."); return true; }
             rpg::clan_removemember(args);
             rpg::clan_log(id, cq->name, "kicked", args); // .148 log
             defformatstring(m)("%s was kicked from the clan.", args);
             rpg_clan_broadcast(id, m);
             clientinfo *t = rpg_findclient(args);
-            if(t) { rpg_qmsg(t, "You were kicked from the clan."); rpg_syncclan(t); }
+            rpg_toast(cq, true, m);
+            if(t) { rpg_qtoast(t, false, "You were kicked from the clan."); rpg_syncclan(t); }
             return true;
         }
         // ---- /clanpromote /clandemote ----
         if(!strcmp(cmd, "/clanpromote") || !strcmp(cmd, "/clandemote"))
         {
-            if(!args[0]) { rpg_qmsg(cq, "Usage: /clanpromote|/clandemote <name>"); return true; }
+            if(!args[0]) { rpg_qtoast(cq, false, "Usage: /clanpromote|/clandemote <name>"); return true; }
             int id = rpg::clan_of(cq->name);
-            if(id <= 0) { rpg_qmsg(cq, "You are not in a clan."); return true; }
+            if(id <= 0) { rpg_qtoast(cq, false, "You are not in a clan."); return true; }
             // .148: promote/demote is a privilege + hierarchy, not leader-
             // only. The promoter must outrank the target, and the new rank
             // must stay below the promoter (at most 1 rank below them) and
             // never reach Leader (rank 0).
             int rk = rpg::clan_rank(cq->name);
-            if(!rpg::clan_haspriv(cq->name, rpg::CLAN_PRIV_PROMOTE)) { rpg_qmsg(cq, "Your rank cannot change ranks."); return true; }
-            if(rpg::clan_of(args) != id) { rpg_qmsg(cq, "They are not in your clan."); return true; }
-            if(!strcmp(args, cq->name)) { rpg_qmsg(cq, "You cannot change your own rank."); return true; }
+            if(!rpg::clan_haspriv(cq->name, rpg::CLAN_PRIV_PROMOTE)) { rpg_qtoast(cq, false, "Your rank cannot change ranks."); return true; }
+            if(rpg::clan_of(args) != id) { rpg_qtoast(cq, false, "They are not in your clan."); return true; }
+            if(!strcmp(args, cq->name)) { rpg_qtoast(cq, false, "You cannot change your own rank."); return true; }
             int trk = rpg::clan_rank(args);
-            if(trk <= rk) { rpg_qmsg(cq, "You can only change members below your rank."); return true; }
+            if(trk <= rk) { rpg_qtoast(cq, false, "You can only change members below your rank."); return true; }
             int nrk = !strcmp(cmd, "/clanpromote") ? trk - 1 : trk + 1;
-            if(nrk < 1 || nrk <= rk || nrk >= rpg::clan_rankcount(id)) { rpg_qmsg(cq, "Nothing to do (already at that rank, or cannot promote that high)."); return true; }
+            if(nrk < 1 || nrk <= rk || nrk >= rpg::clan_rankcount(id)) { rpg_qtoast(cq, false, "Nothing to do (already at that rank, or cannot promote that high)."); return true; }
             rpg::clan_setrank(args, nrk);
             rpg::clan_log(id, cq->name, !strcmp(cmd, "/clanpromote") ? "promoted" : "demoted", args); // .148 log
             char rn[32];
             if(!rpg::clan_rankname(id, nrk, rn, sizeof(rn))) copystring(rn, "Member", sizeof(rn));
             defformatstring(m)("%s is now %s.", args, rn);
             rpg_clan_broadcast(id, m);
+            rpg_toast(cq, true, m);
             clientinfo *t = rpg_findclient(args);
-            if(t) rpg_syncclan(t);
+            if(t) { rpg_toast(t, true, m); rpg_syncclan(t); }
             return true;
         }
         // ---- /clandisband ----
         if(!strcmp(cmd, "/clandisband"))
         {
             int id = rpg::clan_of(cq->name);
-            if(id <= 0) { rpg_qmsg(cq, "You are not in a clan."); return true; }
-            if(rpg::clan_rank(cq->name) != rpg::CLAN_RANK_LEADER) { rpg_qmsg(cq, "Only the Leader can disband."); return true; }
-            if(strcmp(args, "confirm")) { rpg_qmsg(cq, "Disband the clan? Type /clandisband confirm."); return true; }
+            if(id <= 0) { rpg_qtoast(cq, false, "You are not in a clan."); return true; }
+            if(rpg::clan_rank(cq->name) != rpg::CLAN_RANK_LEADER) { rpg_qtoast(cq, false, "Only the Leader can disband."); return true; }
+            if(strcmp(args, "confirm")) { rpg_qtoast(cq, false, "Disband the clan? Type /clandisband confirm."); return true; }
             string cname; rpg::clan_info(id, cname, NULL, NULL);
             rpg::clan_log(id, cq->name, "disbanded the clan", ""); // .148 log (before the wipe)
             // notify online members first, then wipe
             char names[32][64]; int n = rpg::clan_memberlist(id, names, NULL, 32);
-            loopi(n) { clientinfo *m = rpg_findclient(names[i]); if(m) { rpg_qmsg(m, "The clan has been disbanded."); rpg_syncclan(m); } }
+            loopi(n) { clientinfo *m = rpg_findclient(names[i]); if(m) { rpg_qtoast(m, false, "The clan has been disbanded."); rpg_syncclan(m); } }
             // drop pending invites
             loopvrev(rpg_claninvites) if(rpg_claninvites[i].clan_id == id) rpg_claninvites.remove(i);
             rpg::clan_disband(id);
@@ -6791,26 +6928,26 @@ namespace server
         // ---- social window v1 (.148): friends ----
         if(!strcmp(cmd, "/friendadd"))
         {
-            if(!args[0]) { rpg_qmsg(cq, "Usage: /friendadd <name>"); return true; }
+            if(!args[0]) { rpg_qtoast(cq, false, "Usage: /friendadd <name>"); return true; }
             // Dec 15: resolve to the real character (any case) or
             // reject; never store a mistyped dead entry again.
             string canon;
-            if(!rpg_resolvename(args, canon, sizeof(canon))) { defformatstring(m)("No character named '%s'.", args); rpg_qmsg(cq, m); return true; }
-            if(!strcmp(canon, cq->name)) { rpg_qmsg(cq, "You can't add yourself as a friend."); return true; }
-            if(rpg::friend_is(cq->name, canon)) { rpg_qmsg(cq, "They are already on your friends list."); return true; }
-            if(!rpg::friend_add(cq->name, canon)) { rpg_qmsg(cq, "Could not add them."); return true; }
-            defformatstring(m)("%s added to your friends list.", canon); rpg_qmsg(cq, m);
+            if(!rpg_resolvename(args, canon, sizeof(canon))) { defformatstring(m)("No character named '%s'.", args); rpg_qtoast(cq, false, m); return true; }
+            if(!strcmp(canon, cq->name)) { rpg_qtoast(cq, false, "You can't add yourself as a friend."); return true; }
+            if(rpg::friend_is(cq->name, canon)) { rpg_qtoast(cq, false, "They are already on your friends list."); return true; }
+            if(!rpg::friend_add(cq->name, canon)) { rpg_qtoast(cq, false, "Could not add them."); return true; }
+            defformatstring(m)("%s added to your friends list.", canon); rpg_qtoast(cq, true, m);
             return true;
         }
         if(!strcmp(cmd, "/friendremove"))
         {
-            if(!args[0]) { rpg_qmsg(cq, "Usage: /friendremove <name>"); return true; }
+            if(!args[0]) { rpg_qtoast(cq, false, "Usage: /friendremove <name>"); return true; }
             string canon;
             bool resolved = rpg_resolvename(args, canon, sizeof(canon));
             // Fall back to the raw typed name so pre-fix dead rows
             // can still be removed exactly as stored.
-            if(!rpg::friend_remove(cq->name, resolved ? canon : args)) { rpg_qmsg(cq, "They are not on your friends list."); return true; }
-            defformatstring(m)("%s removed from your friends list.", resolved ? canon : args); rpg_qmsg(cq, m);
+            if(!rpg::friend_remove(cq->name, resolved ? canon : args)) { rpg_qtoast(cq, false, "They are not on your friends list."); return true; }
+            defformatstring(m)("%s removed from your friends list.", resolved ? canon : args); rpg_qtoast(cq, true, m);
             return true;
         }
         if(!strcmp(cmd, "/friends"))
@@ -6855,36 +6992,36 @@ namespace server
         {
             bool officer = !strcmp(cmd, "/clanonote");
             const char *sp2 = strchr(args, ' ');
-            if(!sp2 || !sp2[1]) { rpg_qmsg(cq, officer ? "Usage: /clanonote <name> <text>" : "Usage: /clannote <name> <text>"); return true; }
+            if(!sp2 || !sp2[1]) { rpg_qtoast(cq, false, officer ? "Usage: /clanonote <name> <text>" : "Usage: /clannote <name> <text>"); return true; }
             string target; copystring(target, args, min(int(sp2 - args) + 1, (int)sizeof(target)));
             int id = rpg::clan_of(cq->name);
-            if(id <= 0) { rpg_qmsg(cq, "You are not in a clan."); return true; }
+            if(id <= 0) { rpg_qtoast(cq, false, "You are not in a clan."); return true; }
             int priv = officer ? rpg::CLAN_PRIV_ONOTE : rpg::CLAN_PRIV_NOTE;
-            if(!rpg::clan_haspriv(cq->name, priv)) { rpg_qmsg(cq, officer ? "Your rank cannot edit officer notes." : "Your rank cannot edit notes."); return true; }
-            if(rpg::clan_of(target) != id) { rpg_qmsg(cq, "They are not in your clan."); return true; }
-            if(!rpg::clan_setnote(target, sp2 + 1, officer)) { rpg_qmsg(cq, "Could not set that note."); return true; }
-            defformatstring(m)("%s note for %s set.", officer ? "Officer" : "Public", target); rpg_qmsg(cq, m);
+            if(!rpg::clan_haspriv(cq->name, priv)) { rpg_qtoast(cq, false, officer ? "Your rank cannot edit officer notes." : "Your rank cannot edit notes."); return true; }
+            if(rpg::clan_of(target) != id) { rpg_qtoast(cq, false, "They are not in your clan."); return true; }
+            if(!rpg::clan_setnote(target, sp2 + 1, officer)) { rpg_qtoast(cq, false, "Could not set that note."); return true; }
+            defformatstring(m)("%s note for %s set.", officer ? "Officer" : "Public", target); rpg_qtoast(cq, true, m);
             return true;
         }
         // ---- social window v1 (.148): MOTD + clan information ----
         if(!strcmp(cmd, "/clanmotd"))
         {
             int id = rpg::clan_of(cq->name);
-            if(id <= 0) { rpg_qmsg(cq, "You are not in a clan."); return true; }
-            if(!rpg::clan_haspriv(cq->name, rpg::CLAN_PRIV_MOTD)) { rpg_qmsg(cq, "Your rank cannot set the message of the day."); return true; }
-            if(!args[0]) { rpg_qmsg(cq, "Usage: /clanmotd <text>"); return true; }
-            if(!rpg::clan_setmotd(id, args)) { rpg_qmsg(cq, "Could not set the message of the day."); return true; }
-            rpg_qmsg(cq, "Message of the day set.");
+            if(id <= 0) { rpg_qtoast(cq, false, "You are not in a clan."); return true; }
+            if(!rpg::clan_haspriv(cq->name, rpg::CLAN_PRIV_MOTD)) { rpg_qtoast(cq, false, "Your rank cannot set the message of the day."); return true; }
+            if(!args[0]) { rpg_qtoast(cq, false, "Usage: /clanmotd <text>"); return true; }
+            if(!rpg::clan_setmotd(id, args)) { rpg_qtoast(cq, false, "Could not set the message of the day."); return true; }
+            rpg_qtoast(cq, true, "Message of the day set.");
             return true;
         }
         if(!strcmp(cmd, "/claninfo"))
         {
             int id = rpg::clan_of(cq->name);
-            if(id <= 0) { rpg_qmsg(cq, "You are not in a clan."); return true; }
-            if(!rpg::clan_haspriv(cq->name, rpg::CLAN_PRIV_INFO)) { rpg_qmsg(cq, "Your rank cannot modify clan information."); return true; }
-            if(!args[0]) { rpg_qmsg(cq, "Usage: /claninfo <text>"); return true; }
-            if(!rpg::clan_setinfo(id, args)) { rpg_qmsg(cq, "Could not set the clan information."); return true; }
-            rpg_qmsg(cq, "Clan information set.");
+            if(id <= 0) { rpg_qtoast(cq, false, "You are not in a clan."); return true; }
+            if(!rpg::clan_haspriv(cq->name, rpg::CLAN_PRIV_INFO)) { rpg_qtoast(cq, false, "Your rank cannot modify clan information."); return true; }
+            if(!args[0]) { rpg_qtoast(cq, false, "Usage: /claninfo <text>"); return true; }
+            if(!rpg::clan_setinfo(id, args)) { rpg_qtoast(cq, false, "Could not set the clan information."); return true; }
+            rpg_qtoast(cq, true, "Clan information set.");
             return true;
         }
         // ---- social window v1 (.148): action log ----
@@ -6915,41 +7052,41 @@ namespace server
         if(!strcmp(cmd, "/clanrankadd"))
         {
             int id = rpg::clan_of(cq->name);
-            if(id <= 0) { rpg_qmsg(cq, "You are not in a clan."); return true; }
-            if(!rpg::clan_haspriv(cq->name, rpg::CLAN_PRIV_CONTROL)) { rpg_qmsg(cq, "Your rank cannot edit ranks."); return true; }
-            if(!rpg::clan_rankadd(id, args[0] ? args : NULL)) { rpg_qmsg(cq, "Could not add a rank (max 8, or bad name)."); return true; }
+            if(id <= 0) { rpg_qtoast(cq, false, "You are not in a clan."); return true; }
+            if(!rpg::clan_haspriv(cq->name, rpg::CLAN_PRIV_CONTROL)) { rpg_qtoast(cq, false, "Your rank cannot edit ranks."); return true; }
+            if(!rpg::clan_rankadd(id, args[0] ? args : NULL)) { rpg_qtoast(cq, false, "Could not add a rank (max 8, or bad name)."); return true; }
             char rn[32];
             rpg::clan_rankname(id, rpg::clan_rankcount(id) - 1, rn, sizeof(rn));
             rpg::clan_log(id, cq->name, "added rank", rn);
-            defformatstring(m)("Rank '%s' added.", rn); rpg_qmsg(cq, m);
+            defformatstring(m)("Rank '%s' added.", rn); rpg_qtoast(cq, true, m);
             return true;
         }
         if(!strcmp(cmd, "/clanrankdel"))
         {
             int id = rpg::clan_of(cq->name);
-            if(id <= 0) { rpg_qmsg(cq, "You are not in a clan."); return true; }
-            if(!rpg::clan_haspriv(cq->name, rpg::CLAN_PRIV_CONTROL)) { rpg_qmsg(cq, "Your rank cannot edit ranks."); return true; }
+            if(id <= 0) { rpg_qtoast(cq, false, "You are not in a clan."); return true; }
+            if(!rpg::clan_haspriv(cq->name, rpg::CLAN_PRIV_CONTROL)) { rpg_qtoast(cq, false, "Your rank cannot edit ranks."); return true; }
             char rn[32];
             int n = rpg::clan_rankcount(id);
-            if(n <= 2) { rpg_qmsg(cq, "The lowest rank cannot be removed."); return true; }
-            if(!rpg::clan_rankname(id, n - 1, rn, sizeof(rn))) { rpg_qmsg(cq, "Could not read the lowest rank."); return true; }
-            if(!rpg::clan_rankdel(id)) { rpg_qmsg(cq, "Could not remove that rank (members still hold it — demote them first)."); return true; }
+            if(n <= 2) { rpg_qtoast(cq, false, "The lowest rank cannot be removed."); return true; }
+            if(!rpg::clan_rankname(id, n - 1, rn, sizeof(rn))) { rpg_qtoast(cq, false, "Could not read the lowest rank."); return true; }
+            if(!rpg::clan_rankdel(id)) { rpg_qtoast(cq, false, "Could not remove that rank (members still hold it — demote them first)."); return true; }
             rpg::clan_log(id, cq->name, "removed rank", rn);
-            defformatstring(m)("Rank '%s' removed.", rn); rpg_qmsg(cq, m);
+            defformatstring(m)("Rank '%s' removed.", rn); rpg_qtoast(cq, true, m);
             return true;
         }
         if(!strcmp(cmd, "/clanrankname"))
         {
             const char *sp2 = strchr(args, ' ');
-            if(!sp2 || !sp2[1]) { rpg_qmsg(cq, "Usage: /clanrankname <rank#> <new name>"); return true; }
+            if(!sp2 || !sp2[1]) { rpg_qtoast(cq, false, "Usage: /clanrankname <rank#> <new name>"); return true; }
             int id = rpg::clan_of(cq->name);
-            if(id <= 0) { rpg_qmsg(cq, "You are not in a clan."); return true; }
-            if(!rpg::clan_haspriv(cq->name, rpg::CLAN_PRIV_CONTROL)) { rpg_qmsg(cq, "Your rank cannot edit ranks."); return true; }
+            if(id <= 0) { rpg_qtoast(cq, false, "You are not in a clan."); return true; }
+            if(!rpg::clan_haspriv(cq->name, rpg::CLAN_PRIV_CONTROL)) { rpg_qtoast(cq, false, "Your rank cannot edit ranks."); return true; }
             int rk = atoi(args);
-            if(rk < 0 || rk >= rpg::clan_rankcount(id)) { rpg_qmsg(cq, "No such rank."); return true; }
-            if(!rpg::clan_setrankname(id, rk, sp2 + 1)) { rpg_qmsg(cq, "Could not rename that rank (2-16 chars)."); return true; }
+            if(rk < 0 || rk >= rpg::clan_rankcount(id)) { rpg_qtoast(cq, false, "No such rank."); return true; }
+            if(!rpg::clan_setrankname(id, rk, sp2 + 1)) { rpg_qtoast(cq, false, "Could not rename that rank (2-16 chars)."); return true; }
             rpg::clan_log(id, cq->name, "renamed rank", sp2 + 1);
-            defformatstring(m)("Rank %d is now '%s'.", rk, sp2 + 1); rpg_qmsg(cq, m);
+            defformatstring(m)("Rank %d is now '%s'.", rk, sp2 + 1); rpg_qtoast(cq, true, m);
             return true;
         }
         if(!strcmp(cmd, "/clanrankpriv"))
@@ -6957,17 +7094,17 @@ namespace server
             // /clanrankpriv <rank#> <priv> <0|1> — priv is a name or a bit.
             string a1, a2, a3;
             const char *sp2 = strchr(args, ' ');
-            if(!sp2) { rpg_qmsg(cq, "Usage: /clanrankpriv <rank#> <priv> <0|1>  (invite kick promote motd note onote info control chat)"); return true; }
+            if(!sp2) { rpg_qtoast(cq, false, "Usage: /clanrankpriv <rank#> <priv> <0|1>  (invite kick promote motd note onote info control chat)"); return true; }
             copystring(a1, args, min(int(sp2 - args) + 1, (int)sizeof(a1)));
             const char *sp3 = strchr(sp2 + 1, ' ');
-            if(!sp3 || !sp3[1]) { rpg_qmsg(cq, "Usage: /clanrankpriv <rank#> <priv> <0|1>"); return true; }
+            if(!sp3 || !sp3[1]) { rpg_qtoast(cq, false, "Usage: /clanrankpriv <rank#> <priv> <0|1>"); return true; }
             copystring(a2, sp2 + 1, min(int(sp3 - (sp2 + 1)) + 1, (int)sizeof(a2)));
             copystring(a3, sp3 + 1);
             int id = rpg::clan_of(cq->name);
-            if(id <= 0) { rpg_qmsg(cq, "You are not in a clan."); return true; }
-            if(!rpg::clan_haspriv(cq->name, rpg::CLAN_PRIV_CONTROL)) { rpg_qmsg(cq, "Your rank cannot edit ranks."); return true; }
+            if(id <= 0) { rpg_qtoast(cq, false, "You are not in a clan."); return true; }
+            if(!rpg::clan_haspriv(cq->name, rpg::CLAN_PRIV_CONTROL)) { rpg_qtoast(cq, false, "Your rank cannot edit ranks."); return true; }
             int rk = atoi(a1);
-            if(rk <= 0 || rk >= rpg::clan_rankcount(id)) { rpg_qmsg(cq, "No such rank (the Leader's privileges are always all on)."); return true; }
+            if(rk <= 0 || rk >= rpg::clan_rankcount(id)) { rpg_qtoast(cq, false, "No such rank (the Leader's privileges are always all on)."); return true; }
             int bit = 0;
             if(!strcmp(a2, "invite")) bit = rpg::CLAN_PRIV_INVITE;
             else if(!strcmp(a2, "kick")) bit = rpg::CLAN_PRIV_KICK;
@@ -6979,38 +7116,38 @@ namespace server
             else if(!strcmp(a2, "control")) bit = rpg::CLAN_PRIV_CONTROL;
             else if(!strcmp(a2, "chat")) bit = rpg::CLAN_PRIV_CHAT;
             else bit = atoi(a2);
-            if(bit <= 0) { rpg_qmsg(cq, "Unknown privilege (invite kick promote motd note onote info control chat)."); return true; }
-            if(!rpg::clan_setrankpriv(id, rk, bit, atoi(a3) != 0)) { rpg_qmsg(cq, "Could not set that privilege."); return true; }
-            defformatstring(m)("Rank %d: %s %s.", rk, a2, atoi(a3) ? "on" : "off"); rpg_qmsg(cq, m);
+            if(bit <= 0) { rpg_qtoast(cq, false, "Unknown privilege (invite kick promote motd note onote info control chat)."); return true; }
+            if(!rpg::clan_setrankpriv(id, rk, bit, atoi(a3) != 0)) { rpg_qtoast(cq, false, "Could not set that privilege."); return true; }
+            defformatstring(m)("Rank %d: %s %s.", rk, a2, atoi(a3) ? "on" : "off"); rpg_qtoast(cq, true, m);
             return true;
         }
         // ---- /mute ----
         if(!strcmp(cmd, "/mute"))
         {
-            if(!args[0]) { rpg_qmsg(cq, "Usage: /mute <name> (toggles)"); return true; }
-            if(!strcmp(args, cq->name)) { rpg_qmsg(cq, "You can't mute yourself."); return true; }
+            if(!args[0]) { rpg_qtoast(cq, false, "Usage: /mute <name> (toggles)"); return true; }
+            if(!strcmp(args, cq->name)) { rpg_qtoast(cq, false, "You can't mute yourself."); return true; }
             bool now = rpg::togglemute(cq->name, args);
             defformatstring(m)("%s %s.", args, now ? "muted — their World/Clan lines will no longer reach you" : "unmuted");
-            rpg_qmsg(cq, m);
+            rpg_qtoast(cq, true, m);
             return true;
         }
         // ---- /block ----
         if(!strcmp(cmd, "/block"))
         {
-            if(!args[0]) { rpg_qmsg(cq, "Usage: /block <name> (toggles; block = mute + no party invites)"); return true; }
-            if(!strcmp(args, cq->name)) { rpg_qmsg(cq, "You can't block yourself."); return true; }
+            if(!args[0]) { rpg_qtoast(cq, false, "Usage: /block <name> (toggles; block = mute + no party invites)"); return true; }
+            if(!strcmp(args, cq->name)) { rpg_qtoast(cq, false, "You can't block yourself."); return true; }
             bool now = rpg::toggleblock(cq->name, args);
             // block implies mute: enabling a block ensures the mute is on too;
             // removing a block leaves the mute list untouched.
             if(now && !rpg::ismuted(cq->name, args)) rpg::togglemute(cq->name, args);
             defformatstring(m)("%s %s.", args, now ? "blocked — muted and cannot party-invite you" : "unblocked");
-            rpg_qmsg(cq, m);
+            rpg_qtoast(cq, true, m);
             return true;
         }
         // ---- /report ----
         if(!strcmp(cmd, "/report"))
         {
-            if(!args[0]) { rpg_qmsg(cq, "Usage: /report <name> [reason]"); return true; }
+            if(!args[0]) { rpg_qtoast(cq, false, "Usage: /report <name> [reason]"); return true; }
             string target, reason;
             const char *rsp = strchr(args, ' ');
             if(rsp) { copystring(target, args, min(int(rsp - args) + 1, (int)sizeof(target))); copystring(reason, rsp + 1); }
@@ -7019,7 +7156,7 @@ namespace server
             if(reason[0]) conoutf("rpg: REPORT by %s against %s: %s", cq->name, target, reason);
             else conoutf("rpg: REPORT by %s against %s (no reason given)", cq->name, target);
             defformatstring(m)("Report against %s logged. Thank you.", target);
-            rpg_qmsg(cq, m);
+            rpg_qtoast(cq, true, m);
             return true;
         }
         defformatstring(m)("Unknown command '%s'. (/phelp for the list)", cmd);
@@ -9681,6 +9818,16 @@ namespace server
                 }
             }
         }
+        // Party frames: hp/mana refresh on the same 1s cadence.
+        if(rpg::connected() && !rpg_parties.empty())
+        {
+            static int rpg_lastpartypush = 0;
+            if(totalmillis - rpg_lastpartypush >= 1000)
+            {
+                rpg_lastpartypush = totalmillis;
+                loopv(rpg_parties) rpg_party_syncall(&rpg_parties[i]);
+            }
+        }
         // --- RPG: Shattered Shield ambient monster spawns (world map) ---
         rpg_ambienttick();
         rpg_behaviortick(); // RPG mob behaviour: leash/reset evaluation (Oct 20)
@@ -10065,6 +10212,24 @@ namespace server
                 loopi(MAXTALKSESSIONS) if(rpg_talks[i].clientnum == n) rpg_talks[i].clientnum = -1;
             }
             savescore(ci);
+            // Party frames: a disconnect leaves the party (leader
+            // promotes the next member); pending invites drop.
+            if(ci->name[0])
+            {
+                loopvrev(rpg_parties)
+                {
+                    rpg_party &p = rpg_parties[i];
+                    rpg_pslot_del(p.invites, p.ninvites, ci->name);
+                    if(rpg_pslot_del(p.members, p.nmembers, ci->name))
+                    {
+                        if(p.nmembers <= 0) { rpg_parties.remove(i); continue; }
+                        if(!strcmp(p.leader, ci->name)) copystring(p.leader, p.members[0]);
+                        if(p.nmembers <= 1 && p.ninvites <= 0) rpg_party_prune(&p);
+                        else rpg_party_syncall(&p);
+                    }
+                    else if(p.nmembers <= 1 && p.ninvites <= 0) rpg_party_prune(&p);
+                }
+            }
             sendf(-1, 1, "ri2", N_CDIS, n);
             clients.removeobj(ci);
             aiman::removeai(ci);
@@ -10626,7 +10791,7 @@ namespace server
         }
         int n = 0;
         if(rpg::connected()) n = rpg::charlist_owner(clientid, ln, nln, names, levels, archs, models, 3);
-        string payload; payload[0] = '\0';
+        char payload[2048]; payload[0] = '\0';
         loopi(n)
         {
             if(i) concatstring(payload, "\x1f");

@@ -3075,6 +3075,271 @@ namespace game
         settextscale(save);
     }
 
+
+    // --- Party frames (Dec 16, Ed): left-side group frames like the
+    // WoW reference he sent - portrait, name above, health bar, mana
+    // bar, one frame per member (leader first as sent), plus a
+    // clickable Accept/Decline prompt while an invite is pending.
+    // Roster state comes from N_RPG_PARTY (server push on membership
+    // change + 1s hp/mana refresh); this file only stores and draws.
+    struct rpg_partymember
+    {
+        string name, modeldir;
+        int leader, hp, maxhp, mana, maxmana, level, online;
+    };
+    static rpg_partymember rpg_party_members[5];
+    static int rpg_party_n = 0;
+    static string rpg_party_invitefrom = "";
+    static float rpg_party_accept_rect[4] = {-1,-1,-1,-1};
+    static float rpg_party_decline_rect[4] = {-1,-1,-1,-1};
+    static float rpg_party_frame_rect[5][4];
+    // Right-click player menu (Dec 16, Ed, WoW style): Whisper /
+    // Group Invite / Clan Invite / Cancel for one named player,
+    // opened by right-clicking the player in the world or their
+    // party frame. Options run the same commands the social window
+    // buttons run; the server validates (leader-only group invite,
+    // clan rank, blocks) and toasts the result.
+    static string rpg_menu_target = "";
+    static float rpg_menu_x = 0, rpg_menu_y = 0;
+    static float rpg_menu_rect[4][4];
+    // Target-frame group icon (Dec 16, Ed): clicking a player in the
+    // world selects them and shows just a group icon beside the
+    // target name/bar; clicking the icon opens the same player menu
+    // (Whisper / Group Invite / Clan Invite). Rect+name written by
+    // drawrpgtarget each frame it draws a player target.
+    static float rpg_targeticon_rect[4] = {-1,-1,-1,-1};
+    static string rpg_targeticon_name = "";
+    static string rpg_testtarget_name = ""; // TEST-ONLY fixture target
+    void rpg_playermenuopen(const char *name, float vx, float vy);
+    static bool rpg_inmyparty(const char *name)
+    {
+        if(!name || !name[0] || (player1 && !strcmp(name, player1->name))) return false;
+        loopi(rpg_party_n) if(!strcmp(rpg_party_members[i].name, name)) return true;
+        return false;
+    }
+    bool rpg_targeticonclick(float vx, float vy)
+    {
+        if(!rpg::mapactive(getclientmap())) return false;
+        if(rpg_targeticon_name[0] && rpg_targeticon_rect[0] >= 0 &&
+           vx >= rpg_targeticon_rect[0] && vx < rpg_targeticon_rect[2] &&
+           vy >= rpg_targeticon_rect[1] && vy < rpg_targeticon_rect[3])
+        {
+            rpg_playermenuopen(rpg_targeticon_name, vx, vy);
+            return true;
+        }
+        return false;
+    }
+    void rpg_playermenuopen(const char *name, float vx, float vy)
+    {
+        if(!name || !name[0]) return;
+        copystring(rpg_menu_target, name);
+        rpg_menu_x = vx; rpg_menu_y = vy;
+    }
+    bool rpg_partyframeclick(float vx, float vy)
+    {
+        if(!rpg::mapactive(getclientmap())) return false;
+        loopi(rpg_party_n)
+        {
+            if(rpg_party_frame_rect[i][0] >= 0 && vx >= rpg_party_frame_rect[i][0] && vx < rpg_party_frame_rect[i][2] &&
+               vy >= rpg_party_frame_rect[i][1] && vy < rpg_party_frame_rect[i][3])
+            {
+                if(player1 && !strcmp(rpg_party_members[i].name, player1->name)) return true; // own frame: no menu
+                rpg_playermenuopen(rpg_party_members[i].name, vx, vy);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void rpg_partysync(const char *payload)
+    {
+        rpg_party_n = 0;
+        rpg_party_invitefrom[0] = '\0';
+        if(!payload || !payload[0]) return;
+        // lines split on \n, fields on \x1f (social sync precedent)
+        char buf[2048]; copystring(buf, payload, sizeof(buf));
+        // manual split (strtok_r is not portable to the Windows build)
+        for(char *line = buf; line && *line; )
+        {
+            char *nl = strchr(line, '\n');
+            if(nl) *nl = '\0';
+            char *f[10]; int nf = 0;
+            for(char *tok = line; tok && nf < 10; )
+            {
+                f[nf++] = tok;
+                char *sep = strchr(tok, '\x1f');
+                if(sep) { *sep = '\0'; tok = sep + 1; } else tok = NULL;
+            }
+            if(nf >= 2 && !strcmp(f[0], "invite")) { copystring(rpg_party_invitefrom, f[1]); continue; }
+            if(nf >= 1 && !strcmp(f[0], "party")) continue;
+            if(nf >= 9 && rpg_party_n < 5)
+            {
+                rpg_partymember &m = rpg_party_members[rpg_party_n++];
+                copystring(m.name, f[0]);
+                m.leader = atoi(f[1]); m.hp = atoi(f[2]); m.maxhp = atoi(f[3]);
+                m.mana = atoi(f[4]); m.maxmana = atoi(f[5]); m.level = atoi(f[6]);
+                copystring(m.modeldir, f[7]); m.online = atoi(f[8]);
+            }
+            line = nl ? nl + 1 : NULL;
+        }
+    }
+    // TEST-ONLY: inject a sample roster so the proof fixture can
+    // screenshot the frames without a second client (rpgtest* idiom).
+    ICOMMAND(rpgtestparty, "", (),
+    {
+        rpg_partysync("party\x1f" "1\x1f" "WildWindzz\n"
+            "WildWindzz\x1f" "1\x1f" "186\x1f" "240\x1f" "92\x1f" "120\x1f" "6\x1f" "wizard_male\x1f" "1\n"
+            "Abby\x1f" "0\x1f" "145\x1f" "180\x1f" "40\x1f" "80\x1f" "5\x1f" "ranger_female\x1f" "1\n"
+            "Borin\x1f" "0\x1f" "260\x1f" "300\x1f" "30\x1f" "50\x1f" "7\x1f" "warrior_male_dwarf\x1f" "1\n"
+            "Eli\x1f" "0\x1f" "0\x1f" "150\x1f" "0\x1f" "90\x1f" "4\x1f" "sorceress_female\x1f" "0");
+        conoutf("rpgtestparty: %d members", rpg_party_n);
+    });
+    ICOMMAND(rpgtestpartyinvite, "", (), { rpg_partysync("invite\x1f" "Abby"); });
+    ICOMMAND(rpgtestplayermenu, "s", (char *n), { rpg_playermenuopen(n && n[0] ? n : "Abby", 920, 600); });
+    ICOMMAND(rpgtesttargetplayer, "s", (char *n), { copystring(rpg_testtarget_name, n && n[0] ? n : "Abby"); });
+
+    bool rpg_partyclick(float vx, float vy)
+    {
+        if(!rpg::mapactive(getclientmap())) return false;
+        if(rpg_menu_target[0])
+        {
+            loopi(4)
+            {
+                if(rpg_menu_rect[i][0] >= 0 && vx >= rpg_menu_rect[i][0] && vx < rpg_menu_rect[i][2] &&
+                   vy >= rpg_menu_rect[i][1] && vy < rpg_menu_rect[i][3])
+                {
+                    string target; copystring(target, rpg_menu_target);
+                    rpg_menu_target[0] = '\0';
+                    if(i == 0) { defformatstring(cmd)("rpgchat \"/w %s \"", target); execute(cmd); }
+                    else if(i == 1)
+                    {
+                        // In my party already: the invite slot flips to
+                        // Kick from Party (Ed, Dec 16); server enforces
+                        // leader-only and toasts either way.
+                        if(rpg_inmyparty(target)) { defformatstring(cmd)("rpgsocialcmd /pkick %s", target); execute(cmd); }
+                        else { defformatstring(cmd)("rpgsocialcmd /pinvite %s", target); execute(cmd); }
+                    }
+                    else if(i == 2) { defformatstring(cmd)("rpgsocialcmd /claninvite %s", target); execute(cmd); }
+                    return true; // i == 3 is Cancel
+                }
+            }
+            rpg_menu_target[0] = '\0'; // click elsewhere closes, click proceeds
+        }
+        if(rpg_party_accept_rect[0] >= 0 && vx >= rpg_party_accept_rect[0] && vx < rpg_party_accept_rect[2] &&
+           vy >= rpg_party_accept_rect[1] && vy < rpg_party_accept_rect[3])
+        { execute("rpgsocialcmd /paccept"); return true; }
+        if(rpg_party_decline_rect[0] >= 0 && vx >= rpg_party_decline_rect[0] && vx < rpg_party_decline_rect[2] &&
+           vy >= rpg_party_decline_rect[1] && vy < rpg_party_decline_rect[3])
+        { execute("rpgsocialcmd /pdecline"); return true; }
+        return false;
+    }
+
+    void drawrpgparty(fpsent *d, int w, int h)
+    {
+        loopi(4) rpg_party_accept_rect[i] = rpg_party_decline_rect[i] = -1;
+        loopi(5) loopj(4) rpg_party_frame_rect[i][j] = -1;
+        loopi(4) loopj(4) rpg_menu_rect[i][j] = -1;
+        { extern int rpg_testforce; if(!rpg_testforce && !rpg::mapactive(getclientmap())) return;
+          if(d->state == CS_SPECTATOR && !rpg_testforce) return; } // frames stay up while dead (WoW)
+        float X = w*hudvirtualheight(h)/h;
+        pushfont(); setfont("digital");
+        // Pending invite prompt: centered under the target area.
+        if(rpg_party_invitefrom[0])
+        {
+            float bw = 1120, bh = 300, bx = X/2 - bw/2, by = 380;
+            rpg_solidquad(bx - 2, by - 2, bw + 4, bh + 4, 0.45f, 0.38f, 0.22f, 0.95f);
+            rpg_solidquad(bx, by, bw, bh, 0.05f, 0.05f, 0.08f, 0.92f);
+            defformatstring(line)("%s invites you to a group.", rpg_party_invitefrom);
+            rpg_hudtextshadow(line, X/2, by + 76, 68);
+            float btnw = 380, btnh = 104, btny = by + bh - btnh - 36;
+            float ax = X/2 - btnw - 28, dx = X/2 + 28;
+            rpg_solidquad(ax, btny, btnw, btnh, 0.62f, 0.30f, 0.08f, 1.0f); // burnt orange main action
+            rpg_solidquad(dx, btny, btnw, btnh, 0.16f, 0.16f, 0.20f, 1.0f);
+            rpg_hudtextshadow("Accept", ax + btnw/2, btny + btnh/2, 64);
+            rpg_hudtextshadow("Decline", dx + btnw/2, btny + btnh/2, 64);
+            rpg_party_accept_rect[0] = ax; rpg_party_accept_rect[1] = btny;
+            rpg_party_accept_rect[2] = ax + btnw; rpg_party_accept_rect[3] = btny + btnh;
+            rpg_party_decline_rect[0] = dx; rpg_party_decline_rect[1] = btny;
+            rpg_party_decline_rect[2] = dx + btnw; rpg_party_decline_rect[3] = btny + btnh;
+        }
+        // Member frames down the left side (Ed's reference layout).
+        float fx = 48, fy = 420, fw = 760, fh = 184, gap = 28; // dropped Dec 16 so system alerts/console stay readable above
+        loopi(rpg_party_n)
+        {
+            rpg_partymember &m = rpg_party_members[i];
+            float y = fy + i*(fh + gap);
+            rpg_party_frame_rect[i][0] = fx; rpg_party_frame_rect[i][1] = y;
+            rpg_party_frame_rect[i][2] = fx + fw; rpg_party_frame_rect[i][3] = y + fh;
+            float dim = m.online ? 1.0f : 0.45f;
+            // plate + steel-ish border
+            rpg_solidquad(fx - 2, y - 2, fw + 4, fh + 4, 0.45f*dim, 0.48f*dim, 0.55f*dim, 0.95f);
+            rpg_solidquad(fx, y, fw, fh, 0.04f, 0.04f, 0.07f, 0.88f);
+            // portrait (class art; top crop so the face shows in the square)
+            float ps = fh - 32, px = fx + 16, py = y + 16;
+            if(m.modeldir[0])
+            {
+                defformatstring(pp)("packages/ui/rpg/portraits/portrait_%s.png", m.modeldir);
+                Texture *pt = rpg_loadtex(pp);
+                if(pt)
+                {
+                    glBindTexture(GL_TEXTURE_2D, pt->id);
+                    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                    glColor4f(dim, dim, dim, 1);
+                    drawquad(px, py, ps, ps, 0, 0, 1, 0.5f, false, false);
+                    glColor4f(1, 1, 1, 1);
+                }
+            }
+            rpg_solidquad(px - 1, py - 1, ps + 2, 2, 0.6f*dim, 0.62f*dim, 0.68f*dim, 1);
+            rpg_solidquad(px - 1, py + ps - 1, ps + 2, 2, 0.6f*dim, 0.62f*dim, 0.68f*dim, 1);
+            // level badge on the portrait corner
+            defformatstring(lvl)("%d", m.level);
+            rpg_hudtextshadow(lvl, px + ps - 24, py + ps - 24, 48);
+            // name above the bars; leader in gold with a marker
+            float tx = px + ps + 28, tw = fx + fw - tx - 24;
+            defformatstring(nm)("%s%s%s", m.name, m.leader ? "  (Leader)" : "",
+                m.online ? "" : "  (Offline)");
+            rpg_hudtextfit(nm, int(tx), int(y + 16), 60, tw);
+            // health bar (green, WoW party style) + numerals
+            float bx = tx, bw2 = tw, hy = y + 88, hh = 36;
+            float hpf = m.maxhp > 0 ? clamp(float(m.hp)/float(m.maxhp), 0.0f, 1.0f) : 0;
+            rpg_solidquad(bx - 1, hy - 1, bw2 + 2, hh + 2, 0, 0, 0, 0.9f);
+            rpg_solidquad(bx, hy, bw2, hh, 0.12f, 0.10f, 0.10f, 0.95f);
+            if(hpf > 0) rpg_solidquad(bx, hy, bw2*hpf, hh, 0.16f*dim, 0.72f*dim, 0.22f*dim, 1);
+            defformatstring(hps)("%d / %d", m.hp, m.maxhp);
+            rpg_hudtextshadow(hps, bx + bw2/2, hy + hh/2, 40);
+            // mana bar (blue) + numerals
+            float my = hy + hh + 12, mh = 28;
+            float mpf = m.maxmana > 0 ? clamp(float(m.mana)/float(m.maxmana), 0.0f, 1.0f) : 0;
+            rpg_solidquad(bx - 1, my - 1, bw2 + 2, mh + 2, 0, 0, 0, 0.9f);
+            rpg_solidquad(bx, my, bw2, mh, 0.08f, 0.08f, 0.14f, 0.95f);
+            if(mpf > 0) rpg_solidquad(bx, my, bw2*mpf, mh, 0.14f*dim, 0.34f*dim, 0.92f*dim, 1);
+            defformatstring(mps)("%d / %d", m.mana, m.maxmana);
+            rpg_hudtextshadow(mps, bx + bw2/2, my + mh/2, 34);
+        }
+        // Right-click player menu, clamped on screen.
+        if(rpg_menu_target[0])
+        {
+            const char *opts[4] = { "Whisper", rpg_inmyparty(rpg_menu_target) ? "Kick from Party" : "Group Invite", "Clan Invite", "Cancel" };
+            float mw = 600, rowh = 92, titleh = 88;
+            float mh2 = titleh + 4*rowh + 24;
+            float mx = min(rpg_menu_x, X - mw - 12), my2 = min(rpg_menu_y, hudvirtualheight(h) - mh2 - 12);
+            if(mx < 12) mx = 12;
+            if(my2 < 12) my2 = 12;
+            rpg_solidquad(mx - 2, my2 - 2, mw + 4, mh2 + 4, 0.45f, 0.38f, 0.22f, 0.95f);
+            rpg_solidquad(mx, my2, mw, mh2, 0.05f, 0.05f, 0.08f, 0.94f);
+            rpg_hudtextfit(rpg_menu_target, int(mx + 32), int(my2 + 16), 60, mw - 64);
+            loopi(4)
+            {
+                float ry = my2 + titleh + i*rowh;
+                rpg_menu_rect[i][0] = mx + 12; rpg_menu_rect[i][1] = ry;
+                rpg_menu_rect[i][2] = mx + mw - 12; rpg_menu_rect[i][3] = ry + rowh - 8;
+                rpg_solidquad(mx + 12, ry, mw - 24, rowh - 8, 0.13f, 0.13f, 0.17f, 1.0f);
+                rpg_hudtextfit(opts[i], int(mx + 40), int(ry + 18), 56, mw - 80);
+            }
+        }
+        popfont();
+    }
+
     // v0.1.42 (tester feedback, Nov 1): clickable action bar. Hit-rects in
     // virtual coords (hudV-tall space), written by drawrpghud each frame it
     // draws and cleared (-1) at entry, so stale rects never eat clicks.
@@ -4226,6 +4491,9 @@ namespace game
         float baseh = (curfont && curfont->scale > 0) ? float(curfont->scale) : 59.0f;
         settextscale(pxh/baseh);
         float wpx = text_widthf(rpg_noticestr);
+        // Social toasts run longer than purchase lines; shrink to fit
+        // the screen instead of bleeding off both edges.
+        if(wpx > X - 40) { settextscale(pxh/baseh * (X - 40)/wpx); wpx = text_widthf(rpg_noticestr); }
         int alpha = int(255*(1.0f - float(elapsed)/3000.0f));
         draw_text(rpg_noticestr, int(X/2 - wpx/2), int(192 - pxh/2), 255, rpg_noticeok ? 220 : 0, 0, alpha, TEXT_SHADOW, -1, -1);
         settextscale(save);
@@ -4236,6 +4504,27 @@ namespace game
     // player green).
     void drawrpgtarget(int w, int h)
     {
+        loopi(4) rpg_targeticon_rect[i] = -1;
+        rpg_targeticon_name[0] = '\0';
+        { extern int rpg_testforce;
+          if(rpg_testforce && rpg_testtarget_name[0])
+          {
+              float X = w*hudvirtualheight(h)/h, cx = X/2;
+              float bw = 420.0f, bh = 20.0f, bx = cx - bw/2, by = 104.0f;
+              rpg_solidquad(bx - 2, by - 2, bw + 4, bh + 4, 0.0f, 0.0f, 0.0f, 0.75f);
+              rpg_solidquad(bx, by, bw, bh, 0.10f, 0.08f, 0.08f, 0.85f);
+              rpg_solidquad(bx, by, bw*0.8f, bh, 0.35f, 0.90f, 0.40f, 1.0f);
+              rpg_hudtextshadow(rpg_testtarget_name, cx, 76, 40.0f);
+              float isz = 144, ix = bx + bw + 24, iy = 24;
+              rpg_solidquad(ix - 2, iy - 2, isz + 4, isz + 4, 0.45f, 0.38f, 0.22f, 0.95f);
+              rpg_solidquad(ix, iy, isz, isz, 0.05f, 0.05f, 0.08f, 0.92f);
+              glBindTexture(GL_TEXTURE_2D, rpg_loadtex("packages/ui/rpg/hud/icon_radar_social.png")->id);
+              rpg_drawtexuv(ix + 8, iy + 8, isz - 16, isz - 16, 0.18f, 0.18f, 0.82f, 0.82f);
+              rpg_targeticon_rect[0] = ix; rpg_targeticon_rect[1] = iy;
+              rpg_targeticon_rect[2] = ix + isz; rpg_targeticon_rect[3] = iy + isz;
+              copystring(rpg_targeticon_name, rpg_testtarget_name);
+              return;
+          } }
         if(!rpg::mapactive(getclientmap())) return;
         float X = w*hudvirtualheight(h)/h;
         float cx = X/2;
@@ -4279,6 +4568,19 @@ namespace game
         rpg_solidquad(bx, by, bw, bh, 0.10f, 0.08f, 0.08f, 0.85f);
         if(hpf > 0) rpg_solidquad(bx, by, bw*hpf, bh, fr, fg, fb, 1.0f);
         rpg_hudtextshadow(d->name, cx, 76, 40.0f);
+        // Player target: group icon beside the frame; click opens
+        // Whisper / Group Invite (or Kick) / Clan Invite.
+        if(d->ai.type == ai::AI_TYPE_NONE && d != player1)
+        {
+            float isz = 144, ix = bx + bw + 24, iy = 24;
+            rpg_solidquad(ix - 2, iy - 2, isz + 4, isz + 4, 0.45f, 0.38f, 0.22f, 0.95f);
+            rpg_solidquad(ix, iy, isz, isz, 0.05f, 0.05f, 0.08f, 0.92f);
+            glBindTexture(GL_TEXTURE_2D, rpg_loadtex("packages/ui/rpg/hud/icon_radar_social.png")->id);
+            rpg_drawtexuv(ix + 8, iy + 8, isz - 16, isz - 16, 0.18f, 0.18f, 0.82f, 0.82f);
+            rpg_targeticon_rect[0] = ix; rpg_targeticon_rect[1] = iy;
+            rpg_targeticon_rect[2] = ix + isz; rpg_targeticon_rect[3] = iy + isz;
+            copystring(rpg_targeticon_name, d->name);
+        }
     }
 
     // Quest tracker (quest chain v1): current quest name + objective progress,
@@ -5774,6 +6076,7 @@ namespace game
             if(d->state!=CS_SPECTATOR) drawrpghud(d, w, h);
             if(d->state!=CS_SPECTATOR) drawrpgnotice(w, h);
             if(d->state!=CS_SPECTATOR) drawrpgchat(d, w, h);
+            { extern int rpg_testforce; if(d->state!=CS_SPECTATOR || rpg_testforce) drawrpgparty(d, w, h); }
             if(d->state!=CS_SPECTATOR) { drawrpgtarget(w, h); drawrpgquest(w, h); drawrpgcursor(w, h); }
             if(cmode) cmode->drawhud(d, w, h);
         }

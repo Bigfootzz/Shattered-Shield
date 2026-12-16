@@ -274,6 +274,9 @@ local function build()
         UITheme.button.mainFill, function()
             exec('rpgchat "/w ' .. esc(selname()) .. ' "')
         end)
+    W.fInvite = mkbtn(fp, "LuaSocialFInvite", "Group Invite", 0.72, nil, function()
+        exec("rpgsocialcmd /pinvite " .. selname())
+    end)
     W.fRemove = mkbtn(fp, "LuaSocialFRemove", "Remove", 0.72, nil, function()
         exec("rpgsocialcmd /friendremove " .. selname())
         exec('rpgsocialreq 1 ""')
@@ -631,17 +634,18 @@ function refresh_social()
             W.fHint:SetVisible(false)
             center_row(fp, {
                 btn_item(W.fWhisper, "Send Message", 0.72),
+                btn_item(W.fInvite, "Group Invite", 0.72),
                 btn_item(W.fRemove, "Remove", 0.72),
                 btn_item(W.fMute, "Mute", 0.72),
                 btn_item(W.fBlock, "Block", 0.72),
             }, actY)
         else
-            for _, b in ipairs({ W.fWhisper, W.fRemove, W.fMute, W.fBlock }) do
+            for _, b in ipairs({ W.fWhisper, W.fInvite, W.fRemove, W.fMute, W.fBlock }) do
                 b:SetVisible(false)
             end
             W.fHint:SetVisible(true)
             center_text(W.fHint, fp,
-                "Select a friend to whisper, remove, mute or block.", 0.62, actY + 0.1)
+                "Select a friend to message, invite, remove, mute or block.", 0.62, actY + 0.1)
         end
         center_row(fp, {
             { frame = W.fAddField, w = 16 },

@@ -959,6 +959,10 @@ namespace game
     bool rpg_radariconclick(float vx, float vy); // fps.cpp: v0.1.25 radar buttons
     bool rpg_hotbarclick(float vx, float vy); // fps.cpp: v0.1.42 action bar slots
     bool rpg_questcollapseclick(float vx, float vy); // fps.cpp: quest tracker collapse button (ported from .43)
+    bool rpg_partyclick(float vx, float vy); // fps.cpp: party invite Accept/Decline buttons
+    bool rpg_partyframeclick(float vx, float vy); // fps.cpp: right-click party frame -> player menu
+    bool rpg_targeticonclick(float vx, float vy); // fps.cpp: target-frame group icon -> player menu
+    void rpg_playermenuopen(const char *name, float vx, float vy); // fps.cpp: right-click player menu
     static bool rpg_isdlgo(); // defined below (dialogue-open gate, mirrors the key binds)
     int rpg_hotbarslotat(float vx, float vy); // fps.cpp: hotbar slot at virtual coords, or -1
     static int rpg_npchover(int npci); // defined below (quest ! / ? hover state, for click-to-talk)
@@ -1017,10 +1021,27 @@ namespace game
         // during dialogue is harmless, and in practice the dialogue
         // GUI owns the mouse while open.
         if(button == 0 && rpg_questcollapseclick(cx*hudvirtualheight(h)/h, cy*hudvirtualheight(h)/h)) return;
+        // Party invite prompt Accept/Decline (Dec 16): left clicks only.
+        if(button == 0 && rpg_partyclick(cx*hudvirtualheight(h)/h, cy*hudvirtualheight(h)/h)) return;
+        // Target-frame group icon (Dec 16): left click opens the
+        // Whisper / Group Invite / Clan Invite menu for the target.
+        if(button == 0 && rpg_targeticonclick(cx*hudvirtualheight(h)/h, cy*hudvirtualheight(h)/h)) return;
+        // Right-click a party frame: player menu (WoW portrait menu).
+        if(button == 1 && rpg_partyframeclick(cx*hudvirtualheight(h)/h, cy*hudvirtualheight(h)/h)) return;
         rpgpickresult pk = rpg_pick(cx, cy, w, h);
         if(button == 1)
         {
-                if(pk.kind == 2 && pk.mon)
+            // Right-click a friendly player in the world: select +
+            // player menu instead of auto-attack (world PvP is off;
+            // battleground enemies keep the attack path below).
+            if(pk.kind == 2 && pk.mon && pk.mon->ai.type == ai::AI_TYPE_NONE && pk.mon != player1 &&
+               !(m_ctf || m_koth || m_tff))
+            {
+                rpg::selecttarget(pk.mon->clientnum);
+                rpg::setautoattack(false);
+                rpg_playermenuopen(pk.mon->name, cx*hudvirtualheight(h)/h, cy*hudvirtualheight(h)/h);
+            }
+            else if(pk.kind == 2 && pk.mon)
             {
                 // v0.1.146: right-click engages only within the AUTO-ATTACK
                 // ability's range (the class's slot-1 filler: Quick Shot
@@ -6210,6 +6231,13 @@ namespace game
                 filtertext(cname, cname);
                 fpsent *d = getclient(cn);
                 if(d) copystring(d->clanname, cname);
+                break;
+            }
+            case N_RPG_PARTY: // party frames roster sync (Dec 16)
+            {
+                string payload;
+                getstring(payload, p);
+                game::rpg_partysync(payload);
                 break;
             }
             case N_RPG_SOCSYNC: // social window v1 (.148): chunked data sync
