@@ -25,7 +25,7 @@ local MARGIN = 4
 local COL_W = PANEL_W - 2 * MARGIN -- 32
 local MAX_ROWS = 12
 local ROW_H = 1.02
-local LIST_Y = 6.4
+local LIST_Y = 6.9
 
 local panel = nil
 local W = {}
@@ -61,7 +61,7 @@ end
 local function center(f, text, scale, y)
     f:SetFitWidth(UITextWidth(text, scale) / scale + 0.4)
     UIContainer.centerText(panel, f, text, scale,
-        { y = y, width = PANEL_W + 0.8 })
+        { y = y, width = PANEL_W })
 end
 
 local function close_shop()
@@ -136,40 +136,30 @@ local function build()
         end
     end)
 
-    W.title = CreateFrame("Title", "LuaShopTitle", panel)
-    W.title:SetTextScale(1.2)
-    W.title:SetColor(UITheme.color.title)
-
-    local xbtn = CreateFrame("Button", "LuaShopClose", panel)
-    xbtn:SetText("X")
-    xbtn:SetTextScale(1.0)
-    xbtn:SetColor(UITheme.color.white)
-    xbtn:SetScript("OnClick", close_shop)
-    xbtn:ClearPoints()
-    xbtn:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -1.0, 0.55)
+    W.title = UITheme.header(panel, "LuaShopTitle", "",
+        "LuaShopClose", close_shop)
 
     W.greeting = mktext(panel, "LuaShopGreeting", 0.85, UITheme.color.muted)
     local divider = CreateFrame("Rect", "LuaShopDivider", panel)
     divider:SetSize(COL_W, 0.08)
     divider:SetFillColor(0x3A3A4A)
-    place(divider, panel, MARGIN + 0.4, 3.55)
+    place(divider, panel, MARGIN, 4.0)
 
     W.coin = mktext(panel, "LuaShopCoin", 0.9, UITheme.color.text)
-    place(W.coin, panel, MARGIN + 0.4, 3.85)
+    place(W.coin, panel, MARGIN, 4.3)
     local divider2 = CreateFrame("Rect", "LuaShopDivider2", panel)
     divider2:SetSize(COL_W, 0.08)
     divider2:SetFillColor(0x3A3A4A)
-    place(divider2, panel, MARGIN + 0.4, 4.95)
+    place(divider2, panel, MARGIN, 5.4)
 
     W.buyHead = mktext(panel, "LuaShopBuyHead", 0.9, UITheme.color.text)
-    place(W.buyHead, panel, MARGIN + 0.4, 5.25)
+    place(W.buyHead, panel, MARGIN, 5.7)
 
     W.rows = {}
     for i = 1, MAX_ROWS do
         local b = CreateFrame("Button", "LuaShopBuy" .. i, panel)
         b:SetTextScale(0.72)
         b:SetColor(UITheme.color.white)
-        b:SetMinWidth(COL_W)
         b:SetScript("OnClick", function(self)
             local id = self:GetState("item", "")
             if id == "" then return end
@@ -177,7 +167,7 @@ local function build()
             exec("rpgbuy " .. id)
             lastSig = nil
         end)
-        place(b, panel, MARGIN + 0.4, LIST_Y + (i - 1) * ROW_H)
+        place(b, panel, MARGIN, LIST_Y + (i - 1) * ROW_H)
         W.rows[i] = b
     end
 
@@ -214,23 +204,33 @@ function refresh_shop()
     local name = vendor == 0 and "Glimmer" or "Blasque"
     local title = name .. "'s Wares"
     W.title:SetText(title)
-    center(W.title, title, 1.2, 0.55)
 
     local greeting = vendor == 0
         and "Shiny things for shiny coins!"
         or "Ember-forged gear for the arena."
     W.greeting:SetText(greeting)
-    center(W.greeting, greeting, 0.85, 2.35)
+    center(W.greeting, greeting, 0.85, 3.0) -- below plaque diamond
 
     W.coin:SetText(coin)
     W.coin:SetFitWidth(UITextWidth(coin, 0.9) / 0.9 + 0.4)
     W.buyHead:SetText("Buy from " .. name .. " (click to buy):")
 
     local rows = stock(class)
+    -- Ed, Dec 16: buy buttons are only as long as the longest label
+    -- in this vendor's current list, centered as one column. The
+    -- same measured width serves Glimmer and Blasque.
+    local buyW = 0
+    for _, row in ipairs(rows) do
+        buyW = math.max(buyW, UIContainer.buttonWidth(row[1], 0.72))
+    end
+    buyW = math.min(buyW, COL_W)
+    local buyX = (PANEL_W - buyW) / 2
     for i = 1, MAX_ROWS do
         local b = W.rows[i]
         if rows[i] then
             b:SetText(rows[i][1])
+            b:SetMinWidth(buyW)
+            place(b, panel, buyX, LIST_Y + (i - 1) * ROW_H)
             b:SetState("item", rows[i][2])
             b:SetVisible(true)
         else
@@ -262,16 +262,16 @@ function refresh_shop()
               w = UIContainer.buttonWidth("Open Inventory to Sell", 0.72) },
             { frame = W.closeBtn,
               w = UIContainer.buttonWidth("Close Shop", 0.72) },
-        }, { y = footY, spacing = 1.2, width = PANEL_W + 0.8 })
+        }, { y = footY, spacing = 1.2, width = PANEL_W })
         W.invBtn:SetVisible(true)
     else
         UIContainer.centerRow(panel, {
             { frame = W.closeBtn,
               w = UIContainer.buttonWidth("Close Shop", 0.72) },
-        }, { y = footY, spacing = 1.2, width = PANEL_W + 0.8 })
+        }, { y = footY, spacing = 1.2, width = PANEL_W })
         W.invBtn:SetVisible(false)
     end
-    panel:SetSize(PANEL_W, footY + 1.7)
+    panel:SetSize(PANEL_W, footY + 2.5) -- buttons clear the bottom border
 end
 
 local built = false

@@ -29,11 +29,11 @@
 -- live like the CubeScript window did.
 
 local PANEL_W = 48
-local MARGIN = 2
-local COL_W = PANEL_W - 2 * MARGIN -- 44
-local LIST_Y = 3.2
+local MARGIN = 4.0 -- steel interior inset ~3.0, real padding inside frame
+local COL_W = PANEL_W - 2 * MARGIN -- 40
+local LIST_Y = 3.45
 local MAX_LIST_H = 15.0
-local MIN_PANEL_H = 9.0
+local MIN_PANEL_H = 10.5
 local MAX_LINES = 160
 local MAX_BTNS = 24
 local POOL_ACTIVE, POOL_AVAILABLE, POOL_COMPLETED = 2, 1, 3
@@ -112,23 +112,13 @@ local function build()
         end
     end)
 
-    local title = CreateFrame("Title", "LuaJournalTitle", panel)
-    title:SetText("Quest Log")
-    title:SetTextScale(1.2)
-    title:SetColor(UITheme.color.title)
-    local tw = UITextWidth("Quest Log", 1.2)
-    place(title, panel, (PANEL_W - tw) / 2, 0.55)
-
-    local xbtn = mkbtn(panel, "LuaJournalClose", "X", 1.0, nil, function()
-        CloseFramePanel()
-    end)
-    xbtn:ClearPoints()
-    xbtn:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -1.0, 0.55)
+    UITheme.header(panel, "LuaJournalTitle", "Quest Log",
+        "LuaJournalClose", function() CloseFramePanel() end)
 
     local divider = CreateFrame("Rect", "LuaJournalDivider", panel)
     divider:SetSize(COL_W, 0.08)
     divider:SetFillColor(0x3A3A4A)
-    place(divider, panel, MARGIN, 2.95)
+    place(divider, panel, MARGIN, 3.0)
 
     W.list = CreateFrame("ScrollList", "LuaJournalList", panel)
     W.list:SetSize(COL_W, 4)
@@ -158,13 +148,13 @@ local function build()
     W.cTitle = mktext(W.confirm, "LuaJournalCTitle", 0.9, UITheme.color.title)
     W.cBody1 = mktext(W.confirm, "LuaJournalCBody1", 0.62, UITheme.color.text)
     W.cBody2 = mktext(W.confirm, "LuaJournalCBody2", 0.62, UITheme.color.muted)
-    W.cAbandon = mkbtn(W.confirm, "LuaJournalCAbandon", "Abandon", 0.85,
+    W.cAbandon = mkbtn(W.confirm, "LuaJournalCAbandon", "Abandon", 0.72,
         UITheme.button.mainFill, function()
             if confirmQid then exec("rpgquestabandon " .. confirmQid) end
             confirmQid = nil
             CloseFramePanel()
         end)
-    W.cKeep = mkbtn(W.confirm, "LuaJournalCKeep", "Keep", 0.85, nil, function()
+    W.cKeep = mkbtn(W.confirm, "LuaJournalCKeep", "Keep", 0.72, nil, function()
         confirmQid = nil
         lastSig = nil
         refresh_journal()
@@ -187,7 +177,7 @@ local function signature()
 end
 
 local function set_panel_height(listH)
-    local h = math.max(MIN_PANEL_H, LIST_Y + listH + 0.8)
+    local h = math.max(MIN_PANEL_H, LIST_Y + listH + 1.9) -- bottom border clearance
     panel:SetSize(PANEL_W, h)
     return h
 end
@@ -221,8 +211,8 @@ function refresh_journal()
         end
         y = y + 0.5
         UIContainer.centerRow(W.confirm, {
-            { frame = W.cAbandon, w = UIContainer.buttonWidth("Abandon", 0.85) },
-            { frame = W.cKeep, w = UIContainer.buttonWidth("Keep", 0.85) },
+            { frame = W.cAbandon, w = UIContainer.buttonWidth("Abandon", 0.72) },
+            { frame = W.cKeep, w = UIContainer.buttonWidth("Keep", 0.72) },
         }, { y = y, spacing = 1.5, width = COL_W })
         record_event("confirm", confirmQid)
         return

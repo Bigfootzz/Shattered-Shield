@@ -104,35 +104,27 @@ end
 
 local function build_spells_panel()
     panel = CreateFrame("Frame", "LuaSpellsPanel", UIParent)
-    panel:SetSize(29, 17.4)
+    panel:SetSize(32, 18.6)
     panel:SetPoint("TOPLEFT", UIParent, "TOPLEFT", 0, 0)
     panel:SetStrata("medium")
     panel:SetFillColor(UITheme.color.panel)
 
-    local title = CreateFrame("Title", "LuaSpellsTitle", panel)
-    title:SetText("SPELLS")
-    title:SetColor(UITheme.color.title)
-    title:SetPoint("TOP", panel, "TOP", 0, UITheme.spacing.titleY)
-
-    local xbtn = CreateFrame("Button", "LuaSpellsClose", panel)
-    xbtn:SetText("X")
-    xbtn:SetColor(UITheme.color.white)
-    xbtn:SetPoint("TOPRIGHT", panel, "TOPRIGHT", UITheme.spacing.closeX, UITheme.spacing.titleY)
-    xbtn:SetScript("OnClick", function(self, value)
-        record_event("close", value)
-        C_Engine.Execute("rpgshowspells = 0")
-        CloseFramePanel()
-    end)
+    UITheme.header(panel, "LuaSpellsTitle", "SPELLS", "LuaSpellsClose",
+        function(self, value)
+            record_event("close", value)
+            C_Engine.Execute("rpgshowspells = 0")
+            CloseFramePanel()
+        end)
 
     list = CreateFrame("ScrollList", "LuaSpellsList", panel)
-    list:SetSize(27, 13.8)
-    list:SetPoint("TOPLEFT", panel, "TOPLEFT", 1.0, 2.6)
+    list:SetSize(24, 13.8)
+    list:SetPoint("TOPLEFT", panel, "TOPLEFT", 4.0, 3.15) -- 4.0 margin inside steel frame
     list:SetStrata("medium")
     list:SetScript("OnScroll", function(self, value) record_event("scroll SpellsList", value) end)
 
     for i = 1, MAX_ROWS do
         local row = CreateFrame("Rect", "LuaSpellsRow" .. i, list)
-        row:SetSize(27, ITEM_H)
+        row:SetSize(24, ITEM_H)
         row:SetPoint("TOPLEFT", list, "TOPLEFT", 0, (i - 1) * ITEM_H)
         row:SetStrata("medium")
         row:SetFillColor(UITheme.color.panel)
@@ -151,26 +143,26 @@ local function build_spells_panel()
         icons[i] = icon
 
         local textcol = CreateFrame("Rect", "LuaSpellsText" .. i, row)
-        textcol:SetSize(21, 3)
+        textcol:SetSize(17.2, 3)
         textcol:SetPoint("TOPLEFT", row, "TOPLEFT", 6.0, 0)
         textcol:SetStrata("medium")
         textcol:SetFillColor(UITheme.color.panel)
 
         local nm = CreateFrame("Text", "LuaSpellsName" .. i, textcol)
         nm:SetText("")
-        nm:SetFitWidth(20.8) -- text column width minus scrollbar clearance (see TEXT FIT note above)
+        nm:SetFitWidth(16.9) -- text column width minus scrollbar clearance (see TEXT FIT note above)
         nm:SetColor(UITheme.color.text)
         names[i] = nm
 
         local dc = CreateFrame("Text", "LuaSpellsDesc" .. i, textcol)
         dc:SetText("")
-        dc:SetFitWidth(20.8)
+        dc:SetFitWidth(16.9)
         dc:SetColor(UITheme.color.muted)
         descs[i] = dc
 
         local st = CreateFrame("Text", "LuaSpellsStats" .. i, textcol)
         st:SetText("")
-        st:SetFitWidth(20.8)
+        st:SetFitWidth(16.9)
         st:SetColor(UITheme.color.muted)
         stats[i] = st
 

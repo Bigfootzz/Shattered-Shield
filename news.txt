@@ -1,4 +1,4 @@
-Shattered Shield v0.1.200-test is out!
-Fixed a crash when another player killed a monster near you.
-Buying items now shows a pop-up with the item and cost, friend and clan invites accept any capitalization, and tutorial text is one steady size.
+Shattered Shield v0.1.201-test is out!
+The steel window frame is back on every window: social, character, inventory, journal, spells, shop, crafting, clan, settings, and the tutorial.
+Everything fits inside the frame now, the close X sits in the title plaque, and shop buttons are sized to their labels.
 Download the big zip only. The small patch zip is for the launcher auto-update.

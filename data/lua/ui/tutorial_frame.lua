@@ -112,28 +112,28 @@ end
 local function show_page(i)
     page = math.max(1, math.min(#pages, i))
     local p = pages[page]
-    center(W.pageTitle, p.title, 0.9, 2.3)
+    center(W.pageTitle, p.title, 0.9, 3.0)
     W.photo:SetTexture(p.photo)
     -- Body lines share one left edge (block centered by its widest
     -- line) so the paragraph reads aligned, not ragged-centered.
-    local bodyScale, widest = 0.68, 0
+    local bodyScale, widest = 0.62, 0
     for n = 1, 4 do
         if p.lines[n] then
             widest = math.max(widest, UITextWidth(p.lines[n], bodyScale))
         end
     end
-    local bodyX = (PANEL_W - widest) / 2 + 2.4 -- emitter x-scale, measured Dec 13
+    local bodyX = (PANEL_W - widest) / 2
     for n = 1, 4 do
         if p.lines[n] then
             W.lines[n]:SetVisible(true)
             W.lines[n]:SetTextScale(bodyScale)
             W.lines[n]:SetText(p.lines[n])
-            place(W.lines[n], bodyX, 14.7 + (n - 1) * 1.05)
+            place(W.lines[n], bodyX, 14.15 + (n - 1) * 0.95)
         else
             W.lines[n]:SetVisible(false)
         end
     end
-    center(W.indicator, page .. " / " .. #pages, 0.8, 19.4)
+    center(W.indicator, page .. " / " .. #pages, 0.8, 19.15)
     W.prev:SetVisible(page > 1)
     W.next:SetText(page == #pages and "DONE" or "NEXT")
     record_event("page", page)
@@ -146,20 +146,11 @@ local function build()
     panel:SetStrata("medium")
     panel:SetFillColor(UITheme.color.panel)
 
-    local title = CreateFrame("Title", "LuaTutorialTitle", panel)
-    title:SetText("GETTING STARTED")
-    title:SetColor(UITheme.color.title)
-    title:SetPoint("TOP", panel, "TOP", 0, UITheme.spacing.titleY)
-
-    local xbtn = CreateFrame("Button", "LuaTutorialClose", panel)
-    xbtn:SetText("X")
-    xbtn:SetColor(UITheme.color.white)
-    xbtn:SetPoint("TOPRIGHT", panel, "TOPRIGHT",
-        UITheme.spacing.closeX, UITheme.spacing.titleY)
-    xbtn:SetScript("OnClick", function(self, value)
-        record_event("close", value)
-        close_tutorial()
-    end)
+    UITheme.header(panel, "LuaTutorialTitle", "GETTING STARTED",
+        "LuaTutorialClose", function(self, value)
+            record_event("close", value)
+            close_tutorial()
+        end)
 
     W.pageTitle = CreateFrame("Text", "LuaTutorialPageTitle", panel)
     W.pageTitle:SetColor(UITheme.color.title)
@@ -170,8 +161,8 @@ local function build()
     -- Drawn photo is square on screen (~16.6 FONTW wide at 10 FONTH
     -- tall on 16:9), narrower than its 20-FONTW rect was, so it sat
     -- left of center; size the rect to the drawn square.
-    W.photo:SetSize(16.6, 10)
-    place(W.photo, 10.0, 3.9) -- drawn square centers on panel, measured
+    W.photo:SetSize(20, 9.2)
+    place(W.photo, 10.0, 4.25) -- drawn square centers on panel, measured
     W.photo:SetStrata("medium")
 
     W.lines = {}
@@ -186,7 +177,7 @@ local function build()
     end
 
     local cb = CreateFrame("CheckBox", "LuaTutorialDontShow", panel)
-    cb:SetTextScale(0.8)
+    cb:SetTextScale(0.72)
     cb:SetText("Don't show again")
     cb:SetColor(UITheme.color.white)
     cb:SetCVar("rpg_tutorial_dontshow")
@@ -196,8 +187,8 @@ local function build()
     -- (ui_frame.cpp refreshContentSize) overstates the drawn
     -- width by ~0.5 FONTW (measured Dec 13: drawn center 955 vs
     -- panel center 960 at 1920x1080), so center on 2.34.
-    local cbW = UITextWidth("Don't show again", 0.8) + 2.34 * 0.8
-    place(cb, (PANEL_W - cbW) / 2, 20.75)
+    local cbW = UITextWidth("Don't show again", 0.72) + 2.0 * 0.72 + 0.31 -- icon 2 FONTW at scale + 10px pad (solver formula)
+    place(cb, (PANEL_W - cbW) / 2, 20.35)
     cb:SetScript("OnValueChanged", function(self, value)
         record_event("dontshow", value)
         C_Engine.Execute("writecfg")
@@ -207,23 +198,23 @@ local function build()
     W.indicator:SetColor(UITheme.color.muted)
 
     W.prev = CreateFrame("Button", "LuaTutorialPrev", panel)
-    W.prev:SetTextScale(0.8)
+    W.prev:SetTextScale(0.72)
     W.prev:SetText("BACK")
     W.prev:SetColor(UITheme.button.secondaryText)
     W.prev:SetFillColor(UITheme.button.secondaryFill)
-    W.prev:SetMinWidth(7)
-    place(W.prev, PANEL_W - 15.7, 19.4)
+    W.prev:SetMinWidth(6)
+    place(W.prev, 4.0, 19.15) -- BACK at left margin, NEXT at right, indicator centered: no overlap on later pages
     W.prev:SetScript("OnClick", function(self, value)
         show_page(page - 1)
     end)
 
     W.next = CreateFrame("Button", "LuaTutorialNext", panel)
-    W.next:SetTextScale(0.8)
+    W.next:SetTextScale(0.72)
     W.next:SetText("NEXT")
     W.next:SetColor(UITheme.button.mainText)
     W.next:SetFillColor(UITheme.button.mainFill)
-    W.next:SetMinWidth(7)
-    place(W.next, PANEL_W - 7.7, 19.4)
+    W.next:SetMinWidth(6)
+    place(W.next, PANEL_W - 10.0, 19.15) -- right edge at 4.0 margin, inside the frame
     W.next:SetScript("OnClick", function(self, value)
         if page == #pages then
             record_event("done", value)

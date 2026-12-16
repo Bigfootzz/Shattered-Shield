@@ -23,14 +23,14 @@
 -- is a scrolling list of discovered recipes only.
 
 local PANEL_W = 44
-local MARGIN = 4
-local COL_W = PANEL_W - 2 * MARGIN -- 36
+local MARGIN = 5.0 -- steel interior inset ~3.0 plus scroll clearance
+local COL_W = PANEL_W - 2 * MARGIN -- 34
 local MAX_ROWS = 50   -- inventory is 48 fixed slots
 local MAX_RECIPES = 64
 local ROW_H = 0.95
-local LIST_Y = 11.3
+local LIST_Y = 11.8
 local LIST_H = 7.6
-local RECIPE_Y = 4.6
+local RECIPE_Y = 5.1
 local RECIPE_H = 11.4
 
 local panel = nil
@@ -67,7 +67,7 @@ local function center(f, text, scale, y)
     f:SetText(text)
     f:SetFitWidth(UITextWidth(text, scale) / scale + 0.4)
     UIContainer.centerText(panel, f, text, scale,
-        { y = y, width = PANEL_W + 0.8 })
+        { y = y, width = PANEL_W })
 end
 
 local function mkbtn(parent, name, text, scale, fill, onclick)
@@ -103,29 +103,20 @@ local function build()
         end
     end)
 
-    W.title = CreateFrame("Title", "LuaCraftTitle", panel)
-    W.title:SetText("Crafting")
-    W.title:SetTextScale(1.2)
-    W.title:SetColor(UITheme.color.title)
-    center(W.title, "Crafting", 1.2, 0.55)
+    W.title = UITheme.header(panel, "LuaCraftTitle", "Crafting",
+        "LuaCraftClose", function() CloseFramePanel() end)
 
-    local xbtn = mkbtn(panel, "LuaCraftClose", "X", 1.0, nil, function()
-        CloseFramePanel()
-    end)
-    xbtn:ClearPoints()
-    xbtn:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -1.0, 0.55)
-
-    W.tabCraft = mkbtn(panel, "LuaCraftTabCraft", "Craft", 0.85, nil,
+    W.tabCraft = mkbtn(panel, "LuaCraftTabCraft", "Craft", 0.8, nil,
         function() set_tab(0) end)
-    W.tabSep = mktext(panel, "LuaCraftTabSep", 0.85, UITheme.color.faint)
+    W.tabSep = mktext(panel, "LuaCraftTabSep", 0.8, UITheme.color.faint)
     W.tabSep:SetText("|")
-    W.tabRecipes = mkbtn(panel, "LuaCraftTabRecipes", "Recipes", 0.85, nil,
+    W.tabRecipes = mkbtn(panel, "LuaCraftTabRecipes", "Recipes", 0.8, nil,
         function() set_tab(1) end)
 
     local divider = CreateFrame("Rect", "LuaCraftDivider", panel)
     divider:SetSize(COL_W, 0.08)
     divider:SetFillColor(0x3A3A4A)
-    place(divider, panel, MARGIN, 3.35)
+    place(divider, panel, MARGIN, 3.85)
 
     -- Craft tab fixed section.
     W.instr = mktext(panel, "LuaCraftInstr", 0.72, UITheme.color.text)
@@ -150,7 +141,7 @@ local function build()
     W.plus = mktext(panel, "LuaCraftPlus", 0.72, UITheme.color.muted)
     W.plus:SetText("+")
     W.hint = mktext(panel, "LuaCraftHint", 0.72, UITheme.color.muted)
-    W.craftBtn = mkbtn(panel, "LuaCraftSend", "Craft", 0.85,
+    W.craftBtn = mkbtn(panel, "LuaCraftSend", "Craft", 0.72,
         UITheme.button.mainFill, function()
             record_event("send", 1)
             exec("rpgcraftsend")
@@ -261,14 +252,14 @@ function refresh_craft()
     lastSig = sig
 
     -- Tabs centered as a measured group, active gold.
-    local cw = UIContainer.buttonWidth("Craft", 0.85)
-    local rw = UIContainer.buttonWidth("Recipes", 0.85)
-    local sw = UITextWidth("|", 0.85)
+    local cw = UIContainer.buttonWidth("Craft", 0.8)
+    local rw = UIContainer.buttonWidth("Recipes", 0.8)
+    local sw = UITextWidth("|", 0.8)
     local total = cw + 0.8 + sw + 0.8 + rw
     local tx = (PANEL_W - total) / 2
-    place(W.tabCraft, panel, tx, 2.15)
-    place(W.tabSep, panel, tx + cw + 0.8, 2.15)
-    place(W.tabRecipes, panel, tx + cw + 0.8 + sw + 0.8, 2.15)
+    place(W.tabCraft, panel, tx, 2.95)
+    place(W.tabSep, panel, tx + cw + 0.8, 2.95)
+    place(W.tabRecipes, panel, tx + cw + 0.8 + sw + 0.8, 2.95)
     W.tabCraft:SetColor(tab == 0 and UITheme.color.title
         or UITheme.color.white)
     W.tabRecipes:SetColor(tab == 1 and UITheme.color.title
@@ -277,7 +268,7 @@ function refresh_craft()
     if tab == 0 then
         show_recipe_widgets(false)
         show_craft_widgets(true)
-        center(W.instr, "Pick a gear piece and a material.", 0.72, 3.65)
+        center(W.instr, "Pick a gear piece and a material.", 0.72, 4.15)
 
         -- Slots centered as a pair with + between.
         local slotW, gap = 3.6, 2.2
@@ -286,34 +277,34 @@ function refresh_craft()
             local x = sx + i * (slotW + gap)
             W.slots[i]:SetTexture(C_Craft.GetSlotIcon(i)
                 or "packages/ui/rpg/slots/slot.png")
-            place(W.slots[i], panel, x, 4.55)
+            place(W.slots[i], panel, x, 5.05)
             local name = C_Craft.GetSlotName(i) or "(empty)"
             local nw = UITextWidth(name, 0.72)
             W.slotNames[i]:SetText(name)
             W.slotNames[i]:SetFitWidth(nw / 0.72 + 0.4)
-            place(W.slotNames[i], panel, x + (slotW - nw) / 2, 6.5)
+            place(W.slotNames[i], panel, x + (slotW - nw) / 2, 7.0)
         end
         place(W.plus, panel, sx + slotW + (gap - UITextWidth("+", 0.72)) / 2,
-            6.5)
+            7.0)
 
         center(W.hint,
-            "Click a slot to clear it. Results show in the System tab.",
-            0.72, 7.45)
+            "Click a slot to clear it.",
+            0.72, 7.95)
         UIContainer.centerRow(panel, {
             { frame = W.craftBtn,
-              w = UIContainer.buttonWidth("Craft", 0.85) },
-        }, { y = 8.35, spacing = 1.2, width = PANEL_W + 0.8 })
+              w = UIContainer.buttonWidth("Craft", 0.72) },
+        }, { y = 8.85, spacing = 1.2, width = PANEL_W })
 
         if C_Craft.GetResultHas() == 1 then
             local res = C_Craft.GetResult() or ""
-            center(W.result, res, 0.72, 9.55)
+            center(W.result, res, 0.72, 10.05)
             W.result:SetColor(C_Craft.GetResultOk() == 1
                 and UITheme.color.title or UITheme.color.muted)
             W.result:SetVisible(true)
         else
             W.result:SetVisible(false)
         end
-        center(W.failed, "Failed combinations cost nothing.", 0.72, 10.35)
+        center(W.failed, "Failed combinations cost nothing.", 0.72, 10.85)
 
         -- Materials (type 3) then Gear (type 1), inventory order.
         local ri, y = 0, 0
@@ -357,19 +348,19 @@ function refresh_craft()
             W.rows[i].name:SetVisible(false)
             W.rows[i].add:SetVisible(false)
         end
-        panel:SetSize(PANEL_W, LIST_Y + LIST_H + 0.8)
+        panel:SetSize(PANEL_W, LIST_Y + LIST_H + 1.9)
         record_event("refresh tab=0 rows", ri)
     else
         show_craft_widgets(false)
         show_recipe_widgets(true)
         W.recHead:SetText("Discovered recipes:")
-        place(W.recHead, panel, MARGIN, 3.65)
+        place(W.recHead, panel, MARGIN, 4.15)
         local rn = C_Craft.GetRecipeLines()
         if rn == 0 then
-            center(W.recEmpty, "No recipes discovered yet.", 0.72, 5.2)
+            center(W.recEmpty, "No recipes discovered yet.", 0.72, 5.7)
             W.recEmpty:SetVisible(true)
             W.recList:SetVisible(false)
-            panel:SetSize(PANEL_W, 8.2)
+            panel:SetSize(PANEL_W, 8.7)
         else
             W.recEmpty:SetVisible(false)
             local y = 0
@@ -387,7 +378,7 @@ function refresh_craft()
             end
             local listH = math.min(math.max(y, 2.0), RECIPE_H)
             W.recList:SetSize(COL_W, listH)
-            panel:SetSize(PANEL_W, RECIPE_Y + listH + 0.8)
+            panel:SetSize(PANEL_W, RECIPE_Y + listH + 1.9)
         end
         for i = rn + 1, MAX_RECIPES do
             W.recRows[i].line:SetVisible(false)

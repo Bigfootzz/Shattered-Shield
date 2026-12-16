@@ -601,7 +601,7 @@ struct g3d_gui
     virtual void background(int color, int parentw = 0, int parenth = 0) = 0;
     // v0.1.36 (WoW-style tight windows): textured background stretched
     // over the current list's box; contributes no layout size.
-    virtual void backgroundtex(Texture *t) = 0;
+    virtual void backgroundtex(Texture *t, float top = 3.5f, float bot = 1.5f, float side = 0.0f) = 0;
 
     virtual void pushlist() {}
     virtual void poplist() {}
@@ -630,6 +630,12 @@ struct g3d_gui
     virtual bool shouldtab() { return false; }
     virtual void tab(const char *name = NULL, int color = 0) = 0;
     virtual int image(Texture *t, float scale, bool overlaid = false, int colour = 0xFFFFFF) = 0;
+    // Image in an exact box (w FONTW x h FONTH): layout is the box,
+    // art fits inside preserving aspect, centered. image() lays out
+    // a square from height alone, which drifted every later widget
+    // in a row when the solved rect was not square (character
+    // portrait, tutorial photo; Ed Dec 16). Default falls back.
+    virtual int imagebox(Texture *t, float w, float h, int colour = 0xFFFFFF) { return image(t, h/2, false, colour); }
     // PROTOTYPE (drag-and-drop step 7, Dec 1): drag-aware image.
     // Default falls back to the plain image so any other g3d_gui
     // implementer keeps working unchanged; the real gui class in
@@ -669,7 +675,7 @@ struct g3d_gui
     // implementers working; the real gui overrides all three.
     virtual char *fieldw(const char *name, int color, int length, float displayw, const char *initval = NULL, int initmode = EDITORFOCUSED) { return field(name, color, length, 0, initval, initmode); }
     virtual char *passwordfield(const char *name, int color, int length, float displayw, const char *initval = NULL, int initmode = EDITORFOCUSED) { return field(name, color, length, 0, initval, initmode); }
-    virtual int buttonpanel(const char *text, int color, float minwidth, int fillcolor = 0) { return button(text, color, NULL, int(minwidth), true, fillcolor); }
+    virtual int buttonpanel(const char *text, int color, float minwidth, int fillcolor = 0, bool clickable = true, const char *subtext = NULL, int subcolor = 0, bool centerlabel = true) { return button(text, color, NULL, int(minwidth), true, fillcolor, clickable, subtext, subcolor); }
     virtual void textbox(const char *text, int width, int height, int color = 0xFFFFFF) = 0;
     virtual bool mergehits(bool on) = 0;
     virtual bool nopressed(bool on) = 0;

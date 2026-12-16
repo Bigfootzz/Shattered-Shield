@@ -31,12 +31,12 @@
 -- in client.cpp rides OnUpdate here (same six rpgsocialreq kinds).
 
 local PANEL_W, PANEL_H = 48, 22.4
-local MARGIN = 2
-local COL_W = PANEL_W - 2 * MARGIN -- 44
+local MARGIN = 4.0 -- steel interior inset ~3.0, real padding inside frame
+local COL_W = PANEL_W - 2 * MARGIN -- 40
 -- WoW polish (Ed Dec 11, WoW Friends/Guild refs): tabs along the
 -- BOTTOM, actions pinned in a bottom bar, list takes the middle.
-local PANE_Y = 1.95
-local TAB_Y = PANEL_H - 1.55
+local PANE_Y = 3.15 -- below steel title plaque + divider
+local TAB_Y = PANEL_H - 2.55 -- tabs end above 1.4-FONTH bottom border
 local PANE_H = TAB_Y - PANE_Y - 0.25
 local MAX_ROWS = 48
 local MAX_IGNORE = 3
@@ -125,8 +125,8 @@ end
 -- selected/secondary, OnClick = full-row click target) holding four
 -- Text cells anchored at fixed FONTW x positions; header cells use
 -- the same x. No padding arithmetic anywhere in the row.
-local CLAN_COLX = { 0.35, 16.0, 28.5, 33.0 }
-local CLAN_COLW = { 15.25, 12.1, 4.1, 10.65 }
+local CLAN_COLX = { 0.35, 13.5, 24.0, 27.8 }
+local CLAN_COLW = { 12.75, 10.1, 3.4, 11.85 } -- inside COL_W 40
 local function mkclanlist(parent, name)
     local list = CreateFrame("ScrollList", name, parent)
     list:SetSize(COL_W, 4)
@@ -135,7 +135,7 @@ local function mkclanlist(parent, name)
     for i = 1, MAX_ROWS do
         local r = CreateFrame("Rect", name .. "Row" .. i, list)
         r:SetSize(COL_W, 0.72)
-        r:SetFillColor(UITheme.color.secondary)
+        r:SetFillColor(0x1E2433)
         r:SetState("index", tostring(i - 1))
         r:SetScript("OnClick", function(self, value)
             record_event(name .. "Row", self:GetState("index", "?"))
@@ -213,20 +213,8 @@ local function build()
         end
     end)
 
-    local title = CreateFrame("Title", "LuaSocialTitle", panel)
-    title:SetText("Social")
-    title:SetTextScale(1.2)
-    title:SetColor(UITheme.color.title)
-    -- Title glyphs centered on the panel (UI standards); X at the
-    -- right end, accounted for separately, never pulling the title.
-    local tw = UITextWidth("Social", 1.2)
-    place(title, panel, (PANEL_W - tw) / 2, 0.55)
-
-    local xbtn = mkbtn(panel, "LuaSocialClose", "X", 1.0, nil, function()
-        CloseFramePanel()
-    end)
-    xbtn:ClearPoints()
-    xbtn:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -1.0, 0.55)
+    UITheme.header(panel, "LuaSocialTitle", "Social", "LuaSocialClose",
+        function() CloseFramePanel() end)
 
     -- Tabs: grey | separators (UI standards), active tab yellow on a
     -- lighter fill, inactive dark. Click commands are the CubeScript
@@ -238,7 +226,7 @@ local function build()
     }
     for i, def in ipairs(tabDefs) do
         local idx = i - 1
-        tabBtns[idx] = mkbtn(panel, "LuaSocialTab" .. idx, def.label, 0.9, nil,
+        tabBtns[idx] = mkbtn(panel, "LuaSocialTab" .. idx, def.label, 0.8, nil,
             function()
                 if idx == 1 and C_Social.InClan() == 1 then
                     exec('rpgsocial_settab 1; rpgsocialreq 0 ""; rpgsocialreq 4 ""')
@@ -250,15 +238,15 @@ local function build()
                 lastSig = nil
             end)
     end
-    W.sep1 = mktext(panel, "LuaSocialSep1", 0.9, 0x888888)
+    W.sep1 = mktext(panel, "LuaSocialSep1", 0.8, 0x888888)
     W.sep1:SetText("|")
-    W.sep2 = mktext(panel, "LuaSocialSep2", 0.9, 0x888888)
+    W.sep2 = mktext(panel, "LuaSocialSep2", 0.8, 0x888888)
     W.sep2:SetText("|")
 
     local divider = CreateFrame("Rect", "LuaSocialDivider", panel)
     divider:SetSize(COL_W, 0.08)
     divider:SetFillColor(0x3A3A4A)
-    place(divider, panel, MARGIN, 1.8)
+    place(divider, panel, MARGIN, 3.0)
 
     for tab = 0, 2 do
         local pane = CreateFrame("Rect", "LuaSocialPane" .. tab, panel)
@@ -272,7 +260,7 @@ local function build()
     local fp = panes[0]
     W.fCount = mktext(fp, "LuaSocialFCount", 0.62, UITheme.color.faint)
     W.fAddField = mkfield(fp, "LuaSocialFAddField", "rpgsoc_addfriend", 15)
-    W.fAddBtn = mkbtn(fp, "LuaSocialFAddBtn", "Add Friend", 0.85,
+    W.fAddBtn = mkbtn(fp, "LuaSocialFAddBtn", "Add Friend", 0.72,
         UITheme.button.mainFill, function()
             exec("rpgsocialcmd /friendadd " .. (C_Engine.GetCVar("rpgsoc_addfriend") or ""))
             C_Engine.SetCVar("rpgsoc_addfriend", "")
@@ -282,20 +270,20 @@ local function build()
     W.fCardName = mktext(fp, "LuaSocialFCardName", 0.8, UITheme.color.title)
     W.fCardDetail = mktext(fp, "LuaSocialFCardDetail", 0.62, UITheme.color.muted)
     W.fHint = mktext(fp, "LuaSocialFHint", 0.62, UITheme.color.faint)
-    W.fWhisper = mkbtn(fp, "LuaSocialFWhisper", "Send Message", 0.85,
+    W.fWhisper = mkbtn(fp, "LuaSocialFWhisper", "Send Message", 0.72,
         UITheme.button.mainFill, function()
             exec('rpgchat "/w ' .. esc(selname()) .. ' "')
         end)
-    W.fRemove = mkbtn(fp, "LuaSocialFRemove", "Remove", 0.85, nil, function()
+    W.fRemove = mkbtn(fp, "LuaSocialFRemove", "Remove", 0.72, nil, function()
         exec("rpgsocialcmd /friendremove " .. selname())
         exec('rpgsocialreq 1 ""')
         lastSig = nil
     end)
-    W.fMute = mkbtn(fp, "LuaSocialFMute", "Mute", 0.85, nil, function()
+    W.fMute = mkbtn(fp, "LuaSocialFMute", "Mute", 0.72, nil, function()
         exec("rpgsocialcmd /mute " .. selname())
         lastSig = nil
     end)
-    W.fBlock = mkbtn(fp, "LuaSocialFBlock", "Block", 0.85, nil, function()
+    W.fBlock = mkbtn(fp, "LuaSocialFBlock", "Block", 0.72, nil, function()
         exec("rpgsocialcmd /block " .. selname())
         lastSig = nil
     end)
@@ -319,11 +307,11 @@ local function build()
     W.cName = mktext(cp, "LuaSocialCName", 0.9, UITheme.color.title)
     W.cLeader = mktext(cp, "LuaSocialCLeader", 0.62, UITheme.color.faint)
     W.cMotd = mktext(cp, "LuaSocialCMotd", 0.62, UITheme.color.muted)
-    W.cMode = mkbtn(cp, "LuaSocialCMode", "Show Guild Status", 0.8, nil, function()
+    W.cMode = mkbtn(cp, "LuaSocialCMode", "Show Guild Status", 0.72, nil, function()
         exec("rpgsocial_setmode " .. (C_Social.GetMode() == 0 and 1 or 0))
         lastSig = nil
     end)
-    W.cShowOff = mkbtn(cp, "LuaSocialCShowOff", "Show Offline: ON", 0.8, nil, function()
+    W.cShowOff = mkbtn(cp, "LuaSocialCShowOff", "Show Offline: ON", 0.72, nil, function()
         exec("rpgsocial_setshowoff " .. (C_Social.GetShowOff() == 1 and 0 or 1))
         lastSig = nil
     end)
@@ -332,29 +320,30 @@ local function build()
     W.cMotdLabel = mktext(cp, "LuaSocialCMotdLabel", 0.62, UITheme.color.faint)
     W.cMotdText = mktext(cp, "LuaSocialCMotdText", 0.62, UITheme.color.muted)
     W.cHint = mktext(cp, "LuaSocialCHint", 0.62, UITheme.color.faint)
-    W.cWhisper = mkbtn(cp, "LuaSocialCWhisper", "Send Message", 0.85,
+    W.cWhisper = mkbtn(cp, "LuaSocialCWhisper", "Send Message", 0.72,
         UITheme.button.mainFill, function()
             exec('rpgchat "/w ' .. esc(selname()) .. ' "')
         end)
-    W.cInvite = mkbtn(cp, "LuaSocialCInvite", "Group Invite", 0.85, nil, function()
+    W.cInvite = mkbtn(cp, "LuaSocialCInvite", "Group Invite", 0.72, nil, function()
         exec("rpgsocialcmd /pinvite " .. selname())
     end)
-    W.cPromote = mkbtn(cp, "LuaSocialCPromote", "Promote", 0.85, nil, function()
+    W.cPromote = mkbtn(cp, "LuaSocialCPromote", "Promote", 0.72, nil, function()
         exec("rpgsocialcmd /clanpromote " .. selname())
         exec('rpgsocialreq 0 ""')
         lastSig = nil
     end)
-    W.cDemote = mkbtn(cp, "LuaSocialCDemote", "Demote", 0.85, nil, function()
+    W.cDemote = mkbtn(cp, "LuaSocialCDemote", "Demote", 0.72, nil, function()
         exec("rpgsocialcmd /clandemote " .. selname())
         exec('rpgsocialreq 0 ""')
         lastSig = nil
     end)
-    W.cKick = mkbtn(cp, "LuaSocialCKick", "Remove", 0.85, nil, function()
+    W.cKick = mkbtn(cp, "LuaSocialCKick", "Remove", 0.72, nil, function()
         exec("rpgsocialcmd /clankick " .. selname())
         exec('rpgsocialreq 0 ""')
         lastSig = nil
     end)
     W.cAddField = mkfield(cp, "LuaSocialCAddField", "rpgsoc_addmember", 15)
+    W.cAddField:SetSize(13, 1) -- display narrower than maxlength so the clan action bar fits COL_W
     W.cAddBtn = mkbtn(cp, "LuaSocialCAddBtn", "Add Member", 0.66,
         UITheme.button.mainFill, function()
             exec("rpgsocialcmd /claninvite " ..
@@ -393,7 +382,7 @@ local function build()
     -- No fit-width: it double-shrinks long lines (clan cells lesson).
     W.cReq:SetFitWidth(0); W.cReq2:SetFitWidth(0); W.cReq3:SetFitWidth(0)
     W.cResult = mktext(cp, "LuaSocialCResult", 0.72, UITheme.color.white)
-    W.cCreate = mkbtn(cp, "LuaSocialCCreate", "Create Clan", 0.85,
+    W.cCreate = mkbtn(cp, "LuaSocialCCreate", "Create Clan", 0.72,
         UITheme.button.mainFill, function()
             -- Validate here for an instant in-window error; the server
             -- re-validates everything (incl. the 1 gold fee) and pushes
@@ -419,7 +408,8 @@ local function build()
     local wp = panes[2]
     W.wCount = mktext(wp, "LuaSocialWCount", 0.62, UITheme.color.faint)
     W.wZoneField = mkfield(wp, "LuaSocialWZoneField", "rpgsoc_whozone", 20)
-    W.wFilter = mkbtn(wp, "LuaSocialWFilter", "Filter Zone", 0.85,
+    W.wZoneField:SetSize(18, 1)
+    W.wFilter = mkbtn(wp, "LuaSocialWFilter", "Filter Zone", 0.72,
         UITheme.button.mainFill, function()
             exec('rpgsocialreq 2 "' ..
                 esc(C_Engine.GetCVar("rpgsoc_whozone") or "") .. '"')
@@ -428,14 +418,14 @@ local function build()
     W.wCardName = mktext(wp, "LuaSocialWCardName", 0.8, UITheme.color.title)
     W.wCardDetail = mktext(wp, "LuaSocialWCardDetail", 0.62, UITheme.color.muted)
     W.wHint = mktext(wp, "LuaSocialWHint", 0.62, UITheme.color.faint)
-    W.wWhisper = mkbtn(wp, "LuaSocialWWhisper", "Send Message", 0.85,
+    W.wWhisper = mkbtn(wp, "LuaSocialWWhisper", "Send Message", 0.72,
         UITheme.button.mainFill, function()
             exec('rpgchat "/w ' .. esc(selname()) .. ' "')
         end)
-    W.wInvite = mkbtn(wp, "LuaSocialWInvite", "Group Invite", 0.85, nil, function()
+    W.wInvite = mkbtn(wp, "LuaSocialWInvite", "Group Invite", 0.72, nil, function()
         exec("rpgsocialcmd /pinvite " .. selname())
     end)
-    W.wAdd = mkbtn(wp, "LuaSocialWAdd", "Add Friend", 0.85, nil, function()
+    W.wAdd = mkbtn(wp, "LuaSocialWAdd", "Add Friend", 0.72, nil, function()
         exec("rpgsocialcmd /friendadd " .. selname())
         exec('rpgsocialreq 1 ""')
         lastSig = nil
@@ -485,7 +475,7 @@ local function fill_clan_list(L, sel, empty1, empty2)
                 row.cells[3]:SetText(trunc_w(C_Social.GetCell(1, idx, 3), CLAN_COLW[3] + CLAN_COLW[4] - 0.4))
                 row.cells[4]:SetVisible(false)
             end
-            row.frame:SetFillColor(idx == sel and 0x2E3A55 or UITheme.color.secondary)
+            row.frame:SetFillColor(idx == sel and 0x2E3A55 or 0x1E2433)
             place(row.frame, L.list, 0, idx * 0.78)
             row.frame:SetVisible(true)
         else
@@ -521,7 +511,7 @@ local function fill_list(L, tab, sel, empty1, empty2)
                 r:SetSubText(on and zone or (seen ~= "" and seen or zone),
                     0x999999)
             end
-            r:SetFillColor(idx == sel and 0x2E3A55 or UITheme.color.secondary)
+            r:SetFillColor(idx == sel and 0x2E3A55 or 0x1E2433)
             place(r, L.list, 0, idx * pitch)
             r:SetVisible(true)
         else
@@ -579,7 +569,7 @@ function refresh_social()
         b:SetColor(i == tab and UITheme.color.title or UITheme.color.white)
         b:SetFillColor(i == tab and 0x2A2A3A or UITheme.color.secondary)
         tabItems[#tabItems + 1] =
-            { frame = b, w = UIContainer.buttonWidth(labels[i + 1], 0.9) }
+            { frame = b, w = UIContainer.buttonWidth(labels[i + 1], 0.8) }
         if i < 2 then
             local sep = i == 0 and W.sep1 or W.sep2
             tabItems[#tabItems + 1] =
@@ -599,15 +589,14 @@ function refresh_social()
         local fp = panes[0]
         local actY = PANE_H - 2.35 -- selected-actions row
         local addY = PANE_H - 1.1  -- add-friend bar (bottom)
-        W.fCount:SetText("Friends (" .. C_Social.GetRows(0) .. ")")
         W.fCount:SetVisible(true)
-        place(W.fCount, fp, 0.5, 0)
+        center_text(W.fCount, fp, "Friends (" .. C_Social.GetRows(0) .. ")", 0.62, 0.3)
         W.fHeader:SetVisible(false)
         -- Ignore block sits above the action bar.
         local ign = C_Social.GetIgnoreRows()
         local ignH = math.min(ign, MAX_IGNORE) * 0.87 +
             (ign > MAX_IGNORE and 0.77 or 0)
-        local listY = 0.75
+        local listY = 1.05
         W.fList.list:SetSize(COL_W, math.max(actY - ignH - listY - 0.15, 1.52))
         place(W.fList.list, fp, 0, listY)
         fill_list(W.fList, 0, sel, "No friends yet.", "Add one by name below.")
@@ -641,10 +630,10 @@ function refresh_social()
         if sel >= 0 then
             W.fHint:SetVisible(false)
             center_row(fp, {
-                btn_item(W.fWhisper, "Send Message", 0.85),
-                btn_item(W.fRemove, "Remove", 0.85),
-                btn_item(W.fMute, "Mute", 0.85),
-                btn_item(W.fBlock, "Block", 0.85),
+                btn_item(W.fWhisper, "Send Message", 0.72),
+                btn_item(W.fRemove, "Remove", 0.72),
+                btn_item(W.fMute, "Mute", 0.72),
+                btn_item(W.fBlock, "Block", 0.72),
             }, actY)
         else
             for _, b in ipairs({ W.fWhisper, W.fRemove, W.fMute, W.fBlock }) do
@@ -656,7 +645,7 @@ function refresh_social()
         end
         center_row(fp, {
             { frame = W.fAddField, w = 16 },
-            btn_item(W.fAddBtn, "Add Friend", 0.85),
+            btn_item(W.fAddBtn, "Add Friend", 0.72),
         }, addY)
     elseif tab == 1 and inclan then
         local cp = panes[1]
@@ -682,11 +671,11 @@ function refresh_social()
             "Leader: " .. (C_Social.GetClanInfo(2) or ""), 0.62, y) + 0.15
         center_row(cp, {
             btn_item(W.cMode, C_Social.GetMode() == 0
-                and "Show Guild Status" or "Show Player Status", 0.8),
+                and "Show Guild Status" or "Show Player Status", 0.72),
             btn_item(W.cShowOff, C_Social.GetShowOff() == 1
-                and "Show Offline: ON" or "Show Offline: OFF", 0.8),
+                and "Show Offline: ON" or "Show Offline: OFF", 0.72),
         }, y)
-        y = y + 0.8 + 0.25
+        y = y + 0.72 + 0.25
         W.cHeader:SetVisible(false)
         local heads = C_Social.GetMode() == 0
             and { "Name", "Zone", "Lvl", "Class" }
@@ -720,14 +709,14 @@ function refresh_social()
                 (C_Social.GetSelInfo(2) or "")
             sy = sy + center_text(W.cCardDetail, cp, detail, 0.62, sy) + 0.1
             center_row(cp, {
-                btn_item(W.cWhisper, "Send Message", 0.85),
-                btn_item(W.cInvite, "Group Invite", 0.85),
-                btn_item(W.cPromote, "Promote", 0.85, C_Social.Can(4) == 1),
+                btn_item(W.cWhisper, "Send Message", 0.72),
+                btn_item(W.cInvite, "Group Invite", 0.72),
+                btn_item(W.cPromote, "Promote", 0.72, C_Social.Can(4) == 1),
             }, sy)
             sy = sy + 1.05
             local n2 = center_row(cp, {
-                btn_item(W.cDemote, "Demote", 0.85, C_Social.Can(4) == 1),
-                btn_item(W.cKick, "Remove", 0.85, C_Social.Can(2) == 1),
+                btn_item(W.cDemote, "Demote", 0.72, C_Social.Can(4) == 1),
+                btn_item(W.cKick, "Remove", 0.72, C_Social.Can(2) == 1),
             }, sy)
             sy = sy + 1.05
         else
@@ -753,10 +742,10 @@ function refresh_social()
         local motd = C_Social.GetClanInfo(3) or ""
         W.cMotdLabel:SetVisible(true)
         W.cMotdLabel:SetText("Message of the Day")
-        place(W.cMotdLabel, cp, 0.5, motdY)
+        place(W.cMotdLabel, cp, 3.0, motdY)
         W.cMotdText:SetVisible(true)
         W.cMotdText:SetText(motd ~= "" and motd or "(none set)")
-        place(W.cMotdText, cp, 0.5, motdY + 0.72)
+        place(W.cMotdText, cp, 3.0, motdY + 0.72)
         -- Bottom action bar: Add Member field+button, Info, Control.
         -- Buttons at 0.66, spacing 0.8 (Ed Dec 11: shrink a little):
         -- at 0.85 (and still at 0.72) the
@@ -764,11 +753,11 @@ function refresh_social()
         -- pane, and the emitter clamped the field behind Add Member.
         if C_Social.Can(1) == 1 then
             center_row(cp, {
-                { frame = W.cAddField, w = 16 },
+                { frame = W.cAddField, w = 13 },
                 btn_item(W.cAddBtn, "Add Member", 0.66),
                 btn_item(W.cInfo, "Clan Info", 0.66),
                 btn_item(W.cControl, "Clan Control", 0.66, C_Social.Can(128) == 1),
-            }, barY, 0.8)
+            }, barY, 0.6)
         else
             W.cAddField:SetVisible(false)
             W.cAddBtn:SetVisible(false)
@@ -817,7 +806,7 @@ function refresh_social()
         place(W.cTagLabel, cp, formX, y)
         place(W.cTagField, cp, fieldX, y)
         y = y + 1.0 + 0.5
-        center_row(cp, { btn_item(W.cCreate, "Create Clan", 0.85) }, y)
+        center_row(cp, { btn_item(W.cCreate, "Create Clan", 0.72) }, y)
         y = y + 0.85 + 0.5
         local result = clanLocalError
         local resultOk = 0
@@ -839,13 +828,12 @@ function refresh_social()
     else
         local wp = panes[2]
         local actY = PANE_H - 1.1
-        W.wCount:SetText("Online (" .. C_Social.GetRows(2) .. ")")
         W.wCount:SetVisible(true)
-        place(W.wCount, wp, 0.5, 0)
+        center_text(W.wCount, wp, "Online (" .. C_Social.GetRows(2) .. ")", 0.62, 0.3)
         center_row(wp, {
-            { frame = W.wZoneField, w = 21 },
-            btn_item(W.wFilter, "Filter Zone", 0.85),
-        }, 0.75)
+            { frame = W.wZoneField, w = 18 },
+            btn_item(W.wFilter, "Filter Zone", 0.72),
+        }, 1.05)
         W.wHeader:SetVisible(false)
         W.wList.list:SetSize(COL_W, math.max(actY - 2.1, 1.52))
         place(W.wList.list, wp, 0, 2.1)
@@ -854,9 +842,9 @@ function refresh_social()
         if sel >= 0 then
             W.wHint:SetVisible(false)
             center_row(wp, {
-                btn_item(W.wWhisper, "Send Message", 0.85),
-                btn_item(W.wInvite, "Group Invite", 0.85),
-                btn_item(W.wAdd, "Add Friend", 0.85),
+                btn_item(W.wWhisper, "Send Message", 0.72),
+                btn_item(W.wInvite, "Group Invite", 0.72),
+                btn_item(W.wAdd, "Add Friend", 0.72),
             }, actY)
         else
             for _, b in ipairs({ W.wWhisper, W.wInvite, W.wAdd }) do

@@ -23,9 +23,20 @@ UITheme = {
         secondary  = 0x14141C, -- secondary buttons: dark, same as panel
     },
     spacing = {
-        margin   = 1.0, -- standard content margin from panel edge
-        titleY   = 1.0, -- title offset from panel top
-        closeX   = -1.0, -- X button offset from panel top-right
+        margin   = 4.0, -- content margin: steel interior inset is ~3.0 FONTW, so 4.0 leaves real padding inside the frame (Ed Dec 16)
+        -- Header standard (Ed, Dec 16): EVERY window's title sits at
+        -- titleY in the plaque and its X at the same y, right edge
+        -- closeInset FONTW inside the panel's right edge -- one
+        -- constant spot, never bleeding over the frame. Panels must
+        -- use UITheme.header() instead of hand-placing title/X.
+        titleY     = 0.65,
+        titleScale = 1.2,
+        closeInset = 5.3, -- X right edge inside the plaque's right end (plaque dark ends ~4.95 FONTW from panel edge), never on the frame
+        closeScale = 0.85,
+        -- Button standard (Ed, Dec 16): action buttons at 0.72,
+        -- tabs at 0.8; nothing bigger inside a window.
+        buttonScale = 0.72,
+        tabScale    = 0.8,
         rowGap   = 0.6, -- vertical gap between content rows
         labelGap = 0.2, -- label-to-control gap
     },
@@ -42,6 +53,27 @@ UITheme = {
         secondaryText = 0xFFFFFF,
     },
 }
+
+-- UITheme.header(panel, titleName, titleText, closeName, onClose)
+-- The one window header: gold title centered in the plaque at
+-- titleY, X button at the same y with its right edge closeInset
+-- FONTW inside the panel right edge. Returns title, xbtn so panels
+-- with a dynamic title (character name, shop vendor) can SetText.
+function UITheme.header(panel, titleName, titleText, closeName, onClose)
+    local title = CreateFrame("Title", titleName, panel)
+    title:SetText(titleText or "")
+    title:SetTextScale(UITheme.spacing.titleScale)
+    title:SetColor(UITheme.color.title)
+    title:SetPoint("TOP", panel, "TOP", 0, UITheme.spacing.titleY)
+    local xbtn = CreateFrame("Button", closeName, panel)
+    xbtn:SetText("X")
+    xbtn:SetTextScale(UITheme.spacing.closeScale)
+    xbtn:SetColor(UITheme.color.white)
+    xbtn:SetPoint("TOPRIGHT", panel, "TOPRIGHT",
+        -UITheme.spacing.closeInset, UITheme.spacing.titleY)
+    if onClose then xbtn:SetScript("OnClick", onClose) end
+    return title, xbtn
+end
 
 -- Container helpers (Godot VBox/HBox, adapted): stack already-created
 -- frames by anchoring each to the previous one, so callers stop

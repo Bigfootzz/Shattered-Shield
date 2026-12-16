@@ -65,23 +65,23 @@ local function build_settings_panel()
     -- Height 22.8 (was 20): the SFX/Ambience rows (audio buses, Dec 11)
     -- pushed content past the old frame; Reset/Back sat mid-panel and
     -- Show FPS hid behind the hotbar. Row gaps tightened to match.
-    panel:SetSize(40, 22.8)
+    panel:SetSize(40, 23.6)
     panel:SetPoint("TOPLEFT", UIParent, "TOPLEFT", 0, 0)
     panel:SetStrata("medium")
     panel:SetFillColor(0x14141C)
 
-    local title = CreateFrame("Title", "LuaSettingsTitle", panel)
-    title:SetText("SETTINGS")
-    title:SetColor(0xFFCC33)
-    title:SetPoint("TOP", panel, "TOP", 0, 1.0)
+    UITheme.header(panel, "LuaSettingsTitle", "SETTINGS",
+        "LuaSettingsClose", function() CloseFramePanel() end)
 
     local count = CreateFrame("Text", "LuaSettingsCount", panel)
     count:SetText("Opened 1 time - state retained")
+    count:SetTextScale(0.72)
     count:SetColor(0xCCCCCC)
     -- Left-aligned at the 1.0 margin (not centered): the rows below
     -- chain off this frame's BOTTOMLEFT with x=0, so they inherit the
     -- 1.0 left edge exactly instead of accumulating +1.0 per row.
-    count:SetPoint("TOPLEFT", panel, "TOPLEFT", 1.0, 2.05)
+    count:SetPoint("TOPLEFT", panel, "TOPLEFT", 4.6, 2.95)
+    count:SetVisible(false) -- retained-state proof stays in state, not on screen (Ed Dec 16 review)
 
     -- Chain bookkeeping: every content row anchors TOPLEFT to the row
     -- above's BOTTOMLEFT. The x offset is the DIFFERENCE between this
@@ -91,7 +91,7 @@ local function build_settings_panel()
     -- slider would shift every row below it 1.0 left); the running
     -- prev_x below keeps every row exactly on its target edge.
     local prev = count
-    local prev_x = 1.0
+    local prev_x = 4.6
     local function anchor_below(widget, target_x, yoff)
         widget:SetPoint("TOPLEFT", prev, "BOTTOMLEFT", target_x - prev_x, yoff)
         prev = widget
@@ -101,18 +101,25 @@ local function build_settings_panel()
     local function slider_row(label, var, minv, maxv, scale)
         local lab = CreateFrame("Text", "LuaSettingsLab_" .. var, panel)
         lab:SetText(label)
+        lab:SetTextScale(0.72)
         lab:SetColor(0xDDDDDD)
-        anchor_below(lab, 1.0, 0.05)
-        local sl = CreateFrame("Slider", "LuaSettingsSlider_" .. var, panel)
-        sl:SetSize(40, 1)
+        anchor_below(lab, 4.6, 0.2)
+        local box = CreateFrame("Rect", "LuaSettingsSliderBox_" .. var, panel)
+        -- Track inset from both margins: the value label centers on
+        -- the thumb, so at min/max it extends ~1.5 FONTW past the
+        -- track ends -- a full-width track clipped 255 on the frame.
+        box:SetSize(28, 1.0) -- height = slider layout height
+        box:SetFillColor(0x14141C)
+        anchor_below(box, 6.0, 0.15)
+        local sl = CreateFrame("Slider", "LuaSettingsSlider_" .. var, box)
+        sl:SetSize(28, 1.0)
+        sl:SetPoint("TOPLEFT", box, "TOPLEFT", 0, 0)
         sl:SetCVar(var)
         sl:SetMinMax(minv, maxv)
         sl:SetScale(scale)
         sl:SetColor(0xFFFFFF)
-        -- Target x=0: the slider spans the full panel width, so its
-        -- solved rect is x=0, w=40 — exactly what the flow engine
-        -- renders (see header note).
-        anchor_below(sl, 0, 0)
+        -- Slider spans its inset box, inside the steel frame.
+        prev = box; prev_x = 6.0
         sl:SetScript("OnValueChanged", function(self, value) record_event(var, value) end)
         return sl
     end
@@ -126,8 +133,9 @@ local function build_settings_panel()
     slider_row("Camera following", "rpg_camfollow", 0, 2, 1)
     local camhelp = CreateFrame("Text", "LuaSettingsCamHelp", panel)
     camhelp:SetText("0 Never, 1 Moving, 2 Always")
+    camhelp:SetTextScale(0.72)
     camhelp:SetColor(0xAAAAAA)
-    anchor_below(camhelp, 1.0, 0.2)
+    anchor_below(camhelp, 4.6, 0.2)
     slider_row("Master volume", "soundvol", 0, 255, 1)
     slider_row("Music volume", "musicvol", 0, 255, 1)
     slider_row("SFX volume", "sfxvol", 0, 255, 1)
@@ -136,9 +144,10 @@ local function build_settings_panel()
     local function checkbox_row(label, var)
         local cb = CreateFrame("CheckBox", "LuaSettingsCheck_" .. var, panel)
         cb:SetText(label)
+        cb:SetTextScale(0.72)
         cb:SetColor(0xFFFFFF)
         cb:SetCVar(var)
-        anchor_below(cb, 1.0, 0.15)
+        anchor_below(cb, 4.6, 0.2)
         cb:SetScript("OnValueChanged", function(self, value) record_event(var, value) end)
         return cb
     end
@@ -149,6 +158,7 @@ local function build_settings_panel()
     local function checkbox_beside(anchor, label, var)
         local cb = CreateFrame("CheckBox", "LuaSettingsCheck_" .. var, panel)
         cb:SetText(label)
+        cb:SetTextScale(0.72)
         cb:SetColor(0xFFFFFF)
         cb:SetCVar(var)
         cb:SetPoint("LEFT", anchor, "RIGHT", 6.0, 0)
@@ -162,8 +172,9 @@ local function build_settings_panel()
 
     local reset = CreateFrame("Button", "LuaSettingsReset", panel)
     reset:SetText("RESET TO DEFAULTS")
+    reset:SetTextScale(0.72)
     reset:SetColor(0xFFFFFF)
-    reset:SetPoint("BOTTOMLEFT", panel, "BOTTOMLEFT", 1.5, -0.85)
+    reset:SetPoint("TOPLEFT", glow_cb, "BOTTOMLEFT", 0, 0.35)
     reset:SetScript("OnClick", function(self, value)
         record_event("reset", value)
         frame_settings_reset()
@@ -171,6 +182,7 @@ local function build_settings_panel()
 
     local back = CreateFrame("Button", "LuaSettingsBack", panel)
     back:SetText("BACK")
+    back:SetTextScale(0.72)
     back:SetColor(0xFFFFFF)
     back:SetPoint("LEFT", reset, "RIGHT", 1.0, 0)
     back:SetScript("OnClick", function(self, value)

@@ -26,15 +26,15 @@
 -- cells 3.9 x 1.95 (square in gui px), grid centered in the column.
 
 local PANEL_W = 40
-local PANEL_H = 22.2
-local MARGIN = 2
-local COL_W = PANEL_W - 2 * MARGIN -- 36
+local PANEL_H = 22.4
+local MARGIN = 4.0 -- steel interior inset ~3.0, real padding inside frame
+local COL_W = PANEL_W - 2 * MARGIN -- 32
 local COLS, ROWS = 8, 6
-local CELL_W, CELL_H = 3.9, 1.95
-local GAP_X, GAP_Y = 0.35, 0.3
+local CELL_W, CELL_H = 3.6, 1.8
+local GAP_X, GAP_Y = 0.25, 0.28
 local GRID_W = COLS * CELL_W + (COLS - 1) * GAP_X
 local GRID_X = MARGIN + (COL_W - GRID_W) / 2
-local GRID_Y = 3.5
+local GRID_Y = 4.05
 local GRID_H = ROWS * CELL_H + (ROWS - 1) * GAP_Y
 local DETAIL_Y = GRID_Y + GRID_H + 0.45
 local SLOT_TEX = "packages/ui/rpg/slots/slot.png"
@@ -140,24 +140,14 @@ local function build()
         end
     end)
 
-    local title = CreateFrame("Title", "LuaInventoryTitle", panel)
-    title:SetText("Inventory")
-    title:SetTextScale(1.2)
-    title:SetColor(UITheme.color.title)
-    local tw = UITextWidth("Inventory", 1.2)
-    place(title, panel, (PANEL_W - tw) / 2, 0.55)
-
-    local xbtn = mkbtn(panel, "LuaInventoryClose", "X", 1.0, nil, function()
-        CloseFramePanel()
-    end)
-    xbtn:ClearPoints()
-    xbtn:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -1.0, 0.55)
+    UITheme.header(panel, "LuaInventoryTitle", "Inventory",
+        "LuaInventoryClose", function() CloseFramePanel() end)
 
     W.money = mktext(panel, "LuaInventoryMoney", 0.7, UITheme.color.text)
     local divider = CreateFrame("Rect", "LuaInventoryDivider", panel)
     divider:SetSize(COL_W, 0.08)
     divider:SetFillColor(0x3A3A4A)
-    place(divider, panel, MARGIN, 3.15)
+    place(divider, panel, MARGIN, 3.85) -- below money line rect (3.05+0.7)
 
     W.cells = {}
     for i = 0, COLS * ROWS - 1 do
@@ -236,14 +226,15 @@ local function build()
 
     W.hint1 = mktext(panel, "LuaInventoryHint1", 0.62, UITheme.color.faint)
     W.hint2 = mktext(panel, "LuaInventoryHint2", 0.62, UITheme.color.faint)
-    local h1 = "Hold Shift and drag to move attacks"
-    local h2 = "on the action bar and items in your bags."
+    local h1 = "Hold Shift and drag to move items."
+    local h2 = ""
     W.hint1:SetText(h1)
     W.hint2:SetText(h2)
     UIContainer.centerText(panel, W.hint1, h1, 0.62,
-        { y = PANEL_H - 1.55, width = PANEL_W })
-    UIContainer.centerText(panel, W.hint2, h2, 0.62,
-        { y = PANEL_H - 0.9, width = PANEL_W })
+        { y = PANEL_H - 2.3, width = PANEL_W })
+    -- hint2 is empty: a visible empty frame on hint1's row tripped
+    -- the emitter overlap warning in every proof screenshot.
+    W.hint2:SetVisible(false)
 end
 
 local function tip_index()
@@ -288,7 +279,7 @@ function refresh_inventory()
         .. " Embers: " .. C_Inventory.GetEmbers()
     W.money:SetText(money)
     UIContainer.centerText(panel, W.money, money, 0.7,
-        { y = 2.25, width = PANEL_W })
+        { y = 3.05, width = PANEL_W })
 
     local dragState = C_Inventory.GetDragState()
     local dragFrom = parse_action(C_Inventory.GetDragPress())

@@ -505,8 +505,12 @@ struct gui : g3d_gui
     {
         autotab();
         float oldscale = gtextscale;
+        // Bound is in unscaled FONTW (the solver's fitWidth): measure
+        // it BEFORE applying the text scale, or FONTW already includes
+        // the scale and the bound shrinks by it, double-shrinking
+        // every fitted line and drifting its row (Ed Dec 16).
+        int maxwpx = int(maxw * (curfont->scale/2));
         if(scale > 0) gtextscale = scale;
-        int maxwpx = int(maxw * FONTW);
         if(text && maxwpx > 0)
         {
             int w = text_width(text);
@@ -523,7 +527,7 @@ struct gui : g3d_gui
     // edges with its panel column) and minwidth is fractional so the
     // frame can be an exact panel-column width. Text is padded by
     // the same 1 FONTW inside the frame.
-    int buttonpanel(const char *text, int color, float minwidth, int fillcolor = 0) { autotab(); return button_(text, color, NULL, true, false, minwidth, true, fillcolor, NULL, 0, true); }
+    int buttonpanel(const char *text, int color, float minwidth, int fillcolor = 0, bool clickable = true, const char *subtext = NULL, int subcolor = 0, bool centerlabel = true) { autotab(); return button_(text, color, NULL, clickable, false, minwidth, true, fillcolor, subtext, subcolor, true, centerlabel); }
     int title (const char *text, int color, const char *icon, int minwidth) { autotab(); return button_(text, color, icon, false, true, minwidth); }
     ///RR
     void separator() { autotab(); line_(FONTH/3); }
@@ -635,6 +639,24 @@ struct gui : g3d_gui
         int size = (int)(scale*2*FONTH)-SHADOW;
         if(visible()) icon_(t, overlaid, curx, cury, size, ishit(size+SHADOW, size+SHADOW), colour);
         return layout(size+SHADOW, size+SHADOW);
+    }
+    // Exact-box image: layout is w FONTW x h FONTH, art fitted
+    // inside preserving aspect and centered (see iengine.h).
+    int imagebox(Texture *t, float w, float h, int colour)
+    {
+        autotab();
+        int bw = int(w*FONTW), bh = int(h*FONTH);
+        if(visible() && t && t->xs > 0 && t->ys > 0)
+        {
+            float s = min(float(bw)/t->xs, float(bh)/t->ys);
+            float xs = t->xs*s, ys = t->ys*s;
+            int x = curx + int((bw-xs)/2), y = cury + int((bh-ys)/2);
+            glBindTexture(GL_TEXTURE_2D, t->id);
+            vec color = colorfromhex(colour).lerp(light, 1.f);
+            glColor3fv(color.v);
+            rect_(x, y, xs, ys, 0);
+        }
+        return layout(bw, bh);
     }
     // (drag-and-drop step 7): drag-aware image. Draws and lays
     // out exactly like image(), but owns the Shift+drag state machine
@@ -1067,44 +1089,42 @@ struct gui : g3d_gui
     // border v=[0.90,1.0]. Top plaque 3.5 FONTH (matches the header
     // guilist: 0.9 top margin + ~1.0 title + 1.6 bottom margin);
     // bottom border 1.5 FONTH.
-    void backgroundtex(Texture *t)
+    void backgroundtex(Texture *t, float top = 3.5f, float bot = 1.5f, float side = 0.0f)
     {
         if(layoutpass) return;
         if(!visible()) return;
         glBindTexture(GL_TEXTURE_2D, t->id);
         vec color = colorfromhex(0xFFFFFF).lerp(light, 1.f);
         glColor3fv(color.v);
-        const float v_top = 0.18f;
-        const float v_bot = 0.90f;
-        int top_h = min(ysize, int(3.5f * FONTH));
-        int bot_h = min(max(0, ysize - top_h), int(1.5f * FONTH));
+        // Lua panels pass side>0 for a true 9-slice: the steel art's
+        // frame/plaque borders keep a fixed FONTW/FONTH thickness and
+        // only the dark interior stretches, so content laid out to the
+        // safe area (side/top/bot) always lands inside the frame.
+        // CubeScript menus keep the legacy vertical 3-slice (side=0).
+        // Side slice must contain the whole plaque end cap (dark
+        // plaque starts at u~0.18 in window_steel.png): at 0.107 the
+        // cap lived in the stretching middle slice, so the plaque
+        // end -- and any X anchored to it -- moved with panel width
+        // and the X landed on the frame (Ed Dec 16).
+        const float u_side = side > 0 ? 0.20f : 0.0f;
+        const float v_top = side > 0 ? 0.205f : 0.18f;
+        const float v_bot = side > 0 ? 0.89f : 0.90f;
+        int side_w = side > 0 ? min(xsize/2, int(side * FONTW)) : 0;
+        int top_h = min(ysize, int(top * FONTH));
+        int bot_h = min(max(0, ysize - top_h), int(bot * FONTH));
         int mid_h = max(0, ysize - top_h - bot_h);
-        float x0 = curx, x1 = curx + xsize;
-        float y0 = cury;
-        float y1 = y0 + top_h;
-        float y2 = y1 + mid_h;
-        float y3 = y2 + bot_h;
+        float xs[4] = { float(curx), float(curx + side_w), float(curx + xsize - side_w), float(curx + xsize) };
+        float ys[4] = { float(cury), float(cury + top_h), float(cury + top_h + mid_h), float(cury + top_h + mid_h + bot_h) };
+        float us[4] = { 0.0f, u_side, 1.0f - u_side, 1.0f };
+        float vs[4] = { 0.0f, v_top, v_bot, 1.0f };
         glBegin(GL_QUADS);
-        // 1. Top title plaque (fixed height, never squashes)
-        glTexCoord2f(0.0f, 0.0f);  glVertex2f(x0, y0);
-        glTexCoord2f(1.0f, 0.0f);  glVertex2f(x1, y0);
-        glTexCoord2f(1.0f, v_top); glVertex2f(x1, y1);
-        glTexCoord2f(0.0f, v_top); glVertex2f(x0, y1);
-        // 2. Middle body (stretches to fit window height)
-        if(mid_h > 0)
+        for(int row = 0; row < 3; row++) for(int col = 0; col < 3; col++)
         {
-            glTexCoord2f(0.0f, v_top); glVertex2f(x0, y1);
-            glTexCoord2f(1.0f, v_top); glVertex2f(x1, y1);
-            glTexCoord2f(1.0f, v_bot); glVertex2f(x1, y2);
-            glTexCoord2f(0.0f, v_bot); glVertex2f(x0, y2);
-        }
-        // 3. Bottom border (fixed height)
-        if(bot_h > 0)
-        {
-            glTexCoord2f(0.0f, v_bot); glVertex2f(x0, y2);
-            glTexCoord2f(1.0f, v_bot); glVertex2f(x1, y2);
-            glTexCoord2f(1.0f, 1.0f);  glVertex2f(x1, y3);
-            glTexCoord2f(0.0f, 1.0f);  glVertex2f(x0, y3);
+            if(xs[col+1] <= xs[col] || ys[row+1] <= ys[row]) continue;
+            glTexCoord2f(us[col], vs[row]);     glVertex2f(xs[col], ys[row]);
+            glTexCoord2f(us[col+1], vs[row]);   glVertex2f(xs[col+1], ys[row]);
+            glTexCoord2f(us[col+1], vs[row+1]); glVertex2f(xs[col+1], ys[row+1]);
+            glTexCoord2f(us[col], vs[row+1]);   glVertex2f(xs[col], ys[row+1]);
         }
         glEnd();
     }
@@ -1281,7 +1301,7 @@ struct gui : g3d_gui
     }
 
     // RR -> Minimum width
-    int button_(const char *rawText, int color, const char *icon, bool clickable, bool center, float minwidth, bool framed = false, int fillcolor = 0, const char *subtext = NULL, int subcolor = 0, bool panel = false)
+    int button_(const char *rawText, int color, const char *icon, bool clickable, bool center, float minwidth, bool framed = false, int fillcolor = 0, const char *subtext = NULL, int subcolor = 0, bool panel = false, bool centerlabel = true)
     {
         // RR: Try to find a translation
         const char *text = rawText[0] == 't' && rawText[1] == ':' ? getTranslation((rawText+2)) : rawText;
@@ -1325,7 +1345,7 @@ struct gui : g3d_gui
             // Ed: menu buttons were not centered). w is the text box
             // width (minwidth may exceed the label), so offset by
             // half the slack; icon buttons keep left alignment.
-            if(panel && text && !icon) x += max(0, (w - text_width(text))/2);
+            if(panel && centerlabel && text && !icon) x += max(0, (w - text_width(text))/2);
             if(isvertical() && center) x += (xsize-w)/2;
 
             if(framed)

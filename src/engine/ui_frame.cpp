@@ -326,8 +326,12 @@ namespace ui_frame
         {
             // Button width: text plus 2*FONTW padding each side (framed
             // buttons); checkbox adds roughly one icon width.
-            float pad = kind == FRAME_CHECKBOX ? 3.0f*FONTW : 2.0f*FONTW;
-            sizeW = (text[0] ? float(text_width(text.c_str()) + pad)/float(FONTW) : 2.0f) * textScale;
+            // Checkbox drawn width: icon (FONTH at scale = 2 FONTW)
+            // + 10px padding + text, all at text scale except the
+            // fixed 10px. The old flat 3 FONTW pad overstated it and
+            // centered checkboxes sat left of true center.
+            sizeW = (text[0] ? float(text_width(text.c_str()))/float(FONTW) * textScale : 0.0f)
+                + (kind == FRAME_CHECKBOX ? 2.0f*textScale + 10.0f/float(FONTW) : 2.0f*textScale);
             if(minWidth > sizeW) sizeW = minWidth;
             sizeH = textScale * (subText.empty() ? 1.0f : 1.8f);
             hasSize = true;
@@ -636,9 +640,16 @@ namespace ui_frame
     // children drawn in that order; a parent draws before its children.
     static void sort_emitter_order(std::vector<UIFrame*> &kids)
     {
-        std::sort(kids.begin(), kids.end(), [](UIFrame *a, UIFrame *b)
+        // Row tolerance is 0.15 FONTH, not 0.5px: title (y 0.55) and
+        // close X (y 0.65) differ by 0.1 FONTH and the px tolerance
+        // split them into two rows, emitting the X a full row below
+        // the title plaque (Ed, Dec 16). 0.15 stays under the
+        // smallest intentional row pitch (divider over pane, 0.23),
+        // so stacked containers still split into separate rows.
+        const float rowTol = 0.15f * FONTH;
+        std::sort(kids.begin(), kids.end(), [rowTol](UIFrame *a, UIFrame *b)
         {
-            if(fabsf(a->rectY() - b->rectY()) > 0.5f) return a->rectY() < b->rectY();
+            if(fabsf(a->rectY() - b->rectY()) > rowTol) return a->rectY() < b->rectY();
             return a->rectX() < b->rectX();
         });
     }
@@ -1112,6 +1123,7 @@ namespace ui_frame
         if(f->getScale() == 1.0f) snprintf(label, sizeof(label), "%d", int(cur + 0.5f));
         else snprintf(label, sizeof(label), "%.1f", cur);
         int oldval = val;
+        if(f->rectW() > 0.5f) g.strut(f->rectW() / FONTW); // slider spans its solved rect, not the whole panel
         g.slider(val, f->getMinVal(), f->getMaxVal(), f->getColor(), label);
         if(val != oldval)
         {
@@ -1193,15 +1205,21 @@ namespace ui_frame
                 // current text scale): total layout = max(text, spaces)
                 // + 2 framed pads, all scaled; solve for spaces so the
                 // total equals the solver's rect width.
-                int minw = 0;
+                // Panel-style button: frame exactly inside the solved
+                // layout box. Legacy framed buttons draw the frame
+                // 1 FONTW left of the box, so a button solved flush
+                // inside the steel frame still bled over its edge
+                // (Ed, Dec 16). minwidth is fractional spaces solved
+                // so the drawn width equals the rect width.
+                float minw = 0;
                 if(f->getMinWidth() > 0)
                 {
                     float sp = float(text_width(" "))/float(FONTW);
                     float spaces = (f->getMinWidth() - 2.0f*f->getTextScale()) / (f->getTextScale() * (sp > 0 ? sp : 0.5f));
-                    if(spaces > 0) minw = int(spaces + 0.5f);
+                    if(spaces > 0) minw = spaces;
                 }
                 settextscale(f->getTextScale());
-                int ret = g.button(f->getText(), f->getColor(), NULL, minw, true, f == s_focusFrame ? lighten_fill(f->getHasFillColor() ? f->getFillColor() : 0x23232E) : (f->getHasFillColor() ? f->getFillColor() : 0), modal_allows(f), f->getSubText()[0] ? f->getSubText() : NULL, f->getSubColor()); // framed; focused = lightened fill
+                int ret = g.buttonpanel(f->getText(), f->getColor(), minw, f == s_focusFrame ? lighten_fill(f->getHasFillColor() ? f->getFillColor() : 0x23232E) : (f->getHasFillColor() ? f->getFillColor() : 0), modal_allows(f), f->getSubText()[0] ? f->getSubText() : NULL, f->getSubColor(), !f->getSubText()[0]); // framed inside box; focused = lightened fill; two-line rows keep left-aligned name
                 settextscale(1.0f);
                 if(ret&G3D_UP)
                 {
@@ -1295,13 +1313,13 @@ namespace ui_frame
                     if(bgt && bgt != notexture)
                     {
                         g.pushlist();
-                        g.image(bgt, scale, false, f->getColor());
+                        g.imagebox(bgt, f->rectW()/FONTW, f->rectH()/FONTH, f->getColor());
                         g.space(-f->rectH() / FONTH);
                         g.pushlist();
                         if(f->getDragAction()[0])
                             g.dragimage(t, scale, false, f->getColor(), f->getDragAction(), f->getTexture());
                         else
-                            g.image(t, scale, false, f->getColor());
+                            g.imagebox(t, f->rectW()/FONTW, f->rectH()/FONTH, f->getColor());
                         if(overlay)
                         {
                             g.space(-0.7f);
@@ -1320,7 +1338,7 @@ namespace ui_frame
                     if(f->getDragAction()[0])
                         g.dragimage(t, scale, false, f->getColor(), f->getDragAction(), f->getTexture());
                     else
-                        g.image(t, scale, false, f->getColor());
+                        g.imagebox(t, f->rectW()/FONTW, f->rectH()/FONTH, f->getColor());
                     if(overlay)
                     {
                         g.space(-0.7f); // count glyphs sit in the cell bottom
@@ -1354,7 +1372,13 @@ namespace ui_frame
                     initval = (id && id->type == ID_SVAR && *id->storage.s) ? *id->storage.s : "";
                 }
                 int len = f->getMaxVal() > 0 ? f->getMaxVal() : 12;
-                char *result = g.field(var, f->getColor(), len, 0, initval);
+                // Display width from the solved rect (field_ adds
+                // 1 FONTW of box padding), so a field narrower than
+                // its maxlength lays out exactly as solved instead
+                // of drifting the rest of its row.
+                float displayw = f->rectW()/FONTW - 1.0f;
+                char *result = displayw > 0 ? g.fieldw(var, f->getColor(), len, displayw, initval)
+                                            : g.field(var, f->getColor(), len, 0, initval);
                 if(result && var[0]) alias(var, result);
                 break;
             }
@@ -1367,7 +1391,12 @@ namespace ui_frame
                 // fill, so the hover is visible (the proof panel's status
                 // text records it too).
                 g.pushlist();
-                g.background((f == hover_frame() && f->getOnHoverRef() >= 0) || f == s_focusFrame ? lighten_fill(f->getFillColor()) : f->getFillColor());
+                // Panel-colored containers are layout only: the steel
+                // frame texture is the background. Drawing their
+                // translucent dark fill over it produced the faint
+                // black rectangle extending past the frame.
+                if(f->getFillColor() != 0x14141C)
+                    g.background((f == hover_frame() && f->getOnHoverRef() >= 0) || f == s_focusFrame ? lighten_fill(f->getFillColor()) : f->getFillColor());
                 emitRows(g, f);
                 g.poplist();
                 break;
@@ -1389,9 +1418,16 @@ namespace ui_frame
         for(size_t i = 0; i < kids.size(); i++)
             if(kids[i]->isVisible() && !kids[i]->isModal()) vis.push_back(kids[i]);
         kids.swap(vis);
-        std::sort(kids.begin(), kids.end(), [](UIFrame *a, UIFrame *b)
+        // Row tolerance is 0.15 FONTH, not 0.5px: title (y 0.55) and
+        // close X (y 0.65) differ by 0.1 FONTH and the px tolerance
+        // split them into two rows, emitting the X a full row below
+        // the title plaque (Ed, Dec 16). 0.15 stays under the
+        // smallest intentional row pitch (divider over pane, 0.23),
+        // so stacked containers still split into separate rows.
+        const float rowTol = 0.15f * FONTH;
+        std::sort(kids.begin(), kids.end(), [rowTol](UIFrame *a, UIFrame *b)
         {
-            if(fabsf(a->rectY() - b->rectY()) > 0.5f) return a->rectY() < b->rectY();
+            if(fabsf(a->rectY() - b->rectY()) > rowTol) return a->rectY() < b->rectY();
             return a->rectX() < b->rectX();
         });
         // NOTE: every frame's rect is ABSOLUTE (the solver accumulates
@@ -1402,13 +1438,14 @@ namespace ui_frame
         // containers, so 0 was correct there; the input-test panel is
         // the first to nest them).
         float prevBottom = container->rectY();
+        const char *prevRowName = "";
         size_t i = 0;
         while(i < kids.size())
         {
             float rowY = kids[i]->rectY();
             float rowH = 0;
             size_t j = i;
-            while(j < kids.size() && fabsf(kids[j]->rectY() - rowY) <= 0.5f)
+            while(j < kids.size() && fabsf(kids[j]->rectY() - rowY) <= rowTol)
             {
                 rowH = std::max(rowH, kids[j]->rectH());
                 j++;
@@ -1420,7 +1457,7 @@ namespace ui_frame
                 // and warn instead of emitting a negative space.
                 if(!s_overlapWarned)
                 {
-                    conoutf(CON_ERROR, "ui_frame: '%s' has overlapping children (row at %.1f overlaps previous bottom %.1f) — row-based emitter clamped the gap", container->getName(), rowY, prevBottom);
+                    conoutf(CON_ERROR, "ui_frame: '%s' has overlapping children ('%s' row at %.1f overlaps '%s' bottom %.1f) — row-based emitter clamped the gap", container->getName(), kids[i]->getName(), rowY, prevRowName, prevBottom);
                     s_overlapWarned = true;
                 }
                 gap = 0;
@@ -1434,6 +1471,7 @@ namespace ui_frame
             {
                 emitSlider(g, kids[i]);
                 prevBottom = rowY + rowH;
+                prevRowName = kids[i]->getName();
                 i = j;
                 continue;
             }
@@ -1454,6 +1492,7 @@ namespace ui_frame
             }
             g.poplist();
             prevBottom = rowY + rowH;
+            prevRowName = kids[i]->getName();
             i = j;
         }
         // Tail: the container's absolute bottom minus the content's
@@ -1473,9 +1512,9 @@ namespace ui_frame
         {
             if(!firstpass) input_tick();
             if(!s_openPanel) return;
-            if(!s_panelTex) s_panelTex = textureload("packages/ui/rpg/windows/window_dark.png", 0, true, false);
+            if(!s_panelTex) s_panelTex = textureload("packages/ui/rpg/windows/window_steel.png", 0, true, false);
             g.start(s_openTime, 0.03f);
-            if(s_panelTex && s_panelTex != notexture) g.backgroundtex(s_panelTex);
+            if(s_panelTex && s_panelTex != notexture) g.backgroundtex(s_panelTex, 2.8f, 1.4f, 5.5f); // Lua panels: 9-slice steel frame; side slice holds plaque caps, interior inset ~3.0 FONTW, content margin 4.0
             emitRows(g, s_openPanel);
             g.end();
         }
@@ -1523,9 +1562,9 @@ namespace ui_frame
             if(!firstpass) input_tick();
             UIFrame *modal = modal_frame();
             if(!modal) return;
-            if(!s_panelTex) s_panelTex = textureload("packages/ui/rpg/windows/window_dark.png", 0, true, false);
+            if(!s_panelTex) s_panelTex = textureload("packages/ui/rpg/windows/window_steel.png", 0, true, false);
             g.start(0, 0.03f);
-            if(s_panelTex && s_panelTex != notexture) g.backgroundtex(s_panelTex);
+            if(s_panelTex && s_panelTex != notexture) g.backgroundtex(s_panelTex, 2.8f, 1.4f, 5.5f); // Lua panels: 9-slice steel frame; side slice holds plaque caps, interior inset ~3.0 FONTW, content margin 4.0
             emitRows(g, modal);
             g.end();
         }

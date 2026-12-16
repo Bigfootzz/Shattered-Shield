@@ -28,8 +28,8 @@
 -- while open (rank privs after a toggle) rebuilds live.
 
 local PANEL_W, PANEL_H = 48, 22.4
-local MARGIN = 2
-local COL_W = PANEL_W - 2 * MARGIN -- 44
+local MARGIN = 4.0 -- steel interior inset ~3.0, real padding inside frame
+local COL_W = PANEL_W - 2 * MARGIN -- 40
 local MAX_RANKS = 16
 local MAX_LOG = 64
 
@@ -139,22 +139,16 @@ local function mkpanel(name, title, onupdate)
     panel:SetStrata("medium")
     panel:SetFillColor(UITheme.color.panel)
     panel:SetScript("OnUpdate", onupdate)
-    local t = CreateFrame("Title", name .. "Title", panel)
-    t:SetText(title)
-    t:SetTextScale(1.2)
-    t:SetColor(UITheme.color.title)
-    place(t, panel, (PANEL_W - UITextWidth(title, 1.2)) / 2, 0.55)
-    local x = mkbtn(panel, panel, name .. "Close", "X", 1.0, nil, back_to_social)
-    x:ClearPoints()
-    x:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -1.0, 0.55)
+    UITheme.header(panel, name .. "Title", title, name .. "Close",
+        back_to_social)
     local divider = CreateFrame("Rect", name .. "Divider", panel)
     divider:SetSize(COL_W, 0.08)
     divider:SetFillColor(0x3A3A4A)
-    place(divider, panel, MARGIN, 1.8)
+    place(divider, panel, MARGIN, 3.0)
     local pane = CreateFrame("Rect", name .. "Pane", panel)
-    pane:SetSize(COL_W, PANEL_H - 2.2)
+    pane:SetSize(COL_W, PANEL_H - 5.5)
     pane:SetFillColor(UITheme.color.panel)
-    place(pane, panel, MARGIN, 1.95)
+    place(pane, panel, MARGIN, 3.15)
     return panel, pane
 end
 
@@ -222,18 +216,18 @@ local function build_control()
                 ctrlSig = nil
             end)
     end
-    C.addBtn = mkbtn(pane, ctrl, "LuaClanCtrlAdd", "Add Rank", 0.85, nil, function()
+    C.addBtn = mkbtn(pane, ctrl, "LuaClanCtrlAdd", "Add Rank", 0.72, nil, function()
         exec("rpgsocialcmd /clanrankadd")
         exec('rpgsocialreq 4 ""')
         ctrlSig = nil
     end)
-    C.delBtn = mkbtn(pane, ctrl, "LuaClanCtrlDel", "Remove Lowest Rank", 0.85, nil,
+    C.delBtn = mkbtn(pane, ctrl, "LuaClanCtrlDel", "Remove Lowest Rank", 0.72, nil,
         function()
             exec("rpgsocialcmd /clanrankdel")
             exec('rpgsocialreq 4 ""')
             ctrlSig = nil
         end)
-    C.backBtn = mkbtn(pane, ctrl, "LuaClanCtrlBack", "Back to Social", 0.85, nil,
+    C.backBtn = mkbtn(pane, ctrl, "LuaClanCtrlBack", "Back to Social", 0.72, nil,
         back_to_social)
 end
 
@@ -249,7 +243,7 @@ function refresh_clancontrol()
     if sig == ctrlSig then return end
     ctrlSig = sig
 
-    local pane, paneH = C.pane, PANEL_H - 2.2
+    local pane, paneH = C.pane, PANEL_H - 5.5
     local backY = paneH - 1.1
     local addY = backY - 1.25
     -- Selected-rank block anchored above Add/Remove: rename row,
@@ -311,10 +305,10 @@ function refresh_clancontrol()
             "Select a rank to rename it and set its privileges.", 0.62, y + 0.1)
     end
     center_row(pane, {
-        btn_item(C.addBtn, "Add Rank", 0.85),
-        btn_item(C.delBtn, "Remove Lowest Rank", 0.85),
+        btn_item(C.addBtn, "Add Rank", 0.72),
+        btn_item(C.delBtn, "Remove Lowest Rank", 0.72),
     }, addY)
-    center_row(pane, { btn_item(C.backBtn, "Back to Social", 0.85) }, backY)
+    center_row(pane, { btn_item(C.backBtn, "Back to Social", 0.72) }, backY)
     record(ctrl, "refresh ranks=" .. rows, sel)
 end
 
@@ -336,6 +330,7 @@ local function build_info()
             UITheme.color.muted)
     end
     I.motdField = mkfield(pane, "LuaClanInfoMotdField", "rpgsoc_motd", 30)
+    I.motdField:SetSize(29, 1)
     I.motdBtn = mkbtn(pane, info, "LuaClanInfoSetMotd", "Set MOTD", 0.72,
         UITheme.button.mainFill, function()
             exec("rpgsocialcmd /clanmotd " ..
@@ -351,6 +346,7 @@ local function build_info()
             UITheme.color.muted)
     end
     I.infoField = mkfield(pane, "LuaClanInfoInfoField", "rpgsoc_info", 30)
+    I.infoField:SetSize(29, 1)
     I.infoBtn = mkbtn(pane, info, "LuaClanInfoSetInfo", "Set Info", 0.72,
         UITheme.button.mainFill, function()
             exec("rpgsocialcmd /claninfo " ..
@@ -369,7 +365,7 @@ local function build_info()
             UITheme.color.text)
     end
     I.logEmpty = mktext(I.log, "LuaClanInfoLogEmpty", 0.7, UITheme.color.text)
-    I.backBtn = mkbtn(pane, info, "LuaClanInfoBack", "Back to Social", 0.85, nil,
+    I.backBtn = mkbtn(pane, info, "LuaClanInfoBack", "Back to Social", 0.72, nil,
         back_to_social)
 end
 
@@ -401,7 +397,7 @@ function refresh_claninfo()
     if sig == infoSig then return end
     infoSig = sig
 
-    local pane, paneH = I.pane, PANEL_H - 2.2
+    local pane, paneH = I.pane, PANEL_H - 5.5
     local backY = paneH - 1.1
     local y = 0.15
     I.motdLabel:SetVisible(true)
@@ -413,7 +409,7 @@ function refresh_claninfo()
         motd ~= "" and motd or "(none set)", y) + 0.15
     if C_Social.Can(8) == 1 then
         center_row(pane, {
-            { frame = I.motdField, w = 31 },
+            { frame = I.motdField, w = 29 },
             btn_item(I.motdBtn, "Set MOTD", 0.72),
         }, y, 0.8)
         y = y + 1.2
@@ -430,7 +426,7 @@ function refresh_claninfo()
         inf ~= "" and inf or "(none set)", y) + 0.15
     if C_Social.Can(64) == 1 then
         center_row(pane, {
-            { frame = I.infoField, w = 31 },
+            { frame = I.infoField, w = 29 },
             btn_item(I.infoBtn, "Set Info", 0.72),
         }, y, 0.8)
         y = y + 1.2
@@ -458,7 +454,7 @@ function refresh_claninfo()
     if logRows == 0 then
         center_text(I.logEmpty, I.log, "No clan activity yet.", 0.7, 0.8)
     end
-    center_row(pane, { btn_item(I.backBtn, "Back to Social", 0.85) }, backY)
+    center_row(pane, { btn_item(I.backBtn, "Back to Social", 0.72) }, backY)
     record(info, "refresh log=" .. logRows, C_Social.Can(8))
 end
 

@@ -32,17 +32,23 @@
 -- tile, square in gui px), portrait centered between the columns.
 
 local PANEL_W = 40
-local PANEL_H = 21.4
-local MARGIN = 2
+local PANEL_H = 22.4
+local MARGIN = 4.0 -- steel interior inset ~3.0, real padding inside frame
 local COL_W = PANEL_W - 2 * MARGIN -- 32
-local CELL_W, CELL_H = 3.9, 1.95 -- square in gui px: FONTW = FONTH/2
+local CELL_W, CELL_H = 3.5, 1.75 -- square in gui px: FONTW = FONTH/2
 local CELL_GAP = 0.25
-local EQUIP_Y = 3.15
-local EQUIP_H = 4 * CELL_H + 3 * CELL_GAP -- 8.55
+local EQUIP_Y = 3.95
+local EQUIP_H = 4 * CELL_H + 3 * CELL_GAP -- 7.75
 local BOTTOM_Y = EQUIP_Y + EQUIP_H + 0.3
-local STATS_Y = BOTTOM_Y + CELL_H + 0.95 -- below bottom labels
-local LEFT_X = 2.2 -- measured: container draw width shifts group right
-local RIGHT_X = PANEL_W - 6.2 - CELL_W - 4.0
+local STATS_Y = BOTTOM_Y + CELL_H + 0.85 -- below bottom labels
+-- Equipment group centered as one block: left column, portrait
+-- (1:2 art, drawn width = EQUIP_H FONTW), right column, equal gaps.
+-- The image emitter now lays out the exact rect (imagebox), so no
+-- drift compensation is needed or wanted (Ed Dec 16: icons were
+-- clipped by the right frame and off-center).
+local EQUIP_GAP = 3.0
+local LEFT_X = (PANEL_W - (2 * CELL_W + 2 * EQUIP_GAP + EQUIP_H)) / 2
+local RIGHT_X = PANEL_W - LEFT_X - CELL_W
 
 local LEFT_SLOTS = { "mainhand", "torso", "legs", "feet" }
 local RIGHT_SLOTS = { "head", "neck", "ring1", "ring2" }
@@ -97,7 +103,7 @@ local function center(f, text, scale, y)
     -- shifts left of the background (first headless shots).
     f:SetFitWidth(UITextWidth(text, scale) / scale + 0.4) -- textfit bound is unscaled
     UIContainer.centerText(panel, f, text, scale,
-        { y = y, width = PANEL_W + 0.8 }) -- measured text-row shift
+        { y = y, width = PANEL_W })
 end
 
 local function mkslot(parent, slot, x, y)
@@ -145,29 +151,20 @@ local function build()
         end
     end)
 
-    W.title = CreateFrame("Title", "LuaCharacterTitle", panel)
-    W.title:SetTextScale(1.2)
-    W.title:SetColor(UITheme.color.title)
-
-    local xbtn = CreateFrame("Button", "LuaCharacterClose", panel)
-    xbtn:SetText("X")
-    xbtn:SetTextScale(1.0)
-    xbtn:SetColor(UITheme.color.white)
-    xbtn:SetScript("OnClick", function()
-        record_event("close", 1)
-        exec("hidegui rpgspells")
-        exec("rpgshowspells = 0")
-        CloseFramePanel()
-    end)
-    xbtn:ClearPoints()
-    xbtn:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -1.0, 0.55)
+    W.title = UITheme.header(panel, "LuaCharacterTitle", "",
+        "LuaCharacterClose", function()
+            record_event("close", 1)
+            exec("hidegui rpgspells")
+            exec("rpgshowspells = 0")
+            CloseFramePanel()
+        end)
 
     W.levelLine = mktext(panel, "LuaCharacterLevel", 0.85,
         UITheme.color.text)
     local divider = CreateFrame("Rect", "LuaCharacterDivider", panel)
     divider:SetSize(COL_W, 0.08)
     divider:SetFillColor(0x3A3A4A)
-    place(divider, panel, MARGIN + 0.4, EQUIP_Y - 0.3)
+    place(divider, panel, MARGIN, EQUIP_Y - 0.17) -- below level line rect
 
     -- Equipment area is ONE emitter row: left column container,
     -- portrait, right column container, all sharing EQUIP_Y. The
@@ -192,13 +189,13 @@ local function build()
     -- Image emitter derives draw width from rect height and the
     -- texture aspect, so the rect width only anchors the box.
     W.portrait = CreateFrame("Image", "LuaCharacterPortrait", panel)
-    local portraitW = EQUIP_H -- 1:2 art: draw width = EQUIP_H FONTH/2 = EQUIP_H FONTW
+    local portraitW = EQUIP_H -- 1:2 art drawn width in FONTW
     W.portrait:SetSize(portraitW, EQUIP_H)
     W.portrait:SetColor(0xFFFFFF)
-    place(W.portrait, panel, (PANEL_W - portraitW) / 2 - 4.0, EQUIP_Y)
+    place(W.portrait, panel, (PANEL_W - portraitW) / 2, EQUIP_Y)
 
     local bottomW = 3 * CELL_W + 2 * 1.8
-    local bottomX = (PANEL_W - bottomW) / 2 + 0.4
+    local bottomX = (PANEL_W - bottomW) / 2
     for i, entry in ipairs(BOTTOM_SLOTS) do
         local x = bottomX + (i - 1) * (CELL_W + 1.8)
         mkslot(panel, entry.slot, x, BOTTOM_Y)
@@ -213,7 +210,7 @@ local function build()
     local divider2 = CreateFrame("Rect", "LuaCharacterDivider2", panel)
     divider2:SetSize(COL_W, 0.08)
     divider2:SetFillColor(0x3A3A4A)
-    place(divider2, panel, MARGIN + 0.4, STATS_Y - 0.3)
+    place(divider2, panel, MARGIN, STATS_Y - 0.15)
 
     W.statsHead = mktext(panel, "LuaCharacterStatsHead", 0.9,
         UITheme.color.text)
@@ -313,14 +310,13 @@ function refresh_character()
 
     local name = C_Character.GetName() or ""
     W.title:SetText(name)
-    center(W.title, name, 1.2, 0.55)
 
     local class = C_Player.GetClass() or ""
     local levelLine = "Level " .. C_Player.GetLevel()
         .. (class ~= "" and (" " .. class) or "")
         .. "   XP: " .. C_Character.GetXP()
     W.levelLine:SetText(levelLine)
-    center(W.levelLine, levelLine, 0.85, 2.0)
+    center(W.levelLine, levelLine, 0.85, 2.85)
 
     W.portrait:SetTexture("packages/ui/rpg/portraits/portrait_"
         .. (C_Character.GetModelDir() or "") .. ".png")
@@ -356,7 +352,7 @@ function refresh_character()
         lw = math.max(lw, UITextWidth(left[i], 0.68))
         rw = math.max(rw, UITextWidth(right[i], 0.68))
     end
-    local groupX = (PANEL_W - (lw + 2.4 + rw)) / 2 + 0.4
+    local groupX = (PANEL_W - (lw + 2.4 + rw)) / 2
     W.statColL:SetSize(lw, 4 * 0.72)
     place(W.statColL, panel, groupX, STATS_Y + 0.95)
     W.statColR:SetSize(rw, 4 * 0.72)
@@ -381,13 +377,13 @@ function refresh_character()
         W.gearLine:SetVisible(false)
     end
 
-    local tabY = PANEL_H - 2.3
+    local tabY = PANEL_H - 3.3
     local spellsOpen = tonumber(C_Engine.GetCVar("rpgshowspells")) == 1
     local pw = UITextWidth("Primary", 0.8)
     local sepw = UITextWidth("|", 0.8)
     local sw = spellsOpen and UITextWidth("Spells", 0.8)
         or UIContainer.buttonWidth("Spells", 0.8)
-    local tabX = (PANEL_W - (pw + 0.7 + sepw + 0.7 + sw)) / 2 + 0.4
+    local tabX = (PANEL_W - (pw + 0.7 + sepw + 0.7 + sw)) / 2
     place(W.primaryTab, panel, tabX, tabY)
     place(W.tabSep, panel, tabX + pw + 0.7, tabY)
     if spellsOpen then
@@ -400,7 +396,7 @@ function refresh_character()
         W.spellsBtn:SetVisible(true)
     end
 
-    local footY = PANEL_H - 1.05
+    local footY = PANEL_H - 2.35
     if tip then
         local detail = (SLOT_LABEL[tip] or tip) .. " | "
             .. (C_Character.GetEqStat(tip) or "")
@@ -408,9 +404,9 @@ function refresh_character()
         if value > 0 then detail = detail .. " | Value " .. value end
         W.tipIcon:SetTexture(C_Character.GetEqCell(tip)
             or "packages/ui/rpg/slots/slot.png")
-        place(W.tipIcon, panel, MARGIN + 0.5, footY - 0.15)
+        place(W.tipIcon, panel, MARGIN + 0.2, footY - 0.15)
         W.tipIcon:SetVisible(true)
-        place(W.tipCol, panel, MARGIN + 3.1, footY - 0.15)
+        place(W.tipCol, panel, MARGIN + 2.8, footY - 0.15)
         W.tipCol:SetVisible(true)
         W.tipName:SetText(C_Character.GetEqName(tip) or "")
         place(W.tipName, W.tipCol, 0, 0)
