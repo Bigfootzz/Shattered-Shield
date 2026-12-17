@@ -471,6 +471,12 @@ namespace rpg
         float yaw;         // facing (degrees, engine yaw convention)
         char dialogue[64]; // root dialogue graph name ("maren_main"); "vendor_main" = vendor marker
         char type[32];     // "questgiver", "vendor", "ambient" (editor Phase 1; behaviour in Phase 2/3)
+        // Weapon/shield swap (Dec 17, Ed): optional attach model paths
+        // ("npcs/attachments/sword_01") rendered on the model's
+        // tag_weapon / tag_offhand joints. "" = none (the default for
+        // every NPC without ss_npc_weapon / ss_npc_shield cfg lines).
+        char weapon[128];
+        char shield[128];
         // Town patrol (Dec 16, Ed): optional waypoint loop. npatrol >= 2
         // makes the NPC walk the loop server-side (position replicated
         // via N_RPG_NPCPOS, pause while talked to, resume after).

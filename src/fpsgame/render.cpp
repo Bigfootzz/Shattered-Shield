@@ -888,16 +888,27 @@ namespace game
                 if(!nd->model[0]) continue;
                 if(editmode && !layerspawners) continue; // Spawners layer off: hide the model in edit mode
                 while(npcglowpos.length() <= ni) npcglowpos.add(vec(-1, -1, -1));
-                modelattach *na = NULL;
-                modelattach nat[2];
+                // Weapon/shield swap (Dec 17, Ed): optional attach models
+                // from the NPC cfg (ss_npc_weapon / ss_npc_shield), same
+                // pattern as the player vwep/offhand attaches above -
+                // attached in BOTH passes so they cast shadows; only the
+                // tag_tip glow readout is mainpass-only. tag_tip comes
+                // AFTER the weapon so link() can recurse into the
+                // attached weapon; a base-model tag_tip (imp staff)
+                // still wins, link() checks the base meshes first.
+                // Empty path = no attach; a missing tag or model file
+                // is skipped by link()/rendermodel, body still renders.
+                modelattach nat[4]; // weapon, shield, tip + terminator
+                int nai = 0;
+                if(nd->weapon[0]) nat[nai++] = modelattach("tag_weapon", nd->weapon);
+                if(nd->shield[0]) nat[nai++] = modelattach("tag_offhand", nd->shield);
                 if(mainpass)
                 {
                     if(npcglowpos[ni].x >= 0) spawnpvpglow(npcglowpos[ni]);
                     npcglowpos[ni] = vec(-1, -1, -1);
-                    nat[0] = modelattach("tag_tip", &npcglowpos[ni]);
-                    na = nat;
+                    nat[nai++] = modelattach("tag_tip", &npcglowpos[ni]);
                 }
-                rendermodel(NULL, nd->model, (nmoving ? (ANIM_WALK|ANIM_LOOP) : (rpg_talkingnpc() == ni ? ((ANIM_TALK|ANIM_LOOP)|((ANIM_IDLE|ANIM_LOOP)<<ANIM_SECONDARY)) : (ANIM_IDLE|ANIM_LOOP))), vec(nx, ny, nz), nyaw, 0, MDL_CULL_VFC|MDL_CULL_DIST|MDL_CULL_OCCLUDED|MDL_LIGHT, NULL, na);
+                rendermodel(NULL, nd->model, (nmoving ? (ANIM_WALK|ANIM_LOOP) : (rpg_talkingnpc() == ni ? ((ANIM_TALK|ANIM_LOOP)|((ANIM_IDLE|ANIM_LOOP)<<ANIM_SECONDARY)) : (ANIM_IDLE|ANIM_LOOP))), vec(nx, ny, nz), nyaw, 0, MDL_CULL_VFC|MDL_CULL_DIST|MDL_CULL_OCCLUDED|MDL_LIGHT, NULL, nai ? nat : NULL);
             }
             // Step 4: spawn-point markers. A spawn point whose mob is dead or
             // not yet spawned has no visible model; mark it in edit mode so

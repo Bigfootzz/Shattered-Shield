@@ -200,6 +200,8 @@ namespace rpg
         if(!strcmp(cmd, "ss_npc_model"))    { NEEDNPC(); if(argc != 1) NERR("ss_npc_model takes 1 arg"); copystring(npcs[NP.curnpc].model, argv[0], sizeof(npcs[NP.curnpc].model)); return true; }
         if(!strcmp(cmd, "ss_npc_dialogue")) { NEEDNPC(); if(argc != 1) NERR("ss_npc_dialogue takes 1 arg"); copystring(npcs[NP.curnpc].dialogue, argv[0], sizeof(npcs[NP.curnpc].dialogue)); return true; }
         if(!strcmp(cmd, "ss_npc_type"))     { NEEDNPC(); if(argc != 1) NERR("ss_npc_type takes 1 arg"); copystring(npcs[NP.curnpc].type, argv[0], sizeof(npcs[NP.curnpc].type)); return true; }
+        if(!strcmp(cmd, "ss_npc_weapon"))   { NEEDNPC(); if(argc != 1) NERR("ss_npc_weapon takes 1 arg"); copystring(npcs[NP.curnpc].weapon, argv[0], sizeof(npcs[NP.curnpc].weapon)); return true; }
+        if(!strcmp(cmd, "ss_npc_shield"))   { NEEDNPC(); if(argc != 1) NERR("ss_npc_shield takes 1 arg"); copystring(npcs[NP.curnpc].shield, argv[0], sizeof(npcs[NP.curnpc].shield)); return true; }
         if(!strcmp(cmd, "ss_npc_pos"))
         {
             NEEDNPC();
@@ -326,6 +328,8 @@ namespace rpg
             fprintf(f, "ss_npc          \"%s\"\n", nd.id);
             fprintf(f, "ss_npc_name     \"%s\"\n", nd.name);
             fprintf(f, "ss_npc_model    \"%s\"\n", nd.model);
+            if(nd.weapon[0]) fprintf(f, "ss_npc_weapon   \"%s\"\n", nd.weapon);
+            if(nd.shield[0]) fprintf(f, "ss_npc_shield   \"%s\"\n", nd.shield);
             fprintf(f, "ss_npc_pos      %.1f %.1f %.1f\n", nd.x, nd.y, nd.z);
             fprintf(f, "ss_npc_yaw      %.1f\n", nd.yaw);
             fprintf(f, "ss_npc_type     %s\n", nd.type[0] ? nd.type : "ambient");
