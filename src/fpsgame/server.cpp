@@ -6455,8 +6455,13 @@ namespace server
                 if(dist <= max(step, 1.0f))
                 {
                     ps.x = tx; ps.y = ty; ps.z = tz; ps.moving = false;
+                    // Per-point pause (Dec 17): dense navmesh points carry
+                    // pause 0 so he walks through them; main stops carry
+                    // the stand time. <0 = the ss_npc_patrolpause default.
+                    float ppause = nd->patrolpauses[ps.target];
+                    if(ppause < 0) ppause = nd->patrolpause > 0 ? nd->patrolpause : 0.0f;
                     ps.target = (ps.target + 1) % nd->npatrol;
-                    ps.pauseuntil = now + int((nd->patrolpause > 0 ? nd->patrolpause : 0.0f) * 1000.0f);
+                    ps.pauseuntil = now + int(ppause * 1000.0f);
                 }
                 else
                 {

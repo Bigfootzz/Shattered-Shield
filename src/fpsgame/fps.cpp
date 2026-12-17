@@ -848,6 +848,57 @@ namespace game
         return true;
     }
 
+    // Solid NPC bodies (Dec 17, Ed): NPCs are data entries, not
+    // physents, so moveplayer() never collides with them. After the
+    // local player's physics step, push the player circle out of every
+    // NPC body cylinder (rpg::npccollidepush, live patrol position
+    // included, board excluded) so models are solid and a patrolling
+    // NPC walking into a standing player shoves them aside. Runs even
+    // when input is disabled (dialogue open) for that shove; Edmund
+    // pauses while talked to, so it cannot fight a conversation.
+    // Edit/spectator/dead are untouched. Client-side only: c2sinfo()
+    // then reports the pushed position, no protocol change.
+    static void rpg_npccollide()
+    {
+        if(!player1 || player1->state != CS_ALIVE || editmode || intermission) return;
+        if(!rpg::mapactive(getclientmap())) return;
+        float feet = player1->o.z - player1->eyeheight;
+        float head = player1->o.z + player1->aboveeye;
+        float outx, outy;
+        if(!rpg::npccollidepush(player1->o.x, player1->o.y, feet, head, player1->radius, outx, outy)) return;
+        vec old = player1->o;
+        vec delta(outx - old.x, outy - old.y, 0);
+        player1->o.add(delta);
+        // Never let the push embed the player in world geometry (NPC
+        // standing against a wall): if the pushed spot newly collides
+        // with the world, stay overlapped with the NPC instead and let
+        // sliding resolve it. playercol=false: only world/mapmodels
+        // veto, other players/monsters do not.
+        if(collide(player1, vec(0, 0, 0), 0, false))
+        {
+            player1->o = old;
+            if(!collide(player1, vec(0, 0, 0), 0, false)) return;
+            player1->o.add(delta); // old spot already collided (floor contact): accept the push
+        }
+        // moveplayer(local) snaps o to newpos next frame and interppos
+        // renders newpos + deltapos*k: shift newpos by the same delta
+        // so the whole segment moves and the push is not undone.
+        player1->newpos.add(delta);
+        // Kill the inward velocity component so holding W into an NPC
+        // slides along the body instead of jittering against it.
+        vec n = vec(delta).normalize();
+        float vn = player1->vel.x*n.x + player1->vel.y*n.y;
+        if(vn < 0) { player1->vel.x -= n.x*vn; player1->vel.y -= n.y*vn; }
+    }
+    // Logic-test hook (rpgtest* family): run the push-out math for a
+    // hypothetical player circle without moving the real player.
+    ICOMMAND(rpgtestnpccollide, "fffff", (float *x, float *y, float *feet, float *head, float *radius),
+    {
+        float outx; float outy;
+        bool pushed = rpg::npccollidepush(*x, *y, *feet, *head, *radius, outx, outy);
+        conoutf("rpgtestnpccollide: in %.1f %.1f pushed %d out %.2f %.2f", *x, *y, pushed ? 1 : 0, outx, outy);
+    });
+
     void updateworld()        // main game update loop
     {
         // Auto-connect: rpg_autoconnect (menu startup) is waiting for
@@ -914,6 +965,7 @@ namespace game
             }
             else if(cmode) cmode->checkitems(player1);
         }
+        rpg_npccollide(); // solid NPC bodies (Dec 17): after moveplayer, before c2sinfo
         // --- RPG: Shattered Shield inventory (milestone step 4, additive; see src/rpg) ---
         // Loot drops render a sparkle + name label, RPG maps only.
         if(rpg::mapactive(getclientmap()))

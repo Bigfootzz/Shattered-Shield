@@ -122,6 +122,44 @@ namespace rpg
         x = nd->x; y = nd->y; z = nd->z; yaw = nd->yaw; moving = false;
         return true;
     }
+    // ---- solid NPC bodies (Dec 17, Ed) ----
+    // NPCs are data entries, not physents, so the engine's plcollide
+    // never sees them and players walked straight through the models.
+    // The client calls this after moveplayer() each frame and applies
+    // the push to the local player only; remote players run the same
+    // code on their own clients, so no protocol/server change. Body
+    // radius 4.5 is ~the player radius (4.1): the 7u pick cylinder in
+    // client.cpp is click generosity, not the body. Height 60 covers
+    // the humanoid models (~62-65 tall; goblin/imp shorter but still
+    // solid to head height) without blocking a player on a roof or
+    // ledge above the NPC, or on a floor below one.
+    bool npccollidepush(float px, float py, float pfeet, float phead, float pradius, float &outx, float &outy)
+    {
+        static const float BODY_RADIUS = 4.5f;
+        static const float BODY_HEIGHT = 60.0f;
+        outx = px; outy = py;
+        bool pushed = false;
+        // Two passes: resolving one body can move the circle into a
+        // neighbour (patrolling Edmund passes right by static NPCs).
+        loopk(2) loopi(nnpcs)
+        {
+            const npcdef *nd = &npcs[i];
+            if(!strcmp(nd->id, "board")) continue; // wall-mounted board: not a body (see rpg.h)
+            float nx, ny, nz, nyaw; bool nmoving;
+            npcpos(i, nx, ny, nz, nyaw, nmoving); // patrol live pos (Dec 16)
+            if(phead <= nz || pfeet >= nz + BODY_HEIGHT) continue;
+            float dx = outx - nx, dy = outy - ny;
+            float mind = pradius + BODY_RADIUS;
+            float d2 = dx*dx + dy*dy;
+            if(d2 >= mind*mind) continue;
+            float d = sqrtf(d2);
+            if(d < 0.001f) { dx = 1.0f; dy = 0.0f; d = 1.0f; } // dead centre: push +x; radial push takes over next frame
+            outx = nx + dx/d*mind;
+            outy = ny + dy/d*mind;
+            pushed = true;
+        }
+        return pushed;
+    }
     const char *npcs_loaded_map() { return loaded_map; }
     bool npcs_from_file() { return from_file; }
 
@@ -181,12 +219,15 @@ namespace rpg
         if(!strcmp(cmd, "ss_npc_patrol"))
         {
             NEEDNPC();
-            if(argc != 3) NERR("ss_npc_patrol takes 3 args (x y z)");
+            // Optional 4th arg: pause seconds at this point (Dec 17 dense
+            // patrols pause only at main stops). Omitted = patrolpause.
+            if(argc != 3 && argc != 4) NERR("ss_npc_patrol takes 3 or 4 args (x y z [pause])");
             npcdef &nd = npcs[NP.curnpc];
             if(nd.npatrol >= npcdef::MAXPATROL) NERR("too many patrol points (max %d)", (int)npcdef::MAXPATROL);
             nd.patrol[nd.npatrol][0] = (float)atof(argv[0]);
             nd.patrol[nd.npatrol][1] = (float)atof(argv[1]);
             nd.patrol[nd.npatrol][2] = (float)atof(argv[2]);
+            nd.patrolpauses[nd.npatrol] = argc == 4 ? (float)atof(argv[3]) : -1.0f;
             nd.npatrol++;
             return true;
         }
@@ -289,7 +330,11 @@ namespace rpg
             fprintf(f, "ss_npc_yaw      %.1f\n", nd.yaw);
             fprintf(f, "ss_npc_type     %s\n", nd.type[0] ? nd.type : "ambient");
             fprintf(f, "ss_npc_dialogue \"%s\"\n", nd.dialogue);
-            loopj(nd.npatrol) fprintf(f, "ss_npc_patrol   %.1f %.1f %.1f\n", nd.patrol[j][0], nd.patrol[j][1], nd.patrol[j][2]);
+            loopj(nd.npatrol)
+            {
+                if(nd.patrolpauses[j] >= 0) fprintf(f, "ss_npc_patrol   %.1f %.1f %.1f %.1f\n", nd.patrol[j][0], nd.patrol[j][1], nd.patrol[j][2], nd.patrolpauses[j]);
+                else fprintf(f, "ss_npc_patrol   %.1f %.1f %.1f\n", nd.patrol[j][0], nd.patrol[j][1], nd.patrol[j][2]);
+            }
             if(nd.npatrol >= 2)
             {
                 if(nd.patrolspeed > 0) fprintf(f, "ss_npc_patrolspeed %.1f\n", nd.patrolspeed);

@@ -475,11 +475,18 @@ namespace rpg
         // makes the NPC walk the loop server-side (position replicated
         // via N_RPG_NPCPOS, pause while talked to, resume after).
         // Points are feet positions; the first point is the start/home.
-        enum { MAXPATROL = 16 };
+        // Dec 17: dense navmesh-following loops (Edmund: 74 points every
+        // ~30-40u so straight segments stay on roads/ground instead of
+        // cutting corners through walls and floating over dips), so the
+        // cap is 128 and each point carries its own pause: dense points
+        // pause 0, main stops pause patrolpause-length. patrolpauses[i]
+        // < 0 means "use patrolpause" (old 3-arg ss_npc_patrol lines).
+        enum { MAXPATROL = 128 };
         float patrol[MAXPATROL][3];
+        float patrolpauses[MAXPATROL]; // per-point pause seconds, <0 = patrolpause
         int npatrol;
         float patrolspeed; // units/sec (0 = default 32)
-        float patrolpause; // seconds standing at each point (0 = none)
+        float patrolpause; // default seconds standing at a point (0 = none)
     };
     // Live (patrol) position: server tick writes it, clients receive it
     // via N_RPG_NPCPOS and interpolate. npcpos returns the live feet
@@ -488,6 +495,15 @@ namespace rpg
     void npcsetlive(int i, float x, float y, float z, float yaw, bool moving, bool immediate);
     void npcclearlive();
     bool npcpos(int i, float &x, float &y, float &z, float &yaw, bool &moving);
+    // Solid NPC bodies (Dec 17, Ed): push a player circle (centre px,py,
+    // feet/head z, radius pradius) out of every NPC body cylinder at its
+    // live (patrol) position. The notice board is excluded: it is
+    // wall-mounted, its z is its centre, and talk range must reach the
+    // wall. Returns true with the pushed centre in outx/outy on overlap;
+    // outx/outy are px/py otherwise. Client-side only (no protocol
+    // change); talk range (16u) still reaches past the minimum centre
+    // distance (pradius + NPC body radius).
+    bool npccollidepush(float px, float py, float pfeet, float phead, float pradius, float &outx, float &outy);
     int npccount();
     const npcdef *npcat(int i); // NULL when out of range
     int npcindexbyid(const char *id); // -1 when unknown
