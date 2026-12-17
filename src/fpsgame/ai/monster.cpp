@@ -1,7 +1,8 @@
 // monster.h: implements AI for single player monsters, currently client only
 #include "game.h"
 #include <cstring>
-#include "rpg/rpg.h" // Shattered Shield: RPG map gate + mob-behaviour constants
+#include "rpg/rpg.h"
+#include "rpg/navmesh.h" // Shattered Shield: RPG map gate + mob-behaviour constants
 #include "../diaglog.h" // TEMP diagnostics (Nov 18 .141): bite/spawn logging, remove when bugs are closed
 
 extern int physsteps;
@@ -834,6 +835,40 @@ namespace ai
                     ai->rpgpatrolidx = (ai->rpgpatrolidx + 1) % ai->rpgpatrolcount;
             }
             else if(RPGDH(d->o) > homeradius) { dest = ai->rpghome; havedest = true; }
+            // Navmesh steering (Dec 17): Detour path waypoints replace the
+            // beeline dest when a baked .nav exists and CRC matches the
+            // map; giants use the large-radius mesh. No path / stale nav /
+            // partial (unreachable) falls through to waypoint routing +
+            // contour steering below, unchanged.
+            if(havedest && rpg::navload(getclientmap()))
+            {
+                float finaldist = vec(d->o.x - dest.x, d->o.y - dest.y, 0).magnitude();
+                bool giant = d->radius > 8.0f;
+                if(finaldist > 16.0f)
+                {
+                    int interval = ai->rpgmode == MonsterAiInfo::RPGMODE_CHASE ? 750 : 2000;
+                    if(lastmillis >= ai->rpgnavrepath || vec(dest.x - ai->rpgnavdest.x, dest.y - ai->rpgnavdest.y, 0).magnitude() > 48.0f)
+                    {
+                        ai->rpgnavrepath = lastmillis + interval;
+                        ai->rpgnavdest = dest;
+                        float pts[32][3];
+                        int n = rpg::navpath(d->o.x, d->o.y, d->o.z - d->eyeheight,
+                                             dest.x, dest.y, dest.z - (ai->enemy && dest == ai->enemy->o ? ai->enemy->eyeheight : 0),
+                                             pts, 32, giant);
+                        ai->rpgnavcount = n; ai->rpgnavidx = 0;
+                        loopi(n) ai->rpgnavpoints[i] = vec(pts[i][0], pts[i][1], pts[i][2] + d->eyeheight);
+                        // skip the start point we are standing on
+                        while(ai->rpgnavidx < ai->rpgnavcount &&
+                              vec(d->o.x - ai->rpgnavpoints[ai->rpgnavidx].x, d->o.y - ai->rpgnavpoints[ai->rpgnavidx].y, 0).magnitude() < 6.0f)
+                            ai->rpgnavidx++;
+                    }
+                    while(ai->rpgnavidx < ai->rpgnavcount &&
+                          vec(d->o.x - ai->rpgnavpoints[ai->rpgnavidx].x, d->o.y - ai->rpgnavpoints[ai->rpgnavidx].y, 0).magnitude() < 6.0f)
+                        ai->rpgnavidx++;
+                    if(ai->rpgnavidx < ai->rpgnavcount) dest = ai->rpgnavpoints[ai->rpgnavidx];
+                }
+                else ai->rpgnavcount = 0;
+            }
             // Waypoint routing (proposal 5): when chasing a foe with no
             // line of sight, steer along the waypoint graph instead of
             // beelining into the wall between the mob and the foe. This

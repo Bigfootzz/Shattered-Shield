@@ -69,6 +69,10 @@ namespace ai
             vec rpgpatrol[4];                    // patrol waypoint stub (unused: no spawn data yet)
             int rpgpatrolcount = 0;
             int rpgpatrolidx = 0;
+            // Navmesh (Dec 17): Detour straight-path waypoints toward dest
+            vec rpgnavpoints[32];
+            int rpgnavcount = 0, rpgnavidx = 0, rpgnavrepath = 0;
+            vec rpgnavdest;
 
             MonsterAiInfo() :   monsterstate(M_SEARCH), tag(-1), enemy(NULL), targetyaw(0), trigger(0), attacktarget(0, 0, 0),
                                 anger(0), lastrouteplan(0), stacked(NULL), stackpos(0, 0, 0), counts(true), lastshot(0),

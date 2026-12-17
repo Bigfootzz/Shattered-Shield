@@ -11,6 +11,7 @@
 #include "rpg/abilities.h"
 #include "rpg/stats.h"
 #include "rpg/crafting.h"
+#include "rpg/navmesh.h"
 
 #ifdef SERVER
 #include "server/lua.h"
@@ -6393,6 +6394,9 @@ namespace server
         int target;      // patrol point index being walked to
         int pauseuntil;  // totalmillis when the waypoint pause ends
         bool moving;
+        // Navmesh (Dec 17): Detour sub-waypoints to the current patrol
+        // point; empty = walk the authored point directly (fallback).
+        float navpoints[64][3]; int navcount = 0, navidx = 0, navtarget = -1;
     };
     static rpg_patrolstate rpg_patrols[rpg::MAXNPCS];
     static int rpg_patrol_lasttick = 0;
@@ -6422,7 +6426,7 @@ namespace server
                 ps.init = true;
                 ps.x = nd->patrol[0][0]; ps.y = nd->patrol[0][1]; ps.z = nd->patrol[0][2];
                 ps.yaw = nd->yaw; ps.target = 1 % nd->npatrol;
-                ps.pauseuntil = now + 2000; ps.moving = false;
+                ps.pauseuntil = now + 2000; ps.moving = false; ps.navcount = 0; ps.navidx = 0; ps.navtarget = -1;
                 conoutf("rpg: patrol: '%s' starts loop of %d points at %.0f %.0f", nd->id, nd->npatrol, ps.x, ps.y);
             }
             // Talk hold: any open session with this NPC stops him and
@@ -6447,14 +6451,36 @@ namespace server
             }
             else if(dt > 0)
             {
-                float tx = nd->patrol[ps.target][0], ty = nd->patrol[ps.target][1], tz = nd->patrol[ps.target][2];
+                // Navmesh route to this patrol point (recomputed when the
+                // target changes; authored points are feet z). Fallback:
+                // direct walk, exactly as before.
+                if(ps.navtarget != ps.target)
+                {
+                    ps.navtarget = ps.target; ps.navcount = 0; ps.navidx = 0;
+                    if(rpg::navload(smapname))
+                        ps.navcount = rpg::navpath(ps.x, ps.y, ps.z,
+                            nd->patrol[ps.target][0], nd->patrol[ps.target][1], nd->patrol[ps.target][2],
+                            ps.navpoints, 64, false);
+                    while(ps.navidx < ps.navcount &&
+                          sqrtf((ps.x-ps.navpoints[ps.navidx][0])*(ps.x-ps.navpoints[ps.navidx][0]) +
+                                (ps.y-ps.navpoints[ps.navidx][1])*(ps.y-ps.navpoints[ps.navidx][1])) < 6.0f)
+                        ps.navidx++;
+                }
+                bool navfinal = ps.navidx >= ps.navcount - 1;
+                float tx = ps.navidx < ps.navcount ? ps.navpoints[ps.navidx][0] : nd->patrol[ps.target][0];
+                float ty = ps.navidx < ps.navcount ? ps.navpoints[ps.navidx][1] : nd->patrol[ps.target][1];
+                float tz = ps.navidx < ps.navcount ? ps.navpoints[ps.navidx][2] : nd->patrol[ps.target][2];
                 float dx = tx - ps.x, dy = ty - ps.y, dz = tz - ps.z;
                 float dist = sqrtf(dx*dx + dy*dy);
                 float speed = nd->patrolspeed > 0 ? nd->patrolspeed : 32.0f;
                 float step = speed * dt;
-                if(dist <= max(step, 1.0f))
+                if(dist <= max(step, 1.0f) && !navfinal)
                 {
-                    ps.x = tx; ps.y = ty; ps.z = tz; ps.moving = false;
+                    ps.x = tx; ps.y = ty; ps.z = tz; ps.navidx++; ps.moving = true;
+                }
+                else if(dist <= max(step, 1.0f))
+                {
+                    ps.x = tx; ps.y = ty; ps.z = tz; ps.moving = false; ps.navtarget = -1;
                     // Per-point pause (Dec 17): dense navmesh points carry
                     // pause 0 so he walks through them; main stops carry
                     // the stand time. <0 = the ss_npc_patrolpause default.
