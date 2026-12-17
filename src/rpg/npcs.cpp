@@ -45,6 +45,10 @@ namespace rpg
         // board row). No patrol points in fallback: he stands at the
         // castle until the real file loads.
         { "knight", "Sir Edmund", "npcs/warrior_npc", 1778.0f, 2040.0f, 2146.0f, 180.0f, "knight_main", "questgiver" },
+        // Castle guard (Dec 16): appended LAST so existing fallback indices
+        // do not shift. Ambient + dialogue graph (F-talk opens roland_main;
+        // rpg_talk gates on dialogue presence, not type, except vendor).
+        { "roland", "Ser Roland", "npcs/oga_knight", 1832.0f, 2088.0f, 2144.0f, 25.0f, "roland_main", "ambient" },
     };
     static const int FALLBACK_COUNT = sizeof(FALLBACK_NPCS)/sizeof(FALLBACK_NPCS[0]);
 

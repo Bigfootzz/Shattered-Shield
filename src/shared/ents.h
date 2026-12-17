@@ -131,6 +131,8 @@ enum
     // the end so every existing anim index is unchanged; client-side
     // only, never sent over the network, so no protocol change.
     ANIM_WALK, ANIM_RUN,
+    // NPC talking idle (Dec 16, Ed): appended, client-side only.
+    ANIM_TALK,
     NUMANIMS
 };
 
@@ -146,7 +148,8 @@ static const char * const animnames[] =
     "gun idle", "gun shoot",
     "vwep idle", "vwep shoot", "shield", "powerup",
     "mapmodel", "trigger",
-    "walk", "run"
+    "walk", "run",
+    "talk"
 };
 
 #define ANIM_ALL         0x7F

@@ -1614,6 +1614,7 @@ namespace game
     ICOMMAND(rpg_dlg_resp_line, "ii", (int *i, int *j),
         result(*i >= 0 && *i < rpg_dlg_nresp && *j >= 0 && *j < (int)rpg_dlg_resp_lines[*i].size() ? rpg_dlg_resp_lines[*i][*j].c_str() : ""));
     ICOMMAND(rpgdlgo, "", (), intret(rpg_dlg_open ? 1 : 0)); // 1 while the dialogue panel is open
+    int rpg_talkingnpc() { return rpg_dlg_open ? rpg_dlg_npcidx : -1; } // Dec 16: talking anim while dialogue open
     static bool rpg_isdlgo() { return rpg_dlg_open; } // v0.1.42: click-path dialogue gate
     ICOMMAND(rpgrespond, "i", (int *i), { if(!require_hardware_event("rpgrespond")) return; if(rpg_dlg_open && *i >= 0 && *i < rpg_dlg_nresp) addmsg(N_RPG_RESPOND, "ri", *i); });
     // v0.1.8: close dialogue from the X button (sends a -1 response to end)

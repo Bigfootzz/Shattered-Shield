@@ -18,6 +18,9 @@ Models:
     a Sloyd creator: "Goblin Warrior" model
     (packages/models/npcs/goblin_blasque; Blasque; generated with Sloyd;
     CC BY 4.0, https://www.sloyd.ai/free-3d-models/model/goblin-warrior-wqxyp0wj)
+    piacenti: "Knight" model (packages/models/npcs/oga_knight; Ser Roland,
+    castle guard; CC BY 3.0, OpenGameArt,
+    https://opengameart.org/content/knight-2)
     Clint Bellanger and Lamoot: "Medieval Props textured" models
     (packages/models/oga/medieval_props; CC-BY 3.0, OpenGameArt,
     https://opengameart.org/content/medieval-props-textured)

@@ -897,7 +897,7 @@ namespace game
                     nat[0] = modelattach("tag_tip", &npcglowpos[ni]);
                     na = nat;
                 }
-                rendermodel(NULL, nd->model, (nmoving ? ANIM_WALK : ANIM_IDLE)|ANIM_LOOP, vec(nx, ny, nz), nyaw, 0, MDL_CULL_VFC|MDL_CULL_DIST|MDL_CULL_OCCLUDED|MDL_LIGHT, NULL, na);
+                rendermodel(NULL, nd->model, (nmoving ? (ANIM_WALK|ANIM_LOOP) : (rpg_talkingnpc() == ni ? ((ANIM_TALK|ANIM_LOOP)|((ANIM_IDLE|ANIM_LOOP)<<ANIM_SECONDARY)) : (ANIM_IDLE|ANIM_LOOP))), vec(nx, ny, nz), nyaw, 0, MDL_CULL_VFC|MDL_CULL_DIST|MDL_CULL_OCCLUDED|MDL_LIGHT, NULL, na);
             }
             // Step 4: spawn-point markers. A spawn point whose mob is dead or
             // not yet spawned has no visible model; mark it in edit mode so

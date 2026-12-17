@@ -1,4 +1,3 @@
-Shattered Shield v0.1.204-test is out!
-Sir Edmund now patrols the town and castle paths. Stop him to talk: his first quest, The War Effort, sends you to Lady Abbott, who is recruiting fighters for the war effort.
-Corvin now faces the path instead of his house, and routine console noise no longer pops up over the game (errors still show).
+Shattered Shield v0.1.205-test is out!
+NPCs now gesture while talking to you. Imps have new animations. Ser Roland, a new castle guard, stands watch on the castle approach - stop and talk to him.
 Download the big zip only. The small patch zip is for the launcher auto-update.
