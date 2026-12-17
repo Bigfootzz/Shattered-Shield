@@ -1,3 +1,3 @@
-Shattered Shield v0.1.205-test is out!
-NPCs now gesture while talking to you. Imps have new animations. Ser Roland, a new castle guard, stands watch on the castle approach - stop and talk to him.
+Shattered Shield v0.1.206-test is out!
+Mobs and patrols now path around the world properly. Corvin, Ser Roland and Sir Edmund are fixed up, NPCs are solid, knights carry swappable weapons and shields, and six armor sets with matching shields are in the game.
 Download the big zip only. The small patch zip is for the launcher auto-update.
