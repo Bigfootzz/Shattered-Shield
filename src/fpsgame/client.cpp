@@ -5705,9 +5705,17 @@ namespace game
                     // from this same N_RPG_CD arrival as lastaction, so the two
                     // cannot drift apart. Must match the 2000ms delay in
                     // renderplayer (render.cpp).
-                    if(ability == 5 || ability == 6) { player1->lastattackgun = 6; rpg_facetill = totalmillis + 2000; }
+                    // Race/class anim scheme (Dec 17): attack 2 (slot 1)
+                    // is the spell clip and attack 7 (slot 6) the bow
+                    // draw on every race/class combo model, so every
+                    // Magi cast forces slot 1 and every Ranger shot
+                    // slot 6. The bow shots keep the 2000ms face hold
+                    // matching renderplayer's bow window (Note 264).
+                    if(ability == 5 || ability == 6 || ability == 13 || ability == 14 || ability == 15)
+                    { player1->lastattackgun = 6; rpg_facetill = totalmillis + 2000; } // Arrow/Venom/Crippling Shot, Volley, Heartseeker: bow draw
                     else if(ability == 8 || ability == 9) player1->lastattackgun = 0; // Quick Shot / Quick Slash: attack 1 (Release clip / Sword_Regular_A, v0.1.146)
-                    else if(ability == 4) player1->lastattackgun = 1;
+                    else if(ability == 1 || ability == 3 || ability == 4 || ability == 10 || ability == 11 || ability == 12)
+                        player1->lastattackgun = 1; // Spark/Arcane/Ice Bolt, Arcane Nova, Flamestrike, Blizzard: spell clip
                     // Warrior trio (Nov 30, fix 3): wire each ability to its
                     // anims.cfg slot (0-based) so the cast plays its own clip
                     // instead of the generic gunselect 1H swing.

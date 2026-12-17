@@ -115,6 +115,63 @@ namespace game
         }
     }
 
+    // --- Race/class wiring (Dec 17, Ed): any race, any class. ------
+    // Class and race are derived from the MODEL DIR, not the
+    // character DB: rpg::classforname reads the local DB
+    // (archetype/model), which knows nothing about remote clients,
+    // while d->playermodel is broadcast (N_RPG_APPEAR), so every
+    // client derives the same class/race for every player from
+    // mdl.ffa ("playermodels/<dir>"). Combo dirs keep the class as
+    // the FIRST '_' token (ranger_male_elf, magi_male_dwarf,
+    // warrior_male_ranger outfit) so outfit/race tokens later in
+    // the name can never reclassify the character; legacy dirs map
+    // wizard/sorceress -> Magi. Race is any later exact token
+    // elf/forestelf or dwarf/mountaindwarf; no race token = Human
+    // (legacy ranger_male/female, whose quiver is built into the
+    // body mesh). Unknown class returns NULL and callers fail safe
+    // (no quiver hide, no quiver attach).
+    static bool rpg_tokenis(const char *tok, int len, const char *word)
+    {
+        int i = 0;
+        for(; i < len && word[i]; i++)
+        {
+            char a = tok[i] >= 'A' && tok[i] <= 'Z' ? tok[i] + 32 : tok[i];
+            if(a != word[i]) return false;
+        }
+        return i == len && !word[i];
+    }
+    static const char *rpg_modelbasename(const char *path)
+    {
+        if(!path) return "";
+        const char *base = path;
+        for(const char *p = path; *p; p++) if(*p == '/') base = p + 1;
+        return base;
+    }
+    static const char *rpg_classfrommodel(const char *path)
+    {
+        const char *base = rpg_modelbasename(path);
+        int len = 0;
+        while(base[len] && base[len] != '_') len++;
+        if(rpg_tokenis(base, len, "ranger")) return "Ranger";
+        if(rpg_tokenis(base, len, "warrior")) return "Warrior";
+        if(rpg_tokenis(base, len, "magi") || rpg_tokenis(base, len, "wizard") ||
+           rpg_tokenis(base, len, "sorceress")) return "Magi";
+        return NULL;
+    }
+    static const char *rpg_racefrommodel(const char *path)
+    {
+        const char *base = rpg_modelbasename(path);
+        for(const char *tok = base; *tok; )
+        {
+            int len = 0;
+            while(tok[len] && tok[len] != '_') len++;
+            if(rpg_tokenis(tok, len, "elf") || rpg_tokenis(tok, len, "forestelf")) return "elf";
+            if(rpg_tokenis(tok, len, "dwarf") || rpg_tokenis(tok, len, "mountaindwarf")) return "dwarf";
+            tok += len + (tok[len] == '_' ? 1 : 0);
+        }
+        return "human";
+    }
+
     void preloadplayermodel()
     {
         diaglog("preloadplayermodel: entry");
@@ -137,9 +194,10 @@ namespace game
         const playermodelinfo *pmi = getplayermodelinfo(playermodel);
         if(pmi && pmi->ffa && pmi->ffa[0])
         {
-            if(strstr(pmi->ffa, "ranger")) playerclass = "Ranger";
-            else if(strstr(pmi->ffa, "warrior")) playerclass = "Warrior";
-            else if(strstr(pmi->ffa, "wizard") || strstr(pmi->ffa, "sorceress")) playerclass = "Magi";
+            // First-token derivation (Dec 17): strstr misclassified
+            // combo/outfit dirs (warrior_male_ranger read as Ranger,
+            // magi_* matched neither wizard nor sorceress).
+            playerclass = rpg_classfrommodel(pmi->ffa);
             playermale = !strstr(pmi->ffa, "_female");
         }
         bool filterarmor = rpgmap && !bgmap && playerclass && !multiplayer(false);
@@ -160,6 +218,12 @@ namespace game
         // maps). The shoulder pauldron preloads here the same way.
         if(rpgmap)
         {
+            // Ranger quiver attaches (Dec 17): Elf/Dwarf Rangers wear
+            // the static quiver at tag_quiver; preload both so the
+            // first Ranger met does not hitch. Human Ranger keeps
+            // the built-in body quiver mesh, no attach to preload.
+            preloadmodel("playermodels/attachments/quiver/elf");
+            preloadmodel("playermodels/attachments/quiver/dwarf");
             loopi(rpg::itemcount())
             {
                 const rpg::itemdef &def = rpg::item(i);
@@ -397,7 +461,21 @@ namespace game
             hold = attack = ANIM_TAUNT;
             delay = 1000;
         }
-        modelattach a[13]; // 12 entries max (weapon, tip, powerup, shield, shoulder, offhand, muzzle, helm, torso, legs, boot_l, boot_r) + terminator
+        // Body model name first (moved up from below the attaches,
+        // Dec 17): the weapon tag choice and the quiver class/race
+        // derivation need it before the attach list is built.
+        const char *mdlname = mdl.ffa;
+        switch(testteam ? testteam-1 : team)
+        {
+            case 1: mdlname = mdl.blueteam; break;
+            case 2: mdlname = mdl.redteam; break;
+        }
+        // Quiver class/race from the model dir (see helpers above):
+        // works for remote clients, unlike the DB-backed
+        // rpg::classforname. NULL class = unknown, fail safe.
+        const char *rpgclass = rpg::mapactive(getclientmap()) ? rpg_classfrommodel(mdlname) : NULL;
+        const char *rpgrace = rpgclass ? rpg_racefrommodel(mdlname) : NULL;
+        modelattach a[16]; // 13 entries max (weapon, tip, powerup, shield, shoulder, offhand, quiver, muzzle, helm, torso, legs, boot_l, boot_r) + terminator + headroom
         // v0.1.16: Revelade FPS vweps removed (Ed). Vweps organized by class:
         // ranger/bow, warrior/mace, magi/ (empty, for future staff). The array
         // is sized for the weapon slots; unused slots fall back to the first
@@ -416,9 +494,27 @@ namespace game
                 vtime = lastaction;
             }
             // RPG vwep (computed above) overrides the model default; falls back to model/gun vwep.
-            a[ai++] = modelattach("tag_weapon", rpgvwep && rpgvwep[0] ? rpgvwep : (mdl.vwep ? mdl.vwep : vweps[
+            const char *vweppath = rpgvwep && rpgvwep[0] ? rpgvwep : (mdl.vwep ? mdl.vwep : vweps[
                 d->gunselect + (d->gunselect == WEAP_FIST && d->ammo[d->gunselect] < 1 ? sizeof(vweps)/sizeof(vweps[0]) - 1 : 0)
-            ]), vanim, vtime);
+            ]);
+            // Hand choice (Dec 17, Ed): bow in the LEFT hand, draw
+            // right, every race; sword/staff in the right hand.
+            // Combo models define tag_bowhand (left) and
+            // tag_mainhand (right); a bow vwep ("/bow/" in its path)
+            // attaches at tag_bowhand, anything else at
+            // tag_mainhand. Old/NPC models define neither, so fall
+            // back to tag_weapon when the chosen tag is missing --
+            // link() silently skips a missing tag and the weapon
+            // must never vanish. loadmodel is the same cached load
+            // renderclient does below; NULL also falls back.
+            const char *weapontag = "tag_weapon";
+            if(rpgvwep && rpgvwep[0])
+            {
+                const char *wanttag = strstr(vweppath, "/bow/") ? "tag_bowhand" : "tag_mainhand";
+                model *bodymdl = mdlname ? loadmodel(mdlname) : NULL;
+                if(bodymdl && bodymdl->hastag(wanttag)) weapontag = wanttag;
+            }
+            a[ai++] = modelattach(weapontag, vweppath, vanim, vtime);
             // PvP glow readout: MUST come after the tag_weapon attach above.
             // link() recurses into already-linked parts, so this entry finds
             // tag_tip inside the just-attached vwep and records its world
@@ -462,6 +558,19 @@ namespace game
             // tag_offhand is missing and the entry is skipped.
             const char *offhand = rpg::offhandfor(d->clientnum);
             if(offhand && offhand[0]) a[ai++] = modelattach("tag_offhand", offhand);
+            // --- Quiver (Dec 17, Ed): Ranger class only, every
+            // race; opening faces the right (draw) shoulder. Elf
+            // and Dwarf bodies have no quiver mesh, so the static
+            // attach rides tag_quiver (chest bone, identity offset
+            // in the combo iqm.cfg; geometry baked chest-local).
+            // Human Ranger keeps the built-in Quiver body mesh (no
+            // attach); Warrior/Magi get neither -- the built-in
+            // mesh is hidden by bit 32 below. Fail-safe: link()
+            // skips the entry when tag_quiver is missing.
+            if(rpgclass && !strcmp(rpgclass, "Ranger") && rpgrace && strcmp(rpgrace, "human"))
+                a[ai++] = modelattach("tag_quiver", !strcmp(rpgrace, "dwarf") ?
+                    "playermodels/attachments/quiver/dwarf" :
+                    "playermodels/attachments/quiver/elf");
         }
         // --- RPG armor (class-based, .132): attach equipped armor pieces
         // to body tags and hide the body meshes underneath. The server
@@ -482,6 +591,12 @@ namespace game
         // clients, so other players and bots render their armor too.
         // Boot paths must outlive the loop: modelattach keeps the pointer.
         hiddenplayermeshes = 0;
+        // Quiver hide (Dec 17): the Human body's built-in Quiver
+        // mesh shows only for Ranger; Warrior/Magi hide it (bit
+        // 32, hiddenmeshbit in engine/skelmodel.h). Unknown class
+        // leaves it visible (fail safe, legacy behavior). Set
+        // after the reset above, same as the armor bits below.
+        if(rpgclass && strcmp(rpgclass, "Ranger")) hiddenplayermeshes |= 32;
         // Boot path buffers live in THIS scope, not the if block below:
         // modelattach keeps the raw pointer and renderclient runs after
         // the block closes (Dec 13 crash suspect: dangling bootl/bootr
@@ -533,12 +648,6 @@ namespace game
         {
             d->muzzle = vec(-1, -1, -1);
             a[ai++] = modelattach("tag_muzzle", &d->muzzle);
-        }
-        const char *mdlname = mdl.ffa;
-        switch(testteam ? testteam-1 : team)
-        {
-            case 1: mdlname = mdl.blueteam; break;
-            case 2: mdlname = mdl.redteam; break;
         }
         if(diag_rp_log) diaglog("renderplayer: model clientnum=%d d->playermodel=%d global playermodel=%d mdl.ffa=%s mdl.vwep=%s hiddenbits=%d", d->clientnum, d->playermodel, playermodel, mdl.ffa ? mdl.ffa : "(null)", mdl.vwep ? mdl.vwep : "(null)", hiddenplayermeshes);
         renderclient(d, mdlname, a[0].tag ? a : NULL, hold, attack, delay, lastaction, intermission && d->state!=CS_DEAD ? 0 : showpain, fade, ragdoll && mdl.ragdoll, d==player1);

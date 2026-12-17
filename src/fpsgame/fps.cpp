@@ -3286,6 +3286,28 @@ namespace game
         return false;
     }
 
+// Race/class portrait stem (Dec 17): model dirs are class-first
+    // (ranger_male_elf, magi_female_dwarf, legacy wizard_male...);
+    // portraits are portrait_<race>_<class>_<gender>.png. Mirrors
+    // __char_modelportrait in data/menus/main.cfg.
+    static const char *rpg_portraitstem(const char *modeldir)
+    {
+        static const struct { const char *dir, *stem; } map[] =
+        {
+            { "ranger_male", "human_ranger_male" }, { "ranger_female", "human_ranger_female" },
+            { "ranger_male_elf", "forest-elf_ranger_male" }, { "ranger_female_elf", "forest-elf_ranger_female" },
+            { "ranger_male_dwarf", "mountain-dwarf_ranger_male" }, { "ranger_female_dwarf", "mountain-dwarf_ranger_female" },
+            { "warrior_male_dwarf", "mountain-dwarf_warrior_male" }, { "warrior_female_dwarf", "mountain-dwarf_warrior_female" },
+            { "warrior_male_elf", "forest-elf_warrior_male" }, { "warrior_female_elf", "forest-elf_warrior_female" },
+            { "warrior_male_human", "human_warrior_male" }, { "warrior_female_human", "human_warrior_female" },
+            { "wizard_male", "forest-elf_magi_male" }, { "sorceress_female", "forest-elf_magi_female" },
+            { "magi_male_dwarf", "mountain-dwarf_magi_male" }, { "magi_female_dwarf", "mountain-dwarf_magi_female" },
+            { "magi_male_human", "human_magi_male" }, { "magi_female_human", "human_magi_female" },
+        };
+        loopi(sizeof(map)/sizeof(map[0])) if(!strcmp(modeldir, map[i].dir)) return map[i].stem;
+        return modeldir;
+    }
+
     void drawrpgparty(fpsent *d, int w, int h)
     {
         loopi(4) rpg_party_accept_rect[i] = rpg_party_decline_rect[i] = -1;
@@ -3330,7 +3352,7 @@ namespace game
             float ps = fh - 32, px = fx + 16, py = y + 16;
             if(m.modeldir[0])
             {
-                defformatstring(pp)("packages/ui/rpg/portraits/portrait_%s.png", m.modeldir);
+                defformatstring(pp)("packages/ui/rpg/portraits/portrait_%s.png", rpg_portraitstem(m.modeldir));
                 Texture *pt = rpg_loadtex(pp);
                 if(pt)
                 {

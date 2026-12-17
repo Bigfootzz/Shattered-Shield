@@ -23,6 +23,11 @@ struct model
     virtual bool skeletal() const { return false; }
     // Godot item 15: does this model define a clip for anim index?
     virtual bool hasanim(int anim) { return false; }
+    // Race/class wiring (Dec 17): does this model define attach tag?
+    // Lets the weapon attach pick tag_bowhand/tag_mainhand when the
+    // combo model defines them and fall back to tag_weapon when it
+    // does not, so the weapon never vanishes on old/NPC models.
+    virtual bool hastag(const char *tag) { return false; }
 
     virtual void setshader(Shader *shader) {}
     virtual void setenvmap(float envmapmin, float envmapmax, Texture *envmap) {}

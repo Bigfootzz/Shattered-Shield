@@ -21,6 +21,10 @@ static inline int hiddenmeshbit(const char *name)
     if(!strcmp(name, "Body_Feet")) return 8;
     if(!strcmp(name, "Hair")) return 16;
     if(!strcmp(name, "Hair_Long")) return 16; // Note 127 (.131): female long hair hides with a helm, same as Hair
+    // Quiver = 32 (Dec 17, race/class): the Human body carries its
+    // quiver as a built-in mesh; it shows only for Ranger class and
+    // is hidden for Warrior/Magi (renderplayer sets the bit).
+    if(!strcmp(name, "Quiver")) return 32;
     return 0;
 }
 

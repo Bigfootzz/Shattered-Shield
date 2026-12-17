@@ -1274,6 +1274,12 @@ struct animmodel : model
         loopv(parts) loopj(parts[i]->numanimparts) if(parts[i]->hasspec(j, anim)) return true;
         return false;
     }
+    bool hastag(const char *tag)
+    {
+        if(!tag) return false;
+        loopv(parts) if(parts[i]->meshes && parts[i]->meshes->findtag(tag) >= 0) return true;
+        return false;
+    }
 
     void cleanup()
     {
