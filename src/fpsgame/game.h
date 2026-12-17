@@ -879,6 +879,11 @@ enum
     // maxmana, level, modeldir, online 0/1 (\x1f-separated).
     // Appended last so no existing wire value moves.
     N_RPG_PARTY,
+    // NPC patrol (protocol 285, Dec 16, Ed): s->c live patrol NPC
+    // position (npc index, x/y/z/yaw as DMF ints, moving 0/1), sent
+    // ~5x/sec for patrolling NPCs only. Appended last so no existing
+    // wire value moves.
+    N_RPG_NPCPOS,
     NUMSV
 };
 
@@ -940,6 +945,7 @@ static const int msgsizes[] =               // size inclusive message token, 0 f
     N_RPG_GM, 0,
     N_RPG_NAMEPLATE, 0,
     N_RPG_PARTY, 0,
+    N_RPG_NPCPOS, 7,
     -1
 };
 
@@ -958,7 +964,7 @@ static const int msgsizes[] =               // size inclusive message token, 0 f
 // rpg_autoconnect migrates a saved tailnet mastername to this default.
 #define RR_MASTER_HOST "135.126.196.208"
 
-#define PROTOCOL_VERSION 284            // bump when protocol changes (284: party frames N_RPG_PARTY roster sync, Dec 16; 283: nameplate clan sync N_RPG_NAMEPLATE, Dec 13; 282: GM support N_RPG_GM ticket chat, Dec 12; 281: Chat Phase B typed N_RPG_CHAT + SOC_CLANRESULT clan-create result, Dec 12; 280: account login reusing N_RPG_LOGIN/LOGINOK/LOGINFAIL, online-only characters owned by acct:<user>, Dec 12; 279: quest pools + abandon — N_RPG_QUEST grew a pool int, N_RPG_QABANDON added, Dec 11; 278: battleground instances, Dec 8; an old client refuses a newer server at N_SERVINFO, and the dedicated server must be rebuilt for it)
+#define PROTOCOL_VERSION 285            // bump when protocol changes (285: NPC patrol N_RPG_NPCPOS live position, Dec 16; 284: party frames N_RPG_PARTY roster sync, Dec 16; 283: nameplate clan sync N_RPG_NAMEPLATE, Dec 13; 282: GM support N_RPG_GM ticket chat, Dec 12; 281: Chat Phase B typed N_RPG_CHAT + SOC_CLANRESULT clan-create result, Dec 12; 280: account login reusing N_RPG_LOGIN/LOGINOK/LOGINFAIL, online-only characters owned by acct:<user>, Dec 12; 279: quest pools + abandon — N_RPG_QUEST grew a pool int, N_RPG_QABANDON added, Dec 11; 278: battleground instances, Dec 8; an old client refuses a newer server at N_SERVINFO, and the dedicated server must be rebuilt for it)
 #define DEMO_VERSION 1                  // bump when demo format changes
 #define DEMO_MAGIC "REVREV_DEMO"
 

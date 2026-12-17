@@ -860,6 +860,10 @@ namespace game
                 // NPCs get no label in play; in edit mode show "<name> [<type>]"
                 // above the model. A model-less NPC still gets its label plus
                 // an orange PART_EDIT splash, so it is never invisible.
+                // Patrol NPCs (Dec 16) render at their live position with
+                // walk/idle anim; edit mode keeps the authored cfg spot.
+                float nx = nd->x, ny = nd->y, nz = nd->z, nyaw = nd->yaw; bool nmoving = false;
+                if(!editmode) rpg::npcpos(ni, nx, ny, nz, nyaw, nmoving);
                 if(editmode && layerspawners)
                 {
                     int npccolor = !strcmp(nd->type, "vendor") ? 0xFFD700 : (!strcmp(nd->type, "questgiver") ? 0x1EC850 : 0xFFFFFF);
@@ -879,7 +883,7 @@ namespace game
                 if(mainpass && !editmode)
                 {
                     const char *marker = rpg_npc_questmarker(ni, nd);
-                    if(marker) particle_text(vec(nd->x, nd->y, nd->z + (!strcmp(nd->id, "board") ? 16 : 70)), marker, PART_TEXT, 1, 0xFFD700, 3.5f);
+                    if(marker) particle_text(vec(nx, ny, nz + (!strcmp(nd->id, "board") ? 16 : 70)), marker, PART_TEXT, 1, 0xFFD700, 3.5f);
                 }
                 if(!nd->model[0]) continue;
                 if(editmode && !layerspawners) continue; // Spawners layer off: hide the model in edit mode
@@ -893,7 +897,7 @@ namespace game
                     nat[0] = modelattach("tag_tip", &npcglowpos[ni]);
                     na = nat;
                 }
-                rendermodel(NULL, nd->model, ANIM_IDLE|ANIM_LOOP, vec(nd->x, nd->y, nd->z), nd->yaw, 0, MDL_CULL_VFC|MDL_CULL_DIST|MDL_CULL_OCCLUDED|MDL_LIGHT, NULL, na);
+                rendermodel(NULL, nd->model, (nmoving ? ANIM_WALK : ANIM_IDLE)|ANIM_LOOP, vec(nx, ny, nz), nyaw, 0, MDL_CULL_VFC|MDL_CULL_DIST|MDL_CULL_OCCLUDED|MDL_LIGHT, NULL, na);
             }
             // Step 4: spawn-point markers. A spawn point whose mob is dead or
             // not yet spawned has no visible model; mark it in edit mode so
@@ -946,7 +950,9 @@ namespace game
                     const rpg::npcdef *nd = rpg::npcat(seln);
                     if(nd)
                     {
-                        ringpos = vec(nd->x, nd->y, nd->z);
+                        float nx = 0, ny = 0, nz = 0, nyaw = 0; bool nmoving = false;
+                        rpg::npcpos(seln, nx, ny, nz, nyaw, nmoving);
+                        ringpos = vec(nx, ny, nz);
                         ringr = 7.0f;
                         ringnpc = true;
                     }

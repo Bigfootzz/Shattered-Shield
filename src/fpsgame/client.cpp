@@ -236,7 +236,9 @@ namespace game
         {
             const rpg::npcdef *nd = rpg::npcat(ni);
             if(!nd) continue;
-            vec bottom(nd->x, nd->y, nd->z), top(nd->x, nd->y, nd->z + 70.0f);
+            float nx = 0, ny = 0, nz = 0, nyaw = 0; bool nmoving = false;
+            rpg::npcpos(ni, nx, ny, nz, nyaw, nmoving); // patrol live pos (Dec 16)
+            vec bottom(nx, ny, nz), top(nx, ny, nz + 70.0f);
             float dist;
             if(!linecylinderintersect(from, to, bottom, top, 7.0f, dist)) continue;
             dist *= from.dist(to);
@@ -1082,7 +1084,9 @@ namespace game
                 // above. Any other NPC just selects, as before.
                 if(nd && (rpg_npchover(pk.npci) == rpg::RPG_HOVER_QUEST || rpg_npchover(pk.npci) == rpg::RPG_HOVER_TURNIN))
                 {
-                    vec delta(nd->x - player1->o.x, nd->y - player1->o.y, 0);
+                    float nx = 0, ny = 0, nz = 0, nyaw = 0; bool nmoving = false;
+                    rpg::npcpos(pk.npci, nx, ny, nz, nyaw, nmoving);
+                    vec delta(nx - player1->o.x, ny - player1->o.y, 0);
                     if(delta.magnitude() <= 16.0f) addmsg(N_RPG_TALK, "ri", pk.npci);
                 }
                 conoutf("rpg: selected '%s'", nd ? nd->name : "npc");
@@ -1132,7 +1136,9 @@ namespace game
             {
                 const rpg::npcdef *nd = rpg::npcat(i);
                 if(!nd) continue;
-                float d = vec(nd->x, nd->y, nd->z).dist(player1->o);
+                float nx = 0, ny = 0, nz = 0, nyaw = 0; bool nmoving = false;
+                rpg::npcpos(i, nx, ny, nz, nyaw, nmoving);
+                float d = vec(nx, ny, nz).dist(player1->o);
                 if(d <= RPG_TABCYCLE_RANGE) { rpg_tabcand c = { true, i, -1, d }; cands.add(c); }
             }
         }
@@ -1402,6 +1408,9 @@ namespace game
     ICOMMAND(rpgtestmove, "i", (int *v), { if(player1) player1->move = *v; });
     // TEST-ONLY (harness): place the player at an exact position (radar proofs).
     ICOMMAND(rpgtestteleport, "fff", (float *x, float *y, float *z), { if(player1) { player1->o = vec(*x, *y, *z); player1->resetinterp(); player1->vel = vec(0, 0, 0); } });
+    static void rpg_testnpcpos(int *i) { float x = 0, y = 0, z = 0, yaw = 0; bool moving = false; rpg::npcpos(*i, x, y, z, yaw, moving); const rpg::npcdef *nd = rpg::npcat(*i); conoutf("rpgtestnpcpos: %d %s %.1f %.1f %.1f yaw %.1f moving %d", *i, nd ? nd->id : "?", x, y, z, yaw, moving ? 1 : 0); }
+    ICOMMAND(rpgtestnpcpos, "i", (int *i), rpg_testnpcpos(i));
+    ICOMMAND(rpgtesttalk, "i", (int *i), addmsg(N_RPG_TALK, "ri", *i));
     // TEST-ONLY: set the RPG monster target by clientnum (headless
     // harness cannot click). Same style as rpgtestteleport/rpgtestgod.
     ICOMMAND(rpgtesttarget, "i", (int *cn), { rpg::selecttarget(*cn); conoutf("rpgtesttarget: %d", *cn); });
@@ -2168,13 +2177,16 @@ namespace game
         if(player1->state == CS_ALIVE)
         {
             const rpg::npcdef *anchor = NULL;
+            int anchoridx = -1;
             bool closedlg = false, closevendor = false;
-            if(rpg_dlg_open && rpg_dlg_npcidx >= 0 && guishowing("rpgdialog")) { anchor = rpg::npcat(rpg_dlg_npcidx); closedlg = anchor != NULL; }
-            else if(guishowing("rpgvendor_pvp")) { anchor = rpg::npcat(rpg::npcindexbyid("blasque")); closevendor = anchor != NULL; }
-            else if(guishowing("rpgvendor")) { anchor = rpg::npcat(rpg::npcindexbyid("glimmer")); closevendor = anchor != NULL; }
+            if(rpg_dlg_open && rpg_dlg_npcidx >= 0 && guishowing("rpgdialog")) { anchoridx = rpg_dlg_npcidx; anchor = rpg::npcat(anchoridx); closedlg = anchor != NULL; }
+            else if(guishowing("rpgvendor_pvp")) { anchoridx = rpg::npcindexbyid("blasque"); anchor = rpg::npcat(anchoridx); closevendor = anchor != NULL; }
+            else if(guishowing("rpgvendor")) { anchoridx = rpg::npcindexbyid("glimmer"); anchor = rpg::npcat(anchoridx); closevendor = anchor != NULL; }
             if(anchor)
             {
-                float dx = player1->o.x - anchor->x, dy = player1->o.y - anchor->y;
+                float ax = anchor->x, ay = anchor->y, az = anchor->z, ayaw = anchor->yaw; bool amoving = false;
+                rpg::npcpos(anchoridx, ax, ay, az, ayaw, amoving); // patrol live pos (Dec 16)
+                float dx = player1->o.x - ax, dy = player1->o.y - ay;
                 if(dx*dx + dy*dy > 16.0f*16.0f)
                 {
                     if(closedlg) { addmsg(N_RPG_RESPOND, "ri", -1); rpg_dlg_open = false; rpg_dlg_npcidx = -1; cleargui(1); }
@@ -4787,9 +4799,13 @@ namespace game
         // (fps.cpp) routes these lines without it, and the gate was letting
         // system lines leak to the top-left feed. The matchers below are
         // RPG-specific, so no gate is needed.
-        if(type & (CON_CHAT|CON_TEAMCHAT)) return false; // player chat keeps its own tab
+        if(type & (CON_CHAT|CON_TEAMCHAT|CON_WARN|CON_ERROR)) return false; // chat + errors stay visible (Ed Dec 16)
         if(line && strstr(line, "LEVEL UP")) return false; // Ed: level notification stays in the top-left feed
         if(line && strstr(line, "You craft")) return false; // v0.1.37 (Ed): craft results stay in the top-left feed, same precedent as LEVEL UP
+        // Suppress routine console noise from the on-screen feed; full
+        // console keeps everything. Inventory/action-bar drag lines are
+        // CON_INFO ("hotbar: ...", "rpg: hotbar drag ...").
+        if(type & (CON_INFO|CON_DEBUG|CON_INIT|CON_ECHO)) return true;
         if(line && !strncmp(line, "rpg: ", 5)) return true;
         if((type & CON_INFO) && rpg_serverline(line)) return true;
         return false;
@@ -6238,6 +6254,15 @@ namespace game
                 string payload;
                 getstring(payload, p);
                 game::rpg_partysync(payload);
+                break;
+            }
+            case N_RPG_NPCPOS: // NPC patrol live position (Dec 16, protocol 285)
+            {
+                int ni = getint(p);
+                float nx = getint(p) / DMF, ny = getint(p) / DMF, nz = getint(p) / DMF;
+                float nyaw = getint(p) / DMF;
+                int nmoving = getint(p);
+                rpg::npcsetlive(ni, nx, ny, nz, nyaw, nmoving != 0, false);
                 break;
             }
             case N_RPG_SOCSYNC: // social window v1 (.148): chunked data sync

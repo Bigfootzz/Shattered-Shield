@@ -1,4 +1,4 @@
-Shattered Shield v0.1.203-test is out!
-Mobs fight properly now: imps, puglins and giants aggro on sight, chase over hills and humps, call nearby allies for help, and evade back home and reset if you kite them too far. A threat table means groups can tank and heal properly.
-Corvin at the east homestead has a new model with his head on straight.
+Shattered Shield v0.1.204-test is out!
+Sir Edmund now patrols the town and castle paths. Stop him to talk: his first quest, The War Effort, sends you to Lady Abbott, who is recruiting fighters for the war effort.
+Corvin now faces the path instead of his house, and routine console noise no longer pops up over the game (errors still show).
 Download the big zip only. The small patch zip is for the launcher auto-update.

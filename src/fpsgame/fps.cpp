@@ -3862,6 +3862,9 @@ namespace game
             // keep the System tab readable: skip high-frequency debug chatter
             if(!strncmp(line, "rpg: hover", 10)) return;
             if(strstr(line, "auto-attack tick")) return;
+            if(strstr(line, "hotbar drag") || strstr(line, "moves inventory")) return;
+            if(!strncmp(line, "rpg: selected", 13) || !strncmp(line, "rpg: deselected", 15)) return;
+            if(strstr(line, "rpg: placing") || strstr(line, "rpg: frame:")) return;
             tab = RPG_CHAT_SYSTEM;
         }
         // v0.1.9: specific server status lines go to the System tab, not the

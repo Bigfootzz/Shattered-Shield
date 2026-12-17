@@ -40,11 +40,18 @@ namespace rpg
         { "glimmer", "Glimmer", "npcs/imp_vendor", 3030.0f, 2590.0f, 2116.0f, 180.0f, "vendor_main", "vendor" },
         { "blasque", "Blasque", "npcs/goblin_blasque", 1800.0f, 2054.0f, 2144.0f, 83.0f, "vendor_pvp", "vendor" },
         { "board", "Call to Arms", "objects/notice_board", 1778.0f, 2052.0f, 2161.0f, 0.0f, "board_main", "questgiver" },
+        // Knight patrol (Dec 16): fallback row so quest 13's giver id
+        // resolves even if the NPC file is broken (same reason as the
+        // board row). No patrol points in fallback: he stands at the
+        // castle until the real file loads.
+        { "knight", "Sir Edmund", "npcs/warrior_npc", 1778.0f, 2040.0f, 2146.0f, 180.0f, "knight_main", "questgiver" },
     };
     static const int FALLBACK_COUNT = sizeof(FALLBACK_NPCS)/sizeof(FALLBACK_NPCS[0]);
 
+    void npcclearlive(); // defined with the live-position block below
     static void use_fallback(const char *mapname)
     {
+        npcclearlive();
         nnpcs = 0;
         loopi(FALLBACK_COUNT)
         {
@@ -63,6 +70,53 @@ namespace rpg
         if(!id || !id[0]) return -1;
         loopi(nnpcs) if(!strcmp(npcs[i].id, id)) return i;
         return -1;
+    }
+    // ---- live patrol positions (Dec 16) ----
+    // Server writes immediate=true every tick; clients write the
+    // N_RPG_NPCPOS packets with immediate=false and npcpos lerps
+    // prev->target over the 200ms packet interval so motion is smooth
+    // at any frame rate. totalmillis is the engine clock (cube.h).
+    struct npclive { bool valid, moving; float px, py, pz, pyaw; float tx, ty, tz, tyaw; int t0; };
+    static npclive live[MAXNPCS];
+    void npcclearlive() { loopi(MAXNPCS) live[i].valid = false; }
+    void npcsetlive(int i, float x, float y, float z, float yaw, bool moving, bool immediate)
+    {
+        if(i < 0 || i >= nnpcs) return;
+        npclive &L = live[i];
+        if(immediate || !L.valid)
+        {
+            L.px = L.tx = x; L.py = L.ty = y; L.pz = L.tz = z; L.pyaw = L.tyaw = yaw;
+        }
+        else
+        {
+            float cx, cy, cz, cyaw; bool cm;
+            npcpos(i, cx, cy, cz, cyaw, cm);
+            L.px = cx; L.py = cy; L.pz = cz; L.pyaw = cyaw;
+            L.tx = x; L.ty = y; L.tz = z; L.tyaw = yaw;
+        }
+        L.moving = moving; L.valid = true; L.t0 = totalmillis;
+    }
+    bool npcpos(int i, float &x, float &y, float &z, float &yaw, bool &moving)
+    {
+        const npcdef *nd = npcat(i);
+        if(!nd) { x = y = z = yaw = 0; moving = false; return false; }
+        if(i < MAXNPCS && live[i].valid)
+        {
+            npclive &L = live[i];
+            float t = (totalmillis - L.t0) / 200.0f;
+            if(t < 0) t = 0; else if(t > 1) t = 1;
+            x = L.px + (L.tx - L.px) * t;
+            y = L.py + (L.ty - L.py) * t;
+            z = L.pz + (L.tz - L.pz) * t;
+            float dy = L.tyaw - L.pyaw;
+            while(dy > 180) dy -= 360;
+            while(dy < -180) dy += 360;
+            yaw = L.pyaw + dy * t;
+            moving = L.moving;
+            return true;
+        }
+        x = nd->x; y = nd->y; z = nd->z; yaw = nd->yaw; moving = false;
+        return true;
     }
     const char *npcs_loaded_map() { return loaded_map; }
     bool npcs_from_file() { return from_file; }
@@ -120,6 +174,20 @@ namespace rpg
             npcs[NP.curnpc].yaw = (float)atof(argv[0]);
             return true;
         }
+        if(!strcmp(cmd, "ss_npc_patrol"))
+        {
+            NEEDNPC();
+            if(argc != 3) NERR("ss_npc_patrol takes 3 args (x y z)");
+            npcdef &nd = npcs[NP.curnpc];
+            if(nd.npatrol >= npcdef::MAXPATROL) NERR("too many patrol points (max %d)", (int)npcdef::MAXPATROL);
+            nd.patrol[nd.npatrol][0] = (float)atof(argv[0]);
+            nd.patrol[nd.npatrol][1] = (float)atof(argv[1]);
+            nd.patrol[nd.npatrol][2] = (float)atof(argv[2]);
+            nd.npatrol++;
+            return true;
+        }
+        if(!strcmp(cmd, "ss_npc_patrolspeed")) { NEEDNPC(); if(argc != 1) NERR("ss_npc_patrolspeed takes 1 arg"); npcs[NP.curnpc].patrolspeed = (float)atof(argv[0]); return true; }
+        if(!strcmp(cmd, "ss_npc_patrolpause")) { NEEDNPC(); if(argc != 1) NERR("ss_npc_patrolpause takes 1 arg"); npcs[NP.curnpc].patrolpause = (float)atof(argv[0]); return true; }
         NERR("unknown npc directive '%s'", cmd);
         #undef NERR
         #undef NEEDNPC
@@ -162,6 +230,7 @@ namespace rpg
             }
             return false;
         }
+        npcclearlive();
         nnpcs = 0;
         NP = nparse();
         std::string err;
@@ -216,6 +285,12 @@ namespace rpg
             fprintf(f, "ss_npc_yaw      %.1f\n", nd.yaw);
             fprintf(f, "ss_npc_type     %s\n", nd.type[0] ? nd.type : "ambient");
             fprintf(f, "ss_npc_dialogue \"%s\"\n", nd.dialogue);
+            loopj(nd.npatrol) fprintf(f, "ss_npc_patrol   %.1f %.1f %.1f\n", nd.patrol[j][0], nd.patrol[j][1], nd.patrol[j][2]);
+            if(nd.npatrol >= 2)
+            {
+                if(nd.patrolspeed > 0) fprintf(f, "ss_npc_patrolspeed %.1f\n", nd.patrolspeed);
+                if(nd.patrolpause > 0) fprintf(f, "ss_npc_patrolpause %.1f\n", nd.patrolpause);
+            }
             fprintf(f, "\n");
         }
         fclose(f);

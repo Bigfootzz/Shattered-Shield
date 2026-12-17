@@ -471,7 +471,23 @@ namespace rpg
         float yaw;         // facing (degrees, engine yaw convention)
         char dialogue[64]; // root dialogue graph name ("maren_main"); "vendor_main" = vendor marker
         char type[32];     // "questgiver", "vendor", "ambient" (editor Phase 1; behaviour in Phase 2/3)
+        // Town patrol (Dec 16, Ed): optional waypoint loop. npatrol >= 2
+        // makes the NPC walk the loop server-side (position replicated
+        // via N_RPG_NPCPOS, pause while talked to, resume after).
+        // Points are feet positions; the first point is the start/home.
+        enum { MAXPATROL = 16 };
+        float patrol[MAXPATROL][3];
+        int npatrol;
+        float patrolspeed; // units/sec (0 = default 32)
+        float patrolpause; // seconds standing at each point (0 = none)
     };
+    // Live (patrol) position: server tick writes it, clients receive it
+    // via N_RPG_NPCPOS and interpolate. npcpos returns the live feet
+    // position when valid, else the cfg position. Static NPCs never
+    // get a live entry, so every existing caller is unchanged.
+    void npcsetlive(int i, float x, float y, float z, float yaw, bool moving, bool immediate);
+    void npcclearlive();
+    bool npcpos(int i, float &x, float &y, float &z, float &yaw, bool &moving);
     int npccount();
     const npcdef *npcat(int i); // NULL when out of range
     int npcindexbyid(const char *id); // -1 when unknown

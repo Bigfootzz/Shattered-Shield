@@ -107,6 +107,8 @@ namespace server
     static void bg_deletebots(); // defined with bg_fillbots below; changemap() calls it
     void changemap(const char *s, int mode); // defined below; serverinit() calls it for the startup map
     static void rpg_clearambients(); // defined with the ambient spawner below; changemap() calls it
+    static void rpg_patrolreset(); // NPC patrol (Dec 16): defined with the talk sessions; changemap() calls it
+    static void rpg_patroltick();  // NPC patrol (Dec 16): serverupdate() calls it
     static void rpg_aoetick(); // Magi AoE (Nov 29): tick live AoEs (delayed bursts + zones); defined before rpg_cast
     static void rpg_purgeaoes(); // Magi AoE (Nov 29): end + clear all AoEs (changemap / intermission); defined before rpg_cast
     static void bg_grantwin(int winnerteam); // Embers win reward, defined above checkintermission
@@ -3561,7 +3563,7 @@ namespace server
         // Load per-map NPCs so server talk range checks use the same
         // coordinates as the client's data file. Falls back to the
         // hardcoded table when npcs_<map>.cfg is missing.
-        if(s && s[0]) rpg::loadnpcs(s);
+        if(s && s[0]) { rpg::loadnpcs(s); rpg_patrolreset(); }
         // --- RPG: quest load fix (Oct 26, 2026) ---
         // Load quests AFTER NPCs, so ss_quest_giver ids resolve against the
         // full NPC table. loadquests() is a no-op once loaded and retries
@@ -6197,7 +6199,10 @@ namespace server
         const rpg::npcdef *nd = rpg::npcat(t->npcid);
         // v0.1.25: horizontal distance, same 16u range as rpg_talk, so a
         // dialogue started in range cannot close on the first response.
-        if(!nd || vec(cq->state.o.x, cq->state.o.y, 0.0f).dist(vec(nd->x, nd->y, 0.0f)) > 16.0f)
+        // Patrol NPCs (Dec 16) range-check against their live position.
+        float npx = 0, npy = 0, npz = 0, npyaw = 0; bool npmoving = false;
+        if(nd) rpg::npcpos(t->npcid, npx, npy, npz, npyaw, npmoving);
+        if(!nd || vec(cq->state.o.x, cq->state.o.y, 0.0f).dist(vec(npx, npy, 0.0f)) > 16.0f)
         {
             rpg_qmsg(cq, "Too far away to talk.");
             rpg_closetalk(cq);
@@ -6295,7 +6300,9 @@ namespace server
             {
                 const rpg::npcdef *cand = rpg::npcat(i);
                 if(!cand) continue;
-                float d = vec(cq->state.o.x, cq->state.o.y, 0.0f).dist(vec(cand->x, cand->y, 0.0f));
+                float cx = 0, cy = 0, cz = 0, cyaw = 0; bool cmoving = false;
+                rpg::npcpos(i, cx, cy, cz, cyaw, cmoving); // patrol live pos (Dec 16)
+                float d = vec(cq->state.o.x, cq->state.o.y, 0.0f).dist(vec(cx, cy, 0.0f));
                 if(d <= best) { best = d; npcidx = i; }
             }
             if(npcidx < 0) { rpg_qmsg(cq, "No one nearby to talk to."); return; }
@@ -6307,8 +6314,10 @@ namespace server
         if(!nd || !nd->dialogue[0]) { rpg_qmsg(cq, "They have nothing to say."); return; }
         // v0.1.27 (item 1): trace the resolved NPC so the console shows
         // exactly which entry talk reached and how it routes.
-        conoutf("rpg: talk: npc %d id '%s' dialogue '%s' type '%s' at %.0f %.0f", npcidx, nd->id, nd->dialogue, nd->type, nd->x, nd->y);
-        if(vec(cq->state.o.x, cq->state.o.y, 0.0f).dist(vec(nd->x, nd->y, 0.0f)) > 16.0f)
+        float npx = 0, npy = 0, npz = 0, npyaw = 0; bool npmoving = false;
+        rpg::npcpos(npcidx, npx, npy, npz, npyaw, npmoving); // patrol live pos (Dec 16)
+        conoutf("rpg: talk: npc %d id '%s' dialogue '%s' type '%s' at %.0f %.0f", npcidx, nd->id, nd->dialogue, nd->type, npx, npy);
+        if(vec(cq->state.o.x, cq->state.o.y, 0.0f).dist(vec(npx, npy, 0.0f)) > 16.0f)
         {
             rpg_qmsg(cq, "Too far away to talk.");
             return;
@@ -6366,6 +6375,104 @@ namespace server
             return;
         }
         rpg_senddialog(cq, g, entry, npcidx);
+    }
+
+
+    // --- NPC patrol (Dec 16, Ed): town knight walks the town/castle
+    // roads, stops to talk for quests, resumes when the chat closes.
+    // Server-authoritative: state per NPC index, position replicated
+    // ~5x/sec via N_RPG_NPCPOS (protocol 285). Waypoints/speed/pause
+    // are data (ss_npc_patrol* in npcs_<map>.cfg). While any talk
+    // session with the NPC is open he stands still and faces the
+    // talker; the session closing (response close, X, walk-away,
+    // disconnect) is what resumes the loop - no extra signal needed.
+    struct rpg_patrolstate
+    {
+        bool init;
+        float x, y, z, yaw;
+        int target;      // patrol point index being walked to
+        int pauseuntil;  // totalmillis when the waypoint pause ends
+        bool moving;
+    };
+    static rpg_patrolstate rpg_patrols[rpg::MAXNPCS];
+    static int rpg_patrol_lasttick = 0;
+    static int rpg_patrol_lastsend = 0;
+    static void rpg_patrolreset()
+    {
+        loopi(rpg::MAXNPCS) rpg_patrols[i].init = false;
+        rpg_patrol_lasttick = 0;
+        rpg_patrol_lastsend = 0;
+    }
+    static void rpg_patroltick()
+    {
+        if(!rpg::mapactive(smapname) || rpg::bgmap(smapname)) return;
+        int now = totalmillis;
+        float dt = rpg_patrol_lasttick ? (now - rpg_patrol_lasttick) / 1000.0f : 0.0f;
+        rpg_patrol_lasttick = now;
+        if(dt < 0) dt = 0; else if(dt > 0.25f) dt = 0.25f; // hitch clamp
+        bool sendnow = now - rpg_patrol_lastsend >= 200;
+        if(sendnow) rpg_patrol_lastsend = now;
+        loopi(rpg::npccount())
+        {
+            const rpg::npcdef *nd = rpg::npcat(i);
+            if(!nd || nd->npatrol < 2) continue;
+            rpg_patrolstate &ps = rpg_patrols[i];
+            if(!ps.init)
+            {
+                ps.init = true;
+                ps.x = nd->patrol[0][0]; ps.y = nd->patrol[0][1]; ps.z = nd->patrol[0][2];
+                ps.yaw = nd->yaw; ps.target = 1 % nd->npatrol;
+                ps.pauseuntil = now + 2000; ps.moving = false;
+                conoutf("rpg: patrol: '%s' starts loop of %d points at %.0f %.0f", nd->id, nd->npatrol, ps.x, ps.y);
+            }
+            // Talk hold: any open session with this NPC stops him and
+            // turns him to the talker (nearest session wins).
+            clientinfo *talker = NULL;
+            rpg_talksinit();
+            loopj(MAXTALKSESSIONS)
+            {
+                if(rpg_talks[j].clientnum < 0 || rpg_talks[j].npcid != i) continue;
+                loopvk(clients) if(clients[k]->clientnum == rpg_talks[j].clientnum) { talker = clients[k]; break; }
+                if(talker) break;
+            }
+            if(talker)
+            {
+                ps.moving = false;
+                ps.yaw = -atan2(talker->state.o.x - ps.x, talker->state.o.y - ps.y) / RAD;
+                ps.pauseuntil = now + 1000; // brief stand after chat closes
+            }
+            else if(now < ps.pauseuntil)
+            {
+                ps.moving = false;
+            }
+            else if(dt > 0)
+            {
+                float tx = nd->patrol[ps.target][0], ty = nd->patrol[ps.target][1], tz = nd->patrol[ps.target][2];
+                float dx = tx - ps.x, dy = ty - ps.y, dz = tz - ps.z;
+                float dist = sqrtf(dx*dx + dy*dy);
+                float speed = nd->patrolspeed > 0 ? nd->patrolspeed : 32.0f;
+                float step = speed * dt;
+                if(dist <= max(step, 1.0f))
+                {
+                    ps.x = tx; ps.y = ty; ps.z = tz; ps.moving = false;
+                    ps.target = (ps.target + 1) % nd->npatrol;
+                    ps.pauseuntil = now + int((nd->patrolpause > 0 ? nd->patrolpause : 0.0f) * 1000.0f);
+                }
+                else
+                {
+                    ps.x += dx / dist * step;
+                    ps.y += dy / dist * step;
+                    ps.z += dz * (step / dist);
+                    ps.yaw = -atan2(dx, dy) / RAD;
+                    ps.moving = true;
+                }
+            }
+            rpg::npcsetlive(i, ps.x, ps.y, ps.z, ps.yaw, ps.moving, true);
+            if(sendnow)
+                sendf(-1, 1, "ri7", N_RPG_NPCPOS, i,
+                      int(ps.x * DMF), int(ps.y * DMF), int(ps.z * DMF),
+                      int(ps.yaw * DMF), ps.moving ? 1 : 0);
+        }
     }
 
     // --- RPG: Party + safety v1 (Oct 19, additive) ---
@@ -9765,6 +9872,7 @@ namespace server
         rpg_aoetick(); // lands delayed bursts, ticks lingering zones; no-op when empty
         // --- Battlegrounds (v0.1.40): queue + start-countdown tick ---
         bg_tick();
+        rpg_patroltick(); // NPC patrol (Dec 16): town knight loop, talk-hold
 #ifdef STANDALONE
         rpg_gm_tick(); // GM bridge: dedicated server only. Client embeds a local
                        // server; ticking there retries 127.0.0.1 on the player's
