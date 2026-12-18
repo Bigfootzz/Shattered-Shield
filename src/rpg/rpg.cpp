@@ -840,9 +840,15 @@ namespace rpg
             }
             int bowid = finditem("wooden_bow");
             int staffid = finditem("wooden_staff");
+            int swordid = finditem("warrior_sword");
+            // Class restrictions hold from level 1 (Ed, Dec 17 2026):
+            // Ranger bow, Magi staff, Warrior sword. The uncategorized
+            // puglin stick is only the fallback if a class weapon item
+            // is missing from the item table.
             const char *starter = (!strcmp(arch, "Ranger") && bowid >= 0)
                 ? "wooden_bow" : (!strcmp(arch, "Magi") && staffid >= 0)
-                ? "wooden_staff" : "puglin_stick";
+                ? "wooden_staff" : (!strcmp(arch, "Warrior") && swordid >= 0)
+                ? "warrior_sword" : "puglin_stick";
             additem(name, starter, 1);
             equipitem(name, starter);
             // Magi also start with the Liber Umbrarum in the off-hand
@@ -933,6 +939,24 @@ namespace rpg
                     additem(name, "pvp_warrior_shield", 1);
                     if(equipitem(name, "pvp_warrior_shield"))
                         conoutf("rpg: '%s' (Warrior) issued an Iron Buckler", name);
+                }
+            }
+            // Warrior Sword migration (Dec 17 2026, class restrictions):
+            // Warriors created before the sword starter kit hold the
+            // uncategorized puglin stick. Grant + equip the Warrior
+            // Sword only when the main hand is empty or still that
+            // stick, so a Warrior who already earned a mace/sword is
+            // never downgraded. Nothing is removed (equip swaps the
+            // stick back into the pack).
+            if(!strcmp(march, "Warrior") &&
+               finditem("warrior_sword") >= 0 && itemcount(name, "warrior_sword") <= 0)
+            {
+                int mainhand = equippeditem(name, SLOT_MAINHAND);
+                if(mainhand < 0 || !strcmp(item(mainhand).id, "puglin_stick"))
+                {
+                    additem(name, "warrior_sword", 1);
+                    if(equipitem(name, "warrior_sword"))
+                        conoutf("rpg: '%s' (Warrior) issued a Warrior Sword", name);
                 }
             }
         }

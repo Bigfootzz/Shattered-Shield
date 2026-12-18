@@ -5096,8 +5096,8 @@ namespace server
                 // Class weapon in hand (onconnect's starter kit derives
                 // from the bot's model, not its archetype, so it would
                 // leave every bot on the puglin stick): Ranger gets the
-                // wooden bow, Magi the wooden staff, Warrior keeps the
-                // stick. A refused equip is logged (it used to fail
+                // wooden bow, Magi the wooden staff, Warrior the sword
+                // (starter kit). A refused equip is logged (it used to fail
                 // silently, which is how the wrong weapons went unnoticed).
                 if(!strcmp(botarch, "Ranger") && rpg::additem(name, "wooden_bow", 1))
                 {

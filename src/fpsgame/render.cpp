@@ -540,7 +540,11 @@ namespace game
             // must never vanish. loadmodel is the same cached load
             // renderclient does below; NULL also falls back.
             const char *weapontag = "tag_weapon";
-            if(rpgvwep && rpgvwep[0])
+            // Applies to the model-default vwep too (Dec 17 2026):
+            // an unequipped Human Warrior default sword hung in the
+            // left (bow) hand and an Elf Ranger default bow would
+            // sit in the draw hand without this.
+            if(vweppath && vweppath[0])
             {
                 const char *wanttag = strstr(vweppath, "/bow/") ? "tag_bowhand" : "tag_mainhand";
                 model *bodymdl = mdlname ? loadmodel(mdlname) : NULL;
