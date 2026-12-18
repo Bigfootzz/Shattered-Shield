@@ -2109,19 +2109,27 @@ struct skelmodel : animmodel
     {
     }
 
-    // LINK_SKIN: same bone structure (same count, names and parents, in
-    // order) but a different skeleton object. The attach gets its own
-    // skeleton (own interp mapping, never disturbed by the parent) and a
-    // copy of the parent's animation frames, so it interpolates the same
-    // pose instead of sharing the skeleton pointer (LINK_REUSE).
-    static bool sameskeleton(skeleton *a, skeleton *b)
+    // LINK_SKIN: the attach skeleton is an exact joint prefix of the body
+    // skeleton (attach numbones > 0 and <= body numbones, first N bone
+    // names and parents equal, in order) but a different skeleton object.
+    // Skinned armor IQMs are exported without the body's trailing tag
+    // joints (e.g. elf armor 66 joints vs elf body 67, dwarf plate torso
+    // 160 vs dwarf body 161), so exact-count equality wrongly fell back to
+    // LINK_TAG and the armor rode a single tag instead of skinning. The
+    // attach gets its own skeleton (own interp mapping, never disturbed by
+    // the parent) and a copy of the parent's animation frames (see
+    // linkanimframes), so it interpolates the same pose instead of sharing
+    // the skeleton pointer (LINK_REUSE). A rigid 0-joint attach is not a
+    // prefix and stays LINK_TAG.
+    static bool sameskeleton(skeleton *body, skeleton *attach)
     {
-        if(!a || !b || a == b || a->numbones != b->numbones || !a->bones || !b->bones) return false;
-        loopi(a->numbones)
+        if(!body || !attach || body == attach || !body->bones || !attach->bones) return false;
+        if(attach->numbones <= 0 || attach->numbones > body->numbones) return false;
+        loopi(attach->numbones)
         {
-            if(!a->bones[i].name || !b->bones[i].name) return false;
-            if(strcmp(a->bones[i].name, b->bones[i].name)) return false;
-            if(a->bones[i].parent != b->bones[i].parent) return false;
+            if(!body->bones[i].name || !attach->bones[i].name) return false;
+            if(strcmp(body->bones[i].name, attach->bones[i].name)) return false;
+            if(body->bones[i].parent != attach->bones[i].parent) return false;
         }
         return true;
     }
@@ -2143,9 +2151,9 @@ struct skelmodel : animmodel
                 int pn = skel ? skel->numbones : -1, mn = mskel ? mskel->numbones : -1;
                 int firstbad = -1, pp = -1, mp = -1;
                 const char *pnm = "", *mnm = "";
-                if(skel && mskel && skel->bones && mskel->bones && pn == mn)
+                if(skel && mskel && skel->bones && mskel->bones && pn > 0 && mn > 0)
                 {
-                    loopi(pn)
+                    loopi(min(pn, mn))
                     {
                         if(!skel->bones[i].name || !mskel->bones[i].name || strcmp(skel->bones[i].name, mskel->bones[i].name) || skel->bones[i].parent != mskel->bones[i].parent)
                         {
@@ -2169,18 +2177,30 @@ struct skelmodel : animmodel
     {
         // Copy the parent model's animation frames into this model's own
         // skeleton, so it can interpolate the parent's pose with its own
-        // interp mapping. One-time: skipped once this skeleton has frames.
+        // interp mapping. Skipped once this skeleton holds at least as many
+        // frames as the parent (re-copied if the parent gains frames).
         skelmeshgroup *dstg = (skelmeshgroup *)parts[0]->meshes;
         skelmeshgroup *srcg = (skelmeshgroup *)parent->parts[0]->meshes;
         if(!dstg || !srcg) return;
         skeleton *dst = dstg->skel;
         skeleton *src = srcg->skel;
         if(!dst || !src || dst == src) return;
-        if(dst->numframes > 0 || !src->numframes || !src->framebones) return;
-        if(dst->numbones != src->numbones || !dst->bones || !src->bones) return;
+        if(!src->numframes || !src->framebones) return;
+        // Attach must be a joint prefix of the body (see sameskeleton);
+        // rigid 0-joint attaches never reach here (LINK_TAG).
+        if(!sameskeleton(src, dst)) return;
+        // One-time copy, re-done only if the body has since loaded more
+        // frames than the attach copy holds.
+        if(dst->framebones && dst->numframes >= src->numframes) return;
+        DELETEA(dst->framebones);
         dst->numframes = src->numframes;
-        dst->framebones = new dualquat[src->numframes * src->numbones];
-        memcpy(dst->framebones, src->framebones, src->numframes * src->numbones * sizeof(dualquat));
+        dst->framebones = new dualquat[src->numframes * dst->numbones];
+        // Strided copy: each body frame holds src->numbones dualquats;
+        // the attach frame keeps only its first dst->numbones of them.
+        loopi(src->numframes)
+            memcpy(&dst->framebones[i * dst->numbones],
+                   &src->framebones[i * src->numbones],
+                   dst->numbones * sizeof(dualquat));
     }
     
     bool skeletal() const { return true; }
