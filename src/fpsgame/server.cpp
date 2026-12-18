@@ -9041,12 +9041,12 @@ namespace server
         // A missing or unreadable file leaves the table empty, so lookups
         // return -1 (the callers already handle that by keeping the
         // current playermodel).
-        static char dirs[16][64];
+        static char dirs[32][64];
         static bool loaded = false;
         if(!loaded)
         {
             loaded = true;
-            loopi(16) dirs[i][0] = '\0';
+            loopi(32) dirs[i][0] = '\0';
             stream *f = openfile("data/game_fps.cfg", "r");
             if(f)
             {
@@ -9060,7 +9060,7 @@ namespace server
                     while(isdigit(*d)) d++;
                     if(*d != ' ' && *d != '\t' && *d != '=') continue;
                     int idx = atoi(p + 14);
-                    if(idx < 0 || idx >= 16) continue;
+                    if(idx < 0 || idx >= 32) continue;
                     const char *eq = strchr(p, '=');
                     if(!eq) continue;
                     const char *q1 = strchr(eq, '"');
@@ -9078,7 +9078,7 @@ namespace server
         }
         // Match the client's rpg_modelidx: stop at the first unregistered
         // index, so a gap in the file cannot resolve a later entry.
-        loopi(16)
+        loopi(32)
         {
             if(!dirs[i][0]) break;
             if(!strcmp(dirs[i], model)) return i;

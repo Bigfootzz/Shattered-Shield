@@ -2116,7 +2116,7 @@ namespace game
     static int rpg_modelidx(const char *modeldir)
     {
         if(!modeldir || !modeldir[0]) return -1;
-        for(int i = 0; i < 16; i++)
+        for(int i = 0; i < 32; i++)
         {
             defformatstring(an)("playermodeldir%d", i);
             const char *d = getalias(an);

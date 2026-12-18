@@ -1995,10 +1995,68 @@ namespace rpg
         return item(id).vwep; // NULL when the weapon has no model path
     }
 
+    // Race/class armor attach (Dec 17, Ed approved wiring): race gives
+    // the armor GEOMETRY (attach model fitted to the race body), class
+    // gives the masked-repaint TEXTURE set. Native combos keep the item
+    // attach unchanged. Cross combos (Elf Ranger/Warrior, Human
+    // Warrior/Magi, Dwarf Ranger/Magi) render the raceclass attach dir
+    // for the slot whenever an armor piece is equipped there, even a
+    // stats-only piece (Ranger tunic/pants/helm): the native-race item
+    // geometry does not fit the cross body. Human torso/legs/shoulder
+    // return NULL: no Kevin-rig geometry exists, the class-recolored
+    // painted body wrap carries those slots (combo iqm.cfg skin
+    // override), and hiding the body meshes would leave holes. Elf
+    // shoulder is NULL too (the elf torso attach carries its pauldron).
+    // Returns a static buffer; callers send it immediately per slot.
+    static const char *raceclassattach(const char *modeldir, int slot)
+    {
+        const char *combo = NULL;
+        bool dwarf = false, human = false;
+        if(!strcmp(modeldir, "ranger_male_elf") || !strcmp(modeldir, "ranger_female_elf")) combo = "elf-ranger";
+        else if(!strcmp(modeldir, "warrior_male_elf") || !strcmp(modeldir, "warrior_female_elf")) combo = "elf-warrior";
+        else if(!strcmp(modeldir, "warrior_male_human") || !strcmp(modeldir, "warrior_female_human")) { combo = "human-warrior"; human = true; }
+        else if(!strcmp(modeldir, "magi_male_human") || !strcmp(modeldir, "magi_female_human")) { combo = "human-magi"; human = true; }
+        else if(!strcmp(modeldir, "ranger_male_dwarf") || !strcmp(modeldir, "ranger_female_dwarf")) { combo = "dwarf-ranger"; dwarf = true; }
+        else if(!strcmp(modeldir, "magi_male_dwarf") || !strcmp(modeldir, "magi_female_dwarf")) { combo = "dwarf-magi"; dwarf = true; }
+        if(!combo) return NULL; // native or unknown: item attach as before
+        const char *sex = strstr(modeldir, "_female") ? "female" : "male";
+        const char *slotname = NULL;
+        switch(slot)
+        {
+            case SLOT_HEAD: slotname = "head"; break;
+            case SLOT_TORSO: if(human) return ""; slotname = "torso"; break;
+            case SLOT_LEGS: if(human) return ""; slotname = "legs"; break;
+            case SLOT_FEET: slotname = "feet"; break;
+            case SLOT_SHOULDER:
+                if(!dwarf) return "";
+                {
+                    static char shoulderpath[128];
+                    snprintf(shoulderpath, sizeof(shoulderpath),
+                        "playermodels/attachments/armor/raceclass/%s/shoulder/02", combo);
+                    return shoulderpath;
+                }
+            default: return NULL; // cape/offhand/etc: item attach as before
+        }
+        static char path[160];
+        snprintf(path, sizeof(path),
+            "playermodels/attachments/armor/raceclass/%s/%s/%s/%s",
+            combo, sex, slotname, dwarf ? "02" : "01");
+        return path;
+    }
+
     const char *equippedattach(const char *name, int slot)
     {
         int id = equippeditem(name, slot);
         if(id < 0) return NULL;
+        // Race/class cross combos: race geometry + class texture set.
+        {
+            char modeldir[64]; modeldir[0] = '\0';
+            if(charmodel(name, modeldir, sizeof(modeldir)) && modeldir[0])
+            {
+                const char *rc = raceclassattach(modeldir, slot);
+                if(rc) return rc[0] ? rc : NULL;
+            }
+        }
         // Enhanced variants share their base item's attach model: an
         // enhanced piece carries no ss_item_attach of its own.
         const itemdef *def = &item(id);

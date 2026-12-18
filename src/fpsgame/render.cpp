@@ -224,6 +224,38 @@ namespace game
             // the built-in body quiver mesh, no attach to preload.
             preloadmodel("playermodels/attachments/quiver/elf");
             preloadmodel("playermodels/attachments/quiver/dwarf");
+            // Race/class armor attaches (Dec 17, Ed approved wiring):
+            // cross-combo armor paths come from rpg::equippedattach,
+            // not item ss_item_attach lines, so the data-driven loop
+            // below never queues them. Preload all six combos (both
+            // sexes) like the quivers: another player's armor must not
+            // load synchronously on first sight in the shared world.
+            {
+                static const char *rccombos[6] = { "elf-ranger", "elf-warrior",
+                    "human-warrior", "human-magi", "dwarf-ranger", "dwarf-magi" };
+                loopi(6) loopj(2)
+                {
+                    const char *sex = j ? "female" : "male";
+                    bool dwarf = i >= 4, human = i == 2 || i == 3;
+                    const char *variant = dwarf ? "02" : "01";
+                    string rcpath;
+                    formatstring(rcpath)("playermodels/attachments/armor/raceclass/%s/%s/head/%s", rccombos[i], sex, variant);
+                    preloadmodel(rcpath);
+                    if(!human)
+                    {
+                        formatstring(rcpath)("playermodels/attachments/armor/raceclass/%s/%s/torso/%s", rccombos[i], sex, variant);
+                        preloadmodel(rcpath);
+                        formatstring(rcpath)("playermodels/attachments/armor/raceclass/%s/%s/legs/%s", rccombos[i], sex, variant);
+                        preloadmodel(rcpath);
+                    }
+                    formatstring(rcpath)("playermodels/attachments/armor/raceclass/%s/%s/feet/%s_l", rccombos[i], sex, variant);
+                    preloadmodel(rcpath);
+                    formatstring(rcpath)("playermodels/attachments/armor/raceclass/%s/%s/feet/%s_r", rccombos[i], sex, variant);
+                    preloadmodel(rcpath);
+                }
+                preloadmodel("playermodels/attachments/armor/raceclass/dwarf-ranger/shoulder/02");
+                preloadmodel("playermodels/attachments/armor/raceclass/dwarf-magi/shoulder/02");
+            }
             loopi(rpg::itemcount())
             {
                 const rpg::itemdef &def = rpg::item(i);
