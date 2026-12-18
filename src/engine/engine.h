@@ -534,6 +534,14 @@ extern void pushevent(const SDL_Event &e);
 extern bool interceptkey(int sym);
 
 extern float loadprogress;
+// Overall loading-screen progress (Dec 17, Ed): load_world() declares
+// weighted stages with loadprogressstage(); renderprogress() maps each
+// stage's own 0..1 fraction into that stage's slice of the whole load,
+// so the bar only ever moves forward and the percent means "how much
+// of the load is done", not "how far through this one queue".
+extern void loadprogressbegin();
+extern void loadprogressstage(float base, float span);
+extern void loadprogressdone();
 extern void renderbackground(const char *caption = NULL, Texture *mapshot = NULL, Texture *bgshot = NULL, const char *mapname = NULL, const char *mapinfo = NULL, bool restore = false, bool force = false);
 extern void renderprogress(float bar, const char *text, GLuint tex = 0, bool background = false);
 

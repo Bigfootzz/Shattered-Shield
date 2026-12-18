@@ -545,7 +545,9 @@ void flushpreloadedmodels(bool msg)
     }
     loopv(preloadmodels)
     {
-        loadprogress = float(i+1)/preloadmodels.length();
+        // Fraction BEFORE model i loads, not after: the bar must not
+        // claim a model is done while it is still loading.
+        loadprogress = float(i)/preloadmodels.length();
         int pt0 = SDL_GetTicks(); // boot-perf instrumentation (Oct 21)
         // DIAG .85: flush each step so a crash during a model load or
         // mesh preload leaves the model name and stage in stdout.txt.
@@ -587,7 +589,7 @@ void preloadusedmapmodels(bool msg, bool bih)
     }
     loopv(mapmodels)
     {
-        loadprogress = float(i+1)/mapmodels.length();
+        loadprogress = float(i)/mapmodels.length();
         int mmindex = mapmodels[i];
         mapmodelinfo *mmi = getmminfo(mmindex);
         if(!mmi) { if(msg) conoutf(CON_WARN, "could not find map model: %d", mmindex); }

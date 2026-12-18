@@ -1040,8 +1040,14 @@ bool load_world(const char *mname, const char *cname)        // still supports a
 
     resetmap();
 
+    // Overall loading bar (Dec 17, Ed): weighted stages across the
+    // whole load. Model preload dominates a cold load, so it owns
+    // most of the bar; map file/octree/lightmaps are quick. Cached
+    // stages (warm session) simply jump their slice.
+    loadprogressbegin();
     Texture *mapshot = textureload(picname, 3, true, false), *bgshot = textureload(bgname, 3, true, false);
     renderbackground("loading...", mapshot, bgshot, mname, game::getmapinfo());
+    loadprogressstage(0.00f, 0.04f);   // vars/entities/slots/octree/validate
 
     setvar("mapversion", hdr.version, true, false);
 
@@ -1230,6 +1236,7 @@ bool load_world(const char *mname, const char *cname)        // still supports a
 
     if(!failed)
     {
+        loadprogressstage(0.04f, 0.08f);   // lightmaps
         if(hdr.version >= 7) loopi(hdr.lightmaps)
         {
             renderprogress(i/(float)hdr.lightmaps, "loading lightmaps...");
@@ -1262,6 +1269,7 @@ bool load_world(const char *mname, const char *cname)        // still supports a
 
     clearmainmenu();
 
+    loadprogressstage(0.12f, 0.03f);   // map cfg
     identflags |= IDF_OVERRIDDEN;
     execfile("data/default_map_settings.cfg", false);
     execfile(cfgname, false);
@@ -1273,17 +1281,21 @@ bool load_world(const char *mname, const char *cname)        // still supports a
     extern void fixrotatedlightmaps();
     if(hdr.version <= 31) fixrotatedlightmaps();
 
+    loadprogressstage(0.15f, 0.20f);   // mapmodels
     preloadusedmapmodels(true);
     RPGPROF("mapmodels preload");
 
     game::preload();
     RPGPROF("game preload (queue)");
+    loadprogressstage(0.35f, 0.53f);   // player/NPC/monster/armor models
     flushpreloadedmodels();
     RPGPROF("model decode + GPU upload");
 
+    loadprogressstage(0.88f, 0.03f);   // map sounds
     preloadmapsounds();
     RPGPROF("map sounds");
 
+    loadprogressstage(0.91f, 0.06f);   // entities + lights + geometry
     entitiesinoctanodes();
     attachentities();
     initlights();
@@ -1294,8 +1306,10 @@ bool load_world(const char *mname, const char *cname)        // still supports a
 
     if(maptitle[0] && strcmp(maptitle, "Untitled Map by Unknown")) conoutf(CON_ECHO, "%s", maptitle);
 
+    loadprogressstage(0.97f, 0.03f);   // startmap + minimap
     startmap(cname ? cname : mname);
     RPGPROF("startmap (incl drawminimap)");
+    loadprogressdone();
 
 #undef RPGPROF
     return true;

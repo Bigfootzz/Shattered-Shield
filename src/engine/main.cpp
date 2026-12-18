@@ -309,6 +309,45 @@ void renderbackground(const char *caption, Texture *mapshot, Texture *bgshot, co
 
 float loadprogress = 0;
 
+// Overall loading-screen progress state (Dec 17, Ed). While a staged
+// load is active (load_world), each renderprogress() call's bar value
+// is the fraction through the CURRENT stage; it is mapped into that
+// stage's slice of the whole load and clamped monotonic, so the bar
+// never resets or runs backwards between queues (mapmodels, then
+// player models, then geometry...). Outside a staged load (boot
+// "initializing..."), fractions are still clamped monotonic and a
+// bar of 0 keeps the indeterminate sweep.
+static bool loadstaged = false;
+static float loadstagebase = 0, loadstagespan = 1, loadoverall = 0;
+
+void loadprogressbegin()
+{
+    loadstaged = true;
+    loadstagebase = 0;
+    loadstagespan = 1;
+    loadoverall = 0;
+}
+
+void loadprogressstage(float base, float span)
+{
+    loadstaged = true;
+    loadstagebase = clamp(base, 0.0f, 1.0f);
+    loadstagespan = clamp(span, 0.0f, 1.0f - loadstagebase);
+    if(loadstagebase > loadoverall) loadoverall = loadstagebase;
+    // Paint the new stage immediately: some stages (parallel texture
+    // pre-decode) run a while before their first per-item progress
+    // call, and the bar should already sit at the stage's start.
+    renderprogress(0, "");
+}
+
+void loadprogressdone()
+{
+    loadoverall = 1;
+    renderprogress(1, "");
+    loadstaged = false;
+    loadoverall = 0;
+}
+
 void renderprogress(float bar, const char *text, GLuint tex, bool background)   // also used during loading
 {
     if(!inbetweenframes || envmapping) return;
@@ -382,7 +421,11 @@ void renderprogress(float bar, const char *text, GLuint tex, bool background)   
             float y0 = 0.30f*h;
             float bh = (0.085f + 0.02f + 0.05f + 0.015f + 0.035f)*m + 0.06f*m;
             // Dark plate behind the text for legibility over the art.
+            // Untextured quads MUST run under notextureshader (see bar
+            // below): under defaultshader they sample the stale bound
+            // texture and render invisible.
             glDisable(GL_TEXTURE_2D);
+            notextureshader->set();
             glEnable(GL_BLEND);
             glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
             glColor4f(0.f, 0.f, 0.f, 0.55f);
@@ -391,6 +434,7 @@ void renderprogress(float bar, const char *text, GLuint tex, bool background)   
             glVertex2f(0.5f*(w + bw), y0 + bh); glVertex2f(0.5f*(w - bw), y0 + bh);
             glEnd();
             glEnable(GL_TEXTURE_2D);
+            defaultshader->set();
             // Map display name (gold), mode (white), flavor (light gray).
             float y = y0;
             glPushMatrix(); glTranslatef(0.5f*(w - wMap), y, 0); glScalef(tszMap, tszMap, 1); draw_text(bgmap, 0, 0, 250, 179, 66, 255); glPopMatrix();
@@ -401,12 +445,48 @@ void renderprogress(float bar, const char *text, GLuint tex, bool background)   
         }
     }
 
-    float fh = 0.075f*min(w, h), fw = fh*10,
+    // Dec 17 (Ed): on the loading screen the bar is the status. The
+    // per-file text that used to scroll under it (every character
+    // model, texture and sound path) is gone - filenames are noise to
+    // a player - replaced by the overall percent. In-game progress
+    // calls (editor lightmaps, shaders) keep their text: there it is
+    // diagnostic information the user asked for.
+    bool loadingscreen = !renderedframe;
+    float displaybar = bar;
+    bool determinate = bar > 0;
+    if(loadingscreen)
+    {
+        if(loadstaged)
+        {
+            float mapped = loadstagebase + loadstagespan*clamp(bar, 0.0f, 1.0f);
+            if(mapped > loadoverall) loadoverall = mapped;
+            displaybar = loadoverall;
+            determinate = true;
+        }
+        else if(bar > 0)
+        {
+            if(bar > loadoverall) loadoverall = clamp(bar, 0.0f, 1.0f);
+            displaybar = loadoverall;
+        }
+    }
+    // Loading screen: a slim steel bar centered under the "loading..."
+    // caption (caption bottom sits near h-0.1225*min, bar top at
+    // h-0.105*min, percent below the bar, tip above the caption - no
+    // overlaps at any aspect). In-game: the old chunky top-right bar.
+    float fh = loadingscreen ? 0.030f*min(w, h) : 0.075f*min(w, h),
+          fw = loadingscreen ? 0.68f*min(w, h) : fh*10,
           fx = renderedframe ? w - fw - fh/4 : 0.5f*(w - fw),
-          fy = renderedframe ? fh/4 : h - fh*1.5f;
+          fy = renderedframe ? fh/4 : h - 0.105f*min(w, h);
     // Shattered Shield loading bar (ITEM 5, Oct 19): procedural silver/stone
     // track with gold fill. No textures, no zombie art. Revelade keeps its own.
+    // Dec 17 root-cause fix: these untextured quads MUST run under
+    // notextureshader. Under defaultshader they sample whatever texture
+    // was last bound (the font atlas, mostly transparent) and render
+    // invisible - which is why Ed kept reporting no visible bar
+    // (Nov 18, and again Dec 17) even though the bar code drew every
+    // load. Same trap documented in 3dgui.cpp's framed buttons.
     glDisable(GL_TEXTURE_2D);
+    notextureshader->set();
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     // outer border (dark stone)
@@ -415,41 +495,72 @@ void renderprogress(float bar, const char *text, GLuint tex, bool background)   
     glVertex2f(fx - 2, fy - 2); glVertex2f(fx + fw + 2, fy - 2);
     glVertex2f(fx + fw + 2, fy + fh + 2); glVertex2f(fx - 2, fy + fh + 2);
     glEnd();
-    // track (silver stone)
+    // track frame (silver stone)
     glColor4f(0.52f, 0.54f, 0.58f, 0.95f);
     glBegin(GL_QUADS);
     glVertex2f(fx, fy); glVertex2f(fx + fw, fy);
     glVertex2f(fx + fw, fy + fh); glVertex2f(fx, fy + fh);
     glEnd();
-    // inner highlight line (top edge of track)
+    // inner highlight line (top edge of frame)
     glColor4f(0.72f, 0.74f, 0.78f, 0.9f);
     glBegin(GL_QUADS);
     glVertex2f(fx + 1, fy + 1); glVertex2f(fx + fw - 1, fy + 1);
     glVertex2f(fx + fw - 1, fy + 3); glVertex2f(fx + 1, fy + 3);
     glEnd();
-
-    // gold fill (ember-gold), inset within the track
+    // dark inner track, so the gold fill reads against it at a glance
     float bh = fh - 8, by = fy + 4;
     float bx = fx + 4, bw = fw - 8;
-    // Nov 18 (.141, Note 227): the per-file loading text is drawn UNDER
-    // the bar again (CLEANUP item 3 had removed it, so a slow load showed
-    // only a bare bar and read as a hang). Clean and simple: one short
-    // status line, light gray, centered under the bar - what is loading
-    // right now ("loading textures...", "remipping...", ...). Ed: "Something
-    // clean and not crazy."
-    if(text && text[0])
+    glColor4f(0.10f, 0.10f, 0.12f, 0.95f);
+    glBegin(GL_QUADS);
+    glVertex2f(bx, by); glVertex2f(bx + bw, by);
+    glVertex2f(bx + bw, by + bh); glVertex2f(bx, by + bh);
+    glEnd();
+    // Under the bar: on the loading screen, the overall percent
+    // (Dec 17, Ed - the scrolling filenames that used to sit here are
+    // turned off). In-game, the caller's status text, centered on
+    // the bar itself rather than the screen.
     {
-        glEnable(GL_TEXTURE_2D);
-        int tw = text_width(text);
-        float tsz = 0.028f*min(w, h)/FONTH;
-        float tx = 0.5f*(w - tw*tsz);
-        float ty = fy + fh + 0.012f*min(w, h);
-        glPushMatrix();
-        glTranslatef(tx, ty, 0);
-        glScalef(tsz, tsz, 1);
-        draw_text(text, 0, 0, 200, 200, 200, 255);
-        glPopMatrix();
-        glDisable(GL_TEXTURE_2D);
+        char pctbuf[16];
+        const char *under = NULL;
+        if(loadingscreen)
+        {
+            if(determinate)
+            {
+                formatstring(pctbuf)("%d%%", int(displaybar*100 + 0.5f));
+                under = pctbuf;
+            }
+        }
+        else if(text && text[0]) under = text;
+        if(under)
+        {
+            int tw = text_width(under);
+            float tsz = (loadingscreen ? 0.034f : 0.028f)*min(w, h)/FONTH;
+            float tx = fx + 0.5f*(fw - tw*tsz);
+            float ty = fy + fh + 0.012f*min(w, h);
+            if(loadingscreen)
+            {
+                // Dark plate behind the percent: the load art is busy
+                // rubble at this height and bare gold text washed out
+                // in the Dec 17 proof screenshot.
+                float pw = tw*tsz + 0.02f*min(w, h), ph = 0.034f*min(w, h) + 6;
+                glColor4f(0.f, 0.f, 0.f, 0.55f);
+                glBegin(GL_QUADS);
+                glVertex2f(tx - pw*0.5f + tw*tsz*0.5f, ty - 3);
+                glVertex2f(tx + pw*0.5f + tw*tsz*0.5f, ty - 3);
+                glVertex2f(tx + pw*0.5f + tw*tsz*0.5f, ty - 3 + ph);
+                glVertex2f(tx - pw*0.5f + tw*tsz*0.5f, ty - 3 + ph);
+                glEnd();
+            }
+            glEnable(GL_TEXTURE_2D);
+            defaultshader->set();
+            glPushMatrix();
+            glTranslatef(tx, ty, 0);
+            glScalef(tsz, tsz, 1);
+            if(loadingscreen) draw_text(under, 0, 0, 255, 232, 185, 255);
+            else draw_text(under, 0, 0, 200, 200, 200, 255);
+            glPopMatrix();
+            glDisable(GL_TEXTURE_2D);
+        }
     }
     // (drag-and-drop step 8): load-screen tip, drawn above the caption.
     // The design said "under the progress bar", but the status line
@@ -489,24 +600,44 @@ void renderprogress(float bar, const char *text, GLuint tex, bool background)   
         if(loadtip[0])
         {
             defformatstring(tipline)("Tip: %s", loadtip);
-            glEnable(GL_TEXTURE_2D);
-            float ttsz = 0.028f*min(w, h)/FONTH;
+            // Dec 17 (Ed): tip font was hard to read - small light-gray
+            // text straight over the busy load art. Bigger (0.034),
+            // pale warm white, on a dark plate like the percent below
+            // the bar, so it reads at a glance at any resolution.
+            float ttsz = 0.034f*min(w, h)/FONTH;
             int ttw = text_width(tipline);
-            if(ttw*ttsz > 0.9f*w) ttsz *= 0.9f*w/float(ttw*ttsz);
+            if(ttw*ttsz > 0.88f*w) ttsz *= 0.88f*w/float(ttw*ttsz);
             float ttx = 0.5f*(w - ttw*ttsz);
             // Caption top edge, same formula as renderbackground:
             // ty = h - 0.075*1.5*min - 1.25*FONTH*captsz.
             float captsz = 0.04f*min(w, h)/FONTH;
             float capty = h - 0.075f*1.5f*min(w, h) - 1.25f*FONTH*captsz;
-            float tty = capty - 0.012f*min(w, h) - 0.028f*min(w, h);
+            float tty = capty - 0.014f*min(w, h) - 0.034f*min(w, h);
+            // Dark plate behind the tip (notextureshader, same trap as
+            // the bar quads: defaultshader would sample the font atlas
+            // and the plate would render invisible).
+            float tpadx = 0.018f*min(w, h), tpady = 0.008f*min(w, h);
+            glDisable(GL_TEXTURE_2D);
+            notextureshader->set();
+            glColor4f(0.f, 0.f, 0.f, 0.68f);
+            glBegin(GL_QUADS);
+            glVertex2f(ttx - tpadx, tty - tpady);
+            glVertex2f(ttx + ttw*ttsz + tpadx, tty - tpady);
+            glVertex2f(ttx + ttw*ttsz + tpadx, tty + 0.034f*min(w, h) + tpady);
+            glVertex2f(ttx - tpadx, tty + 0.034f*min(w, h) + tpady);
+            glEnd();
+            glEnable(GL_TEXTURE_2D);
+            defaultshader->set();
             glPushMatrix();
             glTranslatef(ttx, tty, 0);
             glScalef(ttsz, ttsz, 1);
-            draw_text(tipline, 0, 0, 200, 200, 200, 255);
+            draw_text(tipline, 0, 0, 255, 240, 210, 255);
             glPopMatrix();
             glDisable(GL_TEXTURE_2D);
         }
     }
+    glDisable(GL_TEXTURE_2D);
+    notextureshader->set();
     // Nov 18 (.142, Note 233): Ed sees NO loading bar. The gold fill
     // above only drew when bar > 0, but most load steps are indeterminate
     // (renderprogress(0, ...): 'computing normals...', 'clearing
@@ -515,9 +646,9 @@ void renderprogress(float bar, const char *text, GLuint tex, bool background)   
     // indeterminate sweep: a gold segment that glides back and forth
     // (2s cycle on totalmillis), so the bar visibly works even when no
     // step reports a fraction. Determinate steps (bar > 0) still fill.
-    if(bar > 0)
+    if(determinate)
     {
-        float fillw = bw * (bar > 1 ? 1 : bar);
+        float fillw = bw * clamp(displaybar, 0.0f, 1.0f);
         glColor4f(0.98f, 0.70f, 0.26f, 1.0f);
         glBegin(GL_QUADS);
         glVertex2f(bx, by); glVertex2f(bx + fillw, by);
@@ -528,6 +659,15 @@ void renderprogress(float bar, const char *text, GLuint tex, bool background)   
         glVertex2f(bx, by); glVertex2f(bx + fillw, by);
         glVertex2f(bx + fillw, by + 2); glVertex2f(bx, by + 2);
         glEnd();
+        // bright leading edge, so small movements stay visible
+        if(fillw > 3 && displaybar < 1)
+        {
+            glColor4f(1.0f, 0.92f, 0.65f, 1.0f);
+            glBegin(GL_QUADS);
+            glVertex2f(bx + fillw - 3, by); glVertex2f(bx + fillw, by);
+            glVertex2f(bx + fillw, by + bh); glVertex2f(bx + fillw - 3, by + bh);
+            glEnd();
+        }
     }
     else
     {
@@ -550,7 +690,7 @@ void renderprogress(float bar, const char *text, GLuint tex, bool background)   
 
     glDisable(GL_BLEND);
     glEnable(GL_TEXTURE_2D);
-
+    defaultshader->set();
 
     glDisable(GL_TEXTURE_2D);
 
@@ -561,8 +701,22 @@ void renderprogress(float bar, const char *text, GLuint tex, bool background)   
     swapbuffers(false);
 }
 
-// TEST-ONLY: show the loading bar for screenshots
-static float testloadbar_val = -1;
+// TEST-ONLY: show the loading screen at a given overall percent for
+// screenshots (testloadbar 62). Goes through the real staged-progress
+// path and deliberately passes a model filename as the status text,
+// proving filenames no longer reach the loading screen.
+void testloadbar(float *pct)
+{
+    float overall = clamp(*pct/100.0f, 0.0f, 1.0f);
+    loadprogressbegin();
+    renderbackground("loading...", NULL, NULL, "rpg_01", NULL);
+    loadprogressstage(0.0f, 1.0f);
+    renderprogress(overall,
+                   "packages/models/playermodels/warrior_male/char.iqm");
+    loadstaged = false;
+    loadoverall = 0;
+}
+COMMAND(testloadbar, "f");
 
 
 
