@@ -1650,27 +1650,39 @@ namespace rpg
         return *raw == '\0' || *raw == '_';
     }
 
-    static bool classfor(const char *name, char *out, int max)
+    // Class from one raw string (archetype or model dir) by PREFIX,
+    // case-insensitive. NOTE 129 (.131): the old code stripped only
+    // the LAST "_" suffix, so an outfit model dir
+    // (warrior_female_ranger, ranger_female, etc.) reduced to
+    // "warrior_female" / "ranger_female" — which matches no class, so
+    // classfor failed and the character saw the wrong shop (or no
+    // class shop at all). Every model dir starts with its class base
+    // name (warrior_*, ranger_*, wizard_*, sorceress_*), and a clean
+    // archetype ("Warrior") is just the prefix with nothing after it.
+    static bool classfromraw(const char *raw, char *out, int max)
     {
-        if(out && max > 0) out[0] = '\0';
-        if(!name || !name[0] || !out || max <= 0) return false;
-        char raw[64]; raw[0] = '\0';
-        if((!chararchetype(name, raw, sizeof(raw)) || !raw[0]) &&
-           (!charmodel(name, raw, sizeof(raw)) || !raw[0])) return false;
-        // NOTE 129 (.131): the old code stripped only the LAST "_" suffix,
-        // so an outfit model dir (warrior_female_ranger, ranger_female,
-        // etc.) reduced to "warrior_female" / "ranger_female" — which
-        // matches no class, so classfor failed and the character saw the
-        // wrong shop (or no class shop at all). The vendor setup must be
-        // the same for ALL characters, so derive the class from the PREFIX
-        // instead: every model dir starts with its class base name
-        // (warrior_*, ranger_*, wizard_*, sorceress_*), and a clean
-        // archetype ("Warrior") is just the prefix with nothing after it.
+        if(!raw || !raw[0]) return false;
         if(classprefix(raw, "ranger")) copystring(out, "Ranger", max);
         else if(classprefix(raw, "warrior")) copystring(out, "Warrior", max);
         else if(classprefix(raw, "magi") || classprefix(raw, "wizard") || classprefix(raw, "sorceress")) copystring(out, "Magi", max);
         else return false;
         return true;
+    }
+
+    static bool classfor(const char *name, char *out, int max)
+    {
+        if(out && max > 0) out[0] = '\0';
+        if(!name || !name[0] || !out || max <= 0) return false;
+        // Archetype first, but an UNRECOGNIZED archetype (not just an
+        // empty one) falls through to the model dir (Dec 18 2026): a
+        // stored value that matches no class used to block the model
+        // fallback entirely and the character saw no class shop.
+        char raw[64]; raw[0] = '\0';
+        if(chararchetype(name, raw, sizeof(raw)) && classfromraw(raw, out, max)) return true;
+        raw[0] = '\0';
+        if(charmodel(name, raw, sizeof(raw)) && classfromraw(raw, out, max)) return true;
+        out[0] = '\0';
+        return false;
     }
 
     // Public accessor for the static classfor above (Oct 31, PvP shop):
@@ -4536,6 +4548,32 @@ namespace rpg
             sqlite3_bind_text(st, 2, archetype ? archetype : "", -1, SQLITE_TRANSIENT);
             sqlite3_bind_text(st, 3, model ? model : "", -1, SQLITE_TRANSIENT);
             sqlite3_bind_int64(st, 4, (sqlite3_int64)time(NULL));
+            ok = sqlite3_step(st) == SQLITE_DONE;
+            sqlite3_finalize(st);
+        }
+        sqlite3_close(cdb);
+        return ok;
+    }
+    // Server-list mirror (Dec 18 2026, see rpg.h): upsert ONLY
+    // archetype/appearance, no 3-row cap. Insert defaults fill the
+    // rest (level 1, copper 0: display/cache row only, the server
+    // row is the authority for progress and currency).
+    bool charmirror(const char *name, const char *archetype, const char *model)
+    {
+        if(!name || !name[0] || strlen(name) > 32) return false;
+        sqlite3 *cdb = chardb_open();
+        if(!cdb) return false;
+        bool ok = false;
+        sqlite3_stmt *st = NULL;
+        if(sqlite3_prepare_v2(cdb, "INSERT INTO characters(name, archetype, appearance) VALUES(?1, ?2, ?3) "
+                                   "ON CONFLICT(name) DO UPDATE SET "
+                                   "archetype=CASE WHEN excluded.archetype<>'' THEN excluded.archetype ELSE characters.archetype END, "
+                                   "appearance=CASE WHEN excluded.appearance<>'' THEN excluded.appearance ELSE characters.appearance END",
+                              -1, &st, NULL) == SQLITE_OK)
+        {
+            sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(st, 2, archetype ? archetype : "", -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(st, 3, model ? model : "", -1, SQLITE_TRANSIENT);
             ok = sqlite3_step(st) == SQLITE_DONE;
             sqlite3_finalize(st);
         }

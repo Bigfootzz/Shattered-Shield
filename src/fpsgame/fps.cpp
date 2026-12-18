@@ -2733,6 +2733,15 @@ namespace game
             copystring(rpg_server_models[i], models[i], 64);
         }
         rpg_server_n = n;
+        // Mirror archetype/appearance into the local DB (Dec 18
+        // 2026): a character created on another install (or blocked
+        // by stale local rows at charcreate's 3-row cap) had no local
+        // row, so classforname came back empty and the class-filtered
+        // shops showed nothing. Upsert only those two columns,
+        // bypassing the cap; the server list is the authority.
+        loopi(n)
+            if(!rpg::charmirror(names[i], archs[i], models[i]))
+                conoutf("rpg: WARNING: could not mirror character '%s' archetype/appearance into the local DB", names[i]);
         // Tutorial catch-up: a level-1 character that has not seen
         // the tutorial gets armed here even if its create reply was
         // missed or it arrived via import/claim.
@@ -2757,7 +2766,13 @@ namespace game
         {
             if(rpg_create_pending_name[0])
             {
-                rpg::charcreate(rpg_create_pending_name, rpg_create_pending_arch, rpg_create_pending_model);
+                // Log a failed local mirror (Dec 18 2026): it used to
+                // fail silently (3-row cap / name taken locally) and
+                // the character then had no local class row. The
+                // charlist refresh below re-mirrors archetype/
+                // appearance via charmirror, bypassing the cap.
+                if(!rpg::charcreate(rpg_create_pending_name, rpg_create_pending_arch, rpg_create_pending_model))
+                    conoutf("rpg: WARNING: local mirror create failed for '%s' (cap or existing local row); charlist mirror will retry archetype/appearance", rpg_create_pending_name);
                 // Arm the Getting Started tutorial for this new
                 // character's first load (Ed, Dec 13). Append, never
                 // overwrite another character's pending tutorial.

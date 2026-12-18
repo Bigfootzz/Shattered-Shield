@@ -116,6 +116,9 @@ namespace game
     extern const playerclassinfo &getplayerclassinfo(fpsstate *);
     extern const playermodelinfo *getplayermodelinfo(int n);
     extern const int NUMPLAYERMODELS;
+    // Class from a model dir/path first '_' token (render.cpp):
+    // "Ranger"/"Warrior"/"Magi" (wizard/sorceress -> Magi), NULL unknown.
+    const char *rpg_classfrommodel(const char *path);
     void rpg_shownotice(const char *str); // HUD notice (fps.cpp): big red fading text under the target area
     void rpg_partysync(const char *payload); // party frames roster (fps.cpp), N_RPG_PARTY handler
     void rpg_chat_event(int ev, const char *sender, const char *text, const char *tag = NULL); // WoW chat Phase 3 (fps.cpp): CHAT_MSG_* event -> tab + prefix, via conoutf

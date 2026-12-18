@@ -147,7 +147,7 @@ namespace game
         for(const char *p = path; *p; p++) if(*p == '/') base = p + 1;
         return base;
     }
-    static const char *rpg_classfrommodel(const char *path)
+    const char *rpg_classfrommodel(const char *path) // shared: game.h (client.cpp shop/spell fallback)
     {
         const char *base = rpg_modelbasename(path);
         int len = 0;

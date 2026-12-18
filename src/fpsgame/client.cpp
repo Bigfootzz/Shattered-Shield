@@ -3133,6 +3133,26 @@ namespace game
         rpg_refreshcl(); int id = rpg::slotid(s);
         intret(id >= 0 && rpg_cleq[id] >= 0 ? rpg::item(rpg_cleq[id]).armor : 0);
     });
+    // Local player's class for shop/spell display (Dec 18 2026):
+    // rpg::classforname reads the LOCAL DB, which may have no row (or
+    // an empty/unrecognized archetype) for a character created on
+    // another install, so the class-filtered shops showed nothing.
+    // Fall back to the selected model's dir (playermodeldir<playermodel>
+    // alias, the same source the character screen uses) first token
+    // via the shared render.cpp derivation. Display only: the server
+    // buy/equip gates are unchanged and still fail closed.
+    static void rpg_localclass(char *arch, int max)
+    {
+        if(!arch || max <= 0) return;
+        arch[0] = '\0';
+        if(!player1) return;
+        rpg::classforname(player1->name, arch, max);
+        if(arch[0]) return;
+        defformatstring(an)("playermodeldir%d", playermodel);
+        const char *dir = getalias(an);
+        const char *cls = dir ? rpg_classfrommodel(dir) : NULL;
+        if(cls) copystring(arch, cls, max);
+    }
     // --- RPG character screen (C key) WoW-style additions, read-only ---
     // rpgclass: character archetype ("Ranger"/"Warrior"/"Magi") for the
     // "Level N Class" header line and the class-filtered shop listings
@@ -3149,7 +3169,7 @@ namespace game
         else
         {
             char arch[32]; arch[0] = '\0';
-            rpg::classforname(player1->name, arch, sizeof(arch));
+            rpg_localclass(arch, sizeof(arch));
             result(arch);
         }
     });
@@ -3269,7 +3289,7 @@ namespace game
         if(player1 && *i >= 0)
         {
             char arch[32]; arch[0] = '\0';
-            rpg::classforname(player1->name, arch, sizeof(arch));
+            rpg_localclass(arch, sizeof(arch));
             if(arch[0])
             {
                 int ids[6]; int n = rpg::classabilities(arch, ids, 6);

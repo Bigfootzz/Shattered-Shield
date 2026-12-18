@@ -904,6 +904,14 @@ namespace rpg
     // and updates the DB; returns false when the character/model is unknown.
     bool applyoutfit(const char *name, const char *suffix, char *outmodel, int maxout);
     bool charcreate(const char *name, const char *archetype, const char *model); // local create: false if name taken or 3+ chars in the local DB
+    // Mirror a server-listed character's archetype/appearance into the
+    // local DB (Dec 18 2026): upsert touching ONLY those two columns,
+    // bypassing charcreate's 3-row cap (stale local rows must not block
+    // the mirror; the account list is the authority). A character
+    // created on another install then resolves classforname locally,
+    // so the class-filtered shops work. Empty values never clobber a
+    // stored one. False on bad name / DB failure (caller logs).
+    bool charmirror(const char *name, const char *archetype, const char *model);
     bool chardelete(const char *name); // local delete (solo/offline path; server deletes go through chardelete_owner)
     // Champion tracking (server-side session state; the champion is a real
     // monster client spawned by the quest system, not a test spawn).
