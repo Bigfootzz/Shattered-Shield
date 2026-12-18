@@ -38,12 +38,13 @@ EXPECTED = [
     ("armor/magi/male/**/*.iqm", ["wizard_male"]),
     ("armor/magi/female/**/*.iqm", ["sorceress_female"]),
     # Human geometry (ranger boots; raceclass human-warrior/human-magi
-    # reuse the male boots on the female body too). KNOWN FAILURE
-    # (Dec 18 2026): ranger_female joint order differs from ranger_male
-    # at 10 hand/IK joints, so the male boots are not a prefix of the
-    # female body and still ride LINK_TAG there; needs a female boots
-    # export (or joint reorder), not an engine change.
-    ("armor/ranger/male/**/*.iqm", ["ranger_male", "ranger_female"]),
+    # reuse them). ranger_female joint order differs from ranger_male
+    # at 10 hand/IK joints, so the female boots are a joint-reordered
+    # copy of the male geometry (blend indices remapped by joint name,
+    # Dec 18 2026) and prefix ranger_female; the male boots prefix
+    # ranger_male only.
+    ("armor/ranger/male/**/*.iqm", ["ranger_male"]),
+    ("armor/ranger/female/feet/**/*.iqm", ["ranger_female"]),
     # Legacy 01 warrior set: elf-rig geometry for the legacy warrior
     # bodies (superseded on dwarves by the 02 plate set below).
     ("armor/warrior/male/*/01*/*.iqm", ["warrior_male"]),
