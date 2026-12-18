@@ -2038,20 +2038,18 @@ namespace rpg
     // Warrior/Magi, Dwarf Ranger/Magi) render the raceclass attach dir
     // for the slot whenever an armor piece is equipped there, even a
     // stats-only piece (Ranger tunic/pants/helm): the native-race item
-    // geometry does not fit the cross body. Human torso/legs/shoulder
-    // return NULL for legs only: no Kevin-rig legs geometry exists,
-    // the class-recolored painted body wrap carries that slot. Human
-    // torso has the capsule attach (Dec 18). Elf
+    // geometry does not fit the cross body. Human has gentle capsule
+    // torso + legs/feet/head shells (Dec 18 Quat Human). Elf
     // shoulder is NULL too (the elf torso attach carries its pauldron).
     // Returns a static buffer; callers send it immediately per slot.
     static const char *raceclassattach(const char *modeldir, int slot)
     {
         const char *combo = NULL;
-        bool dwarf = false, human = false;
+        bool dwarf = false;
         if(!strcmp(modeldir, "ranger_male_elf") || !strcmp(modeldir, "ranger_female_elf")) combo = "elf-ranger";
         else if(!strcmp(modeldir, "warrior_male_elf") || !strcmp(modeldir, "warrior_female_elf")) combo = "elf-warrior";
-        else if(!strcmp(modeldir, "warrior_male_human") || !strcmp(modeldir, "warrior_female_human")) { combo = "human-warrior"; human = true; }
-        else if(!strcmp(modeldir, "magi_male_human") || !strcmp(modeldir, "magi_female_human")) { combo = "human-magi"; human = true; }
+        else if(!strcmp(modeldir, "warrior_male_human") || !strcmp(modeldir, "warrior_female_human")) combo = "human-warrior";
+        else if(!strcmp(modeldir, "magi_male_human") || !strcmp(modeldir, "magi_female_human")) combo = "human-magi";
         else if(!strcmp(modeldir, "ranger_male_dwarf") || !strcmp(modeldir, "ranger_female_dwarf")) { combo = "dwarf-ranger"; dwarf = true; }
         else if(!strcmp(modeldir, "magi_male_dwarf") || !strcmp(modeldir, "magi_female_dwarf")) { combo = "dwarf-magi"; dwarf = true; }
         if(!combo) return NULL; // native or unknown: item attach as before
@@ -2061,7 +2059,7 @@ namespace rpg
         {
             case SLOT_HEAD: slotname = "head"; break;
             case SLOT_TORSO: slotname = "torso"; break; // capsule torso attach (Dec 18)
-            case SLOT_LEGS: if(human) return ""; slotname = "legs"; break;
+            case SLOT_LEGS: slotname = "legs"; break;
             case SLOT_FEET: slotname = "feet"; break;
             case SLOT_SHOULDER:
                 // Shoulder items resolve to race/sex-fitted geometry in
