@@ -2080,6 +2080,14 @@ namespace rpg
 
     const char *equippedattach(const char *name, int slot)
     {
+        // Shoulder items are STAT ONLY (Dec 18, Ed: "Don't add them
+        // until we actually fix them. Make it stat only."): the item
+        // still equips and gives its stats/tooltip, but no pauldron
+        // mesh path is ever sent, so nothing renders on any race,
+        // class or sex (same pattern as the cape). The fitted
+        // geometry below stays in place for when shoulders are
+        // properly fixed and re-enabled.
+        if(slot == SLOT_SHOULDER) return NULL;
         int id = equippeditem(name, slot);
         if(id < 0) return NULL;
         // Race/class cross combos: race geometry + class texture set.
