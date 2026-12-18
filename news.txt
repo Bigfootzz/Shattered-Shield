@@ -1,3 +1,3 @@
-Shattered Shield v0.1.208-test is out!
-Class weapon rules now hold on every race: Rangers hold a bow, Warriors sword and shield, Magi a staff - no more mace fallback. Elf and Dwarf Rangers now hold the bow like Humans, string resting at the elbow.
+Shattered Shield v0.1.209-test is out!
+Elf Warrior armor, jump animations, Edmund patrol facing, Roland, and shop class gear fixed. Capsule rolling-joint armor, weapon holds standardized on every race, shoulders are stat-only for now.
 Download the big zip only. The small patch zip is for the launcher auto-update.
