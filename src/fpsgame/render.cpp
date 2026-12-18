@@ -546,7 +546,11 @@ namespace game
             // sit in the draw hand without this.
             if(vweppath && vweppath[0])
             {
-                const char *wanttag = strstr(vweppath, "/bow/") ? "tag_bowhand" : "tag_mainhand";
+                // Staff rides its own animated tag (Dec 18, Ed: held
+                // like the Elf on every race); sword/mace keep
+                // tag_mainhand so their holds do not move.
+                const char *wanttag = strstr(vweppath, "/bow/") ? "tag_bowhand" :
+                                      strstr(vweppath, "/staff/") ? "tag_staffhand" : "tag_mainhand";
                 model *bodymdl = mdlname ? loadmodel(mdlname) : NULL;
                 if(bodymdl && bodymdl->hastag(wanttag)) weapontag = wanttag;
             }
@@ -593,7 +597,18 @@ namespace game
             // no off-hand item. Fail-safe: link() returns false when
             // tag_offhand is missing and the entry is skipped.
             const char *offhand = rpg::offhandfor(d->clientnum);
-            if(offhand && offhand[0]) a[ai++] = modelattach("tag_offhand", offhand);
+            // Spellbook rides its own animated tag (Dec 18, Ed: held
+            // like the Elf on every race); shields keep tag_offhand.
+            if(offhand && offhand[0])
+            {
+                const char *offtag = "tag_offhand";
+                if(strstr(offhand, "/book"))
+                {
+                    model *bodymdl = mdlname ? loadmodel(mdlname) : NULL;
+                    if(bodymdl && bodymdl->hastag("tag_bookhand")) offtag = "tag_bookhand";
+                }
+                a[ai++] = modelattach(offtag, offhand);
+            }
             // --- Quiver (Dec 17, Ed): Ranger class only, every
             // race; opening faces the right (draw) shoulder. Elf
             // and Dwarf bodies have no quiver mesh, so the static
