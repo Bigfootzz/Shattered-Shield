@@ -2064,13 +2064,11 @@ namespace rpg
             case SLOT_LEGS: if(human) return ""; slotname = "legs"; break;
             case SLOT_FEET: slotname = "feet"; break;
             case SLOT_SHOULDER:
-                if(!dwarf) return "";
-                {
-                    static char shoulderpath[128];
-                    snprintf(shoulderpath, sizeof(shoulderpath),
-                        "playermodels/attachments/armor/raceclass/%s/shoulder/02", combo);
-                    return shoulderpath;
-                }
+                // Shoulder items resolve to race/sex-fitted geometry in
+                // equippedattach below (Dec 18 layering fix); the old
+                // suppression (Elf/Human) and dwarf repaint override are
+                // gone so the equipped item itself shows on every race.
+                return NULL;
             default: return NULL; // cape/offhand/etc: item attach as before
         }
         static char path[160];
@@ -2109,6 +2107,29 @@ namespace rpg
             char modeldir[64]; modeldir[0] = '\0';
             if(charmodel(name, modeldir, sizeof(modeldir)) && strstr(modeldir, "_male"))
                 return def->attach_male;
+        }
+        // Shoulder layering fit (Dec 18): one rigid shoulder bake cannot
+        // sit over the capsule pauldron on Elf, Human and Dwarf alike, so
+        // each shoulder variant has fitted geometry per race/sex at
+        // attachments/shoulder/<variant>_<race>_<sex> (same texture).
+        // Unknown/legacy model dirs keep the base attach.
+        if(slot == SLOT_SHOULDER && def->attach && strstr(def->attach, "attachments/shoulder/"))
+        {
+            char modeldir[64]; modeldir[0] = '\0';
+            if(charmodel(name, modeldir, sizeof(modeldir)) && modeldir[0])
+            {
+                const char *race = NULL;
+                if(strstr(modeldir, "_elf") || !strcmp(modeldir, "wizard_male") || !strcmp(modeldir, "sorceress_female")) race = "elf";
+                else if(strstr(modeldir, "_human") || !strcmp(modeldir, "ranger_male") || !strcmp(modeldir, "ranger_female")) race = "human";
+                else if(strstr(modeldir, "_dwarf")) race = "dwarf";
+                if(race)
+                {
+                    static char shoulderpath[192];
+                    snprintf(shoulderpath, sizeof(shoulderpath), "%s_%s_%s",
+                        def->attach, race, strstr(modeldir, "_female") ? "female" : "male");
+                    return shoulderpath;
+                }
+            }
         }
         return def->attach; // NULL when the armor piece has no model path
     }
