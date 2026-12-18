@@ -49,6 +49,13 @@ EXPECTED = [
     # LINK_SKIN engages; this checker only sees the files.
     ("armor/ranger/male/**/*.iqm", ["ranger_male"]),
     ("armor/ranger/female/feet/**/*.iqm", ["ranger_female"]),
+    # Human capsule torso (Dec 18): Body_Torso clone + rigid capsule arm
+    # pieces, built per sex from that sex's ranger char skeleton.
+    ("armor/ranger/female/torso/**/*.iqm", ["ranger_female"]),
+    ("armor/raceclass/human-warrior/male/**/*.iqm", ["ranger_male"]),
+    ("armor/raceclass/human-warrior/female/**/*.iqm", ["ranger_female"]),
+    ("armor/raceclass/human-magi/male/**/*.iqm", ["ranger_male"]),
+    ("armor/raceclass/human-magi/female/**/*.iqm", ["ranger_female"]),
     # Legacy 01 warrior set: elf-rig geometry for the legacy warrior
     # bodies (superseded on dwarves by the 02 plate set below).
     ("armor/warrior/male/*/01*/*.iqm", ["warrior_male"]),

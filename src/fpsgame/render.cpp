@@ -241,10 +241,10 @@ namespace game
                     string rcpath;
                     formatstring(rcpath)("playermodels/attachments/armor/raceclass/%s/%s/head/%s", rccombos[i], sex, variant);
                     preloadmodel(rcpath);
+                    formatstring(rcpath)("playermodels/attachments/armor/raceclass/%s/%s/torso/%s", rccombos[i], sex, variant);
+                    preloadmodel(rcpath);
                     if(!human)
                     {
-                        formatstring(rcpath)("playermodels/attachments/armor/raceclass/%s/%s/torso/%s", rccombos[i], sex, variant);
-                        preloadmodel(rcpath);
                         formatstring(rcpath)("playermodels/attachments/armor/raceclass/%s/%s/legs/%s", rccombos[i], sex, variant);
                         preloadmodel(rcpath);
                     }

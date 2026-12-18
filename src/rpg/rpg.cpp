@@ -2039,9 +2039,9 @@ namespace rpg
     // for the slot whenever an armor piece is equipped there, even a
     // stats-only piece (Ranger tunic/pants/helm): the native-race item
     // geometry does not fit the cross body. Human torso/legs/shoulder
-    // return NULL: no Kevin-rig geometry exists, the class-recolored
-    // painted body wrap carries those slots (combo iqm.cfg skin
-    // override), and hiding the body meshes would leave holes. Elf
+    // return NULL for legs only: no Kevin-rig legs geometry exists,
+    // the class-recolored painted body wrap carries that slot. Human
+    // torso has the capsule attach (Dec 18). Elf
     // shoulder is NULL too (the elf torso attach carries its pauldron).
     // Returns a static buffer; callers send it immediately per slot.
     static const char *raceclassattach(const char *modeldir, int slot)
@@ -2060,7 +2060,7 @@ namespace rpg
         switch(slot)
         {
             case SLOT_HEAD: slotname = "head"; break;
-            case SLOT_TORSO: if(human) return ""; slotname = "torso"; break;
+            case SLOT_TORSO: slotname = "torso"; break; // capsule torso attach (Dec 18)
             case SLOT_LEGS: if(human) return ""; slotname = "legs"; break;
             case SLOT_FEET: slotname = "feet"; break;
             case SLOT_SHOULDER:
