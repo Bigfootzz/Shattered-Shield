@@ -39,10 +39,14 @@ EXPECTED = [
     ("armor/magi/female/**/*.iqm", ["sorceress_female"]),
     # Human geometry (ranger boots; raceclass human-warrior/human-magi
     # reuse them). ranger_female joint order differs from ranger_male
-    # at 10 hand/IK joints, so the female boots are a joint-reordered
-    # copy of the male geometry (blend indices remapped by joint name,
-    # Dec 18 2026) and prefix ranger_female; the male boots prefix
-    # ranger_male only.
+    # at 10 hand/IK joints, so the female boots are the male geometry
+    # transformed into ranger_female bind space (per-vertex blended
+    # femaleBind * inv(maleBind), female joint binds, blend indices in
+    # female order, Dec 18 2026) and prefix ranger_female; the male
+    # boots prefix ranger_male only. The female Human body cfgs load
+    # char.iqm under skeleton name "humanoid_female" (not the male
+    # "humanoid") so the in-engine skeleton really is female-order and
+    # LINK_SKIN engages; this checker only sees the files.
     ("armor/ranger/male/**/*.iqm", ["ranger_male"]),
     ("armor/ranger/female/feet/**/*.iqm", ["ranger_female"]),
     # Legacy 01 warrior set: elf-rig geometry for the legacy warrior
