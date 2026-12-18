@@ -6442,7 +6442,11 @@ namespace server
             if(talker)
             {
                 ps.moving = false;
-                ps.yaw = -atan2(talker->state.o.x - ps.x, talker->state.o.y - ps.y) / RAD;
+                // NPC live yaw is render-space for mdlyaw 90 models
+                // (render yaw = entity yaw - mdlyaw), so the heading
+                // toward the talker needs the -90 correction or he
+                // faces sideways (Edmund, Dec 18 2026).
+                ps.yaw = -atan2(talker->state.o.x - ps.x, talker->state.o.y - ps.y) / RAD - 90.0f;
                 ps.pauseuntil = now + 1000; // brief stand after chat closes
             }
             else if(now < ps.pauseuntil)
@@ -6494,7 +6498,8 @@ namespace server
                     ps.x += dx / dist * step;
                     ps.y += dy / dist * step;
                     ps.z += dz * (step / dist);
-                    ps.yaw = -atan2(dx, dy) / RAD;
+                    // Render-space live yaw, mdlyaw 90: -90 (see talk hold).
+                    ps.yaw = -atan2(dx, dy) / RAD - 90.0f;
                     ps.moving = true;
                 }
             }
