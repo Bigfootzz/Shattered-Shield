@@ -547,10 +547,15 @@ namespace game
             if(vweppath && vweppath[0])
             {
                 // Staff rides its own animated tag (Dec 18, Ed: held
-                // like the Elf on every race); sword/mace keep
-                // tag_mainhand so their holds do not move.
+                // like the Elf on every race). Sword/mace ride
+                // tag_swordhand (Dec 18, Ed: standardize like the
+                // Dwarf Warrior -- Elf/Human animated tags hold the
+                // Dwarf idle blade-down axes, attack clips preserve
+                // the swing; Dwarf has no such tag and falls back
+                // to tag_mainhand = its keyframed tag_weapon).
                 const char *wanttag = strstr(vweppath, "/bow/") ? "tag_bowhand" :
-                                      strstr(vweppath, "/staff/") ? "tag_staffhand" : "tag_mainhand";
+                                      strstr(vweppath, "/staff/") ? "tag_staffhand" :
+                                      (strstr(vweppath, "/sword/") || strstr(vweppath, "/mace/")) ? "tag_swordhand" : "tag_mainhand";
                 model *bodymdl = mdlname ? loadmodel(mdlname) : NULL;
                 if(bodymdl && bodymdl->hastag(wanttag)) weapontag = wanttag;
             }
@@ -598,14 +603,19 @@ namespace game
             // tag_offhand is missing and the entry is skipped.
             const char *offhand = rpg::offhandfor(d->clientnum);
             // Spellbook rides its own animated tag (Dec 18, Ed: held
-            // like the Elf on every race); shields keep tag_offhand.
+            // like the Elf on every race). Shields ride
+            // tag_shieldhand (Dec 18, Ed: standardize like the
+            // Dwarf -- disc outboard on the forearm, face outward;
+            // Dwarf falls back to its keyframed tag_offhand).
             if(offhand && offhand[0])
             {
                 const char *offtag = "tag_offhand";
-                if(strstr(offhand, "/book"))
+                const char *wantoff = strstr(offhand, "/book") ? "tag_bookhand" :
+                                      strstr(offhand, "/shield/") ? "tag_shieldhand" : NULL;
+                if(wantoff)
                 {
                     model *bodymdl = mdlname ? loadmodel(mdlname) : NULL;
-                    if(bodymdl && bodymdl->hastag("tag_bookhand")) offtag = "tag_bookhand";
+                    if(bodymdl && bodymdl->hastag(wantoff)) offtag = wantoff;
                 }
                 a[ai++] = modelattach(offtag, offhand);
             }
