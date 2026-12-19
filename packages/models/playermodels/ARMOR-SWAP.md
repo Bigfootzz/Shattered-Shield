@@ -47,3 +47,13 @@ warrior variants 01-08 dwarf plate repaints plug in by cfg only).
 - New race = new segmented body + raceclass dirs + one combo
   mapping line in raceclassattach(); new set for existing races
   = cfg + mesh + texture only.
+
+## Dec 19, 2026 update
+- Body_Arms hide bit 64 added; torso equip hides Body_Torso|Body_Arms (2|64).
+  Every torso attach carries Armor_Arms (body arms copied, inflated) and
+  Elf/Human Ranger carry Armor_Torso underlay, so armor swaps segments
+  piece by piece with no regular body under it and complete backs.
+- Dwarf bodies segmented Body_Head/Torso/Arms/Legs/Feet; dwarf warrior
+  torso 01 rebuilt from dwarf segments (was Elf outfit geometry).
+- Player armor textures graded dull/worn toward NPC values (Phase A
+  in-place grade; xatlas UV + painted detail is the next reskin phase).

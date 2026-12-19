@@ -55,8 +55,15 @@ EXPECTED = [
     ("armor/raceclass/human-magi/female/**/*.iqm", ["ranger_female"]),
     # Legacy 01 warrior set: elf-rig geometry for the legacy warrior
     # bodies (superseded on dwarves by the 02 plate set below).
-    ("armor/warrior/male/*/01*/*.iqm", ["warrior_male"]),
-    ("armor/warrior/female/*/01*/*.iqm", ["warrior_female"]),
+    ("armor/warrior/male/legs/01*/*.iqm", ["warrior_male"]),
+    ("armor/warrior/male/head/01*/*.iqm", ["warrior_male"]),
+    ("armor/warrior/male/feet/01*/*.iqm", ["warrior_male"]),
+    ("armor/warrior/female/legs/01*/*.iqm", ["warrior_female"]),
+    ("armor/warrior/female/head/01*/*.iqm", ["warrior_female"]),
+    ("armor/warrior/female/feet/01*/*.iqm", ["warrior_female"]),
+    # Dec 19: dwarf warrior torso 01 rebuilt as dwarf segment swap.
+    ("armor/warrior/male/torso/01/*.iqm", ["warrior_male_dwarf"]),
+    ("armor/warrior/female/torso/01/*.iqm", ["warrior_female_dwarf"]),
     # Dwarf plate torso (also dwarf-ranger / dwarf-magi raceclass).
     # The other 02 pieces are rigid 0-joint and skip.
     ("armor/warrior/male/torso/02/*.iqm", ["warrior_male_dwarf"]),

@@ -686,7 +686,7 @@ namespace game
             static const struct { int slot; const char *tag; int hidden; } armorslots[] =
             {
                 { rpg::SLOT_HEAD,  "tag_helm",   16 },
-                { rpg::SLOT_TORSO, "tag_torso",  2 },
+                { rpg::SLOT_TORSO, "tag_torso",  2|64 }, // torso+arms swap (Dec 19)
                 { rpg::SLOT_LEGS,  "tag_legs",   4 },
                 { rpg::SLOT_FEET,  "tag_boot_l", 8 },
                 { rpg::SLOT_FEET,  "tag_boot_r", 8 },

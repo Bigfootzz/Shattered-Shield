@@ -9,7 +9,7 @@ VAR(testtags, 0, 0, 1);
 #define BONEMASK_BONE 0x7FFF
 
 // Armor swap (Nov 10): which bit hides a body-part mesh by name.
-// 0 = not a hideable body part (arms, face, attachments, ...).
+// 0 = not a hideable body part (face, attachments, ...).
 // Hair = 16 (Nov 13): a helm hides the hair so it cannot poke out
 // of the helmet; the face and eyes stay visible (eye slit).
 static inline int hiddenmeshbit(const char *name)
@@ -19,6 +19,9 @@ static inline int hiddenmeshbit(const char *name)
     if(!strcmp(name, "Body_Torso")) return 2;
     if(!strcmp(name, "Body_Legs")) return 4;
     if(!strcmp(name, "Body_Feet")) return 8;
+    // Body_Arms = 64 (Dec 19, Ed .211): torso armor swaps the arms
+    // segment too, not layer over it. Torso attach carries Armor_Arms.
+    if(!strcmp(name, "Body_Arms")) return 64;
     if(!strcmp(name, "Hair")) return 16;
     if(!strcmp(name, "Hair_Long")) return 16; // Note 127 (.131): female long hair hides with a helm, same as Hair
     // Quiver = 32 (Dec 17, race/class): the Human body carries its
