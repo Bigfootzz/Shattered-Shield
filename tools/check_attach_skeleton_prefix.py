@@ -48,10 +48,7 @@ EXPECTED = [
     # "humanoid") so the in-engine skeleton really is female-order and
     # LINK_SKIN engages; this checker only sees the files.
     ("armor/ranger/male/**/*.iqm", ["ranger_male"]),
-    ("armor/ranger/female/feet/**/*.iqm", ["ranger_female"]),
-    # Human capsule torso (Dec 18): Body_Torso clone + rigid capsule arm
-    # pieces, built per sex from that sex's ranger char skeleton.
-    ("armor/ranger/female/torso/**/*.iqm", ["ranger_female"]),
+    ("armor/ranger/female/**/*.iqm", ["ranger_female"]),
     ("armor/raceclass/human-warrior/male/**/*.iqm", ["ranger_male"]),
     ("armor/raceclass/human-warrior/female/**/*.iqm", ["ranger_female"]),
     ("armor/raceclass/human-magi/male/**/*.iqm", ["ranger_male"]),

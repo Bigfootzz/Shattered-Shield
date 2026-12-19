@@ -1285,6 +1285,47 @@ VAR(dumpanims, 0, 0, 1);
 VARP(testp, -180, 0, 180);
 VARP(testy, -180, 0, 180);
 
+// Per-race held-item scale (Dec 18, Ed): weapons are authored at
+// Human size (Human = 1.0 baseline, most NPCs are Human); Elves
+// are a little bigger than Humans so held items scale up ever so
+// slightly, Dwarves scale down. Factors are per race per item
+// class, tuned from measured body heights (bind pose: Elf
+// 66.8/63.9, Human 63.9/62.5, Dwarf 53.3/51.8 M/F units) and
+// Ed's reads: sword tiny on Elf / normal on Dwarf (so sword
+// moves least for Dwarf, most for Elf), bow gigantic on Dwarf
+// (extra down), bow a little big on Human but works (kept at
+// the 1.0 baseline). Applied as modelattach::scale about the
+// tag origin, so the grip never drifts; armor/quiver/shoulder
+// attaches are not held items and keep scale 1. Race comes from
+// the model dir tokens (same rule as fpsgame render.cpp), plus
+// wizard/sorceress = Elf Magi (no elf token in those dir names).
+// Unknown item paths keep 1.0 (fail safe, never vanish/shrink).
+static float helditemscale(const char *mdlname, const char *item)
+{
+    if(!mdlname || !item) return 1;
+    const char *base = mdlname;
+    for(const char *p = mdlname; *p; p++) if(*p == '/') base = p + 1;
+    int race = 1; // 0 elf, 1 human, 2 dwarf
+    if(!strncmp(base, "wizard", 6) || !strncmp(base, "sorceress", 9)) race = 0;
+    else for(const char *tok = base; *tok; )
+    {
+        int len = 0;
+        while(tok[len] && tok[len] != '_') len++;
+        if(len == 3 && !strncmp(tok, "elf", 3)) race = 0;
+        else if(len == 5 && !strncmp(tok, "dwarf", 5)) race = 2;
+        tok += len + (tok[len] == '_' ? 1 : 0);
+    }
+    if(race == 1) return 1; // Human baseline
+    //                         elf    dwarf
+    if(strstr(item, "/bow/"))    return race == 0 ? 1.04f : 0.80f;
+    if(strstr(item, "/sword/"))  return race == 0 ? 1.15f : 0.90f;
+    if(strstr(item, "/mace/"))   return race == 0 ? 1.10f : 0.88f;
+    if(strstr(item, "/shield/")) return race == 0 ? 1.08f : 0.85f;
+    if(strstr(item, "/staff/"))  return race == 0 ? 1.04f : 0.80f;
+    if(strstr(item, "/book"))    return race == 0 ? 1.04f : 0.85f;
+    return 1;
+}
+
 void renderclient(dynent *d, const char *mdlname, modelattach *attachments, int hold, int attack, int attackdelay, int lastaction, int lastpain, float fade, bool ragdoll, bool py)
 {
     int anim = hold ? hold : ANIM_IDLE|ANIM_LOOP;
@@ -1448,6 +1489,8 @@ void renderclient(dynent *d, const char *mdlname, modelattach *attachments, int 
     static bool testaddactive = false;
     if(testanimadd>=0 && d==player) { d->setanimadd(testanimadd|ANIM_LOOP, 0, testanimaddweight); testaddactive = true; }
     else if(testaddactive && d==player) { d->setanimadd(0, 0, 0); testaddactive = false; }
+    if(attachments) for(int i = 0; attachments[i].tag; i++)
+        if(attachments[i].name) attachments[i].scale = helditemscale(mdlname, attachments[i].name);
     rendermodel(NULL, mdlname, anim, o, yaw, pitch, flags, d, attachments, basetime, 0, fade);
     if (player->irsm) rendermodel(NULL, mdlname, anim, o, yaw, pitch, MDL_GHOST | MDL_CULL_VFC | MDL_LIGHT, d, attachments, basetime, 0, fade <= 1.f ? fade*0.6f*min((float)player->irsm/800.f, 1.f) : 1.f);
 

@@ -591,9 +591,10 @@ struct animmodel : model
         int tag, anim, basetime;
         vec translate;
         vec *pos;
+        float scale; // per-attach scale about tag origin (modelattach::scale)
         glmatrixf matrix;
 
-        linkedpart() : p(NULL), tag(-1), anim(-1), basetime(0), translate(0, 0, 0), pos(NULL) {}
+        linkedpart() : p(NULL), tag(-1), anim(-1), basetime(0), translate(0, 0, 0), pos(NULL), scale(1) {}
     };
 
     struct part
@@ -663,12 +664,12 @@ struct animmodel : model
             }
         }
 
-        bool link(part *p, const char *tag, const vec &translate = vec(0, 0, 0), int anim = -1, int basetime = 0, vec *pos = NULL)
+        bool link(part *p, const char *tag, const vec &translate = vec(0, 0, 0), int anim = -1, int basetime = 0, vec *pos = NULL, float scale = 1)
         {
             int i = meshes ? meshes->findtag(tag) : -1;
             if(i<0)
             {
-                loopv(links) if(links[i].p && links[i].p->link(p, tag, translate, anim, basetime, pos)) return true;
+                loopv(links) if(links[i].p && links[i].p->link(p, tag, translate, anim, basetime, pos, scale)) return true;
                 return false;
             }
             linkedpart &l = links.add();
@@ -678,6 +679,7 @@ struct animmodel : model
             l.basetime = basetime;
             l.translate = translate;
             l.pos = pos;
+            l.scale = scale;
             return true;
         }
 
@@ -895,6 +897,7 @@ struct animmodel : model
 
             vec oaxis, oforward;
             matrixstack[matrixpos].transposedtransformnormal(axis, oaxis);
+            oaxis.normalize(); // basis may carry per-attach scale
             float pitchamount = pitchscale*pitch + pitchoffset;
             if(pitchmin || pitchmax) pitchamount = clamp(pitchamount, pitchmin, pitchmax);
             if(as->cur.anim&ANIM_NOPITCH || (as->interp < 1 && as->prev.anim&ANIM_NOPITCH))
@@ -906,6 +909,7 @@ struct animmodel : model
                 matrixstack[matrixpos].rotate(pitchamount*RAD, oaxis);
             }
             matrixstack[matrixpos].transposedtransformnormal(forward, oforward);
+            oforward.normalize(); // basis may carry per-attach scale
 
             if(!(anim&ANIM_NORENDER))
             {
@@ -951,6 +955,18 @@ struct animmodel : model
 
                     matrixpos++;
                     matrixstack[matrixpos].mul(matrixstack[matrixpos-1], link.matrix);
+                    // Per-attach scale (Dec 18, Ed: per-race held-item
+                    // size): scale the basis columns only, never the
+                    // translation, so the grip stays exactly at the
+                    // tag origin. Nested tag readouts (tag_tip) ride
+                    // the scaled matrix and land on the scaled tip.
+                    if(link.scale!=1)
+                    {
+                        float *mv = matrixstack[matrixpos].v;
+                        mv[0] *= link.scale; mv[1] *= link.scale; mv[2] *= link.scale;
+                        mv[4] *= link.scale; mv[5] *= link.scale; mv[6] *= link.scale;
+                        mv[8] *= link.scale; mv[9] *= link.scale; mv[10] *= link.scale;
+                    }
 
                     if(link.pos) *link.pos = matrixstack[matrixpos].gettranslation();
 
@@ -1086,7 +1102,7 @@ struct animmodel : model
                 switch(linktype(m))
                 {
                     case LINK_TAG:
-                        p->index = link(p, a[i].tag, vec(0, 0, 0), a[i].anim, a[i].basetime, a[i].pos) ? index : -1;
+                        p->index = link(p, a[i].tag, vec(0, 0, 0), a[i].anim, a[i].basetime, a[i].pos, a[i].scale) ? index : -1;
                         break;
 
                     case LINK_COOP:
@@ -1317,10 +1333,10 @@ struct animmodel : model
         return bih;
     }
 
-    bool link(part *p, const char *tag, const vec &translate = vec(0, 0, 0), int anim = -1, int basetime = 0, vec *pos = NULL)
+    bool link(part *p, const char *tag, const vec &translate = vec(0, 0, 0), int anim = -1, int basetime = 0, vec *pos = NULL, float scale = 1)
     {
         if(parts.empty()) return false;
-        return parts[0]->link(p, tag, translate, anim, basetime, pos);
+        return parts[0]->link(p, tag, translate, anim, basetime, pos, scale);
     }
 
     bool unlink(part *p)

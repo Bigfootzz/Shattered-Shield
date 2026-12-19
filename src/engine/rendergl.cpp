@@ -2198,7 +2198,7 @@ static void gl_drawframe_real(int w, int h)
         fovy += blend*sinf(lastmillis/1000.0)*2.0f;
         aspect += blend*sinf(lastmillis/1000.0+PI)*0.1f;
     }
-    gl_drawzombieframe(fovy, aspect);
+    if(game::isinfected()) gl_drawzombieframe(fovy, aspect); // infected-only wobble; ungated it waved the whole screen for everyone (Ed .209 note 4)
 
     farplane = worldsize*2;
 

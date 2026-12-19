@@ -489,10 +489,15 @@ struct modelattach
     int anim, basetime;
     vec *pos;
     model *m;
+    // Per-attach uniform scale about the tag origin (Dec 18, Ed:
+    // per-race held-item size). 1 = model as authored; the grip
+    // stays at the tag origin, only the geometry grows/shrinks.
+    // Set by renderclient for held items; everything else keeps 1.
+    float scale;
 
-    modelattach() : tag(NULL), name(NULL), anim(-1), basetime(0), pos(NULL), m(NULL) {}
-    modelattach(const char *tag, const char *name, int anim = -1, int basetime = 0) : tag(tag), name(name), anim(anim), basetime(basetime), pos(NULL), m(NULL) {}
-    modelattach(const char *tag, vec *pos) : tag(tag), name(NULL), anim(-1), basetime(0), pos(pos), m(NULL) {}
+    modelattach() : tag(NULL), name(NULL), anim(-1), basetime(0), pos(NULL), m(NULL), scale(1) {}
+    modelattach(const char *tag, const char *name, int anim = -1, int basetime = 0) : tag(tag), name(name), anim(anim), basetime(basetime), pos(NULL), m(NULL), scale(1) {}
+    modelattach(const char *tag, vec *pos) : tag(tag), name(NULL), anim(-1), basetime(0), pos(pos), m(NULL), scale(1) {}
 };
 
 extern void startmodelbatches();
