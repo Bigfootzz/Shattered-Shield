@@ -1,3 +1,3 @@
-Shattered Shield v0.1.209-test is out!
-Elf Warrior armor, jump animations, Edmund patrol facing, Roland, and shop class gear fixed. Capsule rolling-joint armor, weapon holds standardized on every race, shoulders are stat-only for now.
+Shattered Shield v0.1.210-test is out!
+New Human models with segmented armor swapping, Elf run sword, shoulder joint, screen waving, and Roland fixed. Weapons scale by race, head and shoulder armor are stat-only for now.
 Download the big zip only. The small patch zip is for the launcher auto-update.
