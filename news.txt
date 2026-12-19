@@ -1,3 +1,3 @@
-Shattered Shield v0.1.211-test is out!
-Dec 19 playtest fixes: Human death animation, faster bow draw, real leather Ranger armor and boots fitted piece by piece, Elf sword blade up while walking, shield attack timing, slimmer grey Elf arms, Roland winding repair, and load-time cleanup.
+Shattered Shield v0.1.212-test is out!
+Model fix bundle: armor swaps body segments piece by piece (arms included, no body under armor), Dwarf segmented, weapons in hands with natural arm chain, sword edge outward tip forward angled slightly inward, staff and bow leaning forward at rest (bow straight at draw), book hanging vertical by the spine, pinky curl, reskin dull and worn to match NPCs, xatlas capsule UVs with painted wear.
 Download the big zip only. The small patch zip is for the launcher auto-update.
