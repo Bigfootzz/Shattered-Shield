@@ -65,9 +65,18 @@ EXPECTED = [
     ("armor/warrior/male/torso/01/*.iqm", ["warrior_male_dwarf"]),
     ("armor/warrior/female/torso/01/*.iqm", ["warrior_female_dwarf"]),
     # Dwarf plate torso (also dwarf-ranger / dwarf-magi raceclass).
-    # The other 02 pieces are rigid 0-joint and skip.
     ("armor/warrior/male/torso/02/*.iqm", ["warrior_male_dwarf"]),
     ("armor/warrior/female/torso/02/*.iqm", ["warrior_female_dwarf"]),
+    # Dec 19 round 3: dwarf plate legs/feet skinned to the dwarf
+    # skeleton (160-joint prefix, weight transfer from segmented
+    # Body_Legs/Body_Feet) so knees/ankles bend; was rigid LINK_TAG.
+    # Variants 03-08 and dwarf-ranger/dwarf-magi reuse these IQMs.
+    ("armor/warrior/male/legs/02/*.iqm", ["warrior_male_dwarf"]),
+    ("armor/warrior/male/feet/02_l/*.iqm", ["warrior_male_dwarf"]),
+    ("armor/warrior/male/feet/02_r/*.iqm", ["warrior_male_dwarf"]),
+    ("armor/warrior/female/legs/02/*.iqm", ["warrior_female_dwarf"]),
+    ("armor/warrior/female/feet/02_l/*.iqm", ["warrior_female_dwarf"]),
+    ("armor/warrior/female/feet/02_r/*.iqm", ["warrior_female_dwarf"]),
 ]
 
 
