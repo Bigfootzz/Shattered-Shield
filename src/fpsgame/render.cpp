@@ -239,8 +239,13 @@ namespace game
                     bool dwarf = i >= 4, human = i == 2 || i == 3;
                     const char *variant = dwarf ? "02" : "01";
                     string rcpath;
-                    formatstring(rcpath)("playermodels/attachments/armor/raceclass/%s/%s/head/%s", rccombos[i], sex, variant);
-                    preloadmodel(rcpath);
+                    // Human head armor is stat-only (equippedattach sends
+                    // no head path for Humans): never preload its shell.
+                    if(!human)
+                    {
+                        formatstring(rcpath)("playermodels/attachments/armor/raceclass/%s/%s/head/%s", rccombos[i], sex, variant);
+                        preloadmodel(rcpath);
+                    }
                     formatstring(rcpath)("playermodels/attachments/armor/raceclass/%s/%s/torso/%s", rccombos[i], sex, variant);
                     preloadmodel(rcpath);
                     if(!human)
@@ -253,8 +258,8 @@ namespace game
                     formatstring(rcpath)("playermodels/attachments/armor/raceclass/%s/%s/feet/%s_r", rccombos[i], sex, variant);
                     preloadmodel(rcpath);
                 }
-                preloadmodel("playermodels/attachments/armor/raceclass/dwarf-ranger/shoulder/02");
-                preloadmodel("playermodels/attachments/armor/raceclass/dwarf-magi/shoulder/02");
+                // Shoulders are stat-only (Dec 18): no shoulder attach
+                // ever renders, so do not preload the dwarf pauldrons.
             }
             loopi(rpg::itemcount())
             {
@@ -265,6 +270,8 @@ namespace game
                 // skip other classes' armor (armorclass gate) and preload
                 // only the player's sex variant; otherwise both variants.
                 if(filterarmor && def.armorclass && def.armorclass[0] && strcmp(def.armorclass, playerclass)) continue;
+                // Shoulder attaches are stat-only and never render.
+                if(def.slot == rpg::SLOT_SHOULDER) continue;
                 const char *attaches[2];
                 int nattach = 0;
                 if(filterarmor)
@@ -432,11 +439,22 @@ namespace game
             if(rpg::classforname(d->name, arch, sizeof(arch)) && !strcmp(arch, "Warrior"))
                 hold = ANIM_HOLD1|ANIM_LOOP;
         }
-        // v0.1.10 fix 4: BowDraw anim (41 frames @ speed 20) runs ~2s; the
-        // 300ms vwep window cut it off before it was visible. Extend the
-        // window for bow shots (lastattackgun==6) so the full draw plays.
-        if(rpg::mapactive(getclientmap()) && d == player1 && d->lastattackgun == 6)
-            delay = 2000;
+        // Attack anim window (Dec 19, Ed .210 notes 3+7): slot 6 is BOTH
+        // the Ranger bow draw and Warrior Shield Smash. The old blanket
+        // 2000ms window for slot 6 held the shield clip's end pose frozen
+        // for ~1.5s after its 0.46s motion (Ed: "holds shield up doesn't
+        // move"), while the Human bow clip (103f @ 20 = 5.15s) never
+        // reached its release inside 2s (damage landed before the draw).
+        // Bow clip is now Load+Release 62f @ 75 = 0.83s and shield bash
+        // 55f @ 75 = 0.73s; size the window to the clip, by class.
+        if(rpg::mapactive(getclientmap()) && d == player1)
+        {
+            const char *rpgcls = mdl.ffa ? rpg_classfrommodel(mdl.ffa) : NULL;
+            if(rpgcls && !strcmp(rpgcls, "Ranger") && d->lastattackgun == 6)
+                delay = 900;
+            else if(rpgcls && !strcmp(rpgcls, "Warrior"))
+                delay = 800;
+        }
 
         // --- RPG: Shattered Shield (additive, Oct 22; RPG maps only) ---
         // 1) Ability anim slots: the N_RPG_CD handler forces lastattackgun to

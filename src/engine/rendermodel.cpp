@@ -366,6 +366,11 @@ vector<const char *> preloadmodels;
 void preloadmodel(const char *name)
 {
     if(!name || !name[0] || mdllookup.access(name)) return;
+    // Dec 19 load fix: dedupe against the QUEUE too. Item tiers share
+    // attach paths and every combo queues the same vweps, so the queue
+    // held many duplicates; each one re-scanned its cfg for pre-decode
+    // and re-ran loadmodel/preloadmeshes + diag printf/fflush in flush.
+    loopv(preloadmodels) if(!strcmp(preloadmodels[i], name)) return;
     preloadmodels.add(newstring(name));
 }
 
@@ -428,19 +433,19 @@ namespace
     // nothing to pre-decode for them.
     void scancfgtextures(const char *modelname, std::vector<std::string> &keys)
     {
-        string cfgpath, dir;
+        string cfgpath;
         formatstring(cfgpath)("packages/models/%s/iqm.cfg", modelname);
-        formatstring(dir)("packages/models/%s", modelname);
+        string dir0; formatstring(dir0)("packages/models/%s", modelname);
         std::ifstream f(cfgpath);
         if(!f) return; // no cfg (non-IQM, default parts): main thread loads as today
-        std::string line;
+        std::string line; std::string dir = dir0;
         while(std::getline(f, line))
         {
             size_t p = line.find_first_not_of(" \t\r");
             if(p == std::string::npos) continue;
             size_t e = line.find_first_of(" \t\r", p);
             std::string cmd = line.substr(p, e == std::string::npos ? std::string::npos : e - p);
-            if(cmd != "iqmskin" && cmd != "iqmbumpmap") continue;
+            if(cmd != "iqmskin" && cmd != "iqmbumpmap" && cmd != "iqmdir") continue;
             std::vector<std::string> tok;
             size_t i = e;
             while(i != std::string::npos)
@@ -451,14 +456,27 @@ namespace
                 tok.push_back(line.substr(i, j == std::string::npos ? std::string::npos : j - i));
                 i = j;
             }
-            if(cmd == "iqmskin")
+            if(cmd == "iqmdir")
             {
-                if(tok.size() >= 2) addcfgkey(keys, dir, tok[1].c_str());
+                // Combo models point iqmdir at the race dir; their skins
+                // resolve there, not in the combo dir (Dec 19 load fix:
+                // without this the parallel pre-decode missed them and
+                // the main thread decoded serially in phase 2).
+                if(tok.size() >= 1)
+                {
+                    std::string d = tok[0];
+                    if(d.size() >= 2 && d[0] == '"' && d[d.size()-1] == '"') d = d.substr(1, d.size()-2);
+                    dir = std::string("packages/models/") + d;
+                }
+            }
+            else if(cmd == "iqmskin")
+            {
+                if(tok.size() >= 2) addcfgkey(keys, dir.c_str(), tok[1].c_str());
             }
             else // iqmbumpmap: <mesh> <normal> <skin>
             {
-                if(tok.size() >= 2) addcfgkey(keys, dir, tok[1].c_str());
-                if(tok.size() >= 3) addcfgkey(keys, dir, tok[2].c_str());
+                if(tok.size() >= 2) addcfgkey(keys, dir.c_str(), tok[1].c_str());
+                if(tok.size() >= 3) addcfgkey(keys, dir.c_str(), tok[2].c_str());
             }
         }
     }
@@ -551,16 +569,14 @@ void flushpreloadedmodels(bool msg)
         int pt0 = SDL_GetTicks(); // boot-perf instrumentation (Oct 21)
         // DIAG .85: flush each step so a crash during a model load or
         // mesh preload leaves the model name and stage in stdout.txt.
-        printf("[DIAG] flushpreload: loading '%s'\n", preloadmodels[i]); fflush(stdout);
         model *m = loadmodel(preloadmodels[i], -1, msg);
         if(!m) { if(msg) conoutf(CON_WARN, "could not load model: %s", preloadmodels[i]); }
         else
         {
-            printf("[DIAG] flushpreload: preloadmeshes '%s'\n", preloadmodels[i]); fflush(stdout);
             m->preloadmeshes();
-            printf("[DIAG] flushpreload: done '%s'\n", preloadmodels[i]); fflush(stdout);
         }
-        printf("Init: [model] '%s' took %dms\n", preloadmodels[i], SDL_GetTicks() - pt0);
+        int took = SDL_GetTicks() - pt0;
+        if(took >= 50) printf("Init: [model] '%s' took %dms\n", preloadmodels[i], took);
     }
     endstagedtextures();
     preloadmodels.deletearrays();
