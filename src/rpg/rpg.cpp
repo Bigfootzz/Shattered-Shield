@@ -2086,6 +2086,21 @@ namespace rpg
         // geometry below stays in place for when shoulders are
         // properly fixed and re-enabled.
         if(slot == SLOT_SHOULDER) return NULL;
+        // Human head armor is STAT ONLY (Dec 18, Ed: "If that's a
+        // weird hood just keep it off"): the CG Human head shell was
+        // a head-clone that read as scalp painted class color and
+        // hid the hair. No head mesh path is sent for Human combos,
+        // so hair always shows; equip/stats/tooltip intact, same
+        // pattern as shoulders. Elf hood / Dwarf helm unchanged.
+        // Shell geometry stays on disk for a proper hood later.
+        if(slot == SLOT_HEAD)
+        {
+            char modeldir[64]; modeldir[0] = '\0';
+            if(charmodel(name, modeldir, sizeof(modeldir)) &&
+               (!strcmp(modeldir, "ranger_male") || !strcmp(modeldir, "ranger_female") ||
+                strstr(modeldir, "_human")))
+                return NULL;
+        }
         int id = equippeditem(name, slot);
         if(id < 0) return NULL;
         // Race/class cross combos: race geometry + class texture set.

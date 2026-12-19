@@ -1,0 +1,49 @@
+# Armor body-part swapping readiness (Dec 18, 2026)
+
+How a future armor set plugs in, no code change: add attach dirs
+`attachments/armor/<set>/<sex>/<slot>/<variant>/` with `iqm.cfg`
+(iqmdir/iqmload/iqmskin) + skinned mesh + texture, then point the
+item's `ss_item_attach` (and `ss_item_attach_male`) in
+`data/rpg/items.cfg` at it. Slot tag + hide bit come from the slot
+in `src/fpsgame/render.cpp` armorslots; cross race/class combos
+resolve through `raceclassattach()` in `src/rpg/rpg.cpp`
+(race geometry + class texture, variant 01, dwarf 02).
+Attach skeleton must be the body skeleton or an exact joint prefix
+(guard: `tools/check_attach_skeleton_prefix.py`).
+
+Hide bits (`hiddenmeshbit`, src/engine/skelmodel.h):
+Body_Head 1 (never set; eyes are separate), Body_Torso 2,
+Body_Legs 4, Body_Feet 8, Hair/Hair_Long 16, Quiver 32.
+Arms have no hide bit on any race: arm armor is a capsule overlay
+over the sleeve, by design (Morrowind rolling joints).
+
+## Readiness per race/slot
+
+| Race | Body segmented | Head | Torso | Legs | Feet | Shoulder |
+|---|---|---|---|---|---|---|
+| Human (122j, shared ranger body) | Yes: Body_Head/Torso/Arms/Legs/Feet + Hair/Hair_Long | STAT-ONLY (Ed Dec 18: shell read as painted scalp, keep off; hair always visible) | Swap: capsule torso attach, hides Body_Torso | Swap, hides Body_Legs | Swap L/R, hides Body_Feet | STAT-ONLY (Ed Dec 18) |
+| Elf (71j, wizard_male/sorceress_female shared) | Yes: Body_Head/Torso/Arms/Legs/Feet + Elf hair (NOT in hide table, see flag) | Swap: real hood mesh, hair NOT hidden (flag) | Swap: capsule torso, hides Body_Torso | Swap, hides Body_Legs | Swap L/R, hides Body_Feet | STAT-ONLY (Ed Dec 18) |
+| Dwarf (163j) | NO: single DwarfM/F_BodyMesh + hair/beard/cape meshes | Swap: real helm mesh over body, beard/hair stay | Overlay only: plate attach over unhidden body | Overlay only | Overlay L/R | STAT-ONLY (Ed Dec 18) |
+
+Cross combos covered by raceclass attach dirs (both sexes):
+elf-ranger, elf-warrior, human-warrior, human-magi,
+dwarf-ranger, dwarf-magi, each head/torso/legs/feet.
+Native combos use the item attach (ranger/warrior/magi sets,
+warrior variants 01-08 dwarf plate repaints plug in by cfg only).
+
+## Flags (not swap-ready / by decision)
+
+- Human head + all shoulders: stat-only by Ed decision Dec 18.
+  Shell/fitted geometry stays on disk; re-enable is one return in
+  `equippedattach()` once a proper hood/pauldron exists.
+- Dwarf body is one mesh: torso/legs/feet armor overlays instead
+  of replacing a hidden segment. Works because plate is bulky;
+  a slim dwarf set would need the body segmented first.
+- Elf hair meshes (Elf_Male_Hair/Elf_Female_Hair) are not in the
+  hide-bit table, so the hood does not hide elf hair. Currently
+  reads as hair under hood; add names to hiddenmeshbit if a helm
+  ever needs it gone.
+- Arms: overlay-only everywhere (no Body_Arms hide bit).
+- New race = new segmented body + raceclass dirs + one combo
+  mapping line in raceclassattach(); new set for existing races
+  = cfg + mesh + texture only.
