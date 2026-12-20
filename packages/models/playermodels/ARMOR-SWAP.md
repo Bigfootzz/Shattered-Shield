@@ -57,3 +57,36 @@ warrior variants 01-08 dwarf plate repaints plug in by cfg only).
   torso 01 rebuilt from dwarf segments (was Elf outfit geometry).
 - Player armor textures graded dull/worn toward NPC values (Phase A
   in-place grade; xatlas UV + painted detail is the next reskin phase).
+
+## Dec 20, 2026 update: segment joins + armor stacking order
+
+- Elf bodies: segment cuts (neck/shoulder/hip/ankle) are true
+  edge-loop bridges, split at the mid row between segments so hide
+  bits still swap piece by piece; small convex roll, nothing
+  dramatic. All races audited equipped/unequipped, every segment
+  and join, magnified proof.
+- Stacking rule (Ed): arms/legs segments go on FIRST, torso over
+  them; torso never clips into arms/legs. Inner -> outer per zone:
+  body segment (hidden equipped) < Armor_Arms/Armor_Legs underlay
+  < Armor_Torso / outer garment at shoulder armhole and waist/hip
+  (belt/skirt/tassets over legs top) < capsule/pauldron/bracer over
+  sleeve, boot cuff/knee plate over legs hem, gauntlet cuff over
+  wrist; hood over collar; Dwarf cape outermost over back.
+- Clearance: 0.25-0.55u radial recess between adjacent layers in
+  overlap zones (flush = shards in pose), outer edge overlaps inner
+  edge by >=1.0-2.0u along the body. Shrink the inner layer along
+  normals in the overlap zone first; inflate/flare the outer edge
+  locally only when shrinking would open a gap. Never uniform-scale
+  a piece onto a body; fit per sex, measure body vs piece.
+- Shared geometry: Elf classes share attachments/armor/magi IQMs,
+  Dwarf classes share attachments/armor/warrior var02 plate,
+  Human Magi/Warrior share capsule geometry per sex; raceclass dirs
+  repaint by cfg. Fix shared geometry once, proof every texture set.
+- New armor: build inner segment first (clone body segment, keep
+  UVs/weights), model plates/garment outside it with the clearance
+  above, flare garment edges, verify stored normals point outward
+  (ray-parity) before fitting, proof equipped front/back/side +
+  magnified shoulder/waist/knee/wrist, hide bits as game,
+  double-sided, plus flat-color layer proof.
+- Full per-race specs + proof: ~/workspace/dec20-armor-layering/
+  (human/elf/dwarf-stacking.md).
