@@ -4292,7 +4292,7 @@ namespace server
                         ::monster::getMonsterType(actor->state.getMonsterType()).classInfo.name,
                         rpg::atkoutcomename(outcome), target->name);
                 fflush(stdout);
-                return;
+                return false;
             }
             if(outcome != rpg::ATK_HIT)
                 conoutf("rpg: mob '%s' %s '%s' (%d -> %d)",
