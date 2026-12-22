@@ -3844,7 +3844,7 @@ namespace game
     // prompt (rpgchat in data/menus/rpg.cfg) can route input: World -> say,
     // Clan -> sayclan, Whisper -> reply to the last whisperer, System is
     // read-only and falls back to World.
-    VARP(rpg_chattab, 0, 0, 3);
+    VARP(rpg_chattab, 0, 0, 4); // 0 World 1 Clan 2 Party 3 Whisper 4 System
     // WoW chat Phase 3 (Nov 25): dock corner, persisted via VARP (config.cfg).
     // 0 = docked bottom-right (the v1 position), 1 = docked bottom-left.
     // The box is C++-drawn, not a 2D menu, so the dock anchor lives here in
@@ -3890,16 +3890,16 @@ namespace game
     // window is RPG_CHAT_VISIBLE lines.
     static const int RPG_CHAT_CAP = 500;
     static const int RPG_CHAT_VISIBLE = 8;
-    static int rpg_chatscroll[RPG_CHAT_NTABS] = { 0, 0, 0, 0 };
-    static const char *rpg_chatnames[RPG_CHAT_NTABS] = { "World", "Clan", "Whisper", "System" };
+    static int rpg_chatscroll[RPG_CHAT_NTABS] = { 0, 0, 0, 0, 0 };
+    static const char *rpg_chatnames[RPG_CHAT_NTABS] = { "World", "Clan", "Party", "Whisper", "System" };
     // channel colors: warm white / green / pink / amber (WoW whisper pink,
     // research report §7.1: whisper = pink/purple)
     static const float rpg_chancol[RPG_CHAT_NTABS][3] = {
-        { 1.00f, 0.93f, 0.86f }, { 0.55f, 1.00f, 0.55f }, { 1.00f, 0.55f, 1.00f }, { 1.00f, 0.78f, 0.42f }
+        { 1.00f, 0.93f, 0.86f }, { 0.55f, 1.00f, 0.55f }, { 0.62f, 0.55f, 1.00f }, { 1.00f, 0.55f, 1.00f }, { 1.00f, 0.78f, 0.42f }
     };
     // tab hit-rects from the last draw (virtual coords), for click routing
     static float rpg_chattabs[RPG_CHAT_NTABS][4];
-    static int rpg_chatunread[RPG_CHAT_NTABS] = { 0, 0, 0, 0 }; // Dec 11: unread counts for inactive tabs
+    static int rpg_chatunread[RPG_CHAT_NTABS] = { 0, 0, 0, 0, 0 }; // Dec 11: unread counts for inactive tabs
     // chat box rect from the last draw (virtual coords), for wheel hover
     static float rpg_chatboxrect[4] = { 0, 0, 0, 0 };
 
@@ -3953,6 +3953,7 @@ namespace game
         int tab = -1;
         if(type & CON_CHAT) tab = RPG_CHAT_WORLD;
         else if(type & CON_TEAMCHAT) tab = RPG_CHAT_CLAN;
+        else if(type & CON_PARTY) tab = RPG_CHAT_PARTY;
         else if(type & CON_WHISPER) tab = RPG_CHAT_WHISPER; // WoW chat Phase 3 (Nov 25)
         else if(!strncmp(line, "rpg: ", 5))
         {
@@ -4018,6 +4019,9 @@ namespace game
                 if(tag && tag[0]) conoutf(CON_TEAMCHAT, "[%s] %s:\f1 %s", tag, sender ? sender : "", text);
                 else conoutf(CON_TEAMCHAT, "%s:\f1 %s", sender ? sender : "", text);
                 break;
+            case CHAT_MSG_PARTY: // Party (violet, WoW party blue/purple family)
+                conoutf(CON_PARTY, "[Party] %s:\fv %s", sender ? sender : "", text);
+                break;
             case CHAT_MSG_WHISPER: // incoming whisper
                 conoutf(CON_WHISPER, "[Whisper] From %s:\f5 %s", sender ? sender : "", text);
                 break;
@@ -4039,6 +4043,18 @@ namespace game
         if(tab >= RPG_CHAT_NTABS) tab = RPG_CHAT_NTABS-1;
         rpg_chattab = tab;
         rpg_chatunread[tab] = 0;
+    }
+
+    // Tab while the chat input is open cycles the sticky channel
+    // (WoW Tab channel cycling, Dec 22). Called only from consolekey
+    // when a chat-box input is open, so Tab target cycling outside
+    // chat is untouched. System is read-only, so the cycle skips it:
+    // World -> Clan -> Party -> Whisper -> World.
+    void rpg_chattabcycle()
+    {
+        int next = rpg_chattab + 1;
+        if(next >= RPG_CHAT_SYSTEM) next = RPG_CHAT_WORLD;
+        rpg_chatsettab(next);
     }
 
     // WoW chat Phase 3 (Nov 25): dock the chat box (rpgchatdock <0|1>).
@@ -4512,9 +4528,10 @@ namespace game
             rpg_fillrect(fx0, fy0, 2, fy1-fy0, 0.45f, 0.47f, 0.52f, 0.9f);
             rpg_fillrect(fx1-2, fy0, 2, fy1-fy0, 0.45f, 0.47f, 0.52f, 0.9f);
             // prompt + buffer + caret, same idiom as the stock rendercommand
-            defformatstring(is)("%s %s", consoleinputprompt(), consoleinputbuf());
+            const char *liveprompt = rpg_chatpromptlive(); // reflects Tab/tab-click switches while typing
+            defformatstring(is)("%s %s", liveprompt, consoleinputbuf());
             int cpos = consoleinputpos();
-            int cursor = cpos >= 0 ? cpos + 1 + (int)strlen(consoleinputprompt()) : (int)strlen(is);
+            int cursor = cpos >= 0 ? cpos + 1 + (int)strlen(liveprompt) : (int)strlen(is);
             float pxh = 30.03f;
             float save = gtextscale;
             float baseh = (curfont && curfont->scale > 0) ? float(curfont->scale) : 59.0f;

@@ -13,7 +13,8 @@ enum
     CON_FRAG_SELF  = 1<<11,
     CON_FRAG_OTHER = 1<<12,
     CON_TEAMKILL   = 1<<13,
-    CON_WHISPER    = 1<<14 // WoW chat Phase 3 (Nov 25): whisper lines -> Whisper tab
+    CON_WHISPER    = 1<<14, // WoW chat Phase 3 (Nov 25): whisper lines -> Whisper tab
+    CON_PARTY      = 1<<15  // Party chat (Dec 22): party lines -> Party tab
 };
 
 // network quantization scale
@@ -122,6 +123,7 @@ namespace game
     void rpg_shownotice(const char *str); // HUD notice (fps.cpp): big red fading text under the target area
     void rpg_partysync(const char *payload); // party frames roster (fps.cpp), N_RPG_PARTY handler
     void rpg_chat_event(int ev, const char *sender, const char *text, const char *tag = NULL); // WoW chat Phase 3 (fps.cpp): CHAT_MSG_* event -> tab + prefix, via conoutf
+    const char *rpg_chatpromptlive(); // client.cpp: live sticky-channel prompt for the chat input field
 };
 
 
@@ -678,9 +680,10 @@ enum
 {
     RPG_CHAT_WORLD = 0,
     RPG_CHAT_CLAN = 1,
-    RPG_CHAT_WHISPER = 2,
-    RPG_CHAT_SYSTEM = 3,
-    RPG_CHAT_NTABS = 4
+    RPG_CHAT_PARTY = 2,   // Dec 22: party channel tab (sticky routing + unread)
+    RPG_CHAT_WHISPER = 3,
+    RPG_CHAT_SYSTEM = 4,
+    RPG_CHAT_NTABS = 5
 };
 
 // WoW chat Phase 3 (Nov 25): CHAT_MSG_* events (research report §7.4).
@@ -693,7 +696,8 @@ enum
     CHAT_MSG_GUILD,              // Clan channel (typed N_RPG_CHAT)
     CHAT_MSG_WHISPER,            // incoming whisper (typed, inform 0)
     CHAT_MSG_WHISPER_INFORM,     // outgoing whisper copy (typed, inform 1)
-    CHAT_MSG_SYSTEM              // system lines (typed, sender cn -1)
+    CHAT_MSG_SYSTEM,             // system lines (typed, sender cn -1)
+    CHAT_MSG_PARTY               // party channel (typed, protocol 286; appended, no wire value moves)
 };
 
 enum
@@ -967,7 +971,7 @@ static const int msgsizes[] =               // size inclusive message token, 0 f
 // rpg_autoconnect migrates a saved tailnet mastername to this default.
 #define RR_MASTER_HOST "135.126.196.208"
 
-#define PROTOCOL_VERSION 285            // bump when protocol changes (285: NPC patrol N_RPG_NPCPOS live position, Dec 16; 284: party frames N_RPG_PARTY roster sync, Dec 16; 283: nameplate clan sync N_RPG_NAMEPLATE, Dec 13; 282: GM support N_RPG_GM ticket chat, Dec 12; 281: Chat Phase B typed N_RPG_CHAT + SOC_CLANRESULT clan-create result, Dec 12; 280: account login reusing N_RPG_LOGIN/LOGINOK/LOGINFAIL, online-only characters owned by acct:<user>, Dec 12; 279: quest pools + abandon — N_RPG_QUEST grew a pool int, N_RPG_QABANDON added, Dec 11; 278: battleground instances, Dec 8; an old client refuses a newer server at N_SERVINFO, and the dedicated server must be rebuilt for it)
+#define PROTOCOL_VERSION 286            // bump when protocol changes (286: party chat CHAT_MSG_PARTY typed channel + Party tab, Dec 22; 285: NPC patrol N_RPG_NPCPOS live position, Dec 16; 284: party frames N_RPG_PARTY roster sync, Dec 16; 283: nameplate clan sync N_RPG_NAMEPLATE, Dec 13; 282: GM support N_RPG_GM ticket chat, Dec 12; 281: Chat Phase B typed N_RPG_CHAT + SOC_CLANRESULT clan-create result, Dec 12; 280: account login reusing N_RPG_LOGIN/LOGINOK/LOGINFAIL, online-only characters owned by acct:<user>, Dec 12; 279: quest pools + abandon — N_RPG_QUEST grew a pool int, N_RPG_QABANDON added, Dec 11; 278: battleground instances, Dec 8; an old client refuses a newer server at N_SERVINFO, and the dedicated server must be rebuilt for it)
 #define DEMO_VERSION 1                  // bump when demo format changes
 #define DEMO_MAGIC "REVREV_DEMO"
 

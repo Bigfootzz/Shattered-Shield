@@ -25,6 +25,7 @@ namespace game { extern bool rpg_ownline(int type, const char *line); } // Shatt
 // are suppressed. The full debug console (behind its key) is untouched.
 namespace game { extern bool chatboxactive(); }
 namespace game { extern bool chattabclick(); } // chat tab hit at the cursor: true = a tab was hit and switched
+namespace game { extern void rpg_chattabcycle(); } // Tab while chat input open: cycle sticky channel (Dec 22)
 // Chat-box input surface: the game renders an input opened with the 'b'
 // inputcommand flag inside its own panel instead of the stock bottom-left
 // line. The typing/commit machinery (consolekey, hline::run) is unchanged.
@@ -235,7 +236,7 @@ int renderconsole(int w, int h, int abovehud)                   // render buffer
         // Shattered Shield: while the chat box is the chat surface, player
         // chat (CON_CHAT/CON_TEAMCHAT/CON_WHISPER, see game.h) lives only in the box -
         // mask it from the stock left-side feed. Full console unaffected.
-        if(game::chatboxactive()) minifilter &= ~((1<<8)|(1<<9)|(1<<14)); // CON_CHAT | CON_TEAMCHAT | CON_WHISPER (WoW chat Phase 3)
+        if(game::chatboxactive()) minifilter &= ~((1<<8)|(1<<9)|(1<<14)|(1<<15)); // CON_CHAT | CON_TEAMCHAT | CON_WHISPER | CON_PARTY
 #endif
         drawconlines(miniconskip, miniconfade, (miniconwidth*(w - 2*(conpad + conoff)))/100, min(FONTH*miniconsize, abovehud - y), conpad+conoff, minifilter, abovehud, -1);
     }
@@ -629,6 +630,10 @@ void consolekey(int code, bool isdown, int cooked)
                 break;
 
             case SDLK_TAB:
+                // Dec 22: Tab cycles the sticky chat channel while the
+                // chat-box input is open (WoW). Outside chat input this
+                // code never runs, so Tab target cycling is untouched.
+                if(commandflags&CF_CHATBOX) { game::rpg_chattabcycle(); break; }
                 if(commandflags&CF_COMPLETE)
                 {
                     complete(commandbuf, commandflags&CF_EXECUTE ? "/" : NULL);
@@ -642,8 +647,14 @@ void consolekey(int code, bool isdown, int cooked)
 
             default:
                 resetcomplete();
-                // Dec 11: opening key (Y/SLASH) also delivers TEXTINPUT same poll; swallow that one char for chat-box inputs.
-                if(cooked && (commandflags & CF_CHATBOX) && totalmillis == commandswallowmillis) { commandswallowmillis = -1; break; }
+                // Dec 11: opening key (Y/SLASH/RETURN) also delivers
+                // TEXTINPUT; swallow that one char for chat-box inputs.
+                // Dec 22: exact-millis equality missed when TEXTINPUT
+                // landed a frame later (stray "y"), so allow a short
+                // window -- but only into an empty buffer, so a click-
+                // opened prefill ("/w Name ") never eats a typed char
+                // and a human first keystroke (>100ms) is safe.
+                if(cooked && (commandflags & CF_CHATBOX) && commandswallowmillis >= 0 && totalmillis - commandswallowmillis <= 100 && !commandbuf[0]) { commandswallowmillis = -1; break; }
                 if(cooked)
                 {
                     size_t len = (int)strlen(commandbuf);

@@ -2057,7 +2057,8 @@ namespace game
             case 8: putint(p, N_RPG_CHAT); putint(p, CHAT_MSG_WHISPER); putint(p, scn); sendstring("", p); sendstring("harness typed whisper probe", p); putint(p, 0); tab = RPG_CHAT_WHISPER; break;
             case 9: putint(p, N_RPG_CHAT); putint(p, CHAT_MSG_WHISPER_INFORM); putint(p, scn); sendstring("", p); sendstring("harness typed whisper-inform probe", p); putint(p, 1); tab = RPG_CHAT_WHISPER; break;
             case 10: putint(p, N_RPG_CHAT); putint(p, CHAT_MSG_SYSTEM); putint(p, -1); sendstring("", p); sendstring("harness typed system probe", p); putint(p, 0); tab = RPG_CHAT_SYSTEM; break;
-            default: conoutf("rpgtestchatrecv: unknown kind %d (0..10)", *kind); return;
+            case 11: putint(p, N_RPG_CHAT); putint(p, CHAT_MSG_PARTY); putint(p, scn); sendstring("", p); sendstring("harness typed party probe", p); putint(p, 0); tab = RPG_CHAT_PARTY; break;
+            default: conoutf("rpgtestchatrecv: unknown kind %d (0..11)", *kind); return;
         }
         ucharbuf q(buf, p.length());
         parsemessages(-1, NULL, q);
@@ -4364,18 +4365,29 @@ namespace game
         if(!text || !text[0]) return;
         addmsg(N_RPG_CHAT, "riss", CHAT_MSG_GUILD, "", text);
     }
+    static void rpg_sendparty(const char *text) // raw send only: server inform copy echoes on confirm (Dec 22, mirror clan)
+    {
+        if(!text || !text[0]) return;
+        addmsg(N_RPG_CHAT, "riss", CHAT_MSG_PARTY, "", text);
+    }
     // Dec 11: System tab input is blocked with a visible note, never broadcast.
-    ICOMMAND(rpgchatblocked, "", (), { conoutf("rpg: The System tab is read-only. Switch to World, Clan or Whisper to chat."); });
+    ICOMMAND(rpgchatblocked, "", (), { conoutf("rpg: The System tab is read-only. Switch to World, Clan, Party or Whisper to chat."); });
     // Dec 11: dynamic chat prompt so the sticky whisper target is visible.
-    ICOMMAND(rpgchatprompt, "", (),
+    // Dec 22: live version read by drawrpgchat every frame, so Tab cycling
+    // and tab clicks while typing update the prompt immediately.
+    const char *rpg_chatpromptlive()
     {
         extern int rpg_chattab;
+        static string p;
         if(rpg_chattab == RPG_CHAT_WHISPER && rpg_lastwhisperfrom[0])
-        { defformatstring(p)("[Whisper: %s]", rpg_lastwhisperfrom); result(p); }
-        else if(rpg_chattab == RPG_CHAT_SYSTEM) result("[System: read-only]");
-        else if(rpg_chattab == RPG_CHAT_CLAN) result("[Clan]");
-        else result("[Chat]");
-    });
+            formatstring(p)("[Whisper: %s]", rpg_lastwhisperfrom);
+        else if(rpg_chattab == RPG_CHAT_SYSTEM) copystring(p, "[System: read-only]");
+        else if(rpg_chattab == RPG_CHAT_CLAN) copystring(p, "[Clan]");
+        else if(rpg_chattab == RPG_CHAT_PARTY) copystring(p, "[Party]");
+        else copystring(p, "[Chat]");
+        return p;
+    }
+    ICOMMAND(rpgchatprompt, "", (), { result(rpg_chatpromptlive()); });
     static bool rpg_chatslash(char *text)
     {
         if(!text || text[0] != '/') return false;
@@ -4412,6 +4424,16 @@ namespace game
             if(!rest[0]) { rpg_chatsettab(RPG_CHAT_CLAN); return true; } // bare /g: switch to the Clan tab (WoW sticky type)
             rpg_chatsettab(RPG_CHAT_CLAN);
             rpg_sendclan(rest);
+            return true;
+        }
+        // ---- /p <msg> (also /party): party chat (Dec 22) ----
+        // NOTE: /pinvite /paccept etc. are distinct commands and still
+        // fall through to the server dispatcher below.
+        if(!strcmp(cmd, "/p") || !strcmp(cmd, "/party"))
+        {
+            if(!rest[0]) { rpg_chatsettab(RPG_CHAT_PARTY); return true; } // bare /p: switch to the Party tab (WoW sticky type)
+            rpg_chatsettab(RPG_CHAT_PARTY);
+            rpg_sendparty(rest);
             return true;
         }
         // ---- channel aliases: /world, /clan, /system, /say ----
@@ -4469,6 +4491,12 @@ namespace game
     // the server instead of a silent drop through stock team chat.
     void sayclan(char *text) { if(!require_hardware_event("sayclan")) return; if(rpg_chatempty(text)) return; while(*text == ' ') text++; if(!rpg_chatthrottle()) return; if(rpg_gps(text)) return; if(rpg_chatslash(text)) return; rpg_sendclan(text); }
     COMMAND(sayclan, "C");
+
+    // Party-tab send (Dec 22): same gate + throttle as sayclan; typed
+    // CHAT_MSG_PARTY, server validates party membership and echoes the
+    // inform copy, so a not-in-party line errors instead of showing sent.
+    void sayparty(char *text) { if(!require_hardware_event("sayparty")) return; if(rpg_chatempty(text)) return; while(*text == ' ') text++; if(!rpg_chatthrottle()) return; if(rpg_gps(text)) return; if(rpg_chatslash(text)) return; rpg_sendparty(text); }
+    COMMAND(sayparty, "C");
 
     // WoW chat Phase 3 (Nov 25): Whisper-tab send (rpg.cfg routes the
     // Whisper tab here). Plain text goes to the last whisper sender (WoW

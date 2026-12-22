@@ -31,6 +31,8 @@ local defaults = {
     musicvol = 60, sfxvol = 255, ambiencevol = 255,
     fullscreen = 0, showfps = 1, shadowmap = 0,
     rpg_camfollow = 1,
+    rpg_chattimestamps = 0, rpg_chatfade = 1,
+    rpg_chathistory = 0, rpg_chatdock = 0,
 }
 
 -- Only write a cvar when it actually differs from its default:
@@ -65,7 +67,7 @@ local function build_settings_panel()
     -- Height 22.8 (was 20): the SFX/Ambience rows (audio buses, Dec 11)
     -- pushed content past the old frame; Reset/Back sat mid-panel and
     -- Show FPS hid behind the hotbar. Row gaps tightened to match.
-    panel:SetSize(40, 23.6)
+    panel:SetSize(40, 26.4) -- +2 chat checkbox rows (Dec 22)
     panel:SetPoint("TOPLEFT", UIParent, "TOPLEFT", 0, 0)
     panel:SetStrata("medium")
     panel:SetFillColor(0x14141C)
@@ -169,12 +171,19 @@ local function build_settings_panel()
     checkbox_beside(fullscreen_cb, "Show FPS", "showfps")
     local glow_cb = checkbox_row("Glow", "glare")
     checkbox_beside(glow_cb, "Shadows", "shadowmap")
+    -- Chat toggles (Dec 22): timestamps/fade were console-only VARPs;
+    -- history is the stock-WoW opt-in (off = fresh scrollback on
+    -- login), dock left mirrors the chat box to the bottom-left.
+    local chatts_cb = checkbox_row("Chat timestamps", "rpg_chattimestamps")
+    checkbox_beside(chatts_cb, "Chat fade", "rpg_chatfade")
+    local chathist_cb = checkbox_row("Chat history", "rpg_chathistory")
+    checkbox_beside(chathist_cb, "Chat dock left", "rpg_chatdock")
 
     local reset = CreateFrame("Button", "LuaSettingsReset", panel)
     reset:SetText("RESET TO DEFAULTS")
     reset:SetTextScale(0.72)
     reset:SetColor(0xFFFFFF)
-    reset:SetPoint("TOPLEFT", glow_cb, "BOTTOMLEFT", 0, 0.35)
+    reset:SetPoint("TOPLEFT", chathist_cb, "BOTTOMLEFT", 0, 0.35)
     reset:SetScript("OnClick", function(self, value)
         record_event("reset", value)
         frame_settings_reset()

@@ -1514,6 +1514,26 @@ namespace server
         return true;
     }
 
+    // Party chat (Dec 22, protocol 286): typed CHAT_MSG_PARTY delivery.
+    // Server validates the sender is in a party, fans out to party
+    // members only, sender included (inform copy, no local echo), with
+    // delivery-time mute/block filtering like clan. Flood mute is the
+    // shared rpg_chatfloodgate at the packet handler. Not in a party ->
+    // false; the caller sends the feedback line.
+    static bool rpg_partysaychat(clientinfo *cq, const char *text)
+    {
+        if(!cq || !text || !text[0]) return false;
+        rpg_party *p = rpg_findparty(cq->name);
+        if(!p) return false;
+        loopi(p->nmembers)
+        {
+            clientinfo *t = rpg_findclient(p->members[i]);
+            if(!t || t->state.state == CS_SPECTATOR) continue; // sender included: server inform copy
+            if(t != cq && (rpg::ismuted(t->name, cq->name) || rpg::isblocked(t->name, cq->name))) continue;
+            rpg_sendchat(t, CHAT_MSG_PARTY, cq->clientnum, "", text);
+        }
+        return true;
+    }
 
     static void rpg_syncquest(clientinfo *cq); // fwd for GM assist
     // GM support Phase 1 (protocol 282, Dec 12): bridge to the GM bot
@@ -11654,12 +11674,15 @@ namespace server
                     case CHAT_MSG_GUILD:
                         if(!rpg_clansay(cq, text)) rpg_qmsg(cq, "You are not in a clan. (/clancreate <name> <tag>)");
                         break;
+                    case CHAT_MSG_PARTY:
+                        if(!rpg_partysaychat(cq, text)) rpg_qmsg(cq, "You are not in a party. (/pinvite <name> to start one)");
+                        break;
                     case CHAT_MSG_WHISPER:
                     case CHAT_MSG_WHISPER_INFORM:
                         rpg_whisper(cq, target, text);
                         break;
                     default: // SYSTEM is read-only; unknown types refused
-                        rpg_qmsg(cq, "The System tab is read-only. Switch to World, Clan or Whisper to chat.");
+                        rpg_qmsg(cq, "The System tab is read-only. Switch to World, Clan, Party or Whisper to chat.");
                         break;
                 }
                 break;
