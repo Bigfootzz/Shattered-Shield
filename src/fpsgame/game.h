@@ -1701,7 +1701,10 @@ namespace server
     extern bool delayspawn(int type);
 
     struct clientinfo;
-    extern void dodamage(clientinfo *target, clientinfo *actor, int damage, int gun, const vec &hitpush = vec(0, 0, 0), bool special = false);
+    // Returns true when the damage actually landed; false when a gate
+    // dropped it entirely (no-PvP world, monster friendly fire, evade
+    // immunity), so ability callers never claim a hit that did not land.
+    extern bool dodamage(clientinfo *target, clientinfo *actor, int damage, int gun, const vec &hitpush = vec(0, 0, 0), bool special = false);
 
     struct clientinfo;
     extern void flushevents(clientinfo *ci, int millis);

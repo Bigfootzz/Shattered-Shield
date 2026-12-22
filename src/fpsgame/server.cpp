@@ -4173,7 +4173,33 @@ namespace server
                rpg::mapactive(smapname) && !(m_ctf || m_koth || m_tff);
     }
 
-    void dodamage(clientinfo *target, clientinfo *actor, int damage, int gun, const vec &hitpush, bool special)
+    // Evade feedback (Dec 22, GM ticket #7 "spells are bugged against
+    // imps"): evade immunity used to drop player damage silently, so a
+    // caster kiting a mob past its leash saw spells do nothing with no
+    // explanation. Tell the attacker, throttled per attacker/target
+    // pair so AoE zones and DoT ticks cannot spam the chat.
+    static void rpg_evadefeedback(clientinfo *actor, clientinfo *target)
+    {
+        struct evadenote { int actorcn; int targetcn; int last; };
+        static evadenote notes[64];
+        static int nextnote = 0;
+        loopi(64) if(notes[i].last > 0 && notes[i].actorcn == actor->clientnum && notes[i].targetcn == target->clientnum)
+        {
+            if(totalmillis - notes[i].last < 3000) return;
+            notes[i].last = totalmillis;
+            defformatstring(msg)("\f2%s \f7is evading and takes no damage.", target->name);
+            sendf(actor->clientnum, 1, "ris", N_SERVMSG, msg);
+            return;
+        }
+        notes[nextnote].actorcn = actor->clientnum;
+        notes[nextnote].targetcn = target->clientnum;
+        notes[nextnote].last = totalmillis;
+        nextnote = (nextnote + 1) % 64;
+        defformatstring(msg)("\f2%s \f7is evading and takes no damage.", target->name);
+        sendf(actor->clientnum, 1, "ris", N_SERVMSG, msg);
+    }
+
+    bool dodamage(clientinfo *target, clientinfo *actor, int damage, int gun, const vec &hitpush, bool special)
     {
         // No PvP outside battlegrounds (Dec 13, Ed): drop the hit
         // entirely - no damage, no N_DAMAGE, no hitpush, no combat
@@ -4182,7 +4208,7 @@ namespace server
         // flame burn ticks), so this one gate covers them all; the
         // ability targeting gates already refuse player targets in
         // the world, this is the backstop for everything else.
-        if(damage > 0 && rpg_worldnopvp(target, actor)) return;
+        if(damage > 0 && rpg_worldnopvp(target, actor)) return false;
         // --- RPG: Shattered Shield ambient spawns (additive) ---
         // No friendly fire between monsters on RPG maps. Ambient monsters crowd
         // the player and their bites land on each other; the stock "infight if
@@ -4194,7 +4220,7 @@ namespace server
         if(damage > 0 && rpg::connected() && target && actor && target != actor &&
            target->state.ai.type == ai::AI_TYPE_MONSTER && actor->state.ai.type == ai::AI_TYPE_MONSTER &&
            rpg::mapactive(smapname))
-            return;
+            return false;
         // --- RPG: Shattered Shield starter tuning (Oct 21, user-approved) ---
         // The imp is the weakest ambient mob and the q1 hunt target: its
         // bite is halved on RPG maps so a level-1 character can win starter
@@ -4333,7 +4359,12 @@ namespace server
            && target->state.ai.type == ai::AI_TYPE_MONSTER && actor->state.ai.type == ai::AI_TYPE_NONE
            && rpg_mobevading(target))
         {
-            return; // evading: immune, no N_DAMAGE, no combat stamp
+            // Immune, no N_DAMAGE, no combat stamp - but never silent:
+            // the attacker is told why nothing landed (ticket #7).
+            conoutf("rpg: evade immunity: '%s' damage to '%s' dropped (past leash)", actor->name, target->name);
+            fflush(stdout);
+            rpg_evadefeedback(actor, target);
+            return false;
         }
         // --- RPG: Shattered Shield mob behaviour + regen bookkeeping (Oct 20) ---
         // Any real damage between a player and a monster stamps the
@@ -4690,6 +4721,7 @@ namespace server
             
             // Weapon effects are networked the next time updateEffects is called
         }
+        return damage > 0;
     }
 
     // --- RPG: Shattered Shield ability layer (milestone step 3, additive; see src/rpg) ---
@@ -7943,8 +7975,19 @@ namespace server
                 vec projpos = pr.pos;
                 conoutf("rpg: proj tick: pre-dodamage, proj %d, target '%s', castercn %d", projid, t->name, projcastercn);
                 fflush(stdout);
-                dodamage(t, caster, projdamage, WEAP_FIST, push, false);
+                bool projapplied = dodamage(t, caster, projdamage, WEAP_FIST, push, false);
                 conoutf("rpg: proj tick: dodamage returned, target '%s' hp %d", t->name, t->state.health);
+                if(!projapplied)
+                {
+                    // Evading (or another gate dropped it): fizzle like a
+                    // miss, no hit claim, no floating number, no DoT.
+                    conoutf("rpg: projectile %s evaded by '%s' (fizzle, no damage)", ab.name, t->name);
+                    fflush(stdout);
+                    sendfnear(projpos, RPG_NEAR_RADIUS, 1, -1, "ri2", N_RPG_PROJFIZZLE, projid);
+                    if(i < rpg_projectiles.length() && rpg_projectiles[i].id == projid) rpg_projectiles.remove(i);
+                    else for(int j = 0; j < rpg_projectiles.length(); j++) if(rpg_projectiles[j].id == projid) { rpg_projectiles.remove(j); break; }
+                    continue;
+                }
                 fflush(stdout);
                 conoutf("rpg: proj tick: pre-projhit, proj %d", projid);
                 fflush(stdout);
@@ -8120,7 +8163,9 @@ namespace server
             if(idx >= rpg_dots.length() || rpg_dots[idx].targetcn != targetcn || rpg_dots[idx].ability != ability ||
                rpg_dots[idx].targetgeneration != targetgeneration || rpg_dots[idx].castergeneration != castergeneration) continue;
             const rpg::abilitydef &ab = rpg::ability(ability);
-            conoutf("rpg: %s ticks '%s' for %d (%d -> %d hp, %d ticks left)",
+            if(t->state.health == hpbefore)
+                conoutf("rpg: %s tick evaded by '%s' (no damage, %d ticks left)", ab.name, t->name, ticksleft);
+            else conoutf("rpg: %s ticks '%s' for %d (%d -> %d hp, %d ticks left)",
                     ab.name, t->name, tickdmg, hpbefore, t->state.health, ticksleft);
             fflush(stdout); // Diagnostic (v0.1.66): flush so the next log proves the tick result printed.
             if(ticksleft <= 0) rpg_dots.remove(idx);
@@ -8297,7 +8342,13 @@ namespace server
         vec push(target->state.o); push.sub(center); push.z = 0;
         if(push.squaredlen() > 0.01f) push.normalize();
         int hpbefore = target->state.health;
-        dodamage(target, caster, outdmg, WEAP_FIST, push, false);
+        if(!dodamage(target, caster, outdmg, WEAP_FIST, push, false))
+        {
+            // Evading: no floating number, no DoT, not counted as a hit.
+            conoutf("rpg: %s evaded by '%s' (no damage)", ab.name, target->name);
+            fflush(stdout);
+            return false;
+        }
         if(caster && caster->state.ai.type == ai::AI_TYPE_NONE)
             sendf(caster->clientnum, 1, "ri5", N_RPG_FLOATDMG, outdmg, int(target->state.o.x*DMF), int(target->state.o.y*DMF), int((target->state.o.z+20)*DMF));
         rpg_applydot(caster, target, ability, level); // Flamestrike burn (no-op for non-DoT abilities)
@@ -8896,7 +8947,18 @@ namespace server
             sendf(msgcn, 1, "ri3", N_RPG_CD, ability, ab.cooldownms);
             return;
         }
-        dodamage(target, cq, castdmg, WEAP_FIST, push, false); // real plumbing: kills feed the XP hook
+        if(!dodamage(target, cq, castdmg, WEAP_FIST, push, false)) // real plumbing: kills feed the XP hook
+        {
+            // Evading: dodamage already told the caster why. No DoT, no
+            // slow, no hit claim, no floating number. Mana/cooldown stay
+            // spent, same as a miss.
+            conoutf("rpg: '%s' casts %s on '%s': evaded", cq->name, ab.name, target->name);
+            fflush(stdout);
+            rpg::getmana(cq->name, mana, maxmana);
+            sendf(msgcn, 1, "ri3", N_RPG_MANA, mana, maxmana);
+            sendf(msgcn, 1, "ri3", N_RPG_CD, ability, ab.cooldownms);
+            return;
+        }
         rpg_applydot(cq, target, ability, level); // Rend bleed (no-op for non-DoT abilities)
         // Warrior trio (Nov 29): slow on hit — Concussive Blow leaves
         // the target dizzy and walking slow. Only on a landed hit
