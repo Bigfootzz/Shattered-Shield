@@ -34,9 +34,19 @@ BODY = "packages/models/playermodels/{}/char.iqm"
 
 # (attach glob under attachments/, [body model dirs it is worn on])
 EXPECTED = [
-    # Elf geometry (magi set; also elf-ranger / elf-warrior raceclass).
-    ("armor/magi/male/**/*.iqm", ["wizard_male"]),
-    ("armor/magi/female/**/*.iqm", ["sorceress_female"]),
+    # Elf geometry (magi set 01; also elf-ranger / elf-warrior raceclass).
+    ("armor/magi/male/*/01/*.iqm", ["wizard_male"]),
+    ("armor/magi/male/*/01_l/*.iqm", ["wizard_male"]),
+    ("armor/magi/male/*/01_r/*.iqm", ["wizard_male"]),
+    ("armor/magi/female/*/01/*.iqm", ["sorceress_female"]),
+    ("armor/magi/female/*/01_l/*.iqm", ["sorceress_female"]),
+    ("armor/magi/female/*/01_r/*.iqm", ["sorceress_female"]),
+    # Human Magi Classic robe 01_classic (Dec 22, 2026 PoC): Human-rig
+    # geometry under the magi set, worn on the Human bodies; elf
+    # rows above name the exact 01 / 01_l / 01_r dirs so they do
+    # not also match 01_classic.
+    ("armor/magi/male/**/01_classic*/*.iqm", ["ranger_male"]),
+    ("armor/magi/female/**/01_classic*/*.iqm", ["ranger_female"]),
     # Human geometry (ranger boots; raceclass human-warrior/human-magi
     # reuse them). ranger_female joint order differs from ranger_male
     # at 10 hand/IK joints, so the female boots are the male geometry
