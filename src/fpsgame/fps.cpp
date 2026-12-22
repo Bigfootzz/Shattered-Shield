@@ -1322,8 +1322,9 @@ namespace game
     {
         player1 = spawnstate(new fpsent);
         players.add(player1);
-        // WoW chat Phase 2 (Nov 23): replay last session's chat history
-        rpg_chatload();
+        // Chat history load is deferred to first drawrpgchat: initclient
+        // runs before config.cfg is exec'd, so the rpg_chathistory opt-in
+        // VARP would still read its default here (Dec 22).
     }
 
     VARP(showmodeinfo, 0, 1, 1);
@@ -3855,6 +3856,13 @@ namespace game
     // (WoW defaults). Both persist via VARP.
     VARP(rpg_chattimestamps, 0, 0, 1);
     VARP(rpg_chatfade, 0, 1, 1);
+    // Stock WoW behavior (Ed, Dec 22): chat history does NOT persist
+    // across sessions by default -- login starts with a fresh scrollback
+    // (clan MOTD / system notices are server-sent fresh and unaffected).
+    // Set rpg_chathistory 1 to opt back into the Phase 2 add-on-style
+    // save/replay of config/chathistory.cfg. When off, the file is
+    // neither loaded nor written, so a stale file is simply ignored.
+    VARP(rpg_chathistory, 0, 0, 1);
     // WoW chat Phase 2 (Nov 23): substring filter — a line containing this
     // text is blocked from all tabs. Empty = no filtering. Persists.
     SVARP(rpg_chatfilter, "");
@@ -4252,6 +4260,7 @@ namespace game
 
     void rpg_chatsave()
     {
+        if(!rpg_chathistory) return; // stock WoW: no cross-session history
         stream *f = openutf8file(RPG_CHAT_HISTFILE, "w");
         if(!f) return;
         f->printf("# Shattered Shield chat history — last %d lines per tab\n", RPG_CHAT_HIST);
@@ -4276,6 +4285,7 @@ namespace game
         static bool loaded = false;
         if(loaded) return;
         loaded = true;
+        if(!rpg_chathistory) return; // stock WoW: fresh scrollback on login
         stream *f = openfile(RPG_CHAT_HISTFILE, "r");
         if(!f) return; // first run: no history file yet
         int tab = -1;
@@ -4386,6 +4396,7 @@ namespace game
 
     void drawrpgchat(fpsent *d, int w, int h)
     {
+        rpg_chatload(); // once; no-op unless rpg_chathistory opted in
         if(!chatboxactive()) return;
         if(d->state == CS_DEAD || d->state == CS_SPECTATOR) return;
         // v0.1.9: chat text uses the "digital" face. data/fonts/default.png
