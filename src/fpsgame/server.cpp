@@ -40,6 +40,9 @@ namespace game
     const char *gameident() { return "fps"; }
 }
 
+#ifdef STANDALONE
+extern bool haveworldoctree(); // worldio_server.cpp (global); load check below
+#endif
 namespace server
 {
     using game::demodir;
@@ -1040,7 +1043,7 @@ namespace server
     // client needs as world state (teams, map, scores, appearance,
     // disconnects, chat) stays a full broadcast.
     static const float RPG_NEAR_RADIUS = 100.0f; // loot, bolts, effects, fire, teleports, buys
-    static const float RPG_FAR_RADIUS = 200.0f;  // deaths, damage numbers
+    static const float RPG_FAR_RADIUS = 200.0f;  // deaths, damage numbers, AoE visuals (must cover 120u cast range + AoE radius, Dec 23)
     static void sendfnear(const vec &o, float radius, int chan, int exclude, const char *format, ...)
     {
         loopv(clients)
@@ -3507,9 +3510,6 @@ namespace server
     // casting while vendors/Nova kept working. After every RPG map load,
     // verify the three loads that failure mode hid and banner any miss
     // as CON_ERROR so it stands out in the journal. No player notice.
-#ifdef STANDALONE
-    extern bool haveworldoctree(); // worldio_server.cpp; not in the headers server.cpp sees
-#endif
     void rpg_loadcheck()
     {
         if(!rpg::mapactive(smapname)) return;
@@ -3517,7 +3517,7 @@ namespace server
         if(!rpg::contentfromdata()) { conoutf(CON_ERROR, "rpg: LOAD CHECK FAILED [%s]: items content not from data/rpg/items.cfg (missing/unreadable/rejected - check permissions for the server user)", smapname); fails++; }
         if(rpg::questdefcount() <= 0) { conoutf(CON_ERROR, "rpg: LOAD CHECK FAILED [%s]: no quest definitions loaded - quest dialogue disabled (see quests log above)", smapname); fails++; }
 #ifdef STANDALONE
-        if(!haveworldoctree()) { conoutf(CON_ERROR, "rpg: LOAD CHECK FAILED [%s]: map octree not loaded - spell line-of-sight fails closed, targeted/ground casts will refuse (check packages/ permissions)", smapname); fails++; }
+        if(!::haveworldoctree()) { conoutf(CON_ERROR, "rpg: LOAD CHECK FAILED [%s]: map octree not loaded - spell line-of-sight fails closed, targeted/ground casts will refuse (check packages/ permissions)", smapname); fails++; }
 #endif
         if(fails) conoutf(CON_ERROR, "rpg: LOAD CHECK FAILED [%s]: %d check(s) failed - see errors above; players are NOT notified", smapname, fails);
         else conoutf("rpg: load check ok [%s]: items from data, %d quests, octree loaded", smapname, rpg::questdefcount());
@@ -4846,6 +4846,63 @@ namespace server
             if(!best || dist < bestdist) { best = t; bestdist = dist; }
         }
         return best;
+    }
+
+    // Out-of-range toast (Dec 23, Ed): ALL spells/abilities, ALL
+    // classes. A cast that fails only because its target is beyond
+    // the ability's range must say so on the HUD ("Out of Range"
+    // toast), not only in the System tab. Covers every delivery that
+    // has a cast range: instant + projectile (Warrior/Ranger/Magi/
+    // basic, via rpg_cast), ground AoE (Magi/Ranger, via
+    // rpg_castground's point check), and cone (Warrior Sweeping Blow,
+    // via rpg_castcone). Self burst (Arcane Nova, range 0, centred on
+    // the caster) has no cast range to be outside of.
+    // True when: the advisory selection is a live valid target
+    // (monster, or BG enemy player) beyond range; or, with no
+    // selection, a live valid target the cast would have picked
+    // (melee front cone / spell line-of-sight, mirroring
+    // rpg_findtarget) sits beyond range but within twice range, so
+    // casting at a mob just past max range toasts while casting in
+    // town with mobs across the map does not. Dead/invalid/LOS
+    // failures keep their existing messages.
+    static bool rpg_targetoutofrange(clientinfo *cq, const rpg::abilitydef &ab, int yaw, int advisory)
+    {
+        if(ab.range <= 0 || rpg_testforcerange_srv) return false;
+        bool bg_pvp = rpg::mapactive(smapname) && (m_ctf || m_koth || m_tff);
+        if(advisory >= 0)
+        {
+            clientinfo *t = NULL;
+            loopv(clients) if(clients[i]->clientnum == advisory) { t = clients[i]; break; }
+            if(!t || t == cq) return false;
+            if(t->state.ai.type == ai::AI_TYPE_MONSTER) { /* monster: always a candidate */ }
+            else if(!(bg_pvp && t->state.ai.type != ai::AI_TYPE_MONSTER && !isteam(t->team, cq->team))) return false;
+            if(t->state.state != CS_ALIVE || t->state.health <= 0) return false;
+            vec delta(t->state.o);
+            delta.sub(cq->state.o);
+            return delta.magnitude() > ab.range;
+        }
+        vec fwd(-sinf(yaw*RAD), cosf(yaw*RAD), 0);
+        loopv(clients)
+        {
+            clientinfo *t = clients[i];
+            if(!t || t == cq) continue;
+            if(t->state.ai.type == ai::AI_TYPE_MONSTER) { /* monster: always a candidate */ }
+            else if(!(bg_pvp && !isteam(t->team, cq->team))) continue;
+            if(t->state.state != CS_ALIVE || t->state.health <= 0) continue;
+            vec delta(t->state.o);
+            delta.sub(cq->state.o);
+            float dist = delta.magnitude();
+            if(dist <= ab.range || dist > ab.range * 2.0f) continue;
+            if(ab.melee)
+            {
+                vec dir(delta);
+                dir.normalize();
+                if(fwd.dot(dir) < 0.5f) continue; // outside the front cone the cast would pick from
+            }
+            else if(!rpg_hasspelllos(cq, t)) continue;
+            return true;
+        }
+        return false;
     }
 
     // --- RPG: Shattered Shield quest chain v1 (additive; see src/rpg) ---
@@ -8482,10 +8539,10 @@ namespace server
         // o.z minus the physent default eyeheight 14 (probe-measured:
         // player o.z 2076, feet 2062).
         vec fxpos(cq->state.o.x, cq->state.o.y, cq->state.o.z - 14.0f);
-        sendfnear(center, RPG_NEAR_RADIUS, 1, -1, "ri8", N_RPG_AOE, aoeid, cq->clientnum, ability, int(fxpos.x*DMF), int(fxpos.y*DMF), int(fxpos.z*DMF), 0);
+        sendfnear(center, RPG_FAR_RADIUS, 1, -1, "ri8", N_RPG_AOE, aoeid, cq->clientnum, ability, int(fxpos.x*DMF), int(fxpos.y*DMF), int(fxpos.z*DMF), 0);
         int hits = rpg_aoeresolve(cq, ability, center, damage, level);
-        sendfnear(center, RPG_NEAR_RADIUS, 1, -1, "ri2", N_RPG_AOELAND, aoeid);
-        sendfnear(center, RPG_NEAR_RADIUS, 1, -1, "ri2", N_RPG_AOEEND, aoeid);
+        sendfnear(center, RPG_FAR_RADIUS, 1, -1, "ri2", N_RPG_AOELAND, aoeid);
+        sendfnear(center, RPG_FAR_RADIUS, 1, -1, "ri2", N_RPG_AOEEND, aoeid);
         int mana = 0, maxmana = 0;
         rpg::getmana(cq->name, mana, maxmana);
         sendf(msgcn, 1, "ri3", N_RPG_MANA, mana, maxmana);
@@ -8506,12 +8563,10 @@ namespace server
     // (WoW-correct: a missed special still costs resources). No
     // N_RPG_AOE broadcast: a melee swing has no ground disc — the
     // attack animation is the visual, same as Power Strike.
-    static void rpg_castcone(clientinfo *cq, int ability, int yaw, int msgcn)
+    static void rpg_castcone(clientinfo *cq, int ability, int yaw, int advisory, int msgcn)
     {
         const rpg::abilitydef &ab = rpg::ability(ability);
         int level = 1;
-        if(!rpg_castgate(cq, ability, msgcn, level)) return;
-        int damage = rpg_aoedamage(cq, ab, level);
         vec center(cq->state.o);
         vec fwd(-sinf(yaw*RAD), cosf(yaw*RAD), 0); // engine yaw->facing convention, cf. rpg_findtarget
         bool bg_pvp = rpg::mapactive(smapname) && (m_ctf || m_koth || m_tff);
@@ -8542,6 +8597,25 @@ namespace server
                 ncand++;
             }
         }
+        // Out of Range toast (Dec 23, Ed, all classes): nothing in
+        // the cone but the selected/aimed target is beyond the cone's
+        // range -> toast and refuse BEFORE the gate, so no mana or
+        // cooldown is spent. A cone with nothing anywhere near still
+        // runs the gate and spends, as before. Alive/loaded are
+        // checked here only to keep the toast off dead/unloaded
+        // casters; the gate below re-checks and messages those.
+        if(ncand == 0 && cq->state.ai.type == ai::AI_TYPE_NONE && cq->state.state == CS_ALIVE)
+        {
+            int lvl = 1, xp = 0;
+            if(rpg::getstats(cq->name, lvl, xp) && rpg_targetoutofrange(cq, ab, yaw, advisory))
+            {
+                sendf(msgcn, 1, "ris", N_RPG_NOTICE, "Out of Range");
+                sendf(msgcn, 1, "ris", N_SERVMSG, "\f2Out of Range.");
+                return;
+            }
+        }
+        if(!rpg_castgate(cq, ability, msgcn, level)) return;
+        int damage = rpg_aoedamage(cq, ab, level);
         // Nearest first (selection sort; candidate count is small).
         loopi(ncand)
         {
@@ -8592,10 +8666,23 @@ namespace server
             sendf(msgcn, 1, "ris", N_SERVMSG, "\f2Invalid target point.");
             return;
         }
-        // Clamp horizontally to the spell's range from the caster.
+        // Range check (Dec 23, Ed): a point beyond the spell's cast
+        // range refuses with the HUD toast "Out of Range" instead of
+        // silently clamping to max range and casting there. 2u of
+        // slack absorbs client/server position lag on a ring placed
+        // exactly at max range; points inside the slack still clamp.
+        // Refusal is before the cast gate, so no mana/cooldown spent.
         vec clamped(pos);
         vec delta(clamped); delta.sub(cq->state.o); delta.z = 0;
         float dist = delta.magnitude();
+        if(dist > ab.range + 2.0f)
+        {
+            if(cq->state.ai.type == ai::AI_TYPE_NONE)
+                sendf(msgcn, 1, "ris", N_RPG_NOTICE, "Out of Range");
+            sendf(msgcn, 1, "ris", N_SERVMSG, "\f2Out of Range.");
+            return;
+        }
+        // Clamp horizontally to the spell's range from the caster.
         if(dist > ab.range && dist > 0.01f)
         {
             delta.mul(ab.range / dist);
@@ -8654,7 +8741,7 @@ namespace server
                 const rpg::aoedef *old = rpg::abilityaoe(rpg_aoes[i].ability);
                 if(old && old->durationms > 0)
                 {
-                    sendfnear(rpg_aoes[i].pos, RPG_NEAR_RADIUS, 1, -1, "ri2", N_RPG_AOEEND, rpg_aoes[i].id);
+                    sendfnear(rpg_aoes[i].pos, RPG_FAR_RADIUS, 1, -1, "ri2", N_RPG_AOEEND, rpg_aoes[i].id);
                     rpg_aoes.remove(i);
                 }
             }
@@ -8673,7 +8760,7 @@ namespace server
         e.nexttick = ae->durationms > 0 ? totalmillis + ae->tickms : 0;
         e.landed = ae->delayms == 0;
         rpg_aoes.add(e);
-        sendfnear(clamped, RPG_NEAR_RADIUS, 1, -1, "ri8", N_RPG_AOE, e.id, cq->clientnum, ability, int(clamped.x*DMF), int(clamped.y*DMF), int(clamped.z*DMF), ae->delayms);
+        sendfnear(clamped, RPG_FAR_RADIUS, 1, -1, "ri8", N_RPG_AOE, e.id, cq->clientnum, ability, int(clamped.x*DMF), int(clamped.y*DMF), int(clamped.z*DMF), ae->delayms);
         int mana = 0, maxmana = 0;
         rpg::getmana(cq->name, mana, maxmana);
         sendf(msgcn, 1, "ri3", N_RPG_MANA, mana, maxmana);
@@ -8705,7 +8792,7 @@ namespace server
             bool castergone = !caster || caster->connectionState != CONNECTION_STATE_CONNECTED || caster->state.state != CS_ALIVE || caster->state.health <= 0;
             if(castergone)
             {
-                sendfnear(pos, RPG_NEAR_RADIUS, 1, -1, "ri2", N_RPG_AOEEND, id);
+                sendfnear(pos, RPG_FAR_RADIUS, 1, -1, "ri2", N_RPG_AOEEND, id);
                 rpg_aoes.remove(idx);
                 continue;
             }
@@ -8714,12 +8801,12 @@ namespace server
             if(!rpg_aoes[idx].landed && totalmillis >= rpg_aoes[idx].landat)
             {
                 int hits = rpg_aoeresolve(caster, ability, pos, damage, level);
-                sendfnear(pos, RPG_NEAR_RADIUS, 1, -1, "ri2", N_RPG_AOELAND, id);
+                sendfnear(pos, RPG_FAR_RADIUS, 1, -1, "ri2", N_RPG_AOELAND, id);
                 conoutf("rpg: AoE %d (%s) lands, %d targets hit", id, rpg::ability(ability).name, hits);
                 fflush(stdout);
                 if(ae->durationms == 0)
                 {
-                    sendfnear(pos, RPG_NEAR_RADIUS, 1, -1, "ri2", N_RPG_AOEEND, id);
+                    sendfnear(pos, RPG_FAR_RADIUS, 1, -1, "ri2", N_RPG_AOEEND, id);
                     rpg_aoes.remove(idx);
                 }
                 else rpg_aoes[idx].landed = true;
@@ -8729,7 +8816,7 @@ namespace server
             {
                 if(totalmillis >= rpg_aoes[idx].endat)
                 {
-                    sendfnear(pos, RPG_NEAR_RADIUS, 1, -1, "ri2", N_RPG_AOEEND, id);
+                    sendfnear(pos, RPG_FAR_RADIUS, 1, -1, "ri2", N_RPG_AOEEND, id);
                     rpg_aoes.remove(idx);
                     continue;
                 }
@@ -8750,7 +8837,7 @@ namespace server
     {
         loopvrev(rpg_aoes)
         {
-            sendfnear(rpg_aoes[i].pos, RPG_NEAR_RADIUS, 1, -1, "ri2", N_RPG_AOEEND, rpg_aoes[i].id);
+            sendfnear(rpg_aoes[i].pos, RPG_FAR_RADIUS, 1, -1, "ri2", N_RPG_AOEEND, rpg_aoes[i].id);
             rpg_aoes.remove(i);
         }
     }
@@ -8793,7 +8880,7 @@ namespace server
         // Branch before the target find, like the self burst.
         if(ab.delivery == rpg::DELIVERY_CONE)
         {
-            rpg_castcone(cq, ability, yaw, msgcn);
+            rpg_castcone(cq, ability, yaw, advisory, msgcn);
             return;
         }
         if(cq->state.state != CS_ALIVE)
@@ -8810,6 +8897,13 @@ namespace server
         clientinfo *target = rpg_findtarget(cq, ab, yaw, advisory);
         if(!target)
         {
+            // Dec 23 (Ed): selected target beyond cast range gets the
+            // HUD toast, exact text "Out of Range" (red failure notice,
+            // same N_RPG_NOTICE pop-up as purchases/social). Human
+            // casters only: a BG bot's owner must not get bot toasts.
+            // The System-tab line stays for the log.
+            if(cq->state.ai.type == ai::AI_TYPE_NONE && rpg_targetoutofrange(cq, ab, yaw, advisory))
+                sendf(msgcn, 1, "ris", N_RPG_NOTICE, "Out of Range");
             defformatstring(msg)("\f2%s: \f7no target in range.", ab.name);
             sendf(msgcn, 1, "ris", N_SERVMSG, msg);
             return;
@@ -10558,7 +10652,7 @@ namespace server
             // bursts end (broadcast AOEEND so clients drop the visuals).
             loopvrev(rpg_aoes) if(rpg_aoes[i].castercn == n)
             {
-                sendfnear(rpg_aoes[i].pos, RPG_NEAR_RADIUS, 1, -1, "ri2", N_RPG_AOEEND, rpg_aoes[i].id);
+                sendfnear(rpg_aoes[i].pos, RPG_FAR_RADIUS, 1, -1, "ri2", N_RPG_AOEEND, rpg_aoes[i].id);
                 rpg_aoes.remove(i);
                 sweptaoes++;
             }
