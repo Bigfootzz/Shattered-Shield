@@ -2103,6 +2103,32 @@ namespace rpg
         }
         int id = equippeditem(name, slot);
         if(id < 0) return NULL;
+        // Human Magi Classic robe (Dec 23): Human-fitted geometry both
+        // sexes. Human Magi is a cross combo, so raceclassattach would
+        // override it with the capsule shell; bypass that for these
+        // items on Human Magi only. Elf/Dwarf Magi keep their existing
+        // native/capsule fallback below (robe does not fit those bodies).
+        if(item(id).id && !strncmp(item(id).id, "classic_magi_", 13))
+        {
+            char modeldir[64]; modeldir[0] = '\0';
+            bool humanmagi = charmodel(name, modeldir, sizeof(modeldir)) &&
+                (!strcmp(modeldir, "magi_male_human") || !strcmp(modeldir, "magi_female_human"));
+            if(!humanmagi)
+            {
+                const char *rc = modeldir[0] ? raceclassattach(modeldir, slot) : NULL;
+                if(rc) return rc;
+                // Elf native Magi fallback: existing capsule set.
+                static char path[160];
+                const char *sex = strstr(modeldir, "_female") || !strcmp(modeldir, "sorceress_female") ? "female" : "male";
+                const char *slotname = slot == SLOT_TORSO ? "torso" : slot == SLOT_LEGS ? "legs" : "feet";
+                snprintf(path, sizeof(path),
+                    "playermodels/attachments/armor/magi/%s/%s/01", sex, slotname);
+                return path;
+            }
+            // Human Magi: fall through to the item attach below.
+        }
+        else
+        {
         // Race/class cross combos: race geometry + class texture set.
         {
             char modeldir[64]; modeldir[0] = '\0';
@@ -2111,6 +2137,7 @@ namespace rpg
                 const char *rc = raceclassattach(modeldir, slot);
                 if(rc) return rc[0] ? rc : NULL;
             }
+        }
         }
         // Enhanced variants share their base item's attach model: an
         // enhanced piece carries no ss_item_attach of its own.
