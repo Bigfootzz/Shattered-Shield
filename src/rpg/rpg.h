@@ -70,6 +70,12 @@ namespace rpg
     // character for this client, preserving supplied progression.
     // Never steals or overwrites an existing row; unclaimed rows are
     // claimed as-is. Returns true when the row is owned by clientid.
+    // Delete tombstones (Dec 23 2026): chardelete_owner records the
+    // deleted name in rpg_char_tombstones and this import (and
+    // claimchar_owner) refuse tombstoned names, so a stale local
+    // row cannot resurrect a deleted character on a charlist
+    // refresh. Only a successful manual charcreate_owner clears a
+    // tombstone, keeping the name reusable by hand.
     bool charimport_owner(const char *name, int level, int xp, int copper, int embers, const char *archetype, const char *model, const char *hotbar, const char *clientid);
     // --- accounts (protocol 280, Dec 12): online-only login. The
     // accounts table is keyed by lower-cased username; passwords

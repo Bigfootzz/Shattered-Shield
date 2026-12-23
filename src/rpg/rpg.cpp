@@ -528,6 +528,19 @@ namespace rpg
         { char *err = NULL; sqlite3_exec(db, "ALTER TABLE rpg_clans ADD COLUMN info TEXT NOT NULL DEFAULT ''", NULL, NULL, &err); sqlite3_free(err); }
         { char *err = NULL; sqlite3_exec(db, "ALTER TABLE rpg_clan_members ADD COLUMN note TEXT NOT NULL DEFAULT ''", NULL, NULL, &err); sqlite3_free(err); }
         { char *err = NULL; sqlite3_exec(db, "ALTER TABLE rpg_clan_members ADD COLUMN onote TEXT NOT NULL DEFAULT ''", NULL, NULL, &err); sqlite3_free(err); }
+        // Character-delete tombstones (Dec 23 2026): a server-side
+        // delete records the name here so the behind-scenes local
+        // import (one-time migration of pre-account local rows) can
+        // never resurrect a deleted character from a stale client
+        // local DB. Only an explicit manual create clears a
+        // tombstone, so the name stays reusable by hand. Additive:
+        // CREATE TABLE IF NOT EXISTS is harmless on existing DBs;
+        // the tombstone helpers also ensure it lazily on the second
+        // handle, so a delete/import before init() still sees it.
+        execsql("CREATE TABLE IF NOT EXISTS rpg_char_tombstones("
+                "name TEXT PRIMARY KEY COLLATE NOCASE,"
+                "owner TEXT NOT NULL DEFAULT '',"
+                "deleted_at INTEGER NOT NULL DEFAULT 0)");
         // GM support audit (Dec 12): verified-restore evidence + idempotent grants.
         execsql("CREATE TABLE IF NOT EXISTS rpg_gm_audit("
                 "id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, event TEXT NOT NULL,"
@@ -3964,6 +3977,70 @@ namespace rpg
         sqlite3_busy_timeout(cdb, 5000);
         return cdb;
     }
+    // --- character-delete tombstones (Dec 23 2026) ---
+    // chardelete_owner (server-side delete) records the name here;
+    // charimport_owner and claimchar_owner refuse tombstoned names,
+    // so a stale local DB row offered on the next charlist refresh
+    // (the delete reply had not removed it yet, a second install,
+    // a disconnect before the reply) cannot re-register a deleted
+    // character and re-take its slot. The local import is a
+    // one-time migration for characters that were never on the
+    // server; a name that WAS on the server and was deleted must
+    // only come back through an explicit manual create, and
+    // charcreate_owner clears the tombstone on success so the
+    // name is reusable. Name match is case-insensitive (the
+    // delete-confirm UI already treats names that way), so a
+    // case-variant stale row cannot slip past either.
+    static void tombstone_ensure(sqlite3 *cdb)
+    {
+        char *err = NULL;
+        sqlite3_exec(cdb, "CREATE TABLE IF NOT EXISTS rpg_char_tombstones("
+                          "name TEXT PRIMARY KEY COLLATE NOCASE,"
+                          "owner TEXT NOT NULL DEFAULT '',"
+                          "deleted_at INTEGER NOT NULL DEFAULT 0)", NULL, NULL, &err);
+        sqlite3_free(err);
+    }
+    static bool char_tombstoned(sqlite3 *cdb, const char *name)
+    {
+        if(!cdb || !name || !name[0]) return false;
+        tombstone_ensure(cdb);
+        bool found = false;
+        sqlite3_stmt *st = NULL;
+        if(sqlite3_prepare_v2(cdb, "SELECT 1 FROM rpg_char_tombstones WHERE name=?1", -1, &st, NULL) == SQLITE_OK)
+        {
+            sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
+            found = sqlite3_step(st) == SQLITE_ROW;
+            sqlite3_finalize(st);
+        }
+        return found;
+    }
+    static void tombstone_add(sqlite3 *cdb, const char *name, const char *owner)
+    {
+        if(!cdb || !name || !name[0]) return;
+        tombstone_ensure(cdb);
+        sqlite3_stmt *st = NULL;
+        if(sqlite3_prepare_v2(cdb, "INSERT OR REPLACE INTO rpg_char_tombstones(name, owner, deleted_at) VALUES(?1, ?2, ?3)", -1, &st, NULL) == SQLITE_OK)
+        {
+            sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(st, 2, owner ? owner : "", -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int64(st, 3, (sqlite3_int64)time(NULL));
+            stepdone(cdb, st, "char tombstone");
+            sqlite3_finalize(st);
+        }
+        else conoutf(CON_ERROR, "rpg: could not record delete tombstone for '%s': %s", name, sqlite3_errmsg(cdb));
+    }
+    static void tombstone_clear(sqlite3 *cdb, const char *name)
+    {
+        if(!cdb || !name || !name[0]) return;
+        tombstone_ensure(cdb);
+        sqlite3_stmt *st = NULL;
+        if(sqlite3_prepare_v2(cdb, "DELETE FROM rpg_char_tombstones WHERE name=?1", -1, &st, NULL) == SQLITE_OK)
+        {
+            sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
+            stepdone(cdb, st, "char tombstone clear");
+            sqlite3_finalize(st);
+        }
+    }
     // --- no-login ownership (v0.1.162, Dec 3) ---
     // The server's characters.owner column holds the persistent
     // per-install client id ("" = unclaimed: created before the login
@@ -4039,6 +4116,15 @@ namespace rpg
         if(charcount_owner(clientid) >= 3) return false;
         sqlite3 *cdb = chardb_open();
         if(!cdb) return false;
+        // Delete tombstone (Dec 23 2026): never auto-claim a name
+        // that was deleted server-side, even if an unclaimed row
+        // somehow exists again. Manual create is the only way back.
+        if(char_tombstoned(cdb, name))
+        {
+            conoutf("rpg: claim of deleted character '%s' refused (tombstone)", name);
+            sqlite3_close(cdb);
+            return false;
+        }
         bool ok = false;
         sqlite3_stmt *st = NULL;
         if(sqlite3_prepare_v2(cdb, "UPDATE characters SET owner=?1 WHERE name=?2 AND owner='' AND bot=0", -1, &st, NULL) == SQLITE_OK)
@@ -4652,6 +4738,23 @@ namespace rpg
     bool charimport_owner(const char *name, int level, int xp, int copper, int embers, const char *archetype, const char *model, const char *hotbar, const char *clientid)
     {
         if(!name || !name[0] || strlen(name) > 32 || !clientid || !clientid[0] || charlist_isbot(name)) return false;
+        // Delete tombstone (Dec 23 2026): this import is the
+        // one-time migration for local-only characters. A name
+        // deleted server-side must not be re-registered from a
+        // stale local row (that resurrected JasonSlashzz the same
+        // second the delete landed, via the charlist refresh).
+        // Manual create clears the tombstone; import never does.
+        {
+            sqlite3 *tdb = chardb_open();
+            if(!tdb) return false;
+            bool tombstoned = char_tombstoned(tdb, name);
+            sqlite3_close(tdb);
+            if(tombstoned)
+            {
+                conoutf("rpg: local import of deleted character '%s' refused (tombstone)", name);
+                return false;
+            }
+        }
         char owner[64]; owner[0] = '\0';
         if(charowner(name, owner, sizeof(owner)))
         {
@@ -4702,7 +4805,15 @@ namespace rpg
         // Already mine: idempotent success (a retried create after a
         // lost reply must not report the name as taken).
         char owner[64]; owner[0] = '\0';
-        if(charowner(name, owner, sizeof(owner)) && owner[0] && !strcmp(owner, clientid)) { reason = 0; return 1; }
+        if(charowner(name, owner, sizeof(owner)) && owner[0] && !strcmp(owner, clientid))
+        {
+            // Already mine: any stale delete tombstone for the name
+            // is moot — clear it so a later import/claim is not
+            // refused for a character that legitimately exists.
+            sqlite3 *tdb = chardb_open();
+            if(tdb) { tombstone_clear(tdb, name); sqlite3_close(tdb); }
+            reason = 0; return 1;
+        }
         if(charcount_owner(clientid) >= 3) { reason = 2; return 0; }
         sqlite3 *cdb = chardb_open();
         if(!cdb) return 0;
@@ -4719,6 +4830,12 @@ namespace rpg
             ok = sqlite3_step(st) == SQLITE_DONE;
             sqlite3_finalize(st);
         }
+        // Manual create is the one way a deleted name comes back
+        // (Dec 23 2026): clear its tombstone so the recreated
+        // character imports/claims normally from here on. Only on
+        // success — a refused create (name taken / slots full)
+        // must not lift the block on stale local imports.
+        if(ok) tombstone_clear(cdb, name);
         sqlite3_close(cdb);
         if(ok) { reason = 0; return 1; }
         // INSERT failed: the name is taken (PRIMARY KEY) or the DB is
@@ -4777,6 +4894,14 @@ namespace rpg
         sqlite3 *cdb = chardb_open();
         if(!cdb) return false;
         chardelete_rows(cdb, name);
+        // Tombstone the name (Dec 23 2026) on the same handle,
+        // before replying: the client's charlist refresh right
+        // after this delete still offers its stale local row for
+        // behind-scenes import, which used to re-register the
+        // character the same second and the slot never freed.
+        // Import/claim now refuse the name; a manual create
+        // clears the tombstone, so the name is reusable by hand.
+        tombstone_add(cdb, name, clientid);
         sqlite3_close(cdb);
         conoutf("rpg: character '%s' deleted, name available again", name);
         return true;

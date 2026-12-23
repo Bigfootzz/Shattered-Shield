@@ -2605,9 +2605,22 @@ namespace game
         // characters silently. Name-only entries from older clients
         // still claim legacy rows server-side.
         char localnames[1024]; localnames[0] = '\0';
+        bool firstentry = true;
         loopi(n)
         {
-            if(i) concatstring(localnames, "\x1f", sizeof(localnames));
+            // Delete-resurrection fix (Dec 23 2026): never offer a
+            // character whose server delete is still in flight for
+            // behind-scenes import. A charlist refresh in that
+            // window used to re-upload the just-deleted character
+            // (its local row still existed then) and the server
+            // re-registered it the same second; a stale list reply
+            // re-mirroring the row locally must not reopen that.
+            // (The server also tombstones deleted names, so a
+            // stale row from another install cannot resurrect it
+            // either; this keeps the common path clean.)
+            if(rpg_delete_pending && rpg_delete_pending_name[0] && !strcasecmp(names[i], rpg_delete_pending_name)) continue;
+            if(!firstentry) concatstring(localnames, "\x1f", sizeof(localnames));
+            firstentry = false;
             defformatstring(entry)("%s|%d|%d|%d|%d|%s|%s|%s", names[i], levels[i], xps[i], coppers[i], embers[i], archs[i], models[i], hotbars[i]);
             concatstring(localnames, entry, sizeof(localnames));
         }
@@ -2933,6 +2946,21 @@ namespace game
             // Direct packet (pre-N_CONNECT safe).
             copystring(rpg_delete_pending_name, name, sizeof(rpg_delete_pending_name));
             rpg_delete_pending = true;
+            // Remove the local mirror row NOW, before sending, not
+            // only on the delete reply (Dec 23 2026 resurrection
+            // fix): the local row is the behind-scenes import
+            // source, so leaving it until the reply let the
+            // charlist refresh fired right after this delete
+            // re-upload the character and the server re-registered
+            // it. Before the send, because the local listen server
+            // answers synchronously inside sendclientpacket and
+            // its reply refresh must already see the row gone.
+            // The server row is the authority and this row is only
+            // a cache: if the server refuses the delete, the reply
+            // refresh re-mirrors archetype/appearance from the
+            // server list (rpg_on_charlistres). The reply handler
+            // deletes locally again, harmlessly.
+            rpg::chardelete(name);
             packetbuf p(MAXTRANS, ENET_PACKET_FLAG_RELIABLE);
             putint(p, N_RPG_CHARDELETE);
             sendstring(name, p);
