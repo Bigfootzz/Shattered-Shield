@@ -501,7 +501,7 @@ namespace rpg
         if(nqdefs > 0 && nqgraphs > 0) return true;
         if(!contentfileexists("data/rpg/quests.cfg"))
         {
-            conoutf("rpg: quests: data/rpg/quests.cfg missing - quest content disabled");
+            conoutf(CON_ERROR, "rpg: LOAD CHECK FAILED: data/rpg/quests.cfg missing/unreadable - quest content disabled (check file permissions for the server user)");
             return false;
         }
         std::string err;
@@ -509,13 +509,13 @@ namespace rpg
         QP = qparse();
         if(!parsecontentfile("data/rpg/quests.cfg", qline, err))
         {
-            conoutf("rpg: quests: parse failed: %s", err.c_str());
+            conoutf(CON_ERROR, "rpg: LOAD CHECK FAILED: quests.cfg parse failed: %s - quest content disabled", err.c_str());
             nqdefs = 0; nqgraphs = 0;
             return false;
         }
         if(!validatequests())
         {
-            conoutf("rpg: quests: validation failed - quest content disabled");
+            conoutf(CON_ERROR, "rpg: LOAD CHECK FAILED: quests validation failed - quest content disabled (often items.cfg unreadable, see content log above)");
             nqdefs = 0; nqgraphs = 0;
             return false;
         }

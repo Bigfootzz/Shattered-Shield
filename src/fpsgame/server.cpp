@@ -3501,6 +3501,27 @@ namespace server
         }
         notgotitems = false;
     }
+    // Load check (Dec 23, 2026): silent to players, loud in server log.
+    // A permissions slip on the VPS (items.cfg unreadable, packages not
+    // traversable) silently disabled quest dialogue and all targeted
+    // casting while vendors/Nova kept working. After every RPG map load,
+    // verify the three loads that failure mode hid and banner any miss
+    // as CON_ERROR so it stands out in the journal. No player notice.
+#ifdef STANDALONE
+    extern bool haveworldoctree(); // worldio_server.cpp; not in the headers server.cpp sees
+#endif
+    void rpg_loadcheck()
+    {
+        if(!rpg::mapactive(smapname)) return;
+        int fails = 0;
+        if(!rpg::contentfromdata()) { conoutf(CON_ERROR, "rpg: LOAD CHECK FAILED [%s]: items content not from data/rpg/items.cfg (missing/unreadable/rejected - check permissions for the server user)", smapname); fails++; }
+        if(rpg::questdefcount() <= 0) { conoutf(CON_ERROR, "rpg: LOAD CHECK FAILED [%s]: no quest definitions loaded - quest dialogue disabled (see quests log above)", smapname); fails++; }
+#ifdef STANDALONE
+        if(!haveworldoctree()) { conoutf(CON_ERROR, "rpg: LOAD CHECK FAILED [%s]: map octree not loaded - spell line-of-sight fails closed, targeted/ground casts will refuse (check packages/ permissions)", smapname); fails++; }
+#endif
+        if(fails) conoutf(CON_ERROR, "rpg: LOAD CHECK FAILED [%s]: %d check(s) failed - see errors above; players are NOT notified", smapname, fails);
+        else conoutf("rpg: load check ok [%s]: items from data, %d quests, octree loaded", smapname, rpg::questdefcount());
+    }
     void changemap(const char *s, int mode)
     {
         // Battlegrounds (v0.1.40): leaving a battleground (any map/mode
@@ -3640,6 +3661,7 @@ namespace server
             }
         }
         loaditems();
+        rpg_loadcheck();
         scores.shrink(0);
         shouldcheckteamkills = false;
         teamkills.shrink(0);
