@@ -1,3 +1,3 @@
-Shattered Shield v0.1.217-test is out!
-Human Magi Classic robe set wired as classic_magi_robe/tunic/shoes, /rpggive only for now, renders on Human Magi both sexes; Elf/Dwarf Magi keep capsule fallback. Out of Range toast on all spells and classes, AoE effects now show at full cast range. Elf Magi male arm texture fix. Server load check logs loudly if quest/item/map data fails to load.
+Shattered Shield v0.1.218-test is out!
+Glimmer now sells the first Classic set for every class: Vanguard Plate for Warriors, Classic Ranger gear, and the Classic Magi robe set, replacing the old generic plate and cloth stock.
 Download the big zip only. The small patch zip is for the launcher auto-update.
