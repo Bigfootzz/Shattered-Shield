@@ -80,13 +80,13 @@ local function stock(class)
         add("Silver Ring - 18c", "silver_ring")
         add("Cape - 20c", "cape")
         if class == "Warrior" then
-            add("Plate Pauldrons - 50c", "plate_pauldrons")
+            add("Vanguard Plate Pauldrons - 50c", "vanguard_plate_pauldrons")
             add("Imp Mace - 60c", "imp_mace")
             add("Warrior Sword - 60c", "warrior_sword")
-            add("Plate Helm - 25c", "plate_helm")
-            add("Plate Tunic - 45c", "plate_tunic")
-            add("Plate Leggings - 25c", "plate_leggings")
-            add("Plate Boots - 20c", "plate_boots")
+            add("Vanguard Plate Helm - 25c", "vanguard_plate_helm")
+            add("Vanguard Plate Tunic - 45c", "vanguard_plate_tunic")
+            add("Vanguard Plate Leggings - 25c", "vanguard_plate_leggings")
+            add("Vanguard Plate Boots - 20c", "vanguard_plate_boots")
         else
             add("Pauldron - 50c", "pauldron")
             if class == "Ranger" then
@@ -97,9 +97,9 @@ local function stock(class)
             elseif class == "Magi" then
                 add("Wooden Staff - 25c", "wooden_staff")
                 add("Cloth Helm - 15c", "cloth_helm")
-                add("Cloth Tunic - 30c", "cloth_tunic")
-                add("Cloth Leggings - 15c", "cloth_leggings")
-                add("Cloth Boots - 12c", "cloth_boots")
+                add("Classic Magi Robe - 30c", "classic_magi_robe")
+                add("Classic Magi Tunic - 15c", "classic_magi_tunic")
+                add("Classic Magi Shoes - 12c", "classic_magi_shoes")
             end
         end
     elseif class == "Magi" then
