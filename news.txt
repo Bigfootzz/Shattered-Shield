@@ -1,3 +1,3 @@
-Shattered Shield v0.1.218-test is out!
-Glimmer now sells the first Classic set for every class: Vanguard Plate for Warriors, Classic Ranger gear, and the Classic Magi robe set, replacing the old generic plate and cloth stock.
+Shattered Shield v0.1.219-test is out!
+Fixes Human characters violently spinning while grounded, and deleted characters coming back. Deleting a character now frees the slot and the name can be reused by creating a new character with it.
 Download the big zip only. The small patch zip is for the launcher auto-update.
