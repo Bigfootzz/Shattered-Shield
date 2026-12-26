@@ -1885,6 +1885,17 @@ void drawminimap()
             bbmax[k] = max(bbmax[k], va->geommax[k]);
         }
     }
+    // Heightfield terrain (Riverbend) is ground the octree bounds do
+    // not cover: include it, or the minimap centre/radius -- and the
+    // top-down render below -- clip the playable map.
+    {
+        vec tmin, tmax;
+        if(terrainbounds(tmin, tmax)) loopk(3)
+        {
+            bbmin[k] = min(bbmin[k], int(floor(tmin[k])));
+            bbmax[k] = max(bbmax[k], int(ceil(tmax[k])));
+        }
+    }
     if(minimapclip)
     {
         ivec clipmin(worldsize, worldsize, worldsize), clipmax(0, 0, 0);
@@ -1954,6 +1965,12 @@ void drawminimap()
             transplayer();
         }
         rendergeom();
+        // Heightfield terrain layer, same order as the main pass
+        // (rendergl draw): without it a heightfield map's minimap
+        // texture holds only the octree base -- Riverbend read as a
+        // grey wedge with a black sector (.221 shots), no terrain,
+        // river or paths. Also draws the terrain water surface.
+        renderterrainheightfield();
         rendermapmodels();
         renderwater();
         rendermaterials();

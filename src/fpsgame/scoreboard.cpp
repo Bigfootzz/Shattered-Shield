@@ -166,6 +166,18 @@ namespace game
         // v0.1.24: clean digital font instead of the default blackletter face
         pushfont();
         setfont("digital");
+        // Side padding inside the measured box (2 FONTW each side):
+        // adjustscale() fits the measured width to the screen, and
+        // with no engine skin margins in play (guimenuskindisabled()
+        // reads the stale last menu, an RPG noskin window) the two
+        // team columns fitted edge-to-edge at 1024x768 -- ping/team
+        // at x=0, class column at the right edge (.221 intermission
+        // shots). The wrap adds a horizontal list + a vertical
+        // content list, so every existing list keeps its orientation
+        // (depth parity +2) and the fit now includes the padding.
+        g.pushlist();
+        g.space(2);
+        g.pushlist();
         const ENetAddress *address = connectedpeer();
         if(showservinfo && address)
         {
@@ -404,6 +416,9 @@ namespace game
                 }
             }
         }
+        g.poplist(); // vertical content list (side-padding wrap above)
+        g.space(2);
+        g.poplist(); // horizontal padding wrap
         popfont(); // restore font (scoreboard used digital)
     }
 

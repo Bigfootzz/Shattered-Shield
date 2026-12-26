@@ -4152,9 +4152,22 @@ namespace game
         rpg_hudtext(str, left, top, pxh);
         glColor4f(1, 1, 1, 1.0f);
     }
-    static void rpg_chattextc(const char *str, float cx, float cy, float pxh, float r, float g, float b)
+    static void rpg_chattextc(const char *str, float cx, float cy, float pxh, float r, float g, float b, float maxw = 0)
     {
-        float wpx = float(strlen(str))*0.5f*pxh;   // FONTW = FONTH/2
+        // True centering by measured width (rpg_hudtextc precedent):
+        // the old strlen*0.5*pxh estimate assumes a fixed-width font,
+        // but digital is proportional, so "Whisper"/"System" sat right
+        // of their tab centres. With maxw > 0 the label also shrinks
+        // just enough to fit its box (guitextfit idiom): at 1024x768
+        // the chat box is 402 virtual wide, each of the 5 tabs gets
+        // 80, and "Whisper" at the full 30.03 height measures 117 --
+        // the .221 overlap/right-edge cut. No-op where it already fits.
+        float save = gtextscale;
+        float baseh = (curfont && curfont->scale > 0) ? float(curfont->scale) : 59.0f;
+        settextscale(pxh/baseh);
+        float wpx = text_widthf(str);
+        settextscale(save);
+        if(maxw > 0 && wpx > maxw && wpx > 0) { pxh *= maxw/wpx; wpx = maxw; }
         rpg_chattext(str, int(cx - wpx/2), int(cy - pxh/2), pxh, r, g, b);
     }
 
@@ -4522,8 +4535,8 @@ namespace game
             else if(rpg_chatunread[i] > 0 && (lastmillis/500)%2 == 0) { /* flash channel color */ }
             else { cr = cg = cb = 0.55f; }
             if(rpg_chatunread[i] > 0 && i != rpg_chattab)
-            { defformatstring(lbl)("%s (%d)", rpg_chatnames[i], rpg_chatunread[i]); rpg_chattextc(lbl, tx0 + tabw/2, by0 + tabh/2, 30.03f, cr, cg, cb); }
-            else rpg_chattextc(rpg_chatnames[i], tx0 + tabw/2, by0 + tabh/2, 30.03f, cr, cg, cb);
+            { defformatstring(lbl)("%s (%d)", rpg_chatnames[i], rpg_chatunread[i]); rpg_chattextc(lbl, tx0 + tabw/2, by0 + tabh/2, 30.03f, cr, cg, cb, tabw - 8); }
+            else rpg_chattextc(rpg_chatnames[i], tx0 + tabw/2, by0 + tabh/2, 30.03f, cr, cg, cb, tabw - 8);
         }
 
         rpg_chatunread[rpg_chattab] = 0; // active tab is read by definition
@@ -5994,26 +6007,33 @@ namespace game
         float wingw = min(576.0f, barw*0.375f);
         drawbgfantasyband(barx, bary, barw, barh, wingw);
         int secs = maplimit > 0 ? max(maplimit-lastmillis, 0)/1000 : -1;
+        // TEXT_CENTER_UP anchors the text BOTTOM at y (draw_textx does
+        // top -= height), so these offsets are bottoms, not tops: the
+        // old +40/+70/+110 put the title and team scores above the
+        // band's top trim and the point chips on its bottom trim
+        // (.221 Riverbend shots). Bottoms below stack the ink inside
+        // the 128-tall band: title ink ~bary+14..48, timer ink
+        // ~bary+52..113, score ink centred ~bary+34..95.
         pushfont(); setfont("default"); settextscale(0.7f);
-        draw_textx(m_koth ? "KING OF THE HILL" : "TEAM FREE-FOR-ALL", X/2.0f, bary+40, 255, 255, 255, 255, TEXT_CENTER_UP);
+        draw_textx(m_koth ? "KING OF THE HILL" : "TEAM FREE-FOR-ALL", X/2.0f, bary+58, 255, 255, 255, 255, TEXT_CENTER_UP);
         settextscale(1.f); popfont();
         // v0.1.47 notes fix 8: timer + scores in the default (fantasy)
         // font, not the LED digit font; scale 1.2 (down from 1.4/1.5)
         // because the default face runs wider than the digit face.
         pushfont(); setfont("default"); settextscale(1.2f);
-        if(secs >= 0) draw_textx("%d:%02d", X/2.0f, bary+110, 255, 255, 255, 255, TEXT_CENTER_UP, -1, -1, secs/60, secs%60);
-        else draw_textx("--:--", X/2.0f, bary+110, 255, 255, 255, 255, TEXT_CENTER_UP);
+        if(secs >= 0) draw_textx("%d:%02d", X/2.0f, bary+128, 255, 255, 255, 255, TEXT_CENTER_UP, -1, -1, secs/60, secs%60);
+        else draw_textx("--:--", X/2.0f, bary+128, 255, 255, 255, 255, TEXT_CENTER_UP);
         settextscale(1.f); popfont();
         pushfont(); setfont("default"); settextscale(1.2f);
         if(m_koth)
         {
-            draw_textx("%d:%02d", barx+wingw/2, bary+70, colorteam[0][0]*255.f, colorteam[0][1]*255.f, colorteam[0][2]*255.f, 255, TEXT_CENTER_UP, -1, -1, bg_team_score[0]/60, bg_team_score[0]%60);
-            draw_textx("%d:%02d", barx+barw-wingw/2, bary+70, colorteam[1][0]*255.f, colorteam[1][1]*255.f, colorteam[1][2]*255.f, 255, TEXT_CENTER_UP, -1, -1, bg_team_score[1]/60, bg_team_score[1]%60);
+            draw_textx("%d:%02d", barx+wingw/2, bary+110, colorteam[0][0]*255.f, colorteam[0][1]*255.f, colorteam[0][2]*255.f, 255, TEXT_CENTER_UP, -1, -1, bg_team_score[0]/60, bg_team_score[0]%60);
+            draw_textx("%d:%02d", barx+barw-wingw/2, bary+110, colorteam[1][0]*255.f, colorteam[1][1]*255.f, colorteam[1][2]*255.f, 255, TEXT_CENTER_UP, -1, -1, bg_team_score[1]/60, bg_team_score[1]%60);
         }
         else
         {
-            draw_textx("%d", barx+wingw/2, bary+70, colorteam[0][0]*255.f, colorteam[0][1]*255.f, colorteam[0][2]*255.f, 255, TEXT_CENTER_UP, -1, -1, bg_team_score[0]);
-            draw_textx("%d", barx+barw-wingw/2, bary+70, colorteam[1][0]*255.f, colorteam[1][1]*255.f, colorteam[1][2]*255.f, 255, TEXT_CENTER_UP, -1, -1, bg_team_score[1]);
+            draw_textx("%d", barx+wingw/2, bary+110, colorteam[0][0]*255.f, colorteam[0][1]*255.f, colorteam[0][2]*255.f, 255, TEXT_CENTER_UP, -1, -1, bg_team_score[0]);
+            draw_textx("%d", barx+barw-wingw/2, bary+110, colorteam[1][0]*255.f, colorteam[1][1]*255.f, colorteam[1][2]*255.f, 255, TEXT_CENTER_UP, -1, -1, bg_team_score[1]);
         }
         settextscale(1.f); popfont();
         // Point chips: one slot per live point, centred in its slot.
@@ -6030,7 +6050,7 @@ namespace game
                 string chiptxt;
                 if(pt.capteam >= 1 && pt.capteam <= 2 && pt.capteam != pt.owner) formatstring(chiptxt)("%s %d%%", bg_point_name(i), pt.capprog/10);
                 else copystring(chiptxt, bg_point_name(i));
-                draw_textx(chiptxt, cx, bary+barh+8, r, g, b, 255, TEXT_CENTER_UP);
+                draw_textx(chiptxt, cx, bary+barh+47, r, g, b, 255, TEXT_CENTER_UP); // bottom-anchored: cell top = bary+barh+8, under the band
             }
             settextscale(1.f); popfont();
             // Capture progress bars (Dec 25): under each point chip while assaulted.
@@ -6038,7 +6058,7 @@ namespace game
             {
                 const bgpointinfo &pt = bg_points[i];
                 if(pt.capteam < 1 || pt.capteam > 2 || pt.capteam == pt.owner) continue;
-                float cx = barx + barw*(i+0.5f)/bg_npoints, bw2 = min(barw/bg_npoints-40.0f, 320.0f), by2 = bary+barh+44;
+                float cx = barx + barw*(i+0.5f)/bg_npoints, bw2 = min(barw/bg_npoints-40.0f, 320.0f), by2 = bary+barh+54; // below the chip row (cell bottom bary+barh+47)
                 rpg_solidquad(cx-bw2/2-2, by2-2, bw2+4, 16, 0.08f,0.08f,0.10f,0.80f);
                 int tc = pt.capteam==1 ? 0 : 1;
                 rpg_solidquad(cx-bw2/2, by2, bw2*clamp(pt.capprog/1000.0f,0.0f,1.0f), 12, colorteam[tc][0],colorteam[tc][1],colorteam[tc][2],0.95f);

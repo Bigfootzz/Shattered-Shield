@@ -381,6 +381,15 @@ void renderterrainheightfield()
     renderterrainwater();
 }
 
+bool terrainbounds(vec &bbmin, vec &bbmax)
+{
+    if(!terrain.active) return false;
+    bbmin = vec(terrain.ox, terrain.oy, terrain.basez);
+    bbmax = vec(terrain.ox + terrain.sx, terrain.oy + terrain.sy,
+                terrain.basez + max(terrain.heightrange, 0.0f));
+    return true;
+}
+
 bool terrainwaterat(float x, float y, float z, vec *flow)
 {
     if(!water.active) return false;

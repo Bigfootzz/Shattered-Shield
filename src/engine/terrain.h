@@ -47,6 +47,12 @@ template<class T> struct vector;
 void clearterrainheightfield();
 void renderterrainheightfield();
 
+// True if a heightfield terrain is active; fills its world bounds
+// (XY placement + basez..basez+height). The minimap generator uses
+// this so heightfield ground is inside the minimap texture bounds,
+// not just the octree geometry.
+bool terrainbounds(vec &bbmin, vec &bbmax);
+
 // True if (x,y) is over the terrain; fills surface Z and, when
 // normal is non-NULL, the surface normal there.
 bool terrainheightat(float x, float y, float &z, vec *normal = NULL);

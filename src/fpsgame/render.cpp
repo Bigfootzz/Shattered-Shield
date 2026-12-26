@@ -1014,7 +1014,24 @@ namespace game
         // the stock 0.3 fade made the player ghostly/transparent, reading as
         // "untextured" or "missing skin". Render fully opaque on RPG maps.
         float playerfade = (rpg::mapactive(getclientmap()) || player1->state==CS_DEAD) ? 1 : 0.3;
-        if(isthirdperson() && !followingplayer() && (player1->state!=CS_DEAD || !hidedead)) renderplayer(player1, getplayermodelinfo(player1), (teamskins || m_teammode) && !player1->isInfected() ? 1 : 0, playerfade, mainpass);
+        // Camera-collision near fade (Dec 26, Riverbend rail proof):
+        // collidecamera() pulls the follow cam in when geometry is
+        // behind the player (e.g. backing into a bridge rail), and
+        // with no minimum distance the lens ends up ~2 units behind
+        // the eye, inside the head/hair, filling the screen. Fade
+        // the own model out as the camera closes in - opaque at
+        // >=10 units, gone at <=4 - and skip the draw entirely at
+        // the bottom end (alpha 0 would still write depth via the
+        // alphadepth pre-pass, leaving an invisible occluder).
+        // Normal follow distance is 15..60, so this only ever
+        // engages when collision has pulled the camera in. Main
+        // pass only: the shadow pass keeps the full model.
+        if(mainpass && camera1 && camera1 != player1)
+        {
+            float camdist = camera1->o.dist(player1->o);
+            playerfade *= clamp((camdist - 4.0f) / 6.0f, 0.0f, 1.0f);
+        }
+        if(playerfade > 0.01f && isthirdperson() && !followingplayer() && (player1->state!=CS_DEAD || !hidedead)) renderplayer(player1, getplayermodelinfo(player1), (teamskins || m_teammode) && !player1->isInfected() ? 1 : 0, playerfade, mainpass);
         // Own nameplate (Dec 13, Ed): same two lines over your own
         // head on RPG maps. Clan comes from the authoritative own-
         // clan cache (N_RPG_CLAN), falling back to the nameplate
