@@ -472,10 +472,18 @@ namespace game
             Texture *logo = textureload("packages/ui/rpg/menu/logo.png", 3);
             if(logo) g.imagecenter(logo, 2.5f, false);
             g.title("YOU HAVE DIED.", 0xFF2020);
-            int remain = 10 - (lastmillis - player1->lastpain)/1000;
+            // KOTH (Ed, Dec 25): 5s respawn at team base, same death
+            // window style; world death stays 10s. Ceil so the
+            // count reads 5..1 and the button opens at 5s, matching
+            // the server gate; display only, never self-respawns.
+            int waitms = m_koth ? 5000 : 10000;
+            int remainms = waitms - (lastmillis - player1->lastpain);
+            int remain = remainms > 0 ? (remainms + 999)/1000 : 0;
             if(remain > 0)
             {
-                g.textfcenter("Respawn in %d...", 0xFFFFDD, NULL, remain);
+                // KOTH count is drawn once, on the vignette in
+                // fps.cpp drawrpghud; no duplicate line here.
+                if(!m_koth) g.textfcenter("Respawn in %d...", 0xFFFFDD, NULL, remain);
                 g.textcenter("Respawn", 0x808080);
             }
             else

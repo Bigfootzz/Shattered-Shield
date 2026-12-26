@@ -1,4 +1,5 @@
 #include "engine.h"
+#include "terrain.h"
 
 VARP(grass, 0, 1, 1);
 VAR(dbggrass, 0, 0, 1);
@@ -232,14 +233,27 @@ void parseGrassVars(const char *name, int &height, int &distance)
     }
 }
 
+static void gengrassquads(const grasstri &g, Texture *tex)
+{
+    if(isfoggedsphere(g.radius, g.center)) return;
+    float dist = g.center.dist(camera1->o);
+    if(dist - g.radius > grassdist) return;
+
+    grassgroup *group = NULL;
+    loopi(NUMGRASSWEDGES)
+    {
+        grasswedge &w = grasswedges[i];
+        if(w.bound1.dist(g.center) > g.radius || w.bound2.dist(g.center) > g.radius) continue;
+        gengrassquads(group, w, g, tex);
+    }
+    if(group) group->dist = dist;
+}
+
 static void gengrassquads(vtxarray *va)
 {
     loopv(va->grasstris)
     {
         grasstri &g = va->grasstris[i];
-        if(isfoggedsphere(g.radius, g.center)) continue;
-        float dist = g.center.dist(camera1->o);
-        if(dist - g.radius > grassdist) continue;
             
         Slot &s = *lookupvslot(g.texture, false).slot;
         if(!s.grasstex) 
@@ -255,14 +269,7 @@ static void gengrassquads(vtxarray *va)
         
         distance = min(grassdist, distance);
         
-        grassgroup *group = NULL;
-        loopi(NUMGRASSWEDGES)
-        {
-            grasswedge &w = grasswedges[i];    
-            if(w.bound1.dist(g.center) > g.radius || w.bound2.dist(g.center) > g.radius) continue;
-            gengrassquads(group, w, g, s.grasstex);
-        }
-        if(group) group->dist = dist;
+        gengrassquads(g, s.grasstex);
     }
 }
 
@@ -294,6 +301,21 @@ void generategrass()
         if(va->distance > grassdist) continue;
         if(reflecting || refracting>0 ? va->o.z+va->size<reflectz : va->o.z>=reflectz) continue;
         gengrassquads(va);
+    }
+
+    // Heightfield terrain grass: same quads/texture/vars as octree
+    // autograss, fed from terrain cells (terrain.cpp). Skip cells
+    // under terrain water so rivers stay clear.
+    if(Texture *gtex = terraingrasstexture())
+    {
+        float waterlevel = terrainwaterlevel();
+        const vector<grasstri> &tris = terraingrasstris();
+        loopv(tris)
+        {
+            const grasstri &g = tris[i];
+            if(g.maxz < waterlevel) continue;
+            gengrassquads(g, gtex);
+        }
     }
 
     grassgroups.sort(comparegrassgroups);

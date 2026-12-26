@@ -1,3 +1,3 @@
-Shattered Shield v0.1.219-test is out!
-Fixes Human characters violently spinning while grounded, and deleted characters coming back. Deleting a character now frees the slot and the name can be reused by creating a new character with it.
+Shattered Shield v0.1.220-test is out!
+Riverbend King of the Hill battleground test: stone bridges at the road river crossings, rock walls forcing roads and bridges, and Island, Farm, and Quarry capture points with banners and 10 second captures.
 Download the big zip only. The small patch zip is for the launcher auto-update.

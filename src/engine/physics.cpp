@@ -5,6 +5,8 @@
 
 #include "engine.h"
 #include "mpr.h"
+#include "terrain.h"
+namespace game { extern int gamemode; }
 
 
 // RR: Bullet physics test
@@ -947,6 +949,19 @@ float raycubepos(const vec &o, const vec &ray, vec &hitpos, float radius, int mo
     hitpos = ray;
     float dist = raycube(o, ray, radius, mode, size);
     if(radius>0 && dist>=radius) dist = radius;
+    // Heightfield terrain layer: nearer terrain hit wins (LOS/floor).
+    {
+        float maxd = radius > 0 ? radius : 1e9f;
+        vec thit, tnorm;
+        float tdist = rayterrain(o, ray, min(dist, maxd), &thit, &tnorm);
+        if(tdist >= 0 && tdist < dist)
+        {
+            dist = tdist;
+            hitsurface = tnorm;
+            hitpos = thit;
+            return dist;
+        }
+    }
     hitpos.mul(dist).add(o);
     return dist;
 }
@@ -1191,6 +1206,13 @@ static inline bool plcollide(physent *d, const vec &dir, physent *o)
 bool plcollide(physent *d, const vec &dir)    // collide with player or monster
 {
     if(d->type==ENT_CAMERA || d->state!=CS_ALIVE) return false;
+    // KOTH capture banner clip (Ed, Dec 25): solid cylinder at each
+    // banner center so players cannot run through the polearm.
+    if(game::gamemode==17)
+    {
+        static const vec bannerpos[3] = { vec(1024,1024,1168), vec(400,1650,1152), vec(1650,400,1104) };
+        loopi(3) if(ellipsecollide(d, dir, bannerpos[i], vec(0,0,0), 0, 6, 6, 40, 0)) return true;
+    }
     loopdynentcache(x, y, d->o, d->radius)
     {
         const vector<physent *> &dynents = checkdynentcache(x, y);
@@ -1572,7 +1594,29 @@ bool collide(physent *d, const vec &dir, float cutoff, bool playercol)
     ivec bo(int(d->o.x-d->radius), int(d->o.y-d->radius), int(d->o.z-d->eyeheight)),
          bs(int(d->o.x+d->radius), int(d->o.y+d->radius), int(d->o.z+d->aboveeye));
     bs.add(1);  // guard space for rounding errors
-    return octacollide(d, dir, cutoff, bo, bs) || (playercol && plcollide(d, dir));
+    if(octacollide(d, dir, cutoff, bo, bs)) return true;
+    // Heightfield terrain layer (terrain.h): feet below the surface
+    // while moving into it (down, or sideways/uphill) is a collision
+    // with the terrain normal, so slope/step/slide logic applies
+    // exactly as on octree floors. Sample centre + radius edge in
+    // the move direction so uphill edges catch before tunnelling.
+    if(d->type < ENT_CAMERA)
+    {
+        float tz; vec tn;
+        float feet = d->o.z - d->eyeheight;
+        float px = d->o.x, py = d->o.y;
+        float dxy = sqrtf(dir.x*dir.x + dir.y*dir.y);
+        if(dxy > 1e-6f) { px += dir.x/dxy*d->radius; py += dir.y/dxy*d->radius; }
+        if(terrainheightat(px, py, tz, &tn) && feet < tz + d->zmargin)
+        {
+            if(dir.iszero() || tn.dot(dir) < -cutoff*dir.magnitude())
+            {
+                collidewall = tn;
+                return true;
+            }
+        }
+    }
+    return playercol && plcollide(d, dir);
 }
 
 void recalcdir(physent *d, const vec &oldvel, vec &dir)
@@ -2279,6 +2323,9 @@ FVARP(quakemax, 0, 6.f, 100.f);
 bool moveplayer(physent *pl, int moveres, bool local, int curtime)
 {
     int material = lookupmaterial(vec(pl->o.x, pl->o.y, pl->o.z + (3*pl->aboveeye - pl->eyeheight)/4));
+    vec terrainflow(0, 0, 0);
+    bool terrainwater = terrainwaterat(pl->o.x, pl->o.y, pl->o.z + (3*pl->aboveeye - pl->eyeheight)/4, &terrainflow);
+    if(terrainwater) material = MAT_WATER;
     bool water = isliquid(material&MATF_VOLUME);
     bool floating = pl->type==ENT_PLAYER && (pl->state==CS_EDITING || pl->state==CS_SPECTATOR);
     float secs = curtime/1000.f;
@@ -2291,6 +2338,7 @@ bool moveplayer(physent *pl, int moveres, bool local, int curtime)
     vec d(pl->vel);
     if(!floating && water) d.mul(0.5f);
     d.add(pl->falling);
+    if(!floating && terrainwater) d.add(terrainflow); // river current, units/sec (d is velocity here)
     d.mul(secs);
 
     pl->blocked = false;
@@ -2338,6 +2386,7 @@ bool moveplayer(physent *pl, int moveres, bool local, int curtime)
     if(pl->inwater && !water)
     {
         material = lookupmaterial(vec(pl->o.x, pl->o.y, pl->o.z + (pl->aboveeye - pl->eyeheight)/2));
+        if(terrainwaterat(pl->o.x, pl->o.y, pl->o.z + (pl->aboveeye - pl->eyeheight)/2)) material = MAT_WATER;
         water = isliquid(material&MATF_VOLUME);
     }
     if(!pl->inwater && water) game::physicstrigger(pl, local, 0, -1, material&MATF_VOLUME);

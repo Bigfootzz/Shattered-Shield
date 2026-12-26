@@ -4743,7 +4743,7 @@ namespace server
             if(!didrespawn)
             {
                 ts.state = CS_DEAD;
-                ts.deadflush = ts.lastdeath + DEATHMILLIS;
+                ts.deadflush = ts.lastdeath + (m_koth ? 5000 : DEATHMILLIS); // Ed Dec 25: KOTH 5s respawn at team base
             }
             if(actor!=target && isteam(actor->team, target->team)) 
             {
@@ -5412,9 +5412,9 @@ namespace server
     };
     static const bg_pointdef bg_koth_points[] =
     {
-        { "Center",   2048, 2048, 2208,  96, 5000, 0 },
-        { "Wolf Pit", 1632, 1408, 2080, 128, 5000, 0 },
-        { "Raven Pit", 2464, 2688, 2080, 128, 5000, 0 },
+        { "Island",   1024, 1024, 1168,  96, 10000, 0 },
+        { "Farm",      400, 1650, 1152, 128, 10000, 0 },
+        { "Quarry",   1650,  400, 1104, 128, 10000, 0 },
         // Bridges are future points 4/5 (Ed, Nov 6): INACTIVE until
         // usage justifies them. Add entries here to activate.
     };
@@ -11683,6 +11683,10 @@ namespace server
                 int pc = getint(p),
                     pm = getint(p);
                 if(!ci || !cq || cq->state.state!=CS_DEAD || cq->state.lastspawn>=0 || (smode && !smode->canspawn(cq))) break;
+                // KOTH 5s respawn is server-authoritative (Ed, Dec 25):
+                // an early spawn request (modified client, raced click)
+                // waits out deadflush instead of flushing past death.
+                if(m_koth && cq->state.deadflush && gamemillis < cq->state.deadflush) break;
                 if(!ci->clientmap[0] && !ci->mapcrc)
                 {
                     ci->mapcrc = -1;

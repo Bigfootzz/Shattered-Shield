@@ -1,6 +1,7 @@
 // rendergl.cpp: core opengl rendering stuff
 
 #include "engine.h"
+#include "terrain.h"
 #ifdef WITH_EFFEKSEER
 #include "effekseer_hook.h"
 #endif
@@ -2181,10 +2182,12 @@ static void gl_drawframe_real(int w, int h)
     fovy = 2*atan2(tan(curfov/2*RAD), aspect)/RAD;
     
     int fogmat = lookupmaterial(camera1->o)&(MATF_VOLUME|MATF_INDEX), abovemat = MAT_AIR;
+    bool terrainunderwater = !isliquid(fogmat&MATF_VOLUME) && terrainwaterat(camera1->o.x, camera1->o.y, camera1->o.z);
+    if(terrainunderwater) fogmat = MAT_WATER;
     float fogblend = 1.0f, causticspass = 0.0f;
     if(isliquid(fogmat&MATF_VOLUME))
     {
-        float z = findsurface(fogmat, camera1->o, abovemat) - WATER_OFFSET;
+        float z = terrainunderwater ? terrainwaterlevel() : findsurface(fogmat, camera1->o, abovemat) - WATER_OFFSET;
         if(camera1->o.z < z + 1) fogblend = min(z + 1 - camera1->o.z, 1.0f);
         else fogmat = abovemat;
         if(caustics && (fogmat&MATF_VOLUME)==MAT_WATER && camera1->o.z < z)
@@ -2238,6 +2241,7 @@ static void gl_drawframe_real(int w, int h)
 
     // MMO editor layer: hide world geometry in edit mode
     if(!editmode || layergeometry) rendergeom(causticspass);
+    renderterrainheightfield(); // heightfield terrain layer (terrain.h)
 
     extern int outline;
     if(!wireframe && editmode && outline) renderoutline();

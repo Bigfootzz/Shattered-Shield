@@ -1018,7 +1018,11 @@ namespace game
             // Fire/jump respawn respects the same timer as the Respawn button,
             // so the countdown cannot be skipped. Respawn location logic is
             // untouched (respawnself/findplayerspawn below).
-            if(rpg::mapactive(getclientmap()) && lastmillis < player1->lastpain + 10000) return false;
+            // KOTH (Ed, Dec 25): 5s respawn at team base instead. The
+            // server enforces the same 5s (deadflush + N_TRYSPAWN gate
+            // in server.cpp), so this client gate only mirrors it.
+            if(rpg::mapactive(getclientmap()) &&
+               lastmillis < player1->lastpain + (m_koth ? 5000 : 10000)) return false;
             resetfade();
             respawnself();
             if(m_classicsp)
@@ -3534,6 +3538,22 @@ namespace game
                 float X = w*hudvirtualheight(h)/h;
                 Texture *vig = textureload("data/hud/death_vignette.png", 3);
                 if(vig) { glBindTexture(GL_TEXTURE_2D, vig->id); rpg_drawtexuv(0, 0, X, hudvirtualheight(h), 0, 0, 1, 1); }
+                // KOTH respawn countdown (Ed, Dec 25): same death
+                // screen style as the world, 5s to team base. Display
+                // only, clamped 5..1 and never 0 while dead; the
+                // server's deadflush/N_TRYSPAWN gate is authoritative
+                // and the death window button mirrors this count.
+                if(m_koth && d == player1)
+                {
+                    int remain = 5000 - (lastmillis - d->lastpain);
+                    int secs = remain > 0 ? (remain + 999)/1000 : 1;
+                    if(secs > 5) secs = 5;
+                    pushfont(); setfont("default"); settextscale(1.2f);
+                    draw_textx("Respawn at your base in %d...", X/2.0f,
+                               hudvirtualheight(h)*0.72f, 255, 255, 221, 255,
+                               TEXT_CENTER_UP|TEXT_SHADOW, -1, -1, secs);
+                    settextscale(1.f); popfont();
+                }
             }
             return;
         }
@@ -6013,6 +6033,16 @@ namespace game
                 draw_textx(chiptxt, cx, bary+barh+8, r, g, b, 255, TEXT_CENTER_UP);
             }
             settextscale(1.f); popfont();
+            // Capture progress bars (Dec 25): under each point chip while assaulted.
+            if(m_koth) loopi(bg_npoints)
+            {
+                const bgpointinfo &pt = bg_points[i];
+                if(pt.capteam < 1 || pt.capteam > 2 || pt.capteam == pt.owner) continue;
+                float cx = barx + barw*(i+0.5f)/bg_npoints, bw2 = min(barw/bg_npoints-40.0f, 320.0f), by2 = bary+barh+44;
+                rpg_solidquad(cx-bw2/2-2, by2-2, bw2+4, 16, 0.08f,0.08f,0.10f,0.80f);
+                int tc = pt.capteam==1 ? 0 : 1;
+                rpg_solidquad(cx-bw2/2, by2, bw2*clamp(pt.capprog/1000.0f,0.0f,1.0f), 12, colorteam[tc][0],colorteam[tc][1],colorteam[tc][2],0.95f);
+            }
         }
     }
 

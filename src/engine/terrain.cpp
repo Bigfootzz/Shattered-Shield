@@ -1,0 +1,525 @@
+// Heightfield terrain layer: see terrain.h for the map-cfg format.
+//
+// Mesh: the height image is resampled onto a regular vertex grid
+// (cell ~8 world units, capped) and drawn as indexed triangles with
+// per-vertex normals; sun lighting is baked into vertex colour and
+// multiplied by the diffuse texture via the existing rgbonly shader.
+// Height sampling is bilinear over the source image, and the mesh
+// vertices use the same sampler, so collision and render agree to
+// within one mesh cell.
+
+#include "engine.h"
+#include "terrain.h"
+
+namespace
+{
+    struct Terrain
+    {
+        bool active;
+        int w, h;              // height image size
+        float *heights;        // w*h, world Z
+        float ox, oy, sx, sy;  // world XY placement
+        float basez, heightrange;
+        float uvscale;
+        Texture *tex, *texdirt, *texrock;
+        // splat control image (RGB: R dirt, G grass boost, B rock), 0..1
+        int cw, ch;
+        float *control;
+        // Grass: terrain cells handed to the engine grass system
+        // (grass.cpp generategrass) as grasstris, exactly like octree
+        // autograss faces. No custom cards.
+        vector<grasstri> grasstris;
+        Texture *texgrass;
+        // render mesh
+        struct Vert { vec pos; bvec4 color; float u, v, wu, wv; }; // wu/wv = dirt/rock splat weights
+        vector<Vert> verts;
+        vector<uint> indices;
+        int gw, gh;            // mesh grid verts per side
+
+        Terrain() : active(false), heights(NULL), tex(NULL), texdirt(NULL), texrock(NULL), cw(0), ch(0), control(NULL), texgrass(NULL) {}
+    } terrain;
+
+    // Water plane/volume over the terrain (river/lake). One per map.
+    struct Water
+    {
+        bool active;
+        float level, ox, oy, sx, sy;
+        vec flow; // world units/sec surface current (river direction)
+        Texture *tex;
+        struct Vert { vec pos; bvec4 color; float u, v, fu, fv; };
+        vector<Vert> verts;
+        vector<uint> indices;
+        Water() : active(false), level(0), flow(0,0,0), tex(NULL) {}
+    } water;
+
+    float smooth01(float t) { t = clamp(t, 0.0f, 1.0f); return t*t*(3-2*t); }
+
+    // Splat weights at image uv: slope/height rules, overridden by
+    // the painted control map when present. Grass = 1-dirt-rock.
+    void splatweights(float u, float v, float wz, const vec &n, float &dirt, float &rock)
+    {
+        float t = terrain.heightrange > 0 ? (wz-terrain.basez)/terrain.heightrange : 0.5f;
+        dirt = smooth01((0.46f-t)/0.22f);          // valley / stream bed
+        rock = smooth01((0.94f-n.z)/0.12f);        // steep slope
+        if(terrain.control)
+        {
+            float fx = clamp(u,0.0f,1.0f)*(terrain.cw-1), fy = clamp(v,0.0f,1.0f)*(terrain.ch-1);
+            int x0=int(fx), y0=int(fy), x1=min(x0+1,terrain.cw-1), y1=min(y0+1,terrain.ch-1);
+            float tx=fx-x0, ty=fy-y0;
+            float c[3];
+            loop(k,3)
+            {
+                const float *C = terrain.control+k;
+                float s0=C[(y0*terrain.cw+x0)*3], s1=C[(y0*terrain.cw+x1)*3];
+                float s2=C[(y1*terrain.cw+x0)*3], s3=C[(y1*terrain.cw+x1)*3];
+                c[k] = (s0*(1-tx)+s1*tx)*(1-ty) + (s2*(1-tx)+s3*tx)*ty;
+            }
+            dirt = c[0] * (1.0f-c[1]);
+            rock = c[2] * (1.0f-c[1]);
+        }
+        float sum = dirt+rock;
+        if(sum > 1.0f) { dirt/=sum; rock/=sum; }
+    }
+
+    float sampleheight(float u, float v) // u/v 0..1 over the image
+    {
+        float fx = clamp(u, 0.0f, 1.0f)*(terrain.w-1);
+        float fy = clamp(v, 0.0f, 1.0f)*(terrain.h-1);
+        int x0 = int(fx), y0 = int(fy);
+        int x1 = min(x0+1, terrain.w-1), y1 = min(y0+1, terrain.h-1);
+        float tx = fx-x0, ty = fy-y0;
+        const float *H = terrain.heights;
+        float s0 = H[y0*terrain.w+x0], s1 = H[y0*terrain.w+x1];
+        float s2 = H[y1*terrain.w+x0], s3 = H[y1*terrain.w+x1];
+        return (s0*(1-tx) + s1*tx)*(1-ty) + (s2*(1-tx) + s3*tx)*ty;
+    }
+
+    void buildmesh()
+    {
+        terrain.verts.shrink(0);
+        terrain.indices.shrink(0);
+        // ~8 world units per cell, capped so a huge map stays sane.
+        int gw = clamp(int(terrain.sx/8)+1, 2, 257);
+        int gh = clamp(int(terrain.sy/8)+1, 2, 257);
+        terrain.gw = gw; terrain.gh = gh;
+        // Sun direction: fixed warm key light for the proof; the
+        // lightmap/sunlight vars are octree-only in this slice.
+        vec sun(0.45f, 0.35f, 0.82f); sun.normalize();
+        loop(y, gh) loop(x, gw)
+        {
+            float u = float(x)/(gw-1), v = float(y)/(gh-1);
+            float wx = terrain.ox + u*terrain.sx;
+            float wy = terrain.oy + v*terrain.sy;
+            float wz = sampleheight(u, 1.0f-v);
+            // Normal from height gradient (world units).
+            float e = 4.0f;
+            float hx = sampleheight((wx+e-terrain.ox)/terrain.sx, 1.0f-v)
+                     - sampleheight((wx-e-terrain.ox)/terrain.sx, 1.0f-v);
+            float hy = sampleheight(u, 1.0f-(wy+e-terrain.oy)/terrain.sy)
+                     - sampleheight(u, 1.0f-(wy-e-terrain.oy)/terrain.sy);
+            vec n(-hx/(2*e), -hy/(2*e), 1.0f); n.normalize();
+            float diff = max(n.dot(sun), 0.0f);
+            float light = 0.30f + 0.54f*diff; // natural exposure, was clipping bright (Dec 25)
+            // Gentle height tint so relief reads even untextured.
+            Terrain::Vert vert;
+            vert.pos = vec(wx, wy, wz);
+            vert.color = bvec4(uchar(clamp(light*255, 0.0f, 255.0f)),
+                               uchar(clamp(light*250, 0.0f, 255.0f)),
+                               uchar(clamp(light*235, 0.0f, 255.0f)), 255);
+            vert.u = wx/terrain.uvscale;
+            vert.v = wy/terrain.uvscale;
+            splatweights(u, 1.0f-v, wz, n, vert.wu, vert.wv);
+            terrain.verts.add(vert);
+        }
+        loop(y, gh-1) loop(x, gw-1)
+        {
+            uint a = y*gw+x, b = a+1, c = a+gw, d = c+1;
+            terrain.indices.add(a); terrain.indices.add(b); terrain.indices.add(c);
+            terrain.indices.add(b); terrain.indices.add(d); terrain.indices.add(c);
+        }
+    }
+    // Build grasstris from mesh cells on grass-weight, flat ground.
+    // generategrass() in grass.cpp slices these into the same quads,
+    // with the same texture/colour/alpha/animation/vars, as octree
+    // autograss. lmid LMID_BRIGHT = fullbrightlevel grey, the light
+    // level unlit/fullbright octree grass gets; tcu/tcv unused (1x1).
+    void buildgrasstris()
+    {
+        terrain.grasstris.shrink(0);
+        if(!terrain.texgrass || terrain.verts.empty()) return;
+        int gw = terrain.gw, gh = terrain.gh;
+        loop(y, gh-1) loop(x, gw-1)
+        {
+            const Terrain::Vert &a = terrain.verts[y*gw+x];
+            const Terrain::Vert &b = terrain.verts[y*gw+x+1];
+            const Terrain::Vert &c = terrain.verts[(y+1)*gw+x];
+            const Terrain::Vert &d = terrain.verts[(y+1)*gw+x+1];
+            float dirt = (a.wu+b.wu+c.wu+d.wu)/4;
+            float rock = (a.wv+b.wv+c.wv+d.wv)/4;
+            if(1.0f-dirt-rock < 0.55f) continue;
+            grasstri &g = terrain.grasstris.add();
+            g.v[0] = a.pos; g.v[1] = b.pos; g.v[2] = d.pos; g.v[3] = c.pos;
+            g.numv = 4;
+            g.surface.toplane(g.v[0], g.v[1], g.v[2]);
+            if(g.surface.z < 0.86f) { terrain.grasstris.pop(); continue; } // steep: rock, no grass
+            g.minz = min(min(a.pos.z, b.pos.z), min(c.pos.z, d.pos.z));
+            g.maxz = max(max(a.pos.z, b.pos.z), max(c.pos.z, d.pos.z));
+            g.center = vec(a.pos).add(b.pos).add(c.pos).add(d.pos).div(4);
+            g.radius = 0;
+            loopk(4) g.radius = max(g.radius, g.v[k].dist(g.center));
+            g.tcu = vec4(0, 0, 0, 0);
+            g.tcv = vec4(0, 0, 0, 0);
+            g.texture = 0;
+            g.lmid = LMID_BRIGHT;
+        }
+        // Same force octarender.cpp does for octree grasstris:
+        // compiles the deferred "grass" shader SETSHADER needs.
+        if(terrain.grasstris.length()) useshaderbyname("grass");
+    }
+
+    void buildwater()
+    {
+        water.verts.shrink(0);
+        water.indices.shrink(0);
+        if(!water.active) return;
+        int gw = clamp(int(water.sx/16)+1, 2, 161);
+        int gh = clamp(int(water.sy/16)+1, 2, 161);
+        loop(y, gh) loop(x, gw)
+        {
+            float wx = water.ox + water.sx*float(x)/(gw-1);
+            float wy = water.oy + water.sy*float(y)/(gh-1);
+            // Shore fade: alpha from depth below the surface.
+            float depth = 8.0f, tz;
+            float u = (wx-terrain.ox)/terrain.sx, v = (wy-terrain.oy)/terrain.sy;
+            if(terrain.active && u>=0 && u<=1 && v>=0 && v<=1)
+                depth = water.level - sampleheight(u, 1.0f-v);
+            // Depth read: shore fades in over ~4 units, centre keeps
+            // darkening/opaquing to ~18 (swim depth vs 16-tall player).
+            float deep = smooth01((depth-2.0f)/16.0f);
+            float a = smooth01(depth/4.0f)*(0.45f + 0.45f*deep);
+            Water::Vert vert;
+            vert.pos = vec(wx, wy, water.level);
+            vert.color = bvec4(uchar(150-105*deep), uchar(195-105*deep),
+                               uchar(210-85*deep), uchar(a*255));
+            vert.u = wx/56.0f; vert.v = wy/56.0f;
+            vert.fu = water.flow.x/56.0f; vert.fv = water.flow.y/56.0f;
+            water.verts.add(vert);
+        }
+        loop(y, gh-1) loop(x, gw-1)
+        {
+            uint a = y*gw+x, b = a+1, c = a+gw, d = c+1;
+            water.indices.add(a); water.indices.add(c); water.indices.add(b);
+            water.indices.add(b); water.indices.add(c); water.indices.add(d);
+        }
+    }
+
+}
+
+void clearterrainheightfield()
+{
+    DELETEA(terrain.heights);
+    DELETEA(terrain.control);
+    terrain.cw = terrain.ch = 0;
+    terrain.verts.shrink(0);
+    terrain.indices.shrink(0);
+    terrain.grasstris.shrink(0);
+    terrain.active = false;
+    terrain.tex = terrain.texdirt = terrain.texrock = terrain.texgrass = NULL;
+    water.active = false;
+    water.verts.shrink(0);
+    water.indices.shrink(0);
+    water.tex = NULL;
+}
+
+bool terrainheightat(float x, float y, float &z, vec *normal)
+{
+    if(!terrain.active) return false;
+    float u = (x-terrain.ox)/terrain.sx;
+    float v = (y-terrain.oy)/terrain.sy;
+    if(u < 0 || u > 1 || v < 0 || v > 1) return false;
+    z = sampleheight(u, 1.0f-v);
+    if(normal)
+    {
+        float e = 2.0f;
+        float hx = sampleheight((x+e-terrain.ox)/terrain.sx, 1.0f-v)
+                 - sampleheight((x-e-terrain.ox)/terrain.sx, 1.0f-v);
+        float hy = sampleheight(u, 1.0f-(y+e-terrain.oy)/terrain.sy)
+                 - sampleheight(u, 1.0f-(y-e-terrain.oy)/terrain.sy);
+        *normal = vec(-hx/(2*e), -hy/(2*e), 1.0f);
+        normal->normalize();
+    }
+    return true;
+}
+
+float rayterrain(const vec &o, const vec &ray, float maxdist,
+                 vec *hitpos, vec *hitnormal)
+{
+    if(!terrain.active || maxdist <= 0) return -1;
+    // March in small steps, then bisect the crossing. Terrain is
+    // gentle by design in this slice; step 2 units cannot tunnel a
+    // hill a player could stand on.
+    float step = 2.0f;
+    float prevt = 0;
+    float prevz, pz;
+    bool previn = terrainheightat(o.x, o.y, prevz);
+    float prevdiff = previn ? o.z-prevz : 1e9f;
+    for(float t = step; t <= maxdist+step; t += step)
+    {
+        float tt = min(t, maxdist);
+        vec p = vec(ray).mul(tt).add(o);
+        bool in = terrainheightat(p.x, p.y, pz);
+        float diff = in ? p.z-pz : 1e9f;
+        if(in && diff <= 0 && prevdiff > 0)
+        {
+            float lo = prevt, hi = tt;
+            loopi(16)
+            {
+                float mid = (lo+hi)/2;
+                vec mp = vec(ray).mul(mid).add(o);
+                float mz;
+                if(terrainheightat(mp.x, mp.y, mz) && mp.z-mz <= 0) hi = mid;
+                else lo = mid;
+            }
+            if(hitpos) *hitpos = vec(ray).mul(hi).add(o);
+            if(hitnormal)
+            {
+                vec hp = vec(ray).mul(hi).add(o);
+                float hz; terrainheightat(hp.x, hp.y, hz, hitnormal);
+            }
+            return hi;
+        }
+        prevt = tt; prevdiff = diff;
+        if(tt >= maxdist) break;
+    }
+    return -1;
+}
+
+static void renderterrainwater()
+{
+    if(!water.active || water.indices.empty()) return;
+    static Shader *watershader = NULL;
+    if(!watershader) watershader = useshaderbyname("terrainwater");
+    if(watershader) watershader->set(); else SETSHADER(rgbonly);
+    if(water.tex) glBindTexture(GL_TEXTURE_2D, water.tex->id);
+    glDisable(GL_CULL_FACE);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glDepthMask(GL_FALSE);
+    glEnableClientState(GL_VERTEX_ARRAY);
+    glVertexPointer(3, GL_FLOAT, sizeof(Water::Vert), water.verts[0].pos.v);
+    glEnableClientState(GL_COLOR_ARRAY);
+    glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(Water::Vert), water.verts[0].color.v);
+    glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+    glTexCoordPointer(2, GL_FLOAT, sizeof(Water::Vert), &water.verts[0].u);
+    glActiveTexture_(GL_TEXTURE1_ARB);
+    glClientActiveTexture_(GL_TEXTURE1_ARB);
+    glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+    glTexCoordPointer(2, GL_FLOAT, sizeof(Water::Vert), &water.verts[0].fu);
+    glClientActiveTexture_(GL_TEXTURE0_ARB);
+    glActiveTexture_(GL_TEXTURE0_ARB);
+    glDrawElements(GL_TRIANGLES, water.indices.length(), GL_UNSIGNED_INT, water.indices.getbuf());
+    glDisableClientState(GL_VERTEX_ARRAY);
+    glDisableClientState(GL_COLOR_ARRAY);
+    glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+    glActiveTexture_(GL_TEXTURE1_ARB);
+    glClientActiveTexture_(GL_TEXTURE1_ARB);
+    glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+    glClientActiveTexture_(GL_TEXTURE0_ARB);
+    glActiveTexture_(GL_TEXTURE0_ARB);
+    glDepthMask(GL_TRUE);
+    glDisable(GL_BLEND);
+    glEnable(GL_CULL_FACE);
+    xtravertsva += water.indices.length();
+}
+
+void renderterrainheightfield()
+{
+    if(!terrain.active || terrain.indices.empty()) { renderterrainwater(); return; }
+    static Shader *splatshader = NULL;
+    if(!splatshader) splatshader = useshaderbyname("terrainsplat");
+    bool splat = splatshader && terrain.texdirt && terrain.texrock;
+    static bool splatwarned = false;
+    if(!splatshader && !splatwarned) { splatwarned = true; conoutf(CON_ERROR, "terrain splat fallback: shader %s dirt %s rock %s", splatshader ? "ok" : "missing", terrain.texdirt ? "ok" : "missing", terrain.texrock ? "ok" : "missing"); }
+    if(splat) splatshader->set(); else SETSHADER(rgbonly);
+    if(terrain.tex) glBindTexture(GL_TEXTURE_2D, terrain.tex->id);
+    if(splat)
+    {
+        glActiveTexture_(GL_TEXTURE1_ARB); glBindTexture(GL_TEXTURE_2D, terrain.texdirt->id);
+        glActiveTexture_(GL_TEXTURE2_ARB); glBindTexture(GL_TEXTURE_2D, terrain.texrock->id);
+        glActiveTexture_(GL_TEXTURE0_ARB);
+    }
+    glEnableClientState(GL_VERTEX_ARRAY);
+    glVertexPointer(3, GL_FLOAT, sizeof(Terrain::Vert), terrain.verts[0].pos.v);
+    glEnableClientState(GL_COLOR_ARRAY);
+    glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(Terrain::Vert), terrain.verts[0].color.v);
+    glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+    glTexCoordPointer(2, GL_FLOAT, sizeof(Terrain::Vert), &terrain.verts[0].u);
+    if(splat)
+    {
+        glActiveTexture_(GL_TEXTURE1_ARB);
+        glClientActiveTexture_(GL_TEXTURE1_ARB);
+        glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+        glTexCoordPointer(2, GL_FLOAT, sizeof(Terrain::Vert), &terrain.verts[0].wu);
+        glClientActiveTexture_(GL_TEXTURE0_ARB);
+        glActiveTexture_(GL_TEXTURE0_ARB);
+    }
+    glDrawElements(GL_TRIANGLES, terrain.indices.length(),
+                   GL_UNSIGNED_INT, terrain.indices.getbuf());
+    glDisableClientState(GL_VERTEX_ARRAY);
+    glDisableClientState(GL_COLOR_ARRAY);
+    glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+    if(splat)
+    {
+        glActiveTexture_(GL_TEXTURE1_ARB);
+        glClientActiveTexture_(GL_TEXTURE1_ARB);
+        glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+        glClientActiveTexture_(GL_TEXTURE0_ARB);
+        glActiveTexture_(GL_TEXTURE0_ARB);
+    }
+    xtravertsva += terrain.indices.length();
+    // grass drawn by rendergrass() via generategrass() grasstris
+    renderterrainwater();
+}
+
+bool terrainwaterat(float x, float y, float z, vec *flow)
+{
+    if(!water.active) return false;
+    if(x < water.ox || x > water.ox+water.sx || y < water.oy || y > water.oy+water.sy) return false;
+    if(z >= water.level) return false;
+    if(flow) *flow = water.flow;
+    return true;
+}
+
+float terrainwaterlevel() { return water.active ? water.level : -1e9f; }
+
+const vector<grasstri> &terraingrasstris() { return terrain.grasstris; }
+Texture *terraingrasstexture() { return terrain.active ? terrain.texgrass : NULL; }
+
+// terrainwater level [ox oy sx sy flowx flowy texture]
+// Bounds default to the terrain; flow is river current units/sec.
+void terrainwater(float *level, float *ox, float *oy, float *sx, float *sy,
+                  float *flowx, float *flowy, char *texname, int *numargs)
+{
+    water.active = false;
+    water.verts.shrink(0);
+    water.indices.shrink(0);
+    water.level = *level;
+    if(*numargs >= 5 && *sx > 0 && *sy > 0) { water.ox=*ox; water.oy=*oy; water.sx=*sx; water.sy=*sy; }
+    else if(terrain.active) { water.ox=terrain.ox; water.oy=terrain.oy; water.sx=terrain.sx; water.sy=terrain.sy; }
+    else { conoutf(CON_ERROR, "terrainwater: no terrain and no bounds given"); return; }
+    water.flow = vec(*numargs >= 7 ? *flowx : 0, *numargs >= 7 ? *flowy : 0, 0);
+    water.tex = textureload(*numargs >= 8 && texname[0] ? texname : "packages/golgotha/water2.jpg");
+    water.active = true;
+    buildwater();
+    conoutf("terrainwater: level %.1f bounds (%.0f,%.0f) %.0fx%.0f flow %.1f %.1f, %d verts",
+            water.level, water.ox, water.oy, water.sx, water.sy, water.flow.x, water.flow.y, water.verts.length());
+}
+COMMAND(terrainwater,"fffffffsN");
+
+void terrainheightfield(char *file, float *ox, float *oy, float *sx, float *sy,
+                        float *basez, float *height, char *texname,
+                        float *uvscale, int *numargs)
+{
+    clearterrainheightfield();
+    if(!file[0]) return;
+    if(*sx <= 0 || *sy <= 0)
+    {
+        conoutf(CON_ERROR, "terrainheightfield: extent must be positive");
+        return;
+    }
+    ImageData img;
+    if(!loadimage(file, img) || img.w < 2 || img.h < 2)
+    {
+        conoutf(CON_ERROR, "terrainheightfield: could not load height image %s", file);
+        return;
+    }
+    terrain.w = img.w; terrain.h = img.h;
+    terrain.heights = new float[img.w*img.h];
+    loop(y, img.h) loop(x, img.w)
+    {
+        const uchar *p = img.data + y*img.pitch + x*img.bpp;
+        float t = img.bpp >= 3 ? (p[0]+p[1]+p[2])/(3.0f*255.0f) : p[0]/255.0f;
+        terrain.heights[y*img.w+x] = *basez + t**height;
+    }
+    terrain.ox = *ox; terrain.oy = *oy;
+    terrain.sx = *sx; terrain.sy = *sy;
+    terrain.basez = *basez; terrain.heightrange = *height;
+    terrain.uvscale = *numargs >= 9 && *uvscale > 0 ? *uvscale : 64.0f;
+    terrain.tex = texname[0] ? textureload(texname) : NULL;
+    if(texname[0]) conoutf("terrainheightfield: texture %s -> id %u %dx%d", texname, terrain.tex ? terrain.tex->id : 0, terrain.tex ? terrain.tex->w : 0, terrain.tex ? terrain.tex->h : 0);
+    // Exact autograss texture string from krpg.cfg via texture.cpp
+    // autograss(): agrad alpha gradient + premultiply. Plain load
+    // was why prototype cards read as solid dark quads.
+    terrain.texgrass = textureload("<agrad:0,0.2><ffskip><premul>packages/textures/grass_kurt2.png", 2);
+    terrain.active = true;
+    buildmesh();
+    buildgrasstris();
+    conoutf("terrainheightfield: %d grass tris (engine grass), splat %s", terrain.grasstris.length(),
+            terrain.texdirt && terrain.texrock ? "on" : "off");
+    conoutf("terrainheightfield: %s (%dx%d) at (%.0f,%.0f) size %.0fx%.0f basez %.0f height %.0f, %d verts",
+            file, img.w, img.h, *ox, *oy, *sx, *sy, *basez, *height,
+            terrain.verts.length());
+}
+COMMAND(terrainheightfield, "sffffffsfN");
+
+// terrainsplat dirttexture rocktexture [controlimage]
+// Call after terrainheightfield; rebuilds mesh weights + grass.
+void terrainsplat(char *dirttex, char *rocktex, char *controlfile, int *numargs)
+{
+    if(!terrain.active) { conoutf(CON_ERROR, "terrainsplat: no terrain"); return; }
+    if(dirttex[0]) terrain.texdirt = textureload(dirttex);
+    if(rocktex[0]) terrain.texrock = textureload(rocktex);
+    if(*numargs >= 3 && controlfile[0])
+    {
+        ImageData cimg;
+        if(loadimage(controlfile, cimg) && cimg.w >= 2 && cimg.h >= 2 && cimg.bpp >= 3)
+        {
+            DELETEA(terrain.control);
+            terrain.cw = cimg.w; terrain.ch = cimg.h;
+            terrain.control = new float[cimg.w*cimg.h*3];
+            loop(y, cimg.h) loop(x, cimg.w)
+            {
+                const uchar *cp = cimg.data + y*cimg.pitch + x*cimg.bpp;
+                loop(k, 3) terrain.control[(y*cimg.w+x)*3+k] = cp[k]/255.0f;
+            }
+            conoutf("terrainsplat: control map %s %dx%d", controlfile, cimg.w, cimg.h);
+        }
+        else conoutf(CON_ERROR, "terrainsplat: could not load control image %s", controlfile);
+    }
+    buildmesh();
+    buildgrasstris();
+    conoutf("terrainsplat: dirt %s rock %s, %d grass tris (engine grass)", dirttex, rocktex, terrain.grasstris.length());
+}
+COMMAND(terrainsplat, "sssN");
+
+// Debug/proof: report terrain height under a point.
+void terrainheight(char *xs, char *ys)
+{
+    float z; vec n;
+    if(terrainheightat(atof(xs), atof(ys), z, &n))
+        conoutf("terrainheight %.0f %.0f -> z %.2f normal %.3f %.3f %.3f",
+                atof(xs), atof(ys), z, n.x, n.y, n.z);
+    else conoutf("terrainheight %.0f %.0f -> no terrain", atof(xs), atof(ys));
+}
+COMMAND(terrainheight, "ss");
+
+// Proof harness: drop a fake player physent from (x,y,z) in 1-unit
+// steps through the real collide() path and report where it lands.
+// Lets headless runs prove terrain collision without a login session.
+void terraincollidetest(float *x, float *y, float *z)
+{
+    physent d;
+    d.o = vec(*x, *y, *z);
+    d.radius = d.xradius = d.yradius = 3.0f;
+    d.eyeheight = 15; d.aboveeye = 1;
+    float tz; bool over = terrainheightat(*x, *y, tz);
+    int steps = 0;
+    while(steps < 2000 && !collide(&d, vec(0, 0, -1), 0.5f, false))
+    {
+        d.o.z -= 1.0f; steps++;
+    }
+    conoutf("terraincollidetest %.0f %.0f from %.0f -> landed eye z %.2f feet %.2f terrain z %s%.2f steps %d wall %.3f %.3f %.3f",
+            *x, *y, *z, d.o.z, d.o.z-d.eyeheight, over ? "" : "none/", over ? tz : 0,
+            steps, collidewall.x, collidewall.y, collidewall.z);
+}
+COMMAND(terraincollidetest, "fff");

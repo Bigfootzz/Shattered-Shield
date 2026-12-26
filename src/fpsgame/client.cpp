@@ -1408,6 +1408,7 @@ namespace game
     ICOMMAND(rpgtestmove, "i", (int *v), { if(player1) player1->move = *v; });
     // TEST-ONLY (harness): place the player at an exact position (radar proofs).
     ICOMMAND(rpgtestteleport, "fff", (float *x, float *y, float *z), { if(player1) { player1->o = vec(*x, *y, *z); player1->resetinterp(); player1->vel = vec(0, 0, 0); } });
+    ICOMMAND(rpgtestlook, "ff", (float *yaw, float *pitch), { if(player1) { player1->yaw = *yaw; player1->pitch = *pitch; } });
     static void rpg_testnpcpos(int *i) { float x = 0, y = 0, z = 0, yaw = 0; bool moving = false; rpg::npcpos(*i, x, y, z, yaw, moving); const rpg::npcdef *nd = rpg::npcat(*i); conoutf("rpgtestnpcpos: %d %s %.1f %.1f %.1f yaw %.1f moving %d", *i, nd ? nd->id : "?", x, y, z, yaw, moving ? 1 : 0); }
     ICOMMAND(rpgtestnpcpos, "i", (int *i), rpg_testnpcpos(i));
     ICOMMAND(rpgtesttalk, "i", (int *i), addmsg(N_RPG_TALK, "ri", *i));
