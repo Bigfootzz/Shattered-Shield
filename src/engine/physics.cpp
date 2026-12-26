@@ -2396,6 +2396,15 @@ bool moveplayer(physent *pl, int moveres, bool local, int curtime)
 
     vec d(pl->vel);
     if(!floating && water) d.mul(0.5f);
+    if(!floating && terrainwater)
+    {
+        // Map-scoped deep-water rule: scale only horizontal movement,
+        // leaving gravity/jump and shallow water untouched. The
+        // effective current grows in deep channels, forcing bridges.
+        float deepfactor = terraindeepwaterfactor(pl->o.x, pl->o.y, pl->o.z-pl->eyeheight, &terrainflow);
+        d.x *= deepfactor;
+        d.y *= deepfactor;
+    }
     d.add(pl->falling);
     if(!floating && terrainwater) d.add(terrainflow); // river current, units/sec (d is velocity here)
     d.mul(secs);

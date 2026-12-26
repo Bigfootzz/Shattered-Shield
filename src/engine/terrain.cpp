@@ -45,11 +45,12 @@ namespace
         bool active;
         float level, ox, oy, sx, sy;
         vec flow; // world units/sec surface current (river direction)
+        float deepdepth, deepfactor, deepcurrent; // optional map rule, depth<=0 disables
         Texture *tex;
         struct Vert { vec pos; bvec4 color; float u, v, fu, fv; };
         vector<Vert> verts;
         vector<uint> indices;
-        Water() : active(false), level(0), flow(0,0,0), tex(NULL) {}
+        Water() : active(false), level(0), flow(0,0,0), deepdepth(0), deepfactor(1), deepcurrent(1), tex(NULL) {}
     } water;
 
     float smooth01(float t) { t = clamp(t, 0.0f, 1.0f); return t*t*(3-2*t); }
@@ -226,6 +227,9 @@ void clearterrainheightfield()
     terrain.active = false;
     terrain.tex = terrain.texdirt = terrain.texrock = terrain.texgrass = NULL;
     water.active = false;
+    water.deepdepth = 0;
+    water.deepfactor = 1;
+    water.deepcurrent = 1;
     water.verts.shrink(0);
     water.indices.shrink(0);
     water.tex = NULL;
@@ -401,6 +405,23 @@ bool terrainwaterat(float x, float y, float z, vec *flow)
 
 float terrainwaterlevel() { return water.active ? water.level : -1e9f; }
 
+float terraindeepwaterfactor(float x, float y, float feetz, vec *flow)
+{
+    if(flow) *flow = water.active ? water.flow : vec(0, 0, 0);
+    if(!water.active || water.deepdepth <= 0) return 1.0f;
+    if(x < water.ox || x > water.ox+water.sx || y < water.oy || y > water.oy+water.sy) return 1.0f;
+    float groundz;
+    if(!terrainheightat(x, y, groundz)) return 1.0f;
+    // Use the lesser of channel depth and actual submergence: standing
+    // on a bridge or bank above deep water is unaffected, and shallow
+    // edges keep normal physics even beside a deep channel.
+    float depth = min(water.level-groundz, water.level-feetz);
+    if(depth <= water.deepdepth-2.0f) return 1.0f;
+    float t = smooth01((depth-(water.deepdepth-2.0f))/4.0f);
+    if(flow) flow->mul(1.0f + t*(water.deepcurrent-1.0f));
+    return 1.0f - t*(1.0f-water.deepfactor);
+}
+
 const vector<grasstri> &terraingrasstris() { return terrain.grasstris; }
 Texture *terraingrasstexture() { return terrain.active ? terrain.texgrass : NULL; }
 
@@ -417,6 +438,9 @@ void terrainwater(float *level, float *ox, float *oy, float *sx, float *sy,
     else if(terrain.active) { water.ox=terrain.ox; water.oy=terrain.oy; water.sx=terrain.sx; water.sy=terrain.sy; }
     else { conoutf(CON_ERROR, "terrainwater: no terrain and no bounds given"); return; }
     water.flow = vec(*numargs >= 7 ? *flowx : 0, *numargs >= 7 ? *flowy : 0, 0);
+    water.deepdepth = 0;
+    water.deepfactor = 1;
+    water.deepcurrent = 1;
     water.tex = textureload(*numargs >= 8 && texname[0] ? texname : "packages/golgotha/water2.jpg");
     water.active = true;
     buildwater();
@@ -424,6 +448,20 @@ void terrainwater(float *level, float *ox, float *oy, float *sx, float *sy,
             water.level, water.ox, water.oy, water.sx, water.sy, water.flow.x, water.flow.y, water.verts.length());
 }
 COMMAND(terrainwater,"fffffffsN");
+
+// terrainwaterdeep depth speedfactor currentmultiplier
+// Map-scoped: deep channels become impractical to cross on foot, so
+// bridges stay the route. No drowning or damage is added.
+void terrainwaterdeep(float *depth, float *factor, float *current)
+{
+    if(!water.active) { conoutf(CON_ERROR, "terrainwaterdeep: no terrainwater declared first"); return; }
+    water.deepdepth = max(*depth, 0.0f);
+    water.deepfactor = clamp(*factor, 0.0f, 1.0f);
+    water.deepcurrent = max(*current, 0.0f);
+    conoutf("terrainwaterdeep: depth %.1f speedfactor %.3f current x%.2f",
+            water.deepdepth, water.deepfactor, water.deepcurrent);
+}
+COMMAND(terrainwaterdeep,"fff");
 
 void terrainheightfield(char *file, float *ox, float *oy, float *sx, float *sy,
                         float *basez, float *height, char *texname,

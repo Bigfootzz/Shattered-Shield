@@ -29,6 +29,11 @@
 // Water plane/volume (river/lake): transparent animated surface,
 // shore fade by depth, swim/slow/splash via existing liquid
 // physics, flow = river current in units/sec. No drowning.
+//   terrainwaterdeep depth speedfactor currentmultiplier
+// Optional map-scoped deep-water rule (after terrainwater): once the
+// submerged depth reaches depth, horizontal movement is scaled toward
+// speedfactor and the river current is multiplied, so deep channels
+// force bridge routes while shallow edges keep normal water physics.
 // One terrain per map in this slice; a second command replaces it.
 // Cleared by resetmap() on map load/newmap, so maps without the
 // command are untouched. Collision (physics.cpp collide/raycube)
@@ -65,6 +70,11 @@ float rayterrain(const vec &o, const vec &ray, float maxdist,
 // True if point is inside the terrain water volume; fills flow.
 bool terrainwaterat(float x, float y, float z, vec *flow = NULL);
 float terrainwaterlevel();
+
+// Deep-water movement scale at (x,y) for an entity whose feet are at
+// feetz. Returns 1 outside configured deep water; fills the effective
+// current (already multiplied in deep water) when flow is non-NULL.
+float terraindeepwaterfactor(float x, float y, float feetz, vec *flow = NULL);
 
 // Engine-grass feed (grass.cpp generategrass): terrain cells on
 // grass-weight flat ground, plus the autograss texture to slice.
