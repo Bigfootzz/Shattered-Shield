@@ -4158,10 +4158,9 @@ namespace game
         // the old strlen*0.5*pxh estimate assumes a fixed-width font,
         // but digital is proportional, so "Whisper"/"System" sat right
         // of their tab centres. With maxw > 0 the label also shrinks
-        // just enough to fit its box (guitextfit idiom): at 1024x768
-        // the chat box is 402 virtual wide, each of the 5 tabs gets
-        // 80, and "Whisper" at the full 30.03 height measures 117 --
-        // the .221 overlap/right-edge cut. No-op where it already fits.
+        // just enough to fit its box (guitextfit idiom) as a guard;
+        // the tab bar itself sizes all five labels at one uniform
+        // height (see drawrpgchat), so the guard never fires there.
         float save = gtextscale;
         float baseh = (curfont && curfont->scale > 0) ? float(curfont->scale) : 59.0f;
         settextscale(pxh/baseh);
@@ -4488,6 +4487,7 @@ namespace game
         float stripr = (X + 1500.0f)/2;
         float bw = min(774.4f, X - stripr - 48.0f);
         if(bw < 387.2f) bw = 387.2f;
+        if(bw > X - 48.0f) bw = max(X - 48.0f, 1.0f); // extreme narrow/custom-scale: box (and its tabs) stays on screen, tabs shrink to fit
         // WoW chat Phase 3 (Nov 25): dock anchor. Bottom-right is the v1
         // position; bottom-left mirrors it (the strip is centered, so the
         // free width is the same on both sides). rpg_chatdock persists.
@@ -4518,11 +4518,42 @@ namespace game
         rpg_fillrect(bx0, by0, 2, bh, 0.45f, 0.47f, 0.52f, 0.9f);
         rpg_fillrect(bx1-2, by0, 2, bh, 0.45f, 0.47f, 0.52f, 0.9f);
 
-        // tab bar: clickable with the free cursor (routed in rpg_doclick)
-        float tabw = bw/RPG_CHAT_NTABS;
+        // tab bar: clickable with the free cursor (routed in rpg_doclick).
+        // All five tabs (World/Clan/Party/Whisper/System) share ONE
+        // font height, and each slot is as wide as its measured label
+        // (+16 padding) instead of an equal fifth of the box: equal
+        // slots forced "Whisper" (117 virtual at the full 30.03
+        // height) and "System" (106) to shrink alone to half height
+        // inside an 80-wide slot at 1024x768 (box 402 virtual), while
+        // World/Clan/Party stayed full size. Proportional slots tile
+        // the box exactly at any width; when the natural total (523
+        // plain, more with unread "(n)" suffixes) exceeds the box,
+        // every label shrinks by the same factor (402/523 = 0.77 at
+        // 1024x768, font 23.1 virtual = 9.9 screen px) and nothing
+        // clips or overlaps. Grey "|" separators (UI standards) sit
+        // on the slot boundaries, inside the 16-wide label gap.
+        string tablbl[RPG_CHAT_NTABS];
+        float tabnat[RPG_CHAT_NTABS], tabtotal = 0.0f;
+        {
+            float save = gtextscale;
+            float baseh = (curfont && curfont->scale > 0) ? float(curfont->scale) : 59.0f;
+            settextscale(30.03f/baseh);
+            loopi(RPG_CHAT_NTABS)
+            {
+                if(rpg_chatunread[i] > 0 && i != rpg_chattab)
+                    formatstring(tablbl[i])("%s (%d)", rpg_chatnames[i], rpg_chatunread[i]);
+                else copystring(tablbl[i], rpg_chatnames[i]);
+                tabnat[i] = text_widthf(tablbl[i]) + 16.0f;
+                tabtotal += tabnat[i];
+            }
+            settextscale(save);
+        }
+        float tabfont = 30.03f * (tabtotal > bw ? bw/tabtotal : 1.0f);
+        float tx = bx0;
         loopi(RPG_CHAT_NTABS)
         {
-            float tx0 = bx0 + i*tabw;
+            float tabw = (i == RPG_CHAT_NTABS-1) ? bx1 - tx : bw*tabnat[i]/tabtotal;
+            float tx0 = tx; tx += tabw;
             rpg_chattabs[i][0] = tx0; rpg_chattabs[i][1] = by0;
             rpg_chattabs[i][2] = tx0 + tabw; rpg_chattabs[i][3] = by0 + tabh;
             float cr = rpg_chancol[i][0], cg = rpg_chancol[i][1], cb = rpg_chancol[i][2];
@@ -4534,9 +4565,8 @@ namespace game
             }
             else if(rpg_chatunread[i] > 0 && (lastmillis/500)%2 == 0) { /* flash channel color */ }
             else { cr = cg = cb = 0.55f; }
-            if(rpg_chatunread[i] > 0 && i != rpg_chattab)
-            { defformatstring(lbl)("%s (%d)", rpg_chatnames[i], rpg_chatunread[i]); rpg_chattextc(lbl, tx0 + tabw/2, by0 + tabh/2, 30.03f, cr, cg, cb, tabw - 8); }
-            else rpg_chattextc(rpg_chatnames[i], tx0 + tabw/2, by0 + tabh/2, 30.03f, cr, cg, cb, tabw - 8);
+            if(i > 0) rpg_chattextc("|", tx0, by0 + tabh/2, tabfont, 0.55f, 0.55f, 0.55f);
+            rpg_chattextc(tablbl[i], tx0 + tabw/2, by0 + tabh/2, tabfont, cr, cg, cb, tabw);
         }
 
         rpg_chatunread[rpg_chattab] = 0; // active tab is read by definition
