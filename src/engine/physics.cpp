@@ -1210,7 +1210,7 @@ bool plcollide(physent *d, const vec &dir)    // collide with player or monster
     // banner center so players cannot run through the polearm.
     if(game::gamemode==17)
     {
-        static const vec bannerpos[3] = { vec(1024,1024,1168), vec(400,1650,1152), vec(1650,400,1104) };
+        static const vec bannerpos[3] = { vec(1024,1024,1168), vec(400,1650,1160), vec(1650,400,1177) };
         loopi(3) if(ellipsecollide(d, dir, bannerpos[i], vec(0,0,0), 0, 6, 6, 40, 0)) return true;
     }
     loopdynentcache(x, y, d->o, d->radius)
@@ -1596,24 +1596,59 @@ bool collide(physent *d, const vec &dir, float cutoff, bool playercol)
     bs.add(1);  // guard space for rounding errors
     if(octacollide(d, dir, cutoff, bo, bs)) return true;
     // Heightfield terrain layer (terrain.h): feet below the surface
-    // while moving into it (down, or sideways/uphill) is a collision
-    // with the terrain normal, so slope/step/slide logic applies
-    // exactly as on octree floors. Sample centre + radius edge in
-    // the move direction so uphill edges catch before tunnelling.
+    // while moving into it is a collision with the terrain normal, so
+    // slope/step/slide logic applies exactly as on octree floors.
+    // Sample the centre and the radius edge in the move direction:
+    // the centre catches penetration underfoot, the edge catches a
+    // steep bank before the centre can tunnel into it.
+    //
+    // A walkable slope (normal z >= SLOPEZ) is floor, not a wall:
+    // the edge sample ahead is higher than the feet on ANY uphill,
+    // so treating it as a wall made every grounded uphill step
+    // collide and trystepup (Riverbend rough/jagged walking). When
+    // grounded and moving horizontally, a walkable sample does not
+    // collide as long as the centre penetration is within step
+    // height; move() then resolves the feet onto the centre surface
+    // (see below), so there is no sinking. The rise is judged at the
+    // centre, not the edge: on a steady walkable slope the edge a
+    // radius ahead is always gradient*radius above the feet, which
+    // exceeds stepheight well before SLOPEZ. Steep samples
+    // (z < SLOPEZ), deep centre penetration (> stepheight, e.g.
+    // hitting a hillside mid-body or entering under the surface),
+    // airborne impacts, zero-dir overlap probes and floor-seeking
+    // probes (cutoff > 0: findfloor/snap/stepdown) all keep the old
+    // collision behaviour, so steep banks still block/slide and
+    // landing on a slope still registers through the obstacle.
     if(d->type < ENT_CAMERA)
     {
-        float tz; vec tn;
         float feet = d->o.z - d->eyeheight;
-        float px = d->o.x, py = d->o.y;
         float dxy = sqrtf(dir.x*dir.x + dir.y*dir.y);
-        if(dxy > 1e-6f) { px += dir.x/dxy*d->radius; py += dir.y/dxy*d->radius; }
-        if(terrainheightat(px, py, tz, &tn) && feet < tz + d->zmargin)
+        float ctz = 0; vec ctn;
+        bool overcentre = terrainheightat(d->o.x, d->o.y, ctz, &ctn);
+        float centrepen = overcentre ? ctz + d->zmargin - feet : 0;
+        bool walkablemove = cutoff == 0 && dxy > 1e-6f && d->physstate >= PHYS_SLOPE;
+        loopi(2)
         {
-            if(dir.iszero() || tn.dot(dir) < -cutoff*dir.magnitude())
+            float tz; vec tn;
+            if(i == 0)
             {
-                collidewall = tn;
-                return true;
+                if(!overcentre) continue;
+                tz = ctz; tn = ctn;
             }
+            else
+            {
+                if(dxy <= 1e-6f) break;
+                float px = d->o.x + dir.x/dxy*d->radius,
+                      py = d->o.y + dir.y/dxy*d->radius;
+                if(!terrainheightat(px, py, tz, &tn)) continue;
+            }
+            if(feet >= tz + d->zmargin) continue;
+            if(!dir.iszero() && tn.dot(dir) >= -cutoff*dir.magnitude()) continue;
+            if(walkablemove && tn.z >= SLOPEZ &&
+               (overcentre ? centrepen : tz + d->zmargin - feet) <= d->stepheight)
+                continue; // walkable floor, resolved in move()
+            collidewall = tn;
+            return true;
         }
     }
     return playercol && plcollide(d, dir);
@@ -1973,6 +2008,30 @@ bool move(physent *d, vec &dir)
         d->o = old;
         if(trystepdown(d, dir)) return true;
         d->o = moved;
+    }
+    if(!collided && d->type < ENT_CAMERA)
+    {
+        // Heightfield ground resolve: collide() lets a grounded
+        // character move into a walkable slope instead of walling
+        // on it, so lift the feet onto the centre surface here.
+        // Capped at stepheight (deeper penetration collided above)
+        // and walkable normals only (steep ground still slides);
+        // reverted if the lift would push the head into octree
+        // geometry (e.g. a bridge deck just overhead), leaving the
+        // old buried/blocked behaviour rather than tunnelling up
+        // through the deck. Feet end on the surface, so findfloor
+        // below registers the slope as floor and the next step's
+        // slope velocity starts from the surface: no sinking, no
+        // step-up bobbing.
+        float tz; vec tn;
+        float feet = d->o.z - d->eyeheight;
+        if(terrainheightat(d->o.x, d->o.y, tz, &tn) && tn.z >= SLOPEZ &&
+           tz > feet && tz - feet <= d->stepheight)
+        {
+            vec oldpos(d->o);
+            d->o.z += tz - feet + 0.01f;
+            if(collide(d, vec(0, 0, 1), 0, false)) d->o = oldpos;
+        }
     }
     vec floor(0, 0, 0);
     bool slide = collided,

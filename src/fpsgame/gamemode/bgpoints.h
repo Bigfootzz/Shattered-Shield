@@ -38,7 +38,7 @@ struct bgpointclientmode : clientmode
     void rendergame()
     {
         if(!m_koth) return; // capture banner is King of the Hill only (Ed, Dec 25)
-        static const vec pos[3] = { vec(1024,1024,1169), vec(400,1650,1153), vec(1650,400,1105) };
+        static const vec pos[3] = { vec(1024,1024,1169), vec(400,1650,1161), vec(1650,400,1178) };
         loopi(min(bg_npoints,3))
         {
             const char *mdl = bg_points[i].owner==1 ? "gamemodels/capturebanner/wolf" : bg_points[i].owner==2 ? "gamemodels/capturebanner/raven" : "gamemodels/capturebanner/neutral";

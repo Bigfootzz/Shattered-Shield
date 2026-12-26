@@ -5413,8 +5413,8 @@ namespace server
     static const bg_pointdef bg_koth_points[] =
     {
         { "Island",   1024, 1024, 1168,  96, 10000, 0 },
-        { "Farm",      400, 1650, 1152, 128, 10000, 0 },
-        { "Quarry",   1650,  400, 1104, 128, 10000, 0 },
+        { "Farm",      400, 1650, 1160, 128, 10000, 0 },
+        { "Quarry",   1650,  400, 1177, 128, 10000, 0 },
         // Bridges are future points 4/5 (Ed, Nov 6): INACTIVE until
         // usage justifies them. Add entries here to activate.
     };
@@ -10075,17 +10075,20 @@ namespace server
 
     void serverupdate()
     {
-        // DIAGNOSTIC (v0.1.67): same as ai.cpp - bracket the server frame
-        // start/end, throttled to 1/sec. If the next log ends with
+        // DIAGNOSTIC (v0.1.67, throttled Dec 26): same as ai.cpp -
+        // bracket the server frame start/end. If the log ends with
         // "server update start" and no "server update done", the crash is
         // inside serverupdate (regen/projectiletick/dottick/bg_tick/loot/
         // mana/ambient/behavior/autosave); if both fire, it is after the
-        // server frame (client frame or message processing).
-        // (v0.1.136): diaglog() writes to stdout + diaglog.txt, NOT the
-        // in-game console — the conoutf version flooded the console once a
-        // second and hid GPS output. Crash bracketing is unchanged.
-        static int diag_srv_last = 0;
-        bool diag_srv_log = totalmillis - diag_srv_last >= 1000;
+        // server frame (client frame or message processing). The bracket
+        // used to fire 1/sec; diaglog() is printf+fflush+fopen/fclose per
+        // line, so x7 dedicated servers that was constant journal/file
+        // churn (plausible lag contributor). Now the bracket is a 60s
+        // heartbeat and a slow frame (>=50ms, at most 1/sec) logs its
+        // duration instead, which is the lag evidence actually wanted.
+        static int diag_srv_last = 0, diag_srv_slow_last = 0;
+        bool diag_srv_log = totalmillis - diag_srv_last >= 60000;
+        enet_uint32 diag_srv_start = enet_time_get();
         if(diag_srv_log) { diag_srv_last = totalmillis; diaglog("rpg: server update start"); }
         // --- RPG: Shattered Shield persistence (milestone steps 1+2, additive; see src/rpg) ---
         // --- RPG: Shattered Shield ability layer (milestone step 3, additive; see src/rpg) ---
@@ -10426,6 +10429,15 @@ namespace server
         }
 
         if(diag_srv_log) { diaglog("rpg: server update done"); }
+        else
+        {
+            enet_uint32 diag_srv_ms = enet_time_get() - diag_srv_start;
+            if(diag_srv_ms >= 50 && totalmillis - diag_srv_slow_last >= 1000)
+            {
+                diag_srv_slow_last = totalmillis;
+                diaglog("rpg: server update slow %ums", (uint)diag_srv_ms);
+            }
+        }
         shouldstep = clients.length() > 0;
     }
 
