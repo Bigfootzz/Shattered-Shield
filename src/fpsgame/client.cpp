@@ -1431,6 +1431,9 @@ namespace game
         loopv(clients)
         {
             fpsent *d = clients[i];
+            if(d && d != player1 && d->ai.type == ai::AI_TYPE_BOT)
+                fprintf(fp, "bot cn=%d name=%s team=%s hp=%d state=%d o=%.0f,%.0f,%.0f yaw=%.0f lastnode=%d\n",
+                    d->clientnum, d->name, d->team, d->health, (int)d->state, d->o.x, d->o.y, d->o.z, d->yaw, d->lastnode);
             if(!d || d == player1 || d->ai.type != ai::AI_TYPE_MONSTER) continue;
             int best = -1; float bestd = 1e18f;
             loopj(rpg::spawnpointcount())

@@ -1037,7 +1037,7 @@ namespace game
         // clan cache (N_RPG_CLAN), falling back to the nameplate
         // sync copy. V / Graphics toggle hides it with everyone
         // else's (rpg_drawnameplate checks rpgnameplates).
-        if(mainpass && player1->state!=CS_DEAD && rpg::mapactive(getclientmap()))
+        if(mainpass && player1->state!=CS_DEAD && rpg::mapactive(getclientmap()) && !rpg::bgmap(getclientmap())) // own plate floats ahead in BG third-person (Scout); others still show
         {
             int cid, crank; string cname, ctag;
             const char *clan = rpg::getclientclan(cid, crank, cname, ctag) ? cname : player1->clanname;

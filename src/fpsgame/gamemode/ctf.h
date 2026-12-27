@@ -1171,8 +1171,8 @@ struct ctfclientmode : clientmode, ai::bot::BotGameMode
                             }
                         }
                     }
-                    if(guard)
-                    { // defend the flag
+                    if(guard && (d->clientnum & 1))
+                    { // defend the flag (odd bots; even attack)
                         ai::bot::interest &n = interests.add();
                         n.state = ai::bot::AI_S_DEFEND;
                         n.node = ai::closestwaypoint(f.pos(), ai::SIGHTMIN, true);
@@ -1183,8 +1183,8 @@ struct ctfclientmode : clientmode, ai::bot::BotGameMode
                 }
                 else
                 {
-                    if(targets.empty())
-                    { // attack the flag
+                    if(targets.empty() || !(d->clientnum & 1))
+                    { // attack the flag (even bots always)
                         ai::bot::interest &n = interests.add();
                         n.state = ai::bot::AI_S_PURSUE;
                         n.node = ai::closestwaypoint(f.pos(), ai::SIGHTMIN, true);

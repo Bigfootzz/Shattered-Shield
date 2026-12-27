@@ -6051,7 +6051,7 @@ namespace game
         rpg_mmgeom(w, h, s, compx, compy, comp, ringcx, ringcy, mapx, mapy);
         float barw = min(1536.0f, 2.0f*(compx - X/2.0f) - 40.0f);
         if(barw < 400) return; // too narrow to be useful; skip rather than overlap
-        float barh = 128.0f, barx = X/2.0f - barw/2.0f, bary = 10.0f;
+        float barh = 168.0f, barx = X/2.0f - barw/2.0f, bary = 10.0f; // taller: font cell ink clipped top/bottom at 128 (Scout retest)
         float wingw = min(576.0f, barw*0.375f);
         drawbgfantasyband(barx, bary, barw, barh, wingw);
         int s1 = cmode ? cmode->getteamscoreflag(1) : 0;
@@ -6061,29 +6061,29 @@ namespace game
         static const char *flagstat[3] = { "AT BASE", "CARRIED", "DROPPED" };
         int secs = maplimit > 0 ? max(maplimit-lastmillis, 0)/1000 : -1;
         pushfont(); setfont("default"); settextscale(0.7f);
-        draw_textx("CAPTURE THE FLAG", X/2.0f, bary+50, 255, 255, 255, 255, TEXT_CENTER_UP);
+        draw_textx("CAPTURE THE FLAG", X/2.0f, bary+62, 255, 255, 255, 255, TEXT_CENTER_UP);
         settextscale(1.f); popfont();
         // v0.1.47 notes fix 8: timer + scores in the default (fantasy)
         // font, not the LED digit font; scale 1.2 (down from 1.4/1.5)
         // because the default face runs wider than the digit face.
         pushfont(); setfont("default"); settextscale(1.0f);
-        if(secs >= 0) draw_textx("%d:%02d", X/2.0f, bary+122, 255, 255, 255, 255, TEXT_CENTER_UP, -1, -1, secs/60, secs%60);
-        else draw_textx("--:--", X/2.0f, bary+122, 255, 255, 255, 255, TEXT_CENTER_UP);
+        if(secs >= 0) draw_textx("%d:%02d", X/2.0f, bary+152, 255, 255, 255, 255, TEXT_CENTER_UP, -1, -1, secs/60, secs%60);
+        else draw_textx("--:--", X/2.0f, bary+152, 255, 255, 255, 255, TEXT_CENTER_UP);
         settextscale(1.f); popfont();
         pushfont(); setfont("default"); settextscale(1.2f);
-        draw_textx("%d", barx+wingw/2, bary+82, colorteam[0][0]*255.f, colorteam[0][1]*255.f, colorteam[0][2]*255.f, 255, TEXT_CENTER_UP, -1, -1, s1);
-        draw_textx("%d", barx+barw-wingw/2, bary+82, colorteam[1][0]*255.f, colorteam[1][1]*255.f, colorteam[1][2]*255.f, 255, TEXT_CENTER_UP, -1, -1, s2);
+        draw_textx("%d", barx+wingw/2, bary+100, colorteam[0][0]*255.f, colorteam[0][1]*255.f, colorteam[0][2]*255.f, 255, TEXT_CENTER_UP, -1, -1, s1);
+        draw_textx("%d", barx+barw-wingw/2, bary+100, colorteam[1][0]*255.f, colorteam[1][1]*255.f, colorteam[1][2]*255.f, 255, TEXT_CENTER_UP, -1, -1, s2);
         settextscale(1.f); popfont();
         if(f1 >= 0 && f1 < 3)
         {
             pushfont(); setfont("default"); settextscale(0.6f);
-            draw_textx(flagstat[f1], barx+wingw/2, bary+122, 255, 255, 255, 255, TEXT_CENTER_UP);
+            draw_textx(flagstat[f1], barx+wingw/2, bary+152, 255, 255, 255, 255, TEXT_CENTER_UP);
             settextscale(1.f); popfont();
         }
         if(f2 >= 0 && f2 < 3)
         {
             pushfont(); setfont("default"); settextscale(0.6f);
-            draw_textx(flagstat[f2], barx+barw-wingw/2, bary+122, 255, 255, 255, 255, TEXT_CENTER_UP);
+            draw_textx(flagstat[f2], barx+barw-wingw/2, bary+152, 255, 255, 255, 255, TEXT_CENTER_UP);
             settextscale(1.f); popfont();
         }
     }
