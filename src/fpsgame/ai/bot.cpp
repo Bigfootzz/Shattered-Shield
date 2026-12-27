@@ -382,7 +382,7 @@ namespace ai
                 case AI_S_DEFEND: // don't get into herds
                 {
                     int members = 0;
-                    checkothers(targets, d, n.state, n.targtype, n.target, true, &members); proceed = members < 2; // Fortress: stock logic herded every bot into DEFEND at spawn
+                    checkothers(targets, d, n.state, n.targtype, n.target, true, &members); proceed = members < (n.targtype == AI_T_AFFINITY ? 4 : 2); // Fortress: flag defenders are role-assigned (3 per team), herd cap 2 pushed the third defender into attacking
                     break;
                 }
                 default: break;
@@ -441,7 +441,7 @@ namespace ai
                     case AI_S_DEFEND: // don't get into herds
                     {
                         int members = 0;
-                        checkothers(targets, d, n.state, n.targtype, n.target, true, &members); proceed = members < 2; // Fortress: stock logic herded every bot into DEFEND at spawn
+                        checkothers(targets, d, n.state, n.targtype, n.target, true, &members); proceed = members < (n.targtype == AI_T_AFFINITY ? 4 : 2); // Fortress: flag defenders are role-assigned (3 per team), herd cap 2 pushed the third defender into attacking
                         break;
                     }
                     default: break;
@@ -688,7 +688,7 @@ namespace ai
         {
             vec pos = d->feetpos();
             int node1 = -1, node2 = -1;
-            float mindist1 = CLOSEDIST*CLOSEDIST, mindist2 = CLOSEDIST*CLOSEDIST;
+            float mindist1 = FARDIST*FARDIST, mindist2 = FARDIST*FARDIST; // Fortress: was CLOSEDIST (32) with nodes 128 apart, so hunt() almost never found its route node and bots fell back to anynode random walk in their own keep
             BotAiInfo *ai = getBotState(d);
             loopv(ai->route) if(iswaypoint(ai->route[i]))
             {
