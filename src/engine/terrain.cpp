@@ -451,7 +451,8 @@ COMMAND(terrainwater,"fffffffsN");
 
 // terrainwaterdeep depth speedfactor currentmultiplier
 // Map-scoped: deep channels become impractical to cross on foot, so
-// bridges stay the route. No drowning or damage is added.
+// bridges stay the route. Drowning/fall damage are server-side
+// (fpsgame/server.cpp env tick), not added here.
 void terrainwaterdeep(float *depth, float *factor, float *current)
 {
     if(!water.active) { conoutf(CON_ERROR, "terrainwaterdeep: no terrainwater declared first"); return; }

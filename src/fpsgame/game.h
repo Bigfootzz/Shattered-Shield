@@ -122,6 +122,7 @@ namespace game
     const char *rpg_classfrommodel(const char *path);
     void rpg_shownotice(const char *str); // HUD notice (fps.cpp): big red fading text under the target area
     void rpg_partysync(const char *payload); // party frames roster (fps.cpp), N_RPG_PARTY handler
+    void rpg_breathsync(int breathms, int maxms, int submerged); // breath meter state (fps.cpp), N_RPG_BREATH handler; display only, server is authoritative
     void rpg_chat_event(int ev, const char *sender, const char *text, const char *tag = NULL); // WoW chat Phase 3 (fps.cpp): CHAT_MSG_* event -> tab + prefix, via conoutf
     const char *rpg_chatpromptlive(); // client.cpp: live sticky-channel prompt for the chat input field
 };
@@ -891,6 +892,12 @@ enum
     // ~5x/sec for patrolling NPCs only. Appended last so no existing
     // wire value moves.
     N_RPG_NPCPOS,
+    // Breath/drowning (protocol 287, Dec 26): s->c breath meter sync
+    // (breathms, maxms, submerged 0/1), sent to the owning client
+    // only while breath is draining/refilling or on state change.
+    // Server-authoritative (server.cpp env tick); the client only
+    // draws the meter. Appended last so no existing wire value moves.
+    N_RPG_BREATH,
     NUMSV
 };
 
@@ -953,6 +960,7 @@ static const int msgsizes[] =               // size inclusive message token, 0 f
     N_RPG_NAMEPLATE, 0,
     N_RPG_PARTY, 0,
     N_RPG_NPCPOS, 7,
+    N_RPG_BREATH, 4,
     -1
 };
 
@@ -971,7 +979,7 @@ static const int msgsizes[] =               // size inclusive message token, 0 f
 // rpg_autoconnect migrates a saved tailnet mastername to this default.
 #define RR_MASTER_HOST "135.126.196.208"
 
-#define PROTOCOL_VERSION 286            // bump when protocol changes (286: party chat CHAT_MSG_PARTY typed channel + Party tab, Dec 22; 285: NPC patrol N_RPG_NPCPOS live position, Dec 16; 284: party frames N_RPG_PARTY roster sync, Dec 16; 283: nameplate clan sync N_RPG_NAMEPLATE, Dec 13; 282: GM support N_RPG_GM ticket chat, Dec 12; 281: Chat Phase B typed N_RPG_CHAT + SOC_CLANRESULT clan-create result, Dec 12; 280: account login reusing N_RPG_LOGIN/LOGINOK/LOGINFAIL, online-only characters owned by acct:<user>, Dec 12; 279: quest pools + abandon — N_RPG_QUEST grew a pool int, N_RPG_QABANDON added, Dec 11; 278: battleground instances, Dec 8; an old client refuses a newer server at N_SERVINFO, and the dedicated server must be rebuilt for it)
+#define PROTOCOL_VERSION 287            // bump when protocol changes (287: breath/drowning N_RPG_BREATH meter sync, Dec 26; 286: party chat CHAT_MSG_PARTY typed channel + Party tab, Dec 22; 285: NPC patrol N_RPG_NPCPOS live position, Dec 16; 284: party frames N_RPG_PARTY roster sync, Dec 16; 283: nameplate clan sync N_RPG_NAMEPLATE, Dec 13; 282: GM support N_RPG_GM ticket chat, Dec 12; 281: Chat Phase B typed N_RPG_CHAT + SOC_CLANRESULT clan-create result, Dec 12; 280: account login reusing N_RPG_LOGIN/LOGINOK/LOGINFAIL, online-only characters owned by acct:<user>, Dec 12; 279: quest pools + abandon — N_RPG_QUEST grew a pool int, N_RPG_QABANDON added, Dec 11; 278: battleground instances, Dec 8; an old client refuses a newer server at N_SERVINFO, and the dedicated server must be rebuilt for it)
 #define DEMO_VERSION 1                  // bump when demo format changes
 #define DEMO_MAGIC "REVREV_DEMO"
 

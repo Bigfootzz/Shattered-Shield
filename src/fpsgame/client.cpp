@@ -5720,6 +5720,14 @@ namespace game
                 rpg::setmana(mana, maxmana);
                 break;
             }
+            case N_RPG_BREATH:
+            {
+                // Breath meter sync (Dec 26): server-authoritative,
+                // display only (fps.cpp drawrpghud).
+                int breathms = getint(p), maxms = getint(p), submerged = getint(p);
+                game::rpg_breathsync(breathms, maxms, submerged);
+                break;
+            }
             case N_RPG_CD:
             {
                 int ability = getint(p), waitms = getint(p);

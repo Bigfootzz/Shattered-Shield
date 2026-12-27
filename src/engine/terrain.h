@@ -28,7 +28,9 @@
 //   terrainwater level [ox oy sx sy flowx flowy texture]
 // Water plane/volume (river/lake): transparent animated surface,
 // shore fade by depth, swim/slow/splash via existing liquid
-// physics, flow = river current in units/sec. No drowning.
+// physics, flow = river current in units/sec. Drowning is
+// server-side (fpsgame/server.cpp env tick reads this plane
+// from the map cfg); nothing here damages the player.
 //   terrainwaterdeep depth speedfactor currentmultiplier
 // Optional map-scoped deep-water rule (after terrainwater): once the
 // submerged depth reaches depth, horizontal movement is scaled toward

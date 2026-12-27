@@ -12,6 +12,7 @@
 #include "rpg/stats.h"
 #include "rpg/crafting.h"
 #include "rpg/navmesh.h"
+#include "rpg/envdamage.h" // breath/drowning + fall damage tuning (Dec 26)
 
 #ifdef SERVER
 #include "server/lua.h"
@@ -113,6 +114,9 @@ namespace server
     static void rpg_clearambients(); // defined with the ambient spawner below; changemap() calls it
     static void rpg_patrolreset(); // NPC patrol (Dec 16): defined with the talk sessions; changemap() calls it
     static void rpg_patroltick();  // NPC patrol (Dec 16): serverupdate() calls it
+    static void rpg_env_loadmapwater(); // breath/fall (Dec 26): parse terrainwater from map cfg; loaditems() calls it
+    static void rpg_env_tick();    // breath/drowning tick; serverupdate() calls it
+    static void rpg_env_postrack(clientinfo *cp, const vec &pos, int physstate); // fall tracking; N_POS handler calls it
     static void rpg_aoetick(); // Magi AoE (Nov 29): tick live AoEs (delayed bursts + zones); defined before rpg_cast
     static void rpg_purgeaoes(); // Magi AoE (Nov 29): end + clear all AoEs (changemap / intermission); defined before rpg_cast
     static void bg_grantwin(int winnerteam); // Embers win reward, defined above checkintermission
@@ -381,6 +385,20 @@ namespace server
         int lastclipboard, needclipboard;
         stream *clientCertificate;
         int maploaded;
+        // Environmental damage state (Dec 26, server-authoritative):
+        // breathms counts down while the head is underwater and
+        // refills 3x at the surface; envlasttick/envdrownacc drive
+        // the 100ms env tick and the 1s drowning ticks; envbreathsent
+        // /envsubsent throttle N_RPG_BREATH syncs. Fall tracking:
+        // envfalling while physstate reports PHYS_FALL, envfallpeak
+        // the highest feet z since leaving the ground, envlastpos/
+        // envlastposms the previous N_POS sample (teleport/reset
+        // detection). All reset on mapchange/death (env tick).
+        int breathms, envlasttick, envdrownacc, envbreathsent;
+        bool envsubsent, envfalling, envhavepos;
+        float envfallpeak;
+        vec envlastpos;
+        int envlastposms;
         vector<AppliedWeaponEffect> effects;
         clientinfo() : getdemo(NULL), getmap(NULL), clipboard(NULL), clientCertificate(NULL) { reset(); }
         ~clientinfo() { events.deletecontents(); cleanclipboard(); DELETEP(clientCertificate); }
@@ -452,6 +470,16 @@ namespace server
             warned = false;
             gameclip = false;
             maploaded = 0;
+            breathms = rpg::env::BREATH_MAX_MS;
+            envlasttick = 0;
+            envdrownacc = 0;
+            envbreathsent = -1; // force a breath sync on the next env tick
+            envsubsent = false;
+            envfalling = false;
+            envhavepos = false;
+            envfallpeak = 0;
+            envlastpos = vec(0, 0, 0);
+            envlastposms = 0;
         }
 
         void reassign()
@@ -3494,6 +3522,7 @@ namespace server
 #ifdef STANDALONE
         loadworldoctree(smapname); // Octree load (Dec 3): (re)load the octree for server-side spell LOS; frees the old tree first. Dedicated server only (see above).
 #endif
+        rpg_env_loadmapwater(); // breath/fall (Dec 26): terrain water plane from the map cfg (server has no terrain layer)
         loopv(ments) if(canspawnitem(ments[i].type))
         {
             server_entity se = { NOTUSED, 0, false };
@@ -10073,6 +10102,254 @@ namespace server
         }
     }
 
+
+    // --- RPG: environmental damage - breath/drowning + fall damage
+    // (Dec 26, Ed-approved WoW adaptation; tuning in rpg/envdamage.h) ---
+    // Server-authoritative: the server owns breath, drowning ticks and
+    // fall damage, and applies them through dodamage() with the victim
+    // as actor (self-damage: no PvP gate, no armor/PvP-gear mitigation,
+    // death/respawn/frags take the normal suicide path). Humans only;
+    // bots/monsters are exempt (BG bots do not drown or take fall
+    // damage - documented limit).
+    //
+    // Water knowledge server-side: the standalone server compiles the
+    // octree (lookupmaterial) but NOT the terrain layer or physics, so
+    // octree MAT_WATER volumes are queried directly, while the terrain
+    // water plane (Riverbend) is parsed from the map cfg's terrainwater
+    // line on map load. Terrain height is not available server-side, so
+    // terrain-water depth is surface-minus-feet, which is exactly what
+    // breath (head under?) and the fall cushion (feet depth when the
+    // fall is arrested) need. A terrainwater line in an exec'd cfg is
+    // not followed (Riverbend declares it in its own cfg).
+    static bool env_tw_active = false;
+    static float env_tw_level = 0, env_tw_ox = 0, env_tw_oy = 0, env_tw_sx = 0, env_tw_sy = 0;
+    static const float ENV_EYEHEIGHT = 14.0f; // capsule eyeheight (ents.h default); server has no per-model table
+
+    static void rpg_env_loadmapwater()
+    {
+        env_tw_active = false;
+        if(!smapname[0]) return;
+        string cfgpath;
+        formatstring(cfgpath)("packages/base/%s.cfg", smapname);
+        char *cfg = loadfile(cfgpath, NULL);
+        if(!cfg)
+        {
+            formatstring(cfgpath)("packages/%s.cfg", smapname);
+            cfg = loadfile(cfgpath, NULL);
+        }
+        if(!cfg) return;
+        // Scan line starts for: terrainwater level [ox oy sx sy ...]
+        // (terrainwaterdeep is the movement rule, not the plane.)
+        for(char *line = cfg; *line; )
+        {
+            char *eol = strchr(line, '\n');
+            if(eol) *eol = '\0';
+            char *p = line;
+            while(*p == ' ' || *p == '\t' || *p == '\r') p++;
+            if(!strncmp(p, "terrainwater", 12) && (p[12] == ' ' || p[12] == '\t'))
+            {
+                float level = 0, ox = 0, oy = 0, sx = 0, sy = 0;
+                int n = sscanf(p + 12, "%f %f %f %f %f", &level, &ox, &oy, &sx, &sy);
+                if(n >= 1)
+                {
+                    env_tw_level = level;
+                    if(n >= 5 && sx > 0 && sy > 0)
+                    {
+                        env_tw_ox = ox; env_tw_oy = oy; env_tw_sx = sx; env_tw_sy = sy;
+                    }
+                    else
+                    {
+                        // No bounds in cfg: client defaults to terrain
+                        // bounds, which the server cannot know; treat
+                        // the plane as unbounded (documented limit).
+                        env_tw_ox = env_tw_oy = -1e9f;
+                        env_tw_sx = env_tw_sy = 2e9f;
+                    }
+                    env_tw_active = true;
+                }
+            }
+            if(!eol) break;
+            line = eol + 1;
+        }
+        delete[] cfg;
+        if(env_tw_active)
+            conoutf("rpg: env: terrain water [%s] level %.1f bounds (%.0f,%.0f) %.0fx%.0f",
+                    smapname, env_tw_level, env_tw_ox, env_tw_oy, env_tw_sx, env_tw_sy);
+    }
+
+    // Water state at a feet position (server N_POS convention):
+    // returns true if the feet are in water, fills depth (surface
+    // above feet, >0) and headsub (head point underwater - the
+    // breath rule). Octree water and terrain water are combined.
+    static bool rpg_env_water(const vec &feet, float &depth, bool &headsub)
+    {
+        depth = 0;
+        headsub = false;
+        bool inwater = false;
+        if(env_tw_active &&
+           feet.x >= env_tw_ox && feet.x <= env_tw_ox + env_tw_sx &&
+           feet.y >= env_tw_oy && feet.y <= env_tw_oy + env_tw_sy)
+        {
+            if(feet.z < env_tw_level)
+            {
+                inwater = true;
+                depth = max(depth, env_tw_level - feet.z);
+            }
+            if(feet.z + ENV_EYEHEIGHT < env_tw_level) headsub = true;
+        }
+        // Octree water volume (world maps with material water). Safe
+        // with no octree loaded: worldsize 0 makes lookupmaterial
+        // return MAT_AIR.
+        vec head(feet.x, feet.y, feet.z + ENV_EYEHEIGHT);
+        if((lookupmaterial(head) & MATF_VOLUME) == MAT_WATER) headsub = true;
+        vec probe(feet.x, feet.y, feet.z + 1.0f);
+        if((lookupmaterial(probe) & MATF_VOLUME) == MAT_WATER)
+        {
+            inwater = true;
+            // Depth: scan up to the surface, capped past the deep
+            // threshold (exact depth beyond it changes nothing).
+            float d = 1.0f;
+            while(d < rpg::env::FALL_WATER_DEEP_U + 8.0f)
+            {
+                probe.z = feet.z + d + 2.0f;
+                if((lookupmaterial(probe) & MATF_VOLUME) != MAT_WATER) break;
+                d += 2.0f;
+            }
+            depth = max(depth, d);
+        }
+        return inwater;
+    }
+
+    static void rpg_env_sendbreath(clientinfo *ci, bool submerged)
+    {
+        sendf(ci->clientnum, 1, "ri4", N_RPG_BREATH,
+              ci->breathms, rpg::env::BREATH_MAX_MS, submerged ? 1 : 0);
+        ci->envbreathsent = ci->breathms;
+        ci->envsubsent = submerged;
+    }
+
+    // Breath/drowning tick (100ms cadence from serverupdate). Breath
+    // drains only with the head underwater, refills 3x at the surface;
+    // at zero, drowning ticks 10% max HP/sec through dodamage().
+    static void rpg_env_tick()
+    {
+        static int env_lasttick = 0;
+        if(totalmillis - env_lasttick < 100) return;
+        env_lasttick = totalmillis;
+        if(!rpg::mapactive(smapname)) return;
+        loopv(clients)
+        {
+            clientinfo *ci = clients[i];
+            if(ci->state.ai.type != ai::AI_TYPE_NONE) continue;
+            if(ci->connectionState != CONNECTION_STATE_CONNECTED) continue;
+            if(ci->state.state != CS_ALIVE || ci->state.health <= 0)
+            {
+                // Dead/spectator: breath resets for respawn, HUD hides.
+                ci->breathms = rpg::env::BREATH_MAX_MS;
+                ci->envdrownacc = 0;
+                ci->envfalling = false;
+                ci->envlasttick = totalmillis;
+                if(ci->envbreathsent != ci->breathms || ci->envsubsent)
+                    rpg_env_sendbreath(ci, false);
+                continue;
+            }
+            int dt = ci->envlasttick ? totalmillis - ci->envlasttick : 0;
+            ci->envlasttick = totalmillis;
+            if(dt < 0) dt = 0;
+            if(dt > 500) dt = 500; // server hitch: do not drain a lump
+            float depth = 0;
+            bool headsub = false;
+            rpg_env_water(ci->state.o, depth, headsub);
+            ci->breathms = rpg::env::breathstep(ci->breathms, headsub, dt);
+            if(headsub && ci->breathms <= 0)
+            {
+                ci->envdrownacc += dt;
+                while(ci->envdrownacc >= rpg::env::DROWN_TICK_MS &&
+                      ci->state.state == CS_ALIVE && ci->state.health > 0)
+                {
+                    ci->envdrownacc -= rpg::env::DROWN_TICK_MS;
+                    int dmg = rpg::env::drowndamage(ci->state.maxhealth);
+                    rpg::notecombat(ci->name, totalmillis); // no regen while drowning
+                    conoutf("rpg: env: '%s' drowning tick %d (hp %d/%d)",
+                            ci->name, dmg, ci->state.health, ci->state.maxhealth);
+                    fflush(stdout);
+                    dodamage(ci, ci, dmg, WEAP_FIST);
+                }
+            }
+            else ci->envdrownacc = 0;
+            // Sync the meter while it moves; quiet at full/surface.
+            if(ci->envbreathsent < 0 || headsub != ci->envsubsent ||
+               ((ci->breathms < rpg::env::BREATH_MAX_MS || ci->envbreathsent != ci->breathms) &&
+                (abs(ci->breathms - ci->envbreathsent) >= 200 ||
+                 ci->breathms <= 0 || ci->breathms >= rpg::env::BREATH_MAX_MS)))
+                rpg_env_sendbreath(ci, headsub);
+        }
+    }
+
+    // Fall tracking from the 30Hz N_POS stream (feet pos + physstate).
+    // Peak feet z is tracked while the client reports PHYS_FALL;
+    // landing is the first grounded physstate after that. Deep water
+    // (>= FALL_WATER_DEEP_U at the feet) arrests the fall with no
+    // damage; shallow water cushions by depth (envdamage.h). A
+    // position discontinuity (teleport/respawn/map change) resets
+    // the peak, so falling after a teleport counts from the exit.
+    static void rpg_env_postrack(clientinfo *cp, const vec &pos, int physstate)
+    {
+        if(!cp || cp->state.ai.type != ai::AI_TYPE_NONE) return;
+        if(!rpg::mapactive(smapname)) return;
+        if(cp->state.state != CS_ALIVE || cp->state.health <= 0)
+        {
+            cp->envfalling = false;
+            cp->envhavepos = false;
+            return;
+        }
+        if(cp->envhavepos)
+        {
+            int dt = totalmillis - cp->envlastposms;
+            float maxdist = 30.0f + (dt > 0 ? dt*1.0f : 0.0f); // 1000u/s + slack
+            if(pos.dist(cp->envlastpos) > maxdist) cp->envfalling = false;
+        }
+        cp->envlastpos = pos;
+        cp->envlastposms = totalmillis;
+        cp->envhavepos = true;
+        if(physstate == PHYS_FLOAT) { cp->envfalling = false; return; }
+        float depth = 0;
+        bool headsub = false;
+        bool inwater = rpg_env_water(pos, depth, headsub);
+        if(physstate == PHYS_FALL)
+        {
+            if(inwater && depth >= rpg::env::FALL_WATER_DEEP_U)
+            {
+                cp->envfalling = false; // deep water save
+                return;
+            }
+            if(!cp->envfalling)
+            {
+                cp->envfalling = true;
+                cp->envfallpeak = pos.z;
+            }
+            else if(pos.z > cp->envfallpeak) cp->envfallpeak = pos.z;
+            return;
+        }
+        // Grounded (slide/slope/floor/step/bounce): landing.
+        if(cp->envfalling)
+        {
+            cp->envfalling = false;
+            float fall = cp->envfallpeak - pos.z;
+            int dmg = rpg::env::falldamage(cp->state.maxhealth, fall,
+                                           inwater ? depth : 0.0f);
+            if(dmg > 0)
+            {
+                rpg::notecombat(cp->name, totalmillis); // no regen off a fall
+                conoutf("rpg: env: '%s' fall %.0fu (water depth %.0f) damage %d (hp %d/%d)",
+                        cp->name, fall, inwater ? depth : 0.0f, dmg,
+                        cp->state.health, cp->state.maxhealth);
+                fflush(stdout);
+                dodamage(cp, cp, dmg, WEAP_FIST);
+            }
+        }
+    }
+
     void serverupdate()
     {
         // DIAGNOSTIC (v0.1.67, throttled Dec 26): same as ai.cpp -
@@ -10107,6 +10384,7 @@ namespace server
         rpg_dottick(); // ticks poison/bleed; no-op when empty
         // --- RPG: Magi AoE (Nov 29, additive) ---
         rpg_aoetick(); // lands delayed bursts, ticks lingering zones; no-op when empty
+        rpg_env_tick(); // breath/drowning (Dec 26); fall damage tracks in the N_POS handler
         // --- Battlegrounds (v0.1.40): queue + start-countdown tick ---
         bg_tick();
         rpg_patroltick(); // NPC patrol (Dec 16): town knight loop, talk-hold
@@ -11556,7 +11834,7 @@ namespace server
             case N_POS:
             {
                 int pcn = getuint(p);
-                p.get();
+                int physstate = p.get() & 7; // 3 bits phys state (rest: lifesequence/move/strafe); fall tracking reads it
                 uint flags = getuint(p);
                 clientinfo *cp = getinfo(pcn);
                 if(cp && pcn != sender && cp->ownernum != sender) cp = NULL;
@@ -11593,6 +11871,7 @@ namespace server
                     // Only the rpgspawnmonster debug command sets the pin. Real gameplay is untouched.
                     if(!rpg::ispinmonster(cp->clientnum)) cp->state.o = pos;
                     cp->gameclip = (flags&0x80)!=0;
+                    rpg_env_postrack(cp, pos, physstate); // fall damage (Dec 26): peak/landing from the position stream
 
                     if(!cp->maploaded && cp->state.ai.type == ai::AI_TYPE_NONE)
                     {

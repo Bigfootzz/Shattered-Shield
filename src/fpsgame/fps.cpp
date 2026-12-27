@@ -4,6 +4,7 @@
 #include "rpg/events.h" // Chat Phase B: EV_CHAT_MESSAGE
 #include "rpg/stats.h"
 #include "rpg/abilities.h"
+#include "rpg/envdamage.h" // breath meter tuning (Dec 26): warn threshold + display extrapolation
 #include "rpg/items.h"
 #include "engine.h"
 #include "ui_frame.h"
@@ -3516,6 +3517,36 @@ namespace game
         return false;
     }
 
+
+    // --- Breath meter (Dec 26, WoW-adapted drowning): server owns
+    // breath (server.cpp env tick, N_RPG_BREATH sync); this is display
+    // only. Between syncs the shown value extrapolates at the same
+    // drain/refill rates so the bar moves smoothly; the next sync
+    // corrects it. Bar draws in drawrpghud above the HUD strip while
+    // submerged or refilling, blue normally, red flashing at/below
+    // the warn threshold.
+    static int rpg_breath_ms = rpg::env::BREATH_MAX_MS;
+    static int rpg_breath_maxms = rpg::env::BREATH_MAX_MS;
+    static int rpg_breath_submerged = 0;
+    static int rpg_breath_synctime = 0;
+    void rpg_breathsync(int breathms, int maxms, int submerged)
+    {
+        rpg_breath_ms = breathms;
+        if(maxms > 0) rpg_breath_maxms = maxms;
+        rpg_breath_submerged = submerged;
+        rpg_breath_synctime = lastmillis;
+    }
+    // Display breath right now (extrapolated), -1 = meter hidden.
+    static int rpg_breathdisplay()
+    {
+        int age = lastmillis - rpg_breath_synctime;
+        if(age < 0) age = 0;
+        if(age > 10000) return -1; // stale sync (disconnect/map change): hide
+        int shown = rpg::env::breathstep(rpg_breath_ms, rpg_breath_submerged != 0, age);
+        if(!rpg_breath_submerged && shown >= rpg_breath_maxms) return -1;
+        return shown;
+    }
+
     void drawrpghud(fpsent *d, int w, int h)
     {
         // v0.1.42: clear the action-bar hit-rects FIRST, before any early
@@ -3627,6 +3658,45 @@ namespace game
         // Red is reserved for health only.
         glBindTexture(GL_TEXTURE_2D, rpg_loadtex("packages/ui/rpg/hud/bar_xp.png")->id);
         if(xpf > 0) rpg_drawtexuv(bx0, by0, bw*xpf, bh, 0, 0, xpf, 1);
+
+        // Breath meter (Dec 26): centered above the strip, WoW-style
+        // blue bar with seconds; red flashing at/below the warn
+        // threshold, "Drowning" once empty. Hidden at full breath on
+        // the surface. Geometry in strip scale s so it tracks the HUD.
+        {
+            int breathshown = rpg_breathdisplay();
+            if(breathshown >= 0 && rpg_breath_maxms > 0)
+            {
+                float bw2 = 420*s, bh2 = 22*s;
+                float bx2 = sx + (sw - bw2)/2, by2 = sy - 44*s;
+                float frac = clamp(float(breathshown)/float(rpg_breath_maxms), 0.0f, 1.0f);
+                bool warn = breathshown <= rpg::env::BREATH_WARN_MS;
+                // frame + dark track
+                rpg_solidquad(bx2 - 2*s, by2 - 2*s, bw2 + 4*s, bh2 + 4*s, 0.75f, 0.78f, 0.82f, 0.9f);
+                rpg_solidquad(bx2, by2, bw2, bh2, 0.04f, 0.07f, 0.12f, 0.85f);
+                if(frac > 0)
+                {
+                    if(warn)
+                    {
+                        // red flash: alternate bright/dim twice a second
+                        float a = ((lastmillis/250) % 2) ? 1.0f : 0.45f;
+                        rpg_solidquad(bx2, by2, bw2*frac, bh2, 0.9f, 0.12f, 0.08f, a);
+                    }
+                    else rpg_solidquad(bx2, by2, bw2*frac, bh2, 0.15f, 0.45f, 0.95f, 0.95f);
+                }
+                // label + seconds (default font: digit_white has no letters)
+                pushfont(); setfont("default");
+                if(breathshown <= 0)
+                    rpg_hudtextshadow("Drowning", bx2 + bw2/2, by2 + bh2/2, 17*s);
+                else
+                {
+                    defformatstring(brs)("Breath %d", (breathshown + 999)/1000);
+                    rpg_hudtextshadow(brs, bx2 + bw2/2, by2 + bh2/2, 17*s);
+                }
+                popfont();
+                setfont("digit_white"); // restore HUD font for slots below
+            }
+        }
 
         // action slots (lower recess): 10 slots on keys 1-0; v0.1.8: the
         // character's class abilities fill slots 1..N in classabilities()
