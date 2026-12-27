@@ -129,6 +129,7 @@ namespace ai
         
         bool makeroute(fpsent *d, aistate &b, int node, bool changed, int retries)
         {
+            if(node == d->lastnode && iswaypoint(node)) return true; // Fortress: already at goal node (defender at flag); route() fails goal==start and defender fell through to pursuing an enemy across the map
             if(!iswaypoint(d->lastnode)) return false;
             BotAiInfo *ai = getBotState(d);
             if(changed && ai->route.length() > 1 && ai->route[0] == node) return true;
@@ -554,7 +555,7 @@ namespace ai
             ai->clear(true); // ensure they're clean
             if(check(d, b) || find(d, b)) return 1;
             if(target(d, b, 4, false)) return 1;
-            if(target(d, b, 4, true)) return 1;
+            if(!(m_ctf || m_koth || m_tff) && target(d, b, 4, true)) return 1; // Fortress: forced pursue of nearest enemy regardless of sight dragged flag defenders across the map
             if(randomnode(d, b, SIGHTMIN, 1e16f))
             {
                 ai->switchstate(b, AI_S_INTEREST, AI_T_NODE, ai->route[0]);
@@ -672,6 +673,7 @@ namespace ai
                         fpsent *e = getclient(b.target);
                         if(e && e->state == CS_ALIVE)
                         {
+                            if(m_ctf && ((d->clientnum>>1) & 1) && d->feetpos().squaredist(e->feetpos()) > 512.f*512.f) break; // Fortress: role defender leash, pop back to flag defend instead of chasing one enemy across town
                             float guard = SIGHTMIN, wander = weapons[d->gunselect].range;
                             if(WEAP_IS_MELEE(d->gunselect)) guard = 0.f;
                             return patrol(d, b, e->feetpos(), guard, wander) ? 1 : 0;
