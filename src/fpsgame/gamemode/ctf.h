@@ -1157,7 +1157,7 @@ struct ctfclientmode : clientmode, ai::bot::BotGameMode
                 }
                 if(home)
                 {
-                    bool guard = false;
+                    bool guard = ((d->clientnum>>1) & 1) != 0; // Fortress: role defenders always guard; stock logic only offered defend when nobody was defending, so defenders never entered AI_S_DEFEND
                     if((f.owner && f.team != ctfteamflag(f.owner->team)) || f.droptime || targets.empty()) guard = true;
                     else if(d->hasammo(ai::bot::getBotState(d)->weappref))
                     { // see if we can relieve someone who only has a piece of crap
@@ -1235,9 +1235,9 @@ struct ctfclientmode : clientmode, ai::bot::BotGameMode
                     if(targets.find(e->clientnum) < 0 && (ep.squaredist(f.pos()) <= (FLAGRADIUS*FLAGRADIUS*4) || f.owner == e))
                         targets.add(e->clientnum);
                 }
-                if(!targets.empty())
+                if(targets.length() > 3)
                 {
-                    ai::bot::tryWipe(d); // re-evaluate so as not to herd
+                    ai::bot::tryWipe(d); // re-evaluate so as not to herd (Fortress: 3 role defenders per team must not wipe each other)
                     return true;
                 }
                 else
