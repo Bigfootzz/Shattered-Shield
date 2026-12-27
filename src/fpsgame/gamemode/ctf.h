@@ -423,10 +423,10 @@ struct ctfclientmode : clientmode, ai::bot::BotGameMode
                 ci->name, ci->clientnum, goal, flags[goal].team, team, score);
         if(m_hold) spawnflag(goal);
         sendf(-1, 1, "rii9", N_SCOREFLAG, ci->clientnum, relay, relay >= 0 ? ++flags[relay].version : -1, goal, ++flags[goal].version, flags[goal].spawnindex, team, score, ci->state.flags);
-        // Battlegrounds (v0.1.40): first to 3 captures wins on
+        // Battlegrounds (v0.1.40): first to 5 captures wins on
         // battleground maps (stock FLAGLIMIT 10 everywhere else).
         // Team 1 = Wolf, team 2 = Raven (TEAM_0 blue text, TEAM_1 red).
-        int winlimit = (m_ctf && rpg::mapactive(smapname)) ? 3 : FLAGLIMIT;
+        int winlimit = (m_ctf && rpg::mapactive(smapname)) ? 5 : FLAGLIMIT;
         if(score >= winlimit)
         {
             if(m_ctf && rpg::mapactive(smapname))
