@@ -3667,8 +3667,8 @@ namespace game
             int breathshown = rpg_breathdisplay();
             if(breathshown >= 0 && rpg_breath_maxms > 0)
             {
-                float bw2 = 420*s, bh2 = 22*s;
-                float bx2 = sx + (sw - bw2)/2, by2 = sy - 44*s;
+                float bw2 = 420*s, bh2 = 26*s;
+                float bx2 = sx + (sw - bw2)/2, by2 = sy - 50*s;
                 float frac = clamp(float(breathshown)/float(rpg_breath_maxms), 0.0f, 1.0f);
                 bool warn = breathshown <= rpg::env::BREATH_WARN_MS;
                 // frame + dark track
@@ -3687,11 +3687,11 @@ namespace game
                 // label + seconds (default font: digit_white has no letters)
                 pushfont(); setfont("default");
                 if(breathshown <= 0)
-                    rpg_hudtextshadow("Drowning", bx2 + bw2/2, by2 + bh2/2, 17*s);
+                    rpg_hudtextshadow("Drowning", bx2 + bw2/2, by2 + bh2/2, 19*s);
                 else
                 {
                     defformatstring(brs)("Breath %d", (breathshown + 999)/1000);
-                    rpg_hudtextshadow(brs, bx2 + bw2/2, by2 + bh2/2, 17*s);
+                    rpg_hudtextshadow(brs, bx2 + bw2/2, by2 + bh2/2, 19*s);
                 }
                 popfont();
                 setfont("digit_white"); // restore HUD font for slots below
