@@ -4270,7 +4270,7 @@ namespace server
         sendf(actor->clientnum, 1, "ris", N_SERVMSG, msg);
     }
 
-    bool dodamage(clientinfo *target, clientinfo *actor, int damage, int gun, const vec &hitpush, bool special)
+    bool dodamage(clientinfo *target, clientinfo *actor, int damage, int gun, const vec &hitpush, bool special, bool envdamage)
     {
         // No PvP outside battlegrounds (Dec 13, Ed): drop the hit
         // entirely - no damage, no N_DAMAGE, no hitpush, no combat
@@ -4464,7 +4464,12 @@ namespace server
         // The RPG blocks above already null-check actor, so this only
         // changes the shared death/damage path.
         if(!actor) actor = target;
-        ts.dodamage(damage);
+        // Environmental damage (drowning/fall, Dec 26) is a percent of
+        // max health and ignores armor - including the stock armour
+        // pool gamestate::dodamage absorbs into (Scout proof: warrior
+        // armour halved a 32 fall to 16 and 13 drowning ticks to 7).
+        if(envdamage) ts.health = min(ts.health - damage, ts.maxhealth);
+        else ts.dodamage(damage);
         if (damage>0 && target!=actor && !isteam(target->team, actor->team)) actor->state.damage += damage;
         // Diagnostic (v0.1.65): bracket the N_DAMAGE broadcast — prime suspect for the .64b crash (stale bot slot in the all-clients send).
         conoutf("rpg: dodamage: pre-ndamage, target '%s' (cn %d), actor cn %d", target->name, target->clientnum, actor->clientnum);
@@ -10273,7 +10278,7 @@ namespace server
                     conoutf("rpg: env: '%s' drowning tick %d (hp %d/%d)",
                             ci->name, dmg, ci->state.health, ci->state.maxhealth);
                     fflush(stdout);
-                    dodamage(ci, ci, dmg, WEAP_FIST);
+                    dodamage(ci, ci, dmg, WEAP_FIST, vec(0, 0, 0), false, true);
                 }
             }
             else ci->envdrownacc = 0;
@@ -10345,7 +10350,7 @@ namespace server
                         cp->name, fall, inwater ? depth : 0.0f, dmg,
                         cp->state.health, cp->state.maxhealth);
                 fflush(stdout);
-                dodamage(cp, cp, dmg, WEAP_FIST);
+                dodamage(cp, cp, dmg, WEAP_FIST, vec(0, 0, 0), false, true);
             }
         }
     }
