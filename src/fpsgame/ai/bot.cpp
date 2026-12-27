@@ -116,12 +116,12 @@ namespace ai
                 fpsent *e = players[i];
                 if(targets.find(e->clientnum) >= 0) continue;
                 if(teams && d && !isteam(d->team, e->team)) continue;
-                if(members) (*members)++;
                 if(e == d || !e->ai.local || e->ai.type != AI_TYPE_BOT || e->state != CS_ALIVE) continue;
                 aistate &b = getBotState(e)->getstate();
                 if(state >= 0 && b.type != state) continue;
                 if(target >= 0 && b.target != target) continue;
                 if(targtype >=0 && b.targtype != targtype) continue;
+                if(members) (*members)++; // Fortress: was counted for every teammate before the state filter, so herd cap always rejected DEFEND
                 targets.add(e->clientnum);
             }
             return !targets.empty();
