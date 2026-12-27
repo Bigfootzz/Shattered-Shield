@@ -307,6 +307,7 @@ namespace ai
 
         void assist(fpsent *d, aistate &b, vector<interest> &interests, bool all, bool force)
         {
+            if(m_ctf && ((d->clientnum>>1) & 1)) return; // Fortress: role defenders guard the flag, not a teammate
             loopv(players)
             {
                 fpsent *e = players[i];
@@ -669,7 +670,7 @@ namespace ai
                     
                     case AI_T_PLAYER:
                     {
-                        //if(check(d, b)) return 1;
+                        if(check(d, b)) return 1; // Fortress: lets CTF recall role defenders from fixed-target pursue when own flag is home
                         fpsent *e = getclient(b.target);
                         if(e && e->state == CS_ALIVE)
                         {

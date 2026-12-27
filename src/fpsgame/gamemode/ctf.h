@@ -1133,6 +1133,14 @@ struct ctfclientmode : clientmode, ai::bot::BotGameMode
             ai::bot::switchState(d, b, ai::bot::AI_S_PURSUE, ai::bot::AI_T_AFFINITY, takenflags[flag]);
             return true;
         }
+        if(((d->clientnum>>1) & 1) && b.type == ai::bot::AI_S_PURSUE && b.targtype == ai::bot::AI_T_PLAYER)
+        { // Fortress: role defender recall - own flag is home, stop chasing one enemy and return to guard it
+            loopv(flags) if(flags[i].team == ctfteamflag(d->team))
+            {
+                ai::bot::switchState(d, b, ai::bot::AI_S_DEFEND, ai::bot::AI_T_AFFINITY, i);
+                return true;
+            }
+        }
         return false;
     }
 
@@ -1183,8 +1191,8 @@ struct ctfclientmode : clientmode, ai::bot::BotGameMode
                 }
                 else
                 {
-                    if(targets.empty() || !((d->clientnum>>1) & 1))
-                    { // attack the flag (even bots always)
+                    if(!((d->clientnum>>1) & 1))
+                    { // attack the flag (even bots always; Fortress: role defenders never take attack/help interests)
                         ai::bot::interest &n = interests.add();
                         n.state = ai::bot::AI_S_PURSUE;
                         n.node = ai::closestwaypoint(f.pos(), ai::SIGHTMIN, true);
@@ -1192,8 +1200,8 @@ struct ctfclientmode : clientmode, ai::bot::BotGameMode
                         n.targtype = ai::bot::AI_T_AFFINITY;
                         n.score = pos.squaredist(f.pos())/100.f + (((d->clientnum>>1) & 1) ? 4000.f : 0.f); // even bots attack-biased; same scale as defend (was squared, defend always won)
                     }
-                    else
-                    { // help by defending the attacker
+                    else if(!((d->clientnum>>1) & 1))
+                    { // help by defending the attacker (attackers only)
                         fpsent *t;
                         loopvk(targets) if((t = getclient(targets[k])))
                         {
