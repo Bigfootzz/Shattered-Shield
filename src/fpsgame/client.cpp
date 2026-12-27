@@ -1432,8 +1432,13 @@ namespace game
         {
             fpsent *d = clients[i];
             if(d && d != player1 && d->ai.type == ai::AI_TYPE_BOT)
-                fprintf(fp, "bot cn=%d name=%s team=%s hp=%d state=%d o=%.0f,%.0f,%.0f yaw=%.0f lastnode=%d\n",
-                    d->clientnum, d->name, d->team, d->health, (int)d->state, d->o.x, d->o.y, d->o.z, d->yaw, d->lastnode);
+                { ai::bot::BotAiInfo *bai = d->ai.local ? ai::bot::getBotState(d) : NULL;
+                  fprintf(fp, "bot cn=%d name=%s team=%s hp=%d state=%d o=%.0f,%.0f,%.0f yaw=%.0f lastnode=%d aistate=%d targ=%d route=%d spot=%.0f,%.0f\n",
+                    d->clientnum, d->name, d->team, d->health, (int)d->state, d->o.x, d->o.y, d->o.z, d->yaw, d->lastnode,
+                    bai && !bai->state.empty() ? bai->state.last().type : -1,
+                    bai && !bai->state.empty() ? bai->state.last().target : -1,
+                    bai ? bai->route.length() : -1,
+                    bai ? bai->spot.x : -1, bai ? bai->spot.y : -1); }
             if(!d || d == player1 || d->ai.type != ai::AI_TYPE_MONSTER) continue;
             int best = -1; float bestd = 1e18f;
             loopj(rpg::spawnpointcount())

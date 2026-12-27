@@ -1171,26 +1171,26 @@ struct ctfclientmode : clientmode, ai::bot::BotGameMode
                             }
                         }
                     }
-                    if(guard && (d->clientnum & 1))
+                    if(guard && ((d->clientnum>>1) & 1))
                     { // defend the flag (odd bots; even attack)
                         ai::bot::interest &n = interests.add();
                         n.state = ai::bot::AI_S_DEFEND;
                         n.node = ai::closestwaypoint(f.pos(), ai::SIGHTMIN, true);
                         n.target = j;
                         n.targtype = ai::bot::AI_T_AFFINITY;
-                        n.score = pos.squaredist(f.pos())/100.f + ((d->clientnum & 1) ? 0.f : 4000.f); // role split: odd bots defend-biased
+                        n.score = pos.squaredist(f.pos())/100.f + (((d->clientnum>>1) & 1) ? 0.f : 4000.f); // role split: odd bots defend-biased
                     }
                 }
                 else
                 {
-                    if(targets.empty() || !(d->clientnum & 1))
+                    if(targets.empty() || !((d->clientnum>>1) & 1))
                     { // attack the flag (even bots always)
                         ai::bot::interest &n = interests.add();
                         n.state = ai::bot::AI_S_PURSUE;
                         n.node = ai::closestwaypoint(f.pos(), ai::SIGHTMIN, true);
                         n.target = j;
                         n.targtype = ai::bot::AI_T_AFFINITY;
-                        n.score = pos.squaredist(f.pos())/100.f + ((d->clientnum & 1) ? 4000.f : 0.f); // even bots attack-biased; same scale as defend (was squared, defend always won)
+                        n.score = pos.squaredist(f.pos())/100.f + (((d->clientnum>>1) & 1) ? 4000.f : 0.f); // even bots attack-biased; same scale as defend (was squared, defend always won)
                     }
                     else
                     { // help by defending the attacker

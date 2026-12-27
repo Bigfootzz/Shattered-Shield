@@ -120,7 +120,7 @@ namespace ai
             
             aistate &switchstate(aistate &b, int t, int r = -1, int v = -1)
             {
-                if((b.type == t && b.targtype == r) || (b.type == AI_S_INTEREST && b.targtype == AI_T_NODE))
+                if(b.type == t && b.targtype == r) // Fortress: stock INTEREST special-case trapped bots in random-node interest, never PURSUE/DEFEND
                 {
                     b.millis = lastmillis;
                     b.target = v;
