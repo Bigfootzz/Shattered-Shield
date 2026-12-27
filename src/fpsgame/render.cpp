@@ -50,10 +50,10 @@ namespace game
         if(clan && clan[0])
         {
             defformatstring(clanline)("<%s>", clan);
-            particle_textcopy(vec(pos).add(vec(0, 0, -0.7f)), name, PART_TEXT, 1, color, 0.9f);
-            particle_textcopy(vec(pos).add(vec(0, 0, -2.0f)), clanline, PART_TEXT, 1, color, 0.8f);
+            particle_textcopy(vec(pos).add(vec(0, 0, -1.2f)), name, PART_TEXT, 1, color, 1.4f);
+            particle_textcopy(vec(pos).add(vec(0, 0, -2.6f)), clanline, PART_TEXT, 1, color, 1.2f);
         }
-        else particle_textcopy(vec(pos).add(vec(0, 0, -1.6f)), name, PART_TEXT, 1, color, 0.9f);
+        else particle_textcopy(vec(pos).add(vec(0, 0, -2.2f)), name, PART_TEXT, 1, color, 1.4f); // Fortress Scout: plate read tiny/high on wall ahead; larger + closer to head
     }
 
     vector<fpsent *> ragdolls;

@@ -1,6 +1,7 @@
 #include "game.h"
 #include "rpg/rpg.h"
 #include "rpg/abilities.h"
+#include "rpg/navmesh.h" // mesh navigation (Recast/Detour) route fallback
 
 namespace ai
 {
@@ -144,7 +145,31 @@ namespace ai
         bool makeroute(fpsent *d, aistate &b, const vec &pos, bool changed, int retries)
         {
             int node = closestwaypoint(pos, SIGHTMIN, true);
-            return makeroute(d, b, node, changed, retries);
+            if(makeroute(d, b, node, changed, retries)) return true;
+            // Mesh navigation fallback (Ed: "You added mesh navigation
+            // to the game"): if the waypoint graph cannot route (or the
+            // bot has no lastnode), ask the baked Detour navmesh for a
+            // path and convert its points to nearest waypoint nodes.
+            // Maps without a .nav (CRC-checked in navload) fall through.
+            if(rpg::navload(getclientmap()))
+            {
+                static float pts[64][3];
+                vec feet = d->feetpos();
+                int n = rpg::navpath(feet.x, feet.y, feet.z, pos.x, pos.y, pos.z, pts, 64);
+                if(n > 0)
+                {
+                    BotAiInfo *ai = getBotState(d);
+                    ai->route.setsize(0);
+                    // route is stored backward: goal first, start last
+                    for(int i = n-1; i >= 0; i--)
+                    {
+                        int wn = closestwaypoint(vec(pts[i][0], pts[i][1], pts[i][2]), SIGHTMAX, true);
+                        if(iswaypoint(wn) && (ai->route.empty() || ai->route.last() != wn)) ai->route.add(wn);
+                    }
+                    if(!ai->route.empty()) { b.override = false; return true; }
+                }
+            }
+            return false;
         }
         
         bool randomnode(fpsent *d, aistate &b, const vec &pos, float guard, float wander)
@@ -357,7 +382,7 @@ namespace ai
                 case AI_S_DEFEND: // don't get into herds
                 {
                     int members = 0;
-                    proceed = !checkothers(targets, d, n.state, n.targtype, n.target, true, &members) && members > 1;
+                    checkothers(targets, d, n.state, n.targtype, n.target, true, &members); proceed = members < 2; // Fortress: stock logic herded every bot into DEFEND at spawn
                     break;
                 }
                 default: break;
@@ -416,7 +441,7 @@ namespace ai
                     case AI_S_DEFEND: // don't get into herds
                     {
                         int members = 0;
-                        proceed = !checkothers(targets, d, n.state, n.targtype, n.target, true, &members) && members > 1;
+                        checkothers(targets, d, n.state, n.targtype, n.target, true, &members); proceed = members < 2; // Fortress: stock logic herded every bot into DEFEND at spawn
                         break;
                     }
                     default: break;

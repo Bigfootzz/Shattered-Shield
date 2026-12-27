@@ -4565,7 +4565,7 @@ namespace game
         // free width is the same on both sides). rpg_chatdock persists.
         float bx0, bx1;
         if(rpg_chatdock == 1) { bx0 = 24.0f; bx1 = bx0 + bw; }
-        else { bx1 = X - 24.0f; bx0 = bx1 - bw; }
+        else { bx1 = X - 36.0f; bx0 = bx1 - bw; } // Fortress Scout: tab strip clipped at right edge; inset box
         float tabh = 53.13f, lineh = 34.65f, pad = 13.86f;
         int nlines = RPG_CHAT_VISIBLE;
         // framed in-panel input field (MMO layout): the panel grows by the
@@ -4620,7 +4620,7 @@ namespace game
             }
             settextscale(save);
         }
-        float tabfont = 30.03f * (tabtotal > bw ? bw/tabtotal : 1.0f);
+        float tabfont = 30.03f * (tabtotal > bw ? (bw-16.0f)/tabtotal : 1.0f); // 16u guard so last tab unread suffix stays inside box
         float tx = bx0;
         loopi(RPG_CHAT_NTABS)
         {
@@ -4638,7 +4638,7 @@ namespace game
             else if(rpg_chatunread[i] > 0 && (lastmillis/500)%2 == 0) { /* flash channel color */ }
             else { cr = cg = cb = 0.55f; }
             if(i > 0) rpg_chattextc("|", tx0, by0 + tabh/2, tabfont, 0.55f, 0.55f, 0.55f);
-            rpg_chattextc(tablbl[i], tx0 + tabw/2, by0 + tabh/2, tabfont, cr, cg, cb, tabw);
+            rpg_chattextc(tablbl[i], tx0 + tabw/2, by0 + tabh/2, tabfont, cr, cg, cb, tabw-8.0f);
         }
 
         rpg_chatunread[rpg_chattab] = 0; // active tab is read by definition
@@ -6061,29 +6061,29 @@ namespace game
         static const char *flagstat[3] = { "AT BASE", "CARRIED", "DROPPED" };
         int secs = maplimit > 0 ? max(maplimit-lastmillis, 0)/1000 : -1;
         pushfont(); setfont("default"); settextscale(0.7f);
-        draw_textx("CAPTURE THE FLAG", X/2.0f, bary+40, 255, 255, 255, 255, TEXT_CENTER_UP);
+        draw_textx("CAPTURE THE FLAG", X/2.0f, bary+50, 255, 255, 255, 255, TEXT_CENTER_UP);
         settextscale(1.f); popfont();
         // v0.1.47 notes fix 8: timer + scores in the default (fantasy)
         // font, not the LED digit font; scale 1.2 (down from 1.4/1.5)
         // because the default face runs wider than the digit face.
-        pushfont(); setfont("default"); settextscale(1.2f);
-        if(secs >= 0) draw_textx("%d:%02d", X/2.0f, bary+110, 255, 255, 255, 255, TEXT_CENTER_UP, -1, -1, secs/60, secs%60);
-        else draw_textx("--:--", X/2.0f, bary+110, 255, 255, 255, 255, TEXT_CENTER_UP);
+        pushfont(); setfont("default"); settextscale(1.0f);
+        if(secs >= 0) draw_textx("%d:%02d", X/2.0f, bary+122, 255, 255, 255, 255, TEXT_CENTER_UP, -1, -1, secs/60, secs%60);
+        else draw_textx("--:--", X/2.0f, bary+122, 255, 255, 255, 255, TEXT_CENTER_UP);
         settextscale(1.f); popfont();
         pushfont(); setfont("default"); settextscale(1.2f);
-        draw_textx("%d", barx+wingw/2, bary+70, colorteam[0][0]*255.f, colorteam[0][1]*255.f, colorteam[0][2]*255.f, 255, TEXT_CENTER_UP, -1, -1, s1);
-        draw_textx("%d", barx+barw-wingw/2, bary+70, colorteam[1][0]*255.f, colorteam[1][1]*255.f, colorteam[1][2]*255.f, 255, TEXT_CENTER_UP, -1, -1, s2);
+        draw_textx("%d", barx+wingw/2, bary+82, colorteam[0][0]*255.f, colorteam[0][1]*255.f, colorteam[0][2]*255.f, 255, TEXT_CENTER_UP, -1, -1, s1);
+        draw_textx("%d", barx+barw-wingw/2, bary+82, colorteam[1][0]*255.f, colorteam[1][1]*255.f, colorteam[1][2]*255.f, 255, TEXT_CENTER_UP, -1, -1, s2);
         settextscale(1.f); popfont();
         if(f1 >= 0 && f1 < 3)
         {
             pushfont(); setfont("default"); settextscale(0.6f);
-            draw_textx(flagstat[f1], barx+wingw/2, bary+115, 255, 255, 255, 255, TEXT_CENTER_UP);
+            draw_textx(flagstat[f1], barx+wingw/2, bary+122, 255, 255, 255, 255, TEXT_CENTER_UP);
             settextscale(1.f); popfont();
         }
         if(f2 >= 0 && f2 < 3)
         {
             pushfont(); setfont("default"); settextscale(0.6f);
-            draw_textx(flagstat[f2], barx+barw-wingw/2, bary+115, 255, 255, 255, 255, TEXT_CENTER_UP);
+            draw_textx(flagstat[f2], barx+barw-wingw/2, bary+122, 255, 255, 255, 255, TEXT_CENTER_UP);
             settextscale(1.f); popfont();
         }
     }
