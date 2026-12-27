@@ -1716,7 +1716,7 @@ namespace server
     // Returns true when the damage actually landed; false when a gate
     // dropped it entirely (no-PvP world, monster friendly fire, evade
     // immunity), so ability callers never claim a hit that did not land.
-    extern bool dodamage(clientinfo *target, clientinfo *actor, int damage, int gun, const vec &hitpush = vec(0, 0, 0), bool special = false, bool envdamage = false); // envdamage: drowning/fall - % of max HP, stock armour pool does not absorb it
+    extern bool dodamage(clientinfo *target, clientinfo *actor, int damage, int gun, const vec &hitpush = vec(0, 0, 0), bool special = false, int envdamage = 0); // envdamage: SUICIDE_TYPE_DROWN/ENVFALL or 0 - % of max HP, armour pool does not absorb it; N_DIED carries the type
 
     struct clientinfo;
     extern void flushevents(clientinfo *ci, int millis);

@@ -4270,7 +4270,7 @@ namespace server
         sendf(actor->clientnum, 1, "ris", N_SERVMSG, msg);
     }
 
-    bool dodamage(clientinfo *target, clientinfo *actor, int damage, int gun, const vec &hitpush, bool special, bool envdamage)
+    bool dodamage(clientinfo *target, clientinfo *actor, int damage, int gun, const vec &hitpush, bool special, int envdamage)
     {
         // No PvP outside battlegrounds (Dec 13, Ed): drop the hit
         // entirely - no damage, no N_DAMAGE, no hitpush, no combat
@@ -4761,7 +4761,7 @@ namespace server
                 actor->state.effectiveness += fragvalue*friends/float(max(enemies, 1));
             }
             if(diag_bgdeath) { conoutf("rpg: death-path: pre-ndied"); fflush(stdout); }
-            sendfnear(target->state.o, RPG_FAR_RADIUS, 1, -1, "ri6", N_DIED, target->clientnum, actor->clientnum, actor->state.frags, gun, special);
+            sendfnear(target->state.o, RPG_FAR_RADIUS, 1, -1, "ri6", N_DIED, target->clientnum, actor->clientnum, actor->state.frags, envdamage ? -2-envdamage : gun, special); // env deaths carry suicide type so client prints drowned/fell, not WEAP_FIST cut
             if(diag_bgdeath) { conoutf("rpg: death-path: ndied sent"); fflush(stdout); }
             target->position.setsize(0);
             bool didrespawn = false;
@@ -10278,7 +10278,7 @@ namespace server
                     conoutf("rpg: env: '%s' drowning tick %d (hp %d/%d)",
                             ci->name, dmg, ci->state.health, ci->state.maxhealth);
                     fflush(stdout);
-                    dodamage(ci, ci, dmg, WEAP_FIST, vec(0, 0, 0), false, true);
+                    dodamage(ci, ci, dmg, WEAP_FIST, vec(0, 0, 0), false, game::SUICIDE_TYPE_DROWN);
                 }
             }
             else ci->envdrownacc = 0;
@@ -10350,7 +10350,7 @@ namespace server
                         cp->name, fall, inwater ? depth : 0.0f, dmg,
                         cp->state.health, cp->state.maxhealth);
                 fflush(stdout);
-                dodamage(cp, cp, dmg, WEAP_FIST, vec(0, 0, 0), false, true);
+                dodamage(cp, cp, dmg, WEAP_FIST, vec(0, 0, 0), false, game::SUICIDE_TYPE_ENVFALL);
             }
         }
     }

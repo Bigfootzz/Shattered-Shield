@@ -1190,7 +1190,9 @@ namespace game
                 conoutf(contype, "\f2%s got killed by %s!", dname, aname);
             else if(d==actor || actor->type==ENT_INANIMATE)
             {
-                if (gun < -1) conoutf(contype, "\f2%s %s%s", dname, GUN_SUICIDE_MESSAGE_INSERT_YOU(-2-gun, d == player1 ? "were " : "was "), GUN_SUICIDE_MESSAGE(-2-gun));
+                if(gun == -2-SUICIDE_TYPE_DROWN) { if(d == player1) conoutf(contype, "\f2You drowned!"); else conoutf(contype, "\f2%s drowned!", dname); }
+                else if(gun == -2-SUICIDE_TYPE_ENVFALL) { if(d == player1) conoutf(contype, "\f2You fell to your death!"); else conoutf(contype, "\f2%s fell to their death!", dname); }
+                else if (gun < -1) conoutf(contype, "\f2%s %s%s", dname, GUN_SUICIDE_MESSAGE_INSERT_YOU(-2-gun, d == player1 ? "were " : "was "), GUN_SUICIDE_MESSAGE(-2-gun));
                 else conoutf(contype, "\f2%s %s %s", dname, GUN_FRAG_MESSAGE(gun, actor->isInfected()), d==player1 ? "yourself!" : "thyself");
             }
             else if(isteam(d->team, actor->team))

@@ -270,6 +270,8 @@ static const struct weapinfo {
 #define GUN_SUICIDE_FALL                    deathmessage
 #define GUN_SUICIDE_LAVA                    "incinirated"
 #define GUN_SUICIDE_MAT                     "incinirated"
+#define GUN_SUICIDE_DROWN                   "drowned!"
+#define GUN_SUICIDE_ENVFALL                 "fell to their death!"
 
 #define GUN_FRAG_SPECIAL                    " with a headshot!"
 #define GUN_FRAG_SPECIAL_INFECTED           " by eating his brain!"
@@ -280,12 +282,14 @@ static const struct weapinfo {
 #define GUN_SPECIAL_MESSAGE(gun, infected)  (WEAP_IS_EXPLOSIVE(gun) ? GUN_EXPLODE_SPECIAL : (WEAP_IS_MELEE(gun) && infected ? GUN_FRAG_SPECIAL_INFECTED : GUN_FRAG_SPECIAL))
 
 #define GUN_SUICIDE_MESSAGE_INSERT_YOU(gun, msg) \
-                                            (gun == SUICIDE_TYPE_FALL ? "" : msg)
+                                            (gun == SUICIDE_TYPE_FALL || gun == SUICIDE_TYPE_DROWN || gun == SUICIDE_TYPE_ENVFALL ? "" : msg)
 
 #define GUN_SUICIDE_MESSAGE(gun)                (\
     (gun == SUICIDE_TYPE_LAVA ? GUN_SUICIDE_LAVA :  (\
         gun == SUICIDE_TYPE_FALL ? GUN_SUICIDE_FALL :   (\
-            gun == SUICIDE_TYPE_MAT ? GUN_SUICIDE_MAT : GUN_FRAG_NORMAL))))
+            gun == SUICIDE_TYPE_MAT ? GUN_SUICIDE_MAT : (\
+                gun == SUICIDE_TYPE_DROWN ? GUN_SUICIDE_DROWN : (\
+                    gun == SUICIDE_TYPE_ENVFALL ? GUN_SUICIDE_ENVFALL : GUN_FRAG_NORMAL))))))
 
 #define GUN_MAX_RAYS                        32
 #define GUN_MIN_SPREAD                      1

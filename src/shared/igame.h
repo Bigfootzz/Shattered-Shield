@@ -82,7 +82,9 @@ namespace game
         SUICIDE_TYPE_FALL,
         SUICIDE_TYPE_MAT,
         SUICIDE_TYPE_LAVA,
-        SUICIDE_TYPE_GAME
+        SUICIDE_TYPE_GAME,
+        SUICIDE_TYPE_DROWN, // environmental drowning death (Dec 26)
+        SUICIDE_TYPE_ENVFALL // environmental fall-damage death (Dec 26)
     };
     extern void suicide(physent *d, int type = SUICIDE_TYPE_GENERIC);
     ///RR
