@@ -1,3 +1,7 @@
+Shattered Shield v0.1.224-test is out!
+Load times cut from about a minute to single-digit seconds: spawn-minimum loading, priority background model streaming, and software texture compression. Swimming for all races and classes, battleground bots cast full kits and play objectives in every mode, KOTH banner point names fixed, Out of Range toast, and leveling pacing fixes.
+Download the big zip only. The small patch zip is for the launcher auto-update.
+
 Shattered Shield v0.1.223-test is out!
 Fortress CTF (Twin Keeps) fixes: battleground win limit raised 3 to 5, defender bots now guard their flag instead of chasing across the map, mesh-navigation route fallback with a baked Twin Keeps navmesh, and bot herd/assist fixes.
 Download the big zip only. The small patch zip is for the launcher auto-update.
