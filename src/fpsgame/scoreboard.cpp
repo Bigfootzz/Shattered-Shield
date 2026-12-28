@@ -167,7 +167,7 @@ namespace game
     {
         // v0.1.24: clean digital font instead of the default blackletter face
         pushfont();
-        setfont("digital");
+        setfont("oswald");
         // Side padding inside the measured box (2 FONTW each side):
         // adjustscale() fits the measured width to the screen, and
         // with no engine skin margins in play (guimenuskindisabled()

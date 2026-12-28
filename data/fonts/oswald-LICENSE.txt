@@ -1,0 +1,9 @@
+# Oswald Font License
+
+The oswald.png / oswald.cfg (SemiBold), oswald_bold.png / oswald_bold.cfg
+(Bold) and oswald_regular.png / oswald_regular.cfg (Regular) bitmap fonts in
+this directory were generated with tools/make_oswald_fonts.py from Oswald,
+designed by Vernon Adams, Kalapi Gajjar and Cyreal.
+
+Oswald is licensed under the SIL Open Font License, Version 1.1.
+Full text: https://scripts.sil.org/OFL

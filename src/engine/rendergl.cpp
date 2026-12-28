@@ -2867,7 +2867,7 @@ void gl_drawhud(int w, int h)
             if(showfps)
             {
                 pushfont();
-                setfont("digit_white"); // v0.1.22: FPS uses clean digital font
+                setfont("oswald_bold"); // v0.1.22: FPS uses clean digital font
                 static int lastfps = 0, prevfps[3] = { 0, 0, 0 }, curfps[3] = { 0, 0, 0 };
                 if(totalmillis - lastfps >= statrate)
                 {

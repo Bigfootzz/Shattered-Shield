@@ -3367,7 +3367,7 @@ namespace game
         { extern int rpg_testforce; if(!rpg_testforce && !rpg::mapactive(getclientmap())) return;
           if(d->state == CS_SPECTATOR && !rpg_testforce) return; } // frames stay up while dead (WoW)
         float X = w*hudvirtualheight(h)/h;
-        pushfont(); setfont("digital");
+        pushfont(); setfont("oswald");
         // Pending invite prompt: centered under the target area.
         if(rpg_party_invitefrom[0])
         {
@@ -3581,7 +3581,7 @@ namespace game
                     int remain = 5000 - (lastmillis - d->lastpain);
                     int secs = remain > 0 ? (remain + 999)/1000 : 1;
                     if(secs > 5) secs = 5;
-                    pushfont(); setfont("default"); settextscale(1.2f);
+                    pushfont(); setfont("oswald_bold"); settextscale(1.2f);
                     draw_textx("Respawn at your base in %d...", X/2.0f,
                                hudvirtualheight(h)*0.72f, 255, 255, 221, 255,
                                TEXT_CENTER_UP|TEXT_SHADOW, -1, -1, secs);
@@ -3594,7 +3594,7 @@ namespace game
         // (health/mana globe numerals, cooldowns, hints) - Ed: make sure
         // the globe text is legible.
         pushfont();
-        setfont("digit_white"); // v0.1.22: use clean digital font (was default/blocky)
+        setfont("oswald_bold"); // v0.1.22: use clean digital font (was default/blocky)
         int mana = 0, maxmana = 0;
         rpg::getclientmana(mana, maxmana);
         float hpf = d->maxhealth > 0 ? float(d->health) / float(d->maxhealth) : 0;
@@ -3687,7 +3687,7 @@ namespace game
                     else rpg_solidquad(bx2, by2, bw2*frac, bh2, 0.15f, 0.45f, 0.95f, 0.95f);
                 }
                 // label + seconds (default font: digit_white has no letters)
-                pushfont(); setfont("default");
+                pushfont(); setfont("oswald_bold");
                 if(breathshown <= 0)
                     rpg_hudtextshadow("Drowning", bx2 + bw2/2, by2 + bh2/2, 19*s);
                 else
@@ -3696,7 +3696,7 @@ namespace game
                     rpg_hudtextshadow(brs, bx2 + bw2/2, by2 + bh2/2, 19*s);
                 }
                 popfont();
-                setfont("digit_white"); // restore HUD font for slots below
+                setfont("oswald_bold"); // restore HUD font for slots below
             }
         }
 
@@ -3864,7 +3864,7 @@ namespace game
             // digit_white is digits/punctuation only, so ability names and
             // the hint line were invisible in v0.1.23.
             pushfont();
-            setfont("digital");
+            setfont("oswald");
             // Hover delay (Dec 1, step 3, D3): 0.5 s of continuous hover
             // on the same slot before the tooltip shows (the inventory /
             // sheet pattern, rpg.cfg hover_since). A live drag resets the
@@ -3925,7 +3925,7 @@ namespace game
     ICOMMAND(rpgtesttipfit, "", (),
     {
         float save = gtextscale;
-        pushfont(); setfont("digital");
+        pushfont(); setfont("oswald");
         float baseh = (curfont && curfont->scale > 0) ? float(curfont->scale) : 59.0f;
         loopi(rpg::ABILITY_COUNT)
         {
@@ -4553,7 +4553,7 @@ namespace game
         // digital.png is the clean readable sans. Scoped to the chat box only -
         // the HUD strip keeps the GUI font.
         pushfont();
-        setfont("digital"); // v0.1.24: digital has the full charset; digit_white is digits-only and made chat text invisible in v0.1.23
+        setfont("oswald"); // v0.1.24: digital has the full charset; digit_white is digits-only and made chat text invisible in v0.1.23
         float X = w*hudvirtualheight(h)/h;   // virtual width (hudV = virtual height)
         // strip right edge, same geometry as drawrpghud (sw=1500 centered)
         float stripr = (X + 1500.0f)/2;
@@ -4769,7 +4769,7 @@ namespace game
         if(elapsed < 0 || elapsed >= 3000) { if(elapsed >= 3000) rpg_noticestr[0] = '\0'; return; }
         float X = w*hudvirtualheight(h)/h;
         float pxh = 48.0f; // large within reason: bigger than the 40 target name
-        pushfont(); setfont("digital"); // digital has the full charset; digit_white is digits-only
+        pushfont(); setfont("oswald"); // digital has the full charset; digit_white is digits-only
         float save = gtextscale;
         float baseh = (curfont && curfont->scale > 0) ? float(curfont->scale) : 59.0f;
         settextscale(pxh/baseh);
@@ -4971,7 +4971,7 @@ namespace game
         int nq = rpg::getclientquests(qids, sts, kills, needs, 4);
         if(nq <= 0) return;
         pushfont();
-        setfont("digital"); // v0.1.24: digital has the full charset; digit_white is digits-only and made quest names invisible in v0.1.23
+        setfont("oswald"); // v0.1.24: digital has the full charset; digit_white is digits-only and made quest names invisible in v0.1.23
         float X = w*hudvirtualheight(h)/h;
         // Ed's frame art (Oct 28): shared composite geometry from
         // rpg_mmgeom (above). The plates' right edge stays at the
@@ -5369,7 +5369,7 @@ namespace game
             bool teamwon = winning->score>=10000;
             float lscorex = ioverx, rscorex = ioverx+ioverw, scorescale = 1.5f, scorey = bary+barh*0.5f+barh*0.25f*(0.875f+0.125f*textscale);
             pushfont();
-            setfont(teamwon ? "default" : "digit_white");
+            setfont("oswald_bold");
             settextscale((teamwon ? 0.7 : scorescale)*textscale);
             if(teamwon)
             {
@@ -5382,7 +5382,7 @@ namespace game
             settextscale(1.f);
             popfont();
             pushfont();
-            setfont("digit_white");
+            setfont("oswald_bold");
             settextscale(scorescale*textscale);
             draw_textx("%d", rscorex, scorey, colorteam[ttwo][0]*255.f, colorteam[ttwo][1]*255.f, colorteam[ttwo][2]*255.f, 255.f*blend, TEXT_LEFT_UP, -1, -1, runnerup->score);
             settextscale(1.f);
@@ -5446,7 +5446,7 @@ namespace game
             secs %= 60;
 
             pushfont();
-            setfont("digit_white");
+            setfont("oswald_bold");
             settextscale(textscale*0.9f);
             draw_textx("%d:%02d", screenhalf, bary+barh/2.f, 255, 255, 255, 255.f*centerscale*blend, TEXT_CENTERED, -1, -1, mins, secs);
             settextscale(1.f);
@@ -6070,29 +6070,29 @@ namespace game
         int f2 = cmode ? cmode->getflagstatus(2) : -1;
         static const char *flagstat[3] = { "AT BASE", "CARRIED", "DROPPED" };
         int secs = maplimit > 0 ? max(maplimit-lastmillis, 0)/1000 : -1;
-        pushfont(); setfont("default"); settextscale(0.7f);
+        pushfont(); setfont("oswald_bold"); settextscale(0.7f);
         draw_textx("CAPTURE THE FLAG", X/2.0f, bary+62, 255, 255, 255, 255, TEXT_CENTER_UP);
         settextscale(1.f); popfont();
         // v0.1.47 notes fix 8: timer + scores in the default (fantasy)
         // font, not the LED digit font; scale 1.2 (down from 1.4/1.5)
         // because the default face runs wider than the digit face.
-        pushfont(); setfont("default"); settextscale(1.0f);
+        pushfont(); setfont("oswald_bold"); settextscale(1.0f);
         if(secs >= 0) draw_textx("%d:%02d", X/2.0f, bary+152, 255, 255, 255, 255, TEXT_CENTER_UP, -1, -1, secs/60, secs%60);
         else draw_textx("--:--", X/2.0f, bary+152, 255, 255, 255, 255, TEXT_CENTER_UP);
         settextscale(1.f); popfont();
-        pushfont(); setfont("default"); settextscale(1.2f);
+        pushfont(); setfont("oswald_bold"); settextscale(1.2f);
         draw_textx("%d", barx+wingw/2, bary+100, colorteam[0][0]*255.f, colorteam[0][1]*255.f, colorteam[0][2]*255.f, 255, TEXT_CENTER_UP, -1, -1, s1);
         draw_textx("%d", barx+barw-wingw/2, bary+100, colorteam[1][0]*255.f, colorteam[1][1]*255.f, colorteam[1][2]*255.f, 255, TEXT_CENTER_UP, -1, -1, s2);
         settextscale(1.f); popfont();
         if(f1 >= 0 && f1 < 3)
         {
-            pushfont(); setfont("default"); settextscale(0.6f);
+            pushfont(); setfont("oswald_bold"); settextscale(0.6f);
             draw_textx(flagstat[f1], barx+wingw/2, bary+152, 255, 255, 255, 255, TEXT_CENTER_UP);
             settextscale(1.f); popfont();
         }
         if(f2 >= 0 && f2 < 3)
         {
-            pushfont(); setfont("default"); settextscale(0.6f);
+            pushfont(); setfont("oswald_bold"); settextscale(0.6f);
             draw_textx(flagstat[f2], barx+barw-wingw/2, bary+152, 255, 255, 255, 255, TEXT_CENTER_UP);
             settextscale(1.f); popfont();
         }
@@ -6126,17 +6126,17 @@ namespace game
         // (.221 Riverbend shots). Bottoms below stack the ink inside
         // the 128-tall band: title ink ~bary+14..48, timer ink
         // ~bary+52..113, score ink centred ~bary+34..95.
-        pushfont(); setfont("default"); settextscale(0.7f);
+        pushfont(); setfont("oswald_bold"); settextscale(0.7f);
         draw_textx(m_koth ? "KING OF THE HILL" : "TEAM FREE-FOR-ALL", X/2.0f, bary+58, 255, 255, 255, 255, TEXT_CENTER_UP);
         settextscale(1.f); popfont();
         // v0.1.47 notes fix 8: timer + scores in the default (fantasy)
         // font, not the LED digit font; scale 1.2 (down from 1.4/1.5)
         // because the default face runs wider than the digit face.
-        pushfont(); setfont("default"); settextscale(1.2f);
+        pushfont(); setfont("oswald_bold"); settextscale(1.2f);
         if(secs >= 0) draw_textx("%d:%02d", X/2.0f, bary+128, 255, 255, 255, 255, TEXT_CENTER_UP, -1, -1, secs/60, secs%60);
         else draw_textx("--:--", X/2.0f, bary+128, 255, 255, 255, 255, TEXT_CENTER_UP);
         settextscale(1.f); popfont();
-        pushfont(); setfont("default"); settextscale(1.2f);
+        pushfont(); setfont("oswald_bold"); settextscale(1.2f);
         if(m_koth)
         {
             draw_textx("%d:%02d", barx+wingw/2, bary+110, colorteam[0][0]*255.f, colorteam[0][1]*255.f, colorteam[0][2]*255.f, 255, TEXT_CENTER_UP, -1, -1, bg_team_score[0]/60, bg_team_score[0]%60);
@@ -6168,7 +6168,7 @@ namespace game
                 rpg_solidquad(cx-chipw/2, chipy, chipw, 3, 0.95f, 0.75f, 0.25f, 1.0f);
                 rpg_solidquad(cx-chipw/2, chipy+chiph-3, chipw, 3, 0.95f, 0.75f, 0.25f, 1.0f);
             }
-            pushfont(); setfont("default"); settextscale(0.55f);
+            pushfont(); setfont("oswald_bold"); settextscale(0.55f);
             loopi(bg_npoints)
             {
                 const bgpointinfo &pt = bg_points[i];
@@ -6341,13 +6341,13 @@ namespace game
             // centered by construction. (The start-countdown line below
             // had the same digit_white letter-drop defect — fixed in
             // the BG cluster by drawing it in the default font.)
-            pushfont(); setfont("default"); settextscale(0.8f);
+            pushfont(); setfont("oswald_bold"); settextscale(0.8f);
             draw_textx("BATTLEGROUND QUEUE", X/2.0f, 60, 255, 255, 255, 255, TEXT_CENTER_UP|TEXT_SHADOW);
             settextscale(1.f); popfont();
-            pushfont(); setfont("default"); settextscale(0.8f);
+            pushfont(); setfont("oswald_bold"); settextscale(0.8f);
             draw_textx(bgqueue_mode == 7 ? "CAPTURE THE FLAG" : bgqueue_mode == 17 ? "KING OF THE HILL" : bgqueue_mode == 18 ? "TEAM FREE-FOR-ALL" : "BATTLEGROUND", X/2.0f, 120, 255, 255, 255, 255, TEXT_CENTER_UP|TEXT_SHADOW);
             settextscale(1.f); popfont();
-            pushfont(); setfont("digit_white"); settextscale(1.2f);
+            pushfont(); setfont("oswald_bold"); settextscale(1.2f);
             draw_textx("%d:%02d", X/2.0f, 180, 255, 255, 255, 255, TEXT_CENTER_UP|TEXT_SHADOW, -1, -1, secs/60, secs%60);
             settextscale(1.f); popfont();
             // Cancel button (v0.1.41): fixed rect, centered, same
@@ -6378,7 +6378,7 @@ namespace game
             rpg_solidquad(bx, by, bw, bh, 1, 1, 1, bgcancel_hover ? 0.50f : 0.25f);
             rpg_solidquad(bx+3, by+3, bw-6, bh-6, 0, 0, 0, bgcancel_hover ? 0.45f : 0.60f);
             glColor4f(1, 1, 1, 1);
-            pushfont(); setfont("default"); settextscale(0.8f);
+            pushfont(); setfont("oswald_bold"); settextscale(0.8f);
             int btw = 0, bth = 0;
             text_bounds("CANCEL", btw, bth);
             draw_textx("CANCEL", X/2.0f, by + (bh + bth)/2.0f, 255, 255, 255, 255, TEXT_CENTER_UP|TEXT_SHADOW); // TEXT_CENTER_UP subtracts height, so the passed y is the text BOTTOM: (bh + bth)/2 centers it in the box (Ed, .46 note 1)
@@ -6388,7 +6388,7 @@ namespace game
         {
             float X = w*hudvirtualheight(h)/h;
             int secs = (bgstart_until - lastmillis + 999)/1000;
-            pushfont(); setfont("default"); settextscale(2.5f);
+            pushfont(); setfont("oswald_bold"); settextscale(2.5f);
             draw_textx("MATCH STARTS IN %d", X/2.0f, hudvirtualheight(h)*0.5f, 255, 255, 255, 255, TEXT_CENTER_UP, -1, -1, secs);
             settextscale(1.f); popfont();
         }
