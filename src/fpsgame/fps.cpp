@@ -4778,7 +4778,12 @@ namespace game
         // the screen instead of bleeding off both edges.
         if(wpx > X - 40) { settextscale(pxh/baseh * (X - 40)/wpx); wpx = text_widthf(rpg_noticestr); }
         int alpha = int(255*(1.0f - float(elapsed)/3000.0f));
-        draw_text(rpg_noticestr, int(X/2 - wpx/2), int(192 - pxh/2), 255, rpg_noticeok ? 220 : 0, 0, alpha, TEXT_SHADOW, -1, -1);
+        // Dec 28: in a battleground the mode banner + point chips +
+        // capture bar occupy y10..226 and the target frame moves to
+        // y250..298 (drawrpgtarget), so the notice centre drops to 340
+        // instead of sitting over the Farm chip plate at 192.
+        float ny = ((m_ctf || m_koth || m_tff) && !intermission) ? 340.0f : 192.0f;
+        draw_text(rpg_noticestr, int(X/2 - wpx/2), int(ny - pxh/2), 255, rpg_noticeok ? 220 : 0, 0, alpha, TEXT_SHADOW, -1, -1);
         settextscale(save);
         popfont();
     }
@@ -4839,7 +4844,12 @@ namespace game
             if(t && t->clientnum == cn) { d = t; break; }
         }
         if(!d || d->state == CS_DEAD) return;
-        float bw = 420.0f, bh = 20.0f, bx = cx - bw/2, by = 104.0f;
+        // Dec 28: in a battleground the banner band (y10..138, CTF
+        // y10..178) plus point chips/capture bar (to y226) own the top
+        // centre; the world target frame at name y76 / bar y104 drew
+        // over the banner timer. Drop it below the banner stack.
+        bool bgbanner = (m_ctf || m_koth || m_tff) && !intermission;
+        float bw = 420.0f, bh = 20.0f, bx = cx - bw/2, by = bgbanner ? 278.0f : 104.0f;
         float hpf = d->maxhealth > 0 ? clamp(float(d->health)/float(d->maxhealth), 0.0f, 1.0f) : 0;
         float fr = 0.85f, fg = 0.12f, fb = 0.10f; // hostile red
         if(d->ai.type != ai::AI_TYPE_MONSTER)
@@ -4850,12 +4860,12 @@ namespace game
         rpg_solidquad(bx - 2, by - 2, bw + 4, bh + 4, 0.0f, 0.0f, 0.0f, 0.75f);
         rpg_solidquad(bx, by, bw, bh, 0.10f, 0.08f, 0.08f, 0.85f);
         if(hpf > 0) rpg_solidquad(bx, by, bw*hpf, bh, fr, fg, fb, 1.0f);
-        rpg_hudtextshadow(d->name, cx, 76, 40.0f);
+        rpg_hudtextshadow(d->name, cx, bgbanner ? 250 : 76, 40.0f);
         // Player target: group icon beside the frame; click opens
         // Whisper / Group Invite (or Kick) / Clan Invite.
         if(d->ai.type == ai::AI_TYPE_NONE && d != player1)
         {
-            float isz = 144, ix = bx + bw + 24, iy = 24;
+            float isz = 144, ix = bx + bw + 24, iy = bgbanner ? 238 : 24;
             rpg_solidquad(ix - 2, iy - 2, isz + 4, isz + 4, 0.45f, 0.38f, 0.22f, 0.95f);
             rpg_solidquad(ix, iy, isz, isz, 0.05f, 0.05f, 0.08f, 0.92f);
             glBindTexture(GL_TEXTURE_2D, rpg_loadtex("packages/ui/rpg/hud/icon_radar_social.png")->id);
