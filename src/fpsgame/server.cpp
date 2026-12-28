@@ -5421,6 +5421,11 @@ namespace server
     }
     static void bg_start_countdown()
     {
+        // Chips read 0 through the countdown (Dec 28, Scout a153061):
+        // wipe any point state accrued before the freeze above could
+        // apply and force-sync the clean state, so no stale progress
+        // survives into the countdown display.
+        if(m_koth || m_tff) bg_points_reset(gamemode, smapname);
         bg_start_active = true;
         bg_start_until = totalmillis + 10000;
         pausegame(true);
@@ -5661,14 +5666,21 @@ namespace server
     static void bg_points_tick()
     {
         if(!bg_match_active || bg_npoints <= 0) return;
-        // Countdown freeze (Dec 28, Scout 752172e Riverbend): bots
-        // spawn on/near Farm and Quarry and accrued capture progress
-        // during the 10s start countdown (Farm 40 / Quarry 36 on the
-        // chips at "MATCH STARTS IN 6"), which then wiped when they
-        // moved off after start. No capture, earnings, or win checks
-        // run until the countdown ends; keep lastms fresh so the
-        // first live tick does not fast-forward a countdown-sized dt.
-        if(bg_start_active) { bg_points_lastms = totalmillis; return; }
+        // Countdown freeze (Dec 28, Scout 752172e + a153061 Riverbend):
+        // bots spawn on/near Farm and Quarry and accrued capture
+        // progress before the match started (Farm 60 / Quarry 65 on
+        // the chips at "MATCH STARTS IN 3"), which then wiped when
+        // they moved off after start. The a153061 freeze gated only
+        // bg_start_active, but the accrual window is earlier: the
+        // in-place join activates the match (bg_match_active, bots
+        // filled on the points) while the human is still loading,
+        // and bg_start_countdown only runs once everyone has loaded
+        // (a153061 server log: activate 15:39:05, countdown
+        // 15:39:10 — 5s of accrual, replayed to the loading client
+        // as queued syncs during the countdown display). Freeze for
+        // the whole starting phase too; keep lastms fresh so the
+        // first live tick does not fast-forward a frozen-sized dt.
+        if(bg_start_active || bg_match_starting) { bg_points_lastms = totalmillis; return; }
         int n = 0;
         const bg_pointdef *defs = bg_pointdefs(gamemode, n);
         if(!defs || n != bg_npoints) return;
@@ -6285,7 +6297,7 @@ namespace server
         // KOTH/TFF points tick only while a match is live: same gate
         // as the kill reward and bot casting (game time only — not the
         // 10s start countdown, not the 30s scoreboard window).
-        if(bg_match_active && !bg_start_active && interm <= 0 && (m_koth || m_tff)) bg_points_tick();
+        if(bg_match_active && !bg_start_active && !bg_match_starting && interm <= 0 && (m_koth || m_tff)) bg_points_tick();
     }
 
     // --- dialogue sessions ---

@@ -6002,6 +6002,12 @@ namespace game
             {
                 int secs = getint(p);
                 bgstart_until = secs > 0 ? lastmillis + secs*1000 : 0;
+                // Chips read 0 through the countdown (Dec 28, Scout
+                // a153061): drop any capture progress already shown;
+                // the N_BG_POINT handler below also suppresses
+                // progress while the countdown runs, so queued stale
+                // syncs from the load phase cannot repaint it.
+                if(secs > 0) loopi(8) { bg_points[i].capteam = 0; bg_points[i].capprog = 0; }
                 break;
             }
             case N_BG_LEFT:
@@ -6068,6 +6074,12 @@ namespace game
                 if(idx >= 0 && idx < 8)
                 {
                     bg_points[idx].owner = owner;
+                    // Countdown freeze, display side (Dec 28, Scout
+                    // a153061): progress stays 0 until the match
+                    // starts, whatever a queued sync claims. The
+                    // first sync after the countdown (<=1s) restores
+                    // the live values.
+                    if(bgstart_until > lastmillis) { capteam = 0; prog = 0; }
                     bg_points[idx].capteam = capteam;
                     bg_points[idx].capprog = clamp(prog, 0, 1000);
                     if(idx+1 > bg_npoints) bg_npoints = idx+1;
