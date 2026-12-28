@@ -5,6 +5,8 @@
 
 #include "engine.h"
 #include "mpr.h"
+#include "terrain.h"
+namespace game { extern int gamemode; }
 
 
 // RR: Bullet physics test
@@ -947,6 +949,19 @@ float raycubepos(const vec &o, const vec &ray, vec &hitpos, float radius, int mo
     hitpos = ray;
     float dist = raycube(o, ray, radius, mode, size);
     if(radius>0 && dist>=radius) dist = radius;
+    // Heightfield terrain layer: nearer terrain hit wins (LOS/floor).
+    {
+        float maxd = radius > 0 ? radius : 1e9f;
+        vec thit, tnorm;
+        float tdist = rayterrain(o, ray, min(dist, maxd), &thit, &tnorm);
+        if(tdist >= 0 && tdist < dist)
+        {
+            dist = tdist;
+            hitsurface = tnorm;
+            hitpos = thit;
+            return dist;
+        }
+    }
     hitpos.mul(dist).add(o);
     return dist;
 }
@@ -984,6 +999,28 @@ const float SLOPEZ = 0.5f;
 const float WALLZ = 0.2f;
 extern const float JUMPVEL = 125.0f;
 extern const float GRAVITY = 200.0f;
+
+// Coyote time / jump buffering (Godot CharacterBody3D pattern).
+// Grace windows for forgiving jumps, in milliseconds.
+const int COYOTETIME = 120;      // remember the floor this long after walking off a ledge
+const int JUMPBUFFERTIME = 120;  // remember a jump press this long before landing
+const float JUMPCUT = 0.5f;      // velocity multiplier when jump is released early
+
+// Floor snap / slope speed / step-up (Godot CharacterBody3D pattern,
+// item 12). STAIRHEIGHT above is the step-up height: lips up to that
+// tall are walked up by trystepup instead of blocking. SLOPEZ is the
+// floor_max_angle equivalent: floor normals with z >= SLOPEZ are
+// walkable floor, steeper is a slide. FLOORSNAP is the snap length:
+// a grounded character that moves past a crest or down a slope is
+// pulled back onto the floor if it is within this distance below,
+// instead of going briefly airborne. Snap never applies after a jump
+// (jumped) or with real upward velocity, so jumps and knockback
+// still leave the ground. Applies to players and AI alike; the snap
+// distance equals the step height, so it cannot let mobs climb
+// anything step-up could not already climb.
+const float FLOORSNAP = STAIRHEIGHT;  // max distance below feet to snap to floor
+const float FLOORSNAPSTEP = 0.25f;    // probe resolution while snapping
+const float FLOORSNAPMAXVELZ = 30.0f; // upward velocity above this defeats snap
 
 bool ellipseboxcollide(physent *d, const vec &dir, const vec &o, const vec &center, float yaw, float xr, float yr, float hi, float lo)
 {
@@ -1169,6 +1206,13 @@ static inline bool plcollide(physent *d, const vec &dir, physent *o)
 bool plcollide(physent *d, const vec &dir)    // collide with player or monster
 {
     if(d->type==ENT_CAMERA || d->state!=CS_ALIVE) return false;
+    // KOTH capture banner clip (Ed, Dec 25): solid cylinder at each
+    // banner center so players cannot run through the polearm.
+    if(game::gamemode==17)
+    {
+        static const vec bannerpos[3] = { vec(1024,1024,1168), vec(400,1650,1160), vec(1650,400,1177) };
+        loopi(3) if(ellipsecollide(d, dir, bannerpos[i], vec(0,0,0), 0, 6, 6, 40, 0)) return true;
+    }
     loopdynentcache(x, y, d->o, d->radius)
     {
         const vector<physent *> &dynents = checkdynentcache(x, y);
@@ -1550,7 +1594,64 @@ bool collide(physent *d, const vec &dir, float cutoff, bool playercol)
     ivec bo(int(d->o.x-d->radius), int(d->o.y-d->radius), int(d->o.z-d->eyeheight)),
          bs(int(d->o.x+d->radius), int(d->o.y+d->radius), int(d->o.z+d->aboveeye));
     bs.add(1);  // guard space for rounding errors
-    return octacollide(d, dir, cutoff, bo, bs) || (playercol && plcollide(d, dir));
+    if(octacollide(d, dir, cutoff, bo, bs)) return true;
+    // Heightfield terrain layer (terrain.h): feet below the surface
+    // while moving into it is a collision with the terrain normal, so
+    // slope/step/slide logic applies exactly as on octree floors.
+    // Sample the centre and the radius edge in the move direction:
+    // the centre catches penetration underfoot, the edge catches a
+    // steep bank before the centre can tunnel into it.
+    //
+    // A walkable slope (normal z >= SLOPEZ) is floor, not a wall:
+    // the edge sample ahead is higher than the feet on ANY uphill,
+    // so treating it as a wall made every grounded uphill step
+    // collide and trystepup (Riverbend rough/jagged walking). When
+    // grounded and moving horizontally, a walkable sample does not
+    // collide as long as the centre penetration is within step
+    // height; move() then resolves the feet onto the centre surface
+    // (see below), so there is no sinking. The rise is judged at the
+    // centre, not the edge: on a steady walkable slope the edge a
+    // radius ahead is always gradient*radius above the feet, which
+    // exceeds stepheight well before SLOPEZ. Steep samples
+    // (z < SLOPEZ), deep centre penetration (> stepheight, e.g.
+    // hitting a hillside mid-body or entering under the surface),
+    // airborne impacts, zero-dir overlap probes and floor-seeking
+    // probes (cutoff > 0: findfloor/snap/stepdown) all keep the old
+    // collision behaviour, so steep banks still block/slide and
+    // landing on a slope still registers through the obstacle.
+    if(d->type < ENT_CAMERA)
+    {
+        float feet = d->o.z - d->eyeheight;
+        float dxy = sqrtf(dir.x*dir.x + dir.y*dir.y);
+        float ctz = 0; vec ctn;
+        bool overcentre = terrainheightat(d->o.x, d->o.y, ctz, &ctn);
+        float centrepen = overcentre ? ctz + d->zmargin - feet : 0;
+        bool walkablemove = cutoff == 0 && dxy > 1e-6f && d->physstate >= PHYS_SLOPE;
+        loopi(2)
+        {
+            float tz; vec tn;
+            if(i == 0)
+            {
+                if(!overcentre) continue;
+                tz = ctz; tn = ctn;
+            }
+            else
+            {
+                if(dxy <= 1e-6f) break;
+                float px = d->o.x + dir.x/dxy*d->radius,
+                      py = d->o.y + dir.y/dxy*d->radius;
+                if(!terrainheightat(px, py, tz, &tn)) continue;
+            }
+            if(feet >= tz + d->zmargin) continue;
+            if(!dir.iszero() && tn.dot(dir) >= -cutoff*dir.magnitude()) continue;
+            if(walkablemove && tn.z >= SLOPEZ &&
+               (overcentre ? centrepen : tz + d->zmargin - feet) <= d->stepheight)
+                continue; // walkable floor, resolved in move()
+            collidewall = tn;
+            return true;
+        }
+    }
+    return playercol && plcollide(d, dir);
 }
 
 void recalcdir(physent *d, const vec &oldvel, vec &dir)
@@ -1695,8 +1796,8 @@ bool trystepdown(physent *d, vec &dir, float step, float xy, float z, bool init 
     stepdir.normalize();
 
     vec old(d->o);
-    d->o.add(vec(stepdir).mul(STAIRHEIGHT/fabs(stepdir.z))).z -= STAIRHEIGHT;
-    d->zmargin = -STAIRHEIGHT;
+    d->o.add(vec(stepdir).mul(d->stepheight/fabs(stepdir.z))).z -= d->stepheight;
+    d->zmargin = -d->stepheight;
     if(collide(d, vec(0, 0, -1), SLOPEZ))
     {
         d->o = old;
@@ -1742,8 +1843,8 @@ bool trystepdown(physent *d, vec &dir, bool init = false)
 {
     if(!game::allowmove(d) || (!d->move && !d->strafe)) return false;
     vec old(d->o);
-    d->o.z -= STAIRHEIGHT;
-    d->zmargin = -STAIRHEIGHT;
+    d->o.z -= d->stepheight;
+    d->zmargin = -d->stepheight;
     if(!collide(d, vec(0, 0, -1), SLOPEZ))
     {
         d->o = old;
@@ -1834,8 +1935,34 @@ bool findfloor(physent *d, bool collided, const vec &obstacle, bool &slide, vec 
     return found;
 }
 
+bool tryfloorsnap(physent *d, vec &floor)
+{
+    // Grounded last step but findfloor came up empty: probe straight
+    // down in small increments for walkable floor within FLOORSNAP.
+    // collide() is an overlap test, so the first probe that reports
+    // a floor means the surface is between the previous probe and
+    // this one; settle at the previous probe, just above it.
+    vec start(d->o);
+    for(float dist = FLOORSNAPSTEP; dist <= max(FLOORSNAP, d->stepheight) + 1e-4f; dist += FLOORSNAPSTEP)
+    {
+        d->o = start;
+        d->o.z -= dist;
+        if(collide(d, vec(0, 0, -1), SLOPEZ))
+        {
+            if(collidewall.z < SLOPEZ) break; // steep/side contact, not floor
+            floor = collidewall;
+            d->o.z = start.z - (dist - FLOORSNAPSTEP);
+            return true;
+        }
+        if(collideinside) break; // embedded in geometry, do not snap deeper
+    }
+    d->o = start;
+    return false;
+}
+
 bool move(physent *d, vec &dir)
 {
+    bool wasgrounded = d->physstate >= PHYS_SLOPE;
     vec old(d->o);
     bool collided = false, slidecollide = false;
     vec obstacle;
@@ -1850,13 +1977,13 @@ bool move(physent *d, vec &dir)
             obstacle = collidewall;
         }
         d->o = old;
-        d->o.z -= STAIRHEIGHT;
-        d->zmargin = -STAIRHEIGHT;
+        d->o.z -= d->stepheight;
+        d->zmargin = -d->stepheight;
         if(d->physstate == PHYS_SLOPE || d->physstate == PHYS_FLOOR || (collide(d, vec(0, 0, -1), SLOPEZ) && (d->physstate==PHYS_STEP_UP || d->physstate==PHYS_STEP_DOWN || collidewall.z>=FLOORZ)))
         {
             d->o = old;
             d->zmargin = 0;
-            if(trystepup(d, dir, obstacle, STAIRHEIGHT, d->physstate == PHYS_SLOPE || d->physstate == PHYS_FLOOR ? d->floor : vec(collidewall))) return true;
+            if(trystepup(d, dir, obstacle, d->stepheight, d->physstate == PHYS_SLOPE || d->physstate == PHYS_FLOOR ? d->floor : vec(collidewall))) return true;
         }
         else
         {
@@ -1871,7 +1998,7 @@ bool move(physent *d, vec &dir)
         if(collide(d, vec(0, 0, -1), SLOPEZ))
         {
             d->o = old;
-            if(trystepup(d, dir, vec(0, 0, 1), STAIRHEIGHT, vec(collidewall))) return true;
+            if(trystepup(d, dir, vec(0, 0, 1), d->stepheight, vec(collidewall))) return true;
             d->o.add(dir);
         }
     }
@@ -1882,6 +2009,30 @@ bool move(physent *d, vec &dir)
         if(trystepdown(d, dir)) return true;
         d->o = moved;
     }
+    if(!collided && d->type < ENT_CAMERA)
+    {
+        // Heightfield ground resolve: collide() lets a grounded
+        // character move into a walkable slope instead of walling
+        // on it, so lift the feet onto the centre surface here.
+        // Capped at stepheight (deeper penetration collided above)
+        // and walkable normals only (steep ground still slides);
+        // reverted if the lift would push the head into octree
+        // geometry (e.g. a bridge deck just overhead), leaving the
+        // old buried/blocked behaviour rather than tunnelling up
+        // through the deck. Feet end on the surface, so findfloor
+        // below registers the slope as floor and the next step's
+        // slope velocity starts from the surface: no sinking, no
+        // step-up bobbing.
+        float tz; vec tn;
+        float feet = d->o.z - d->eyeheight;
+        if(terrainheightat(d->o.x, d->o.y, tz, &tn) && tn.z >= SLOPEZ &&
+           tz > feet && tz - feet <= d->stepheight)
+        {
+            vec oldpos(d->o);
+            d->o.z += tz - feet + 0.01f;
+            if(collide(d, vec(0, 0, 1), 0, false)) d->o = oldpos;
+        }
+    }
     vec floor(0, 0, 0);
     bool slide = collided,
          found = findfloor(d, collided, obstacle, slide, floor);
@@ -1891,6 +2042,10 @@ bool move(physent *d, vec &dir)
         //if(d->type == ENT_AI || d->type == ENT_INANIMATE)
         d->blocked = true;
     }
+    if(!found && wasgrounded && !d->jumped && !d->inwater &&
+       d->vel.z <= FLOORSNAPMAXVELZ && d->falling.z > -FLOORSNAPMAXVELZ &&
+       (d->move || d->strafe || d->vel.x || d->vel.y))
+        found = tryfloorsnap(d, floor);
     if(found) landing(d, dir, floor, collided);
     else falling(d, dir, floor);
     return !collided;
@@ -2081,20 +2236,45 @@ VAR(floatspeed, 1, 100, 10000);
 
 void modifyvelocity(physent *pl, bool local, bool water, bool floating, int curtime)
 {
+    // Coyote time + jump buffering + variable jump height (Godot
+    // CharacterBody3D pattern). Both grace windows are driven purely by
+    // the simulated physent state (jumping / timeinair / physstate), so
+    // local and remote prediction stay identical. Both timers are cleared
+    // on fire so this can never become a double jump.
+    //
+    // jumpbuffer: a jump press is remembered for JUMPBUFFERTIME after the
+    // key is released, so a press just before landing fires on landing.
+    // coyote: timeinair is the time since leaving the ground, so a press
+    // within COYOTETIME of walking off a ledge still jumps. `jumped`
+    // blocks coyote until the next landing so a jump can never chain into
+    // a second jump. `jumpcut` arms the variable-height cut only when the
+    // key is still held at the moment the jump fires, so a buffered tap
+    // (released before landing) still gives a full-height jump.
+    if(pl->physstate >= PHYS_SLOPE) { pl->jumped = false; pl->jumpcut = false; } // landed: re-arm coyote/cut for the next jump
+    if(pl->jumping) pl->jumpbuffer = JUMPBUFFERTIME; // press active: keep the buffer fresh
+    bool wantjump = pl->jumping || pl->jumpbuffer > 0;
+    bool coyote = !floating && pl->physstate == PHYS_FALL && !pl->jumped && pl->timeinair <= COYOTETIME;
+
     if(floating)
     {
-        if(pl->jumping)
+        if(wantjump)
         {
+            pl->jumpcut = pl->jumpheld;
+            pl->jumped = true;
             pl->jumping = false;
+            pl->jumpbuffer = 0;
             pl->vel.z = max(pl->vel.z, JUMPVEL);
         }
     }
     else if(pl->physstate >= PHYS_SLOPE || water)
     {
         if(water && !pl->inwater) pl->vel.div(8);
-        if(pl->jumping)
+        if(wantjump)
         {
+            pl->jumpcut = pl->jumpheld;
+            pl->jumped = true;
             pl->jumping = false;
+            pl->jumpbuffer = 0;
 
             pl->vel.z = max(pl->vel.z, JUMPVEL); // physics impulse upwards
             if(water) { pl->vel.x /= 8.0f; pl->vel.y /= 8.0f; } // dampen velocity change even harder, gives correct water feel
@@ -2102,6 +2282,27 @@ void modifyvelocity(physent *pl, bool local, bool water, bool floating, int curt
             game::physicstrigger(pl, local, 1, 0);
         }
     }
+    else if(coyote && wantjump)
+    {
+        // Jump pressed just after walking off a ledge: fire it anyway.
+        pl->jumpcut = pl->jumpheld;
+        pl->jumped = true;
+        pl->jumping = false;
+        pl->jumpbuffer = 0;
+        pl->vel.z = max(pl->vel.z, JUMPVEL);
+        game::physicstrigger(pl, local, 1, 0);
+    }
+
+    // Variable jump height: releasing jump early, while still ascending,
+    // cuts the jump short. Only once per jump (jumpcut clears on cut).
+    if(pl->jumpcut && !pl->jumpheld && pl->vel.z > 0)
+    {
+        pl->vel.z *= JUMPCUT;
+        pl->jumpcut = false;
+    }
+
+    // A buffered press counts down once the key is released (and no jump fired).
+    if(!pl->jumping && pl->jumpbuffer > 0) pl->jumpbuffer = max(pl->jumpbuffer - curtime, 0);
     if(!floating && pl->physstate == PHYS_FALL) pl->timeinair += curtime;
 
     vec m(0.0f, 0.0f, 0.0f);
@@ -2144,8 +2345,13 @@ void modifygravity(physent *pl, bool water, int curtime)
     float secs = curtime/1000.0f;
     vec g(0, 0, 0);
     if(pl->physstate == PHYS_FALL) g.z -= GRAVITY*secs;
-    else if(pl->floor.z > 0 && pl->floor.z < FLOORZ)
+    else if(pl->floor.z > 0 && pl->floor.z < SLOPEZ)
     {
+        // Slide-steep only. On walkable slopes (floor.z >= SLOPEZ)
+        // gravity no longer accumulates into falling, so it cannot
+        // speed the character up downhill or drag it back uphill:
+        // desired velocity is already normalized along the slope in
+        // modifyvelocity, giving Godot's constant speed on slopes.
         g.z = -1;
         g.project(pl->floor);
         g.normalize();
@@ -2176,6 +2382,9 @@ FVARP(quakemax, 0, 6.f, 100.f);
 bool moveplayer(physent *pl, int moveres, bool local, int curtime)
 {
     int material = lookupmaterial(vec(pl->o.x, pl->o.y, pl->o.z + (3*pl->aboveeye - pl->eyeheight)/4));
+    vec terrainflow(0, 0, 0);
+    bool terrainwater = terrainwaterat(pl->o.x, pl->o.y, pl->o.z + (3*pl->aboveeye - pl->eyeheight)/4, &terrainflow);
+    if(terrainwater) material = MAT_WATER;
     bool water = isliquid(material&MATF_VOLUME);
     bool floating = pl->type==ENT_PLAYER && (pl->state==CS_EDITING || pl->state==CS_SPECTATOR);
     float secs = curtime/1000.f;
@@ -2187,7 +2396,17 @@ bool moveplayer(physent *pl, int moveres, bool local, int curtime)
 
     vec d(pl->vel);
     if(!floating && water) d.mul(0.5f);
+    if(!floating && terrainwater)
+    {
+        // Map-scoped deep-water rule: scale only horizontal movement,
+        // leaving gravity/jump and shallow water untouched. The
+        // effective current grows in deep channels, forcing bridges.
+        float deepfactor = terraindeepwaterfactor(pl->o.x, pl->o.y, pl->o.z-pl->eyeheight, &terrainflow);
+        d.x *= deepfactor;
+        d.y *= deepfactor;
+    }
     d.add(pl->falling);
+    if(!floating && terrainwater) d.add(terrainflow); // river current, units/sec (d is velocity here)
     d.mul(secs);
 
     pl->blocked = false;
@@ -2235,6 +2454,7 @@ bool moveplayer(physent *pl, int moveres, bool local, int curtime)
     if(pl->inwater && !water)
     {
         material = lookupmaterial(vec(pl->o.x, pl->o.y, pl->o.z + (pl->aboveeye - pl->eyeheight)/2));
+        if(terrainwaterat(pl->o.x, pl->o.y, pl->o.z + (pl->aboveeye - pl->eyeheight)/2)) material = MAT_WATER;
         water = isliquid(material&MATF_VOLUME);
     }
     if(!pl->inwater && water) game::physicstrigger(pl, local, 0, -1, material&MATF_VOLUME);
@@ -2341,7 +2561,7 @@ void updatephysstate(physent *d)
             break;
 
         case PHYS_STEP_UP:
-            d->o.z -= STAIRHEIGHT+0.15f;
+            d->o.z -= d->stepheight+0.15f;
             if(collide(d, vec(0, 0, -1), SLOPEZ))
                 d->floor = collidewall;
             break;
@@ -2522,7 +2742,7 @@ dir(forward,  move,    1, k_up,    k_down);
 dir(left,     strafe,  1, k_left,  k_right);
 dir(right,    strafe, -1, k_right, k_left);
 
-ICOMMAND(jump,   "D", (int *down), { if(!*down || game::canjump()) player->jumping = *down!=0; });
+ICOMMAND(jump,   "D", (int *down), { player->jumpheld = *down!=0; if(!*down || game::canjump()) player->jumping = *down!=0; });
 ICOMMAND(attack, "Di", (int *altfire, int *down), {
     game::doattack(*down!=0, *altfire!=0);
 });

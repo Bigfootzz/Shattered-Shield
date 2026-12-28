@@ -98,10 +98,14 @@ void discardchildren(cube &c, bool fixtex, int depth)
     c.merged = 0;
     if(c.ext)
     {
+#ifndef STANDALONE
         if(c.ext->va) destroyva(c.ext->va);
+#endif
         c.ext->va = NULL;
         c.ext->tjoints = -1;
+#ifndef STANDALONE
         freeoctaentities(c);
+#endif
         freecubeext(c);
     }
     if(c.children)
@@ -167,7 +171,9 @@ void printcube()
     conoutf(CON_DEBUG, " z  %.8x", c.faces[2]);
 }
 
+#ifndef STANDALONE
 COMMAND(printcube, "");
+#endif
 
 bool isvalidcube(const cube &c)
 {
@@ -373,7 +379,9 @@ bool subdividecube(cube &c, bool fullcheck, bool brighten)
         loopi(8)
         {
             loopl(6) c.children[i].texture[l] = c.texture[l];
+#ifndef STANDALONE
             if(brighten && !isempty(c)) brightencube(c.children[i]);
+#endif
         }
         return true;
     }
@@ -436,7 +444,9 @@ bool subdividecube(cube &c, bool fullcheck, bool brighten)
         emptyfaces(ch[i]);
         perfect=false;
     }
+#ifndef STANDALONE
     if(brighten) loopi(8) if(!isempty(ch[i])) brightencube(ch[i]);
+#endif
     return perfect;
 }
 
@@ -458,6 +468,7 @@ int visibleorient(const cube &c, int orient)
     return orient;
 }
 
+#ifndef STANDALONE // client-only: editor remip (renderprogress, brightencube, allchanged, game::edittrigger)
 VAR(mipvis, 0, 0, 1);
 
 static int remipprogress = 0, remiptotal = 0;
@@ -573,6 +584,7 @@ void remip_()
 }
 
 COMMANDN(remip, remip_, "");
+#endif // !STANDALONE
 
 static inline int edgeval(cube &c, const ivec &p, int dim, int coord)
 {
@@ -1410,6 +1422,7 @@ bool mincubeface(const cube &cu, int orient, const ivec &co, int size, facebound
     return smaller;
 }
 
+#ifndef STANDALONE // client-only: face merging (VARs, setsurface, reduceslope, renderprogress, destroyva, brightencube)
 VAR(maxmerge, 0, 6, 12);
 VAR(minface, 0, 4, 12);
 
@@ -1894,4 +1907,4 @@ void calcmerges()
     genmergeprogress = 0;
     genmerges();
 }
-
+#endif // !STANDALONE (face merging)

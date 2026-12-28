@@ -128,7 +128,7 @@ inline bool BIH::traverse(const vec &o, const vec &ray, float maxdist, float &di
     return BIH::traverse(o, ray, invray, maxdist, dist, mode, &nodes[0], tmin, tmax); 
 }
 
-void BIH::build(vector<BIHNode> &buildnodes, ushort *indices, int numindices, const vec &vmin, const vec &vmax, int depth)
+void BIH::build(vector<BIHNode> &buildnodes, uint *indices, int numindices, const vec &vmin, const vec &vmax, int depth)
 {
     maxdepth = max(maxdepth, depth);
    
@@ -198,17 +198,17 @@ void BIH::build(vector<BIHNode> &buildnodes, ushort *indices, int numindices, co
     buildnodes[node].split[0] = short(ceil(splitleft));
     buildnodes[node].split[1] = short(floor(splitright));
 
-    if(left==1) buildnodes[node].child[0] = (axis<<14) | indices[0];
+    if(left==1) buildnodes[node].child[0] = (uint(axis)<<30) | indices[0];
     else
     {
-        buildnodes[node].child[0] = (axis<<14) | buildnodes.length();
+        buildnodes[node].child[0] = (uint(axis)<<30) | buildnodes.length();
         build(buildnodes, indices, left, leftmin, leftmax, depth+1);
     }
 
-    if(numindices-right==1) buildnodes[node].child[1] = (1<<15) | (left==1 ? 1<<14 : 0) | indices[right];
+    if(numindices-right==1) buildnodes[node].child[1] = (1u<<31) | (left==1 ? 1u<<30 : 0) | indices[right];
     else 
     {
-        buildnodes[node].child[1] = (left==1 ? 1<<14 : 0) | buildnodes.length();
+        buildnodes[node].child[1] = (left==1 ? 1u<<30 : 0) | buildnodes.length();
         build(buildnodes, &indices[right], numindices-right, rightmin, rightmax, depth+1);
     }
 }
@@ -236,7 +236,7 @@ BIH::BIH(vector<tri> *t)
     radius *= radius;
 
     vector<BIHNode> buildnodes;
-    ushort *indices = new ushort[numtris];
+    uint *indices = new uint[numtris];
     loopi(numtris) indices[i] = i;
 
     maxdepth = 0;

@@ -125,3 +125,12 @@ jpeg: free
 mikmod: GNU GPL
 smpeg: LGPL
 libgcc_s_dw2-1/libogg-0/libpng12-0/libstdc++-6/libvorbis-0/libvorbisfile-3: various, free
+
+------------------------------------------
+Shattered Shield additions:
+Ranger leather armor + boots (packages/models/playermodels/attachments/armor/ranger/*/torso/01/leather_armor.iqm, feet/01_*/leather_boot_*.iqm, Armor_d.png):
+"Modular 3d male & female" by VRS1, CC-BY 4.0, https://opengameart.org/content/modular-3d-male-female
+Upstream: wolkoed - bandit armor and clothes (CC-BY 4.0, Sketchfab); nordwar - fantasy scaled armor (CC-BY 4.0, Sketchfab); thehumbug - human basemeshes (CC-BY 3.0, OpenGameArt).
+Modified by Shattered Shield: fitted and retargeted to the Human rig, split into torso/boots slot pieces.
+Ser Roland knight (packages/models/npcs/oga_knight, npcs/attachments/sword_knight, shield_knight):
+"Knight" by piacenti, CC BY 3.0, https://opengameart.org/content/knight-2 - modified (decimated, rigged, weapons extracted).

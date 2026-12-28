@@ -1,0 +1,27 @@
+# Project Semgrep CE rules (free, local/CI, no code upload).
+# Deliberately narrow: dangerous C/C++ + shell/process/network additions.
+rules:
+  - id: ss-dangerous-string-func
+    languages: [c, cpp]
+    severity: WARNING
+    message: "Unbounded string function; prefer bounded alternative."
+    pattern-either:
+      - pattern: strcpy(...)
+      - pattern: strcat(...)
+      - pattern: sprintf(...)
+      - pattern: gets(...)
+  - id: ss-shell-exec
+    languages: [c, cpp]
+    severity: WARNING
+    message: "Shell/process execution added; Jarvis must review scope."
+    pattern-either:
+      - pattern: system(...)
+      - pattern: popen(...)
+      - pattern: execl(...)
+      - pattern: execv(...)
+  - id: ss-hardcoded-secret-like
+    languages: [c, cpp, python, generic]
+    severity: WARNING
+    message: "Possible hardcoded secret; verify before merge."
+    patterns:
+      - pattern-regex: "(?i)(api[_-]?key|secret|password|token)\\s*=\\s*\"[^\"]{12,}\""

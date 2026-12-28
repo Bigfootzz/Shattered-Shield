@@ -1,6 +1,9 @@
 #include "game.h"
 #include "diaglog.h"
 #include "engine.h"
+#ifdef WITH_EFFEKSEER
+#include "effekseer_hook.h"
+#endif
 #include <vector>
 #include "rpg/rpg.h"
 #include "rpg/abilities.h"
@@ -233,7 +236,9 @@ namespace game
         {
             const rpg::npcdef *nd = rpg::npcat(ni);
             if(!nd) continue;
-            vec bottom(nd->x, nd->y, nd->z), top(nd->x, nd->y, nd->z + 70.0f);
+            float nx = 0, ny = 0, nz = 0, nyaw = 0; bool nmoving = false;
+            rpg::npcpos(ni, nx, ny, nz, nyaw, nmoving); // patrol live pos (Dec 16)
+            vec bottom(nx, ny, nz), top(nx, ny, nz + 70.0f);
             float dist;
             if(!linecylinderintersect(from, to, bottom, top, 7.0f, dist)) continue;
             dist *= from.dist(to);
@@ -368,6 +373,18 @@ namespace game
     // toward the mob on screen. Sets a 1s face window; the per-frame update
     // below keeps facing the target while auto-attacking. Bow shots get the
     // hold extended to 2000ms in the N_RPG_CD handler (Note 264).
+    // Face-hold length for a cast (Dec 11, .177 playtest): manual casts
+    // hold 1s (bow shots extended to 2s by the N_RPG_CD handler). An
+    // auto-attack swing holds through its swing interval (cooldown + a
+    // beat, capped) so the character does not flip back to camera-facing
+    // between swings and snap again on the next one. Selection alone
+    // never sets this; only an actual cast does.
+    static int rpg_faceholdms(int ability)
+    {
+        if(!rpg::autoattacking() || !rpg::validability(ability)) return 1000;
+        int hold = rpg::ability(ability).cooldownms + 250;
+        return hold < 1000 ? 1000 : (hold > 2250 ? 2250 : hold);
+    }
     static void rpg_facetarget(int ability)
     {
         if(!player1 || !rpg::mapactive(getclientmap())) return;
@@ -409,7 +426,7 @@ namespace game
                 }
             }
             else player1->yaw = camera1->yaw;
-            rpg_facetill = totalmillis + 1000;
+            rpg_facetill = totalmillis + rpg_faceholdms(ability);
             return;
         }
         vec delta(sel->o); delta.sub(player1->o); delta.z = 0;
@@ -417,7 +434,7 @@ namespace game
         float yaw, pitch;
         vectoyawpitch(delta, yaw, pitch);
         player1->yaw = yaw;
-        rpg_facetill = totalmillis + 1000;
+        rpg_facetill = totalmillis + rpg_faceholdms(ability);
     }
 
     // --- RPG: Magi AoE (Nov 29, additive) ---
@@ -585,8 +602,40 @@ namespace game
         int landat;
         int endat;
         int nextemit; // next zone particle emission (lastmillis)
+        int efkhandle; // Effekseer handle, Flamestrike proof (Dec 8): -1 = none.
+                       // Stored as int on purpose so this file never needs an
+                       // Effekseer type; see effekseer_play_zup/stop.
     };
     static vector<rpg_aoefx> rpg_aoefxs;
+
+    // Effekseer handles whose AoE entry ended but whose effect must play
+    // to its natural end (Flamestrike proof, Dec 8): for a one-shot burst
+    // the server sends AOELAND and AOEEND in the same tick, so stopping
+    // the handle at AOEEND kills the burst in the instant it spawns
+    // (effect frame 72). The handle is parked here with a hard fallback
+    // stop time; updateaoefx stops it the moment the manager reports it
+    // finished, or at the fallback, whichever comes first. The ground
+    // disc / AoE entry is still dropped at AOEEND — only the handle's
+    // stop is deferred. Only abilities with an efk path ever have a
+    // handle (Flamestrike 11, Arcane Nova 10).
+    struct rpg_efkparked { int handle; int stopat; };
+    static vector<rpg_efkparked> rpg_efkpending;
+
+    // Effekseer (Flamestrike proof, Dec 8): stop every live effect handle
+    // and drop the entries. Called on map change (changemapserv) and on
+    // disconnect (gamedisconnect) so a map change cannot leave an effect
+    // playing. The manager/renderer stay alive (per-process, not per-map).
+    static void rpg_clear_aoefxs()
+    {
+#ifdef WITH_EFFEKSEER
+        loopv(rpg_aoefxs) if(rpg_aoefxs[i].efkhandle >= 0) effekseer_stop(rpg_aoefxs[i].efkhandle);
+        // Flamestrike proof (Dec 8): also stop parked handles — a map
+        // change mid-burst must not leave fire drawing on the new map.
+        loopv(rpg_efkpending) effekseer_stop(rpg_efkpending[i].handle);
+        rpg_efkpending.setsize(0);
+#endif
+        rpg_aoefxs.setsize(0);
+    }
 
     // AoE visual theme per ability (Nov 29): arcane violet, fire orange,
     // ice pale blue. The texture is the circle PNG built for the theme.
@@ -683,6 +732,7 @@ namespace game
     }
     static void rpg_drawaodisc(const vec &center, float radius, const vec &col, const char *texname, uchar alpha, float pulsehz)
     {
+        radius *= 0.8f; // Ed, Dec 11: rings 20% smaller than damage radius
         Texture *tex = textureload(texname, 0, true, false);
         if(!tex) return;
         // Ring grid: centre + 5 rings x 32 segments, each vertex at the
@@ -854,6 +904,23 @@ namespace game
     // in 3D, not just as paint on the ground; zone light radius 160.
     static void updateaoefx()
     {
+#ifdef WITH_EFFEKSEER
+        // Flamestrike proof (Dec 8): stop parked Effekseer handles once
+        // the effect has played to its natural end, or at the fallback
+        // time. The manager garbage-collects finished instances, so
+        // Exists goes false at natural end; the fallback covers a handle
+        // that never reports finished. Runs before the empty check: a
+        // parked handle can outlive its AoE entry.
+        loopvrev(rpg_efkpending)
+        {
+            rpg_efkparked &pend = rpg_efkpending[i];
+            if(!effekseer_is_playing(pend.handle) || lastmillis > pend.stopat)
+            {
+                effekseer_stop(pend.handle);
+                rpg_efkpending.remove(i);
+            }
+        }
+#endif
         if(rpg_aoefxs.empty()) return;
         loopvrev(rpg_aoefxs)
         {
@@ -894,6 +961,10 @@ namespace game
     bool rpg_radariconclick(float vx, float vy); // fps.cpp: v0.1.25 radar buttons
     bool rpg_hotbarclick(float vx, float vy); // fps.cpp: v0.1.42 action bar slots
     bool rpg_questcollapseclick(float vx, float vy); // fps.cpp: quest tracker collapse button (ported from .43)
+    bool rpg_partyclick(float vx, float vy); // fps.cpp: party invite Accept/Decline buttons
+    bool rpg_partyframeclick(float vx, float vy); // fps.cpp: right-click party frame -> player menu
+    bool rpg_targeticonclick(float vx, float vy); // fps.cpp: target-frame group icon -> player menu
+    void rpg_playermenuopen(const char *name, float vx, float vy); // fps.cpp: right-click player menu
     static bool rpg_isdlgo(); // defined below (dialogue-open gate, mirrors the key binds)
     int rpg_hotbarslotat(float vx, float vy); // fps.cpp: hotbar slot at virtual coords, or -1
     static int rpg_npchover(int npci); // defined below (quest ! / ? hover state, for click-to-talk)
@@ -952,10 +1023,27 @@ namespace game
         // during dialogue is harmless, and in practice the dialogue
         // GUI owns the mouse while open.
         if(button == 0 && rpg_questcollapseclick(cx*hudvirtualheight(h)/h, cy*hudvirtualheight(h)/h)) return;
+        // Party invite prompt Accept/Decline (Dec 16): left clicks only.
+        if(button == 0 && rpg_partyclick(cx*hudvirtualheight(h)/h, cy*hudvirtualheight(h)/h)) return;
+        // Target-frame group icon (Dec 16): left click opens the
+        // Whisper / Group Invite / Clan Invite menu for the target.
+        if(button == 0 && rpg_targeticonclick(cx*hudvirtualheight(h)/h, cy*hudvirtualheight(h)/h)) return;
+        // Right-click a party frame: player menu (WoW portrait menu).
+        if(button == 1 && rpg_partyframeclick(cx*hudvirtualheight(h)/h, cy*hudvirtualheight(h)/h)) return;
         rpgpickresult pk = rpg_pick(cx, cy, w, h);
         if(button == 1)
         {
-                if(pk.kind == 2 && pk.mon)
+            // Right-click a friendly player in the world: select +
+            // player menu instead of auto-attack (world PvP is off;
+            // battleground enemies keep the attack path below).
+            if(pk.kind == 2 && pk.mon && pk.mon->ai.type == ai::AI_TYPE_NONE && pk.mon != player1 &&
+               !(m_ctf || m_koth || m_tff))
+            {
+                rpg::selecttarget(pk.mon->clientnum);
+                rpg::setautoattack(false);
+                rpg_playermenuopen(pk.mon->name, cx*hudvirtualheight(h)/h, cy*hudvirtualheight(h)/h);
+            }
+            else if(pk.kind == 2 && pk.mon)
             {
                 // v0.1.146: right-click engages only within the AUTO-ATTACK
                 // ability's range (the class's slot-1 filler: Quick Shot
@@ -996,7 +1084,9 @@ namespace game
                 // above. Any other NPC just selects, as before.
                 if(nd && (rpg_npchover(pk.npci) == rpg::RPG_HOVER_QUEST || rpg_npchover(pk.npci) == rpg::RPG_HOVER_TURNIN))
                 {
-                    vec delta(nd->x - player1->o.x, nd->y - player1->o.y, 0);
+                    float nx = 0, ny = 0, nz = 0, nyaw = 0; bool nmoving = false;
+                    rpg::npcpos(pk.npci, nx, ny, nz, nyaw, nmoving);
+                    vec delta(nx - player1->o.x, ny - player1->o.y, 0);
                     if(delta.magnitude() <= 16.0f) addmsg(N_RPG_TALK, "ri", pk.npci);
                 }
                 conoutf("rpg: selected '%s'", nd ? nd->name : "npc");
@@ -1046,7 +1136,9 @@ namespace game
             {
                 const rpg::npcdef *nd = rpg::npcat(i);
                 if(!nd) continue;
-                float d = vec(nd->x, nd->y, nd->z).dist(player1->o);
+                float nx = 0, ny = 0, nz = 0, nyaw = 0; bool nmoving = false;
+                rpg::npcpos(i, nx, ny, nz, nyaw, nmoving);
+                float d = vec(nx, ny, nz).dist(player1->o);
                 if(d <= RPG_TABCYCLE_RANGE) { rpg_tabcand c = { true, i, -1, d }; cands.add(c); }
             }
         }
@@ -1136,6 +1228,12 @@ namespace game
     static float rpg_campitch = 0.0f; // deg, 0 = level follow view
     #define RPG_CAM_PITCH_MIN -60.0f // looking down: camera high above, not top-down
     #define RPG_CAM_PITCH_MAX 35.0f  // looking up: camera low, not under the floor
+    // Camera Following Style (Ed, Dec 7, Note 5): how the follow camera
+    // recentres behind the player. 0 = Never, 1 = Only when moving
+    // (default, the WoW default), 2 = Always. Persistent VARP so it
+    // survives restarts and is settable from the console and the
+    // Settings panel (data/lua/ui/settings_frame.lua).
+    VARP(rpg_camfollow, 0, 1, 2);
     bool rpg_rmbsteering() { return rpg_rmbdrag; } // fps.cpp hides the cursor while steering
     static void rpg_rmbpress()
     {
@@ -1307,8 +1405,13 @@ namespace game
     // mapactive gate so turning/steering can be exercised on stock maps when
     // the RPG maps won't load in the harness environment.
     ICOMMAND(rpgteststrafe, "i", (int *v), { if(player1) player1->strafe = *v; });
+    ICOMMAND(rpgtestmove, "i", (int *v), { if(player1) player1->move = *v; });
     // TEST-ONLY (harness): place the player at an exact position (radar proofs).
     ICOMMAND(rpgtestteleport, "fff", (float *x, float *y, float *z), { if(player1) { player1->o = vec(*x, *y, *z); player1->resetinterp(); player1->vel = vec(0, 0, 0); } });
+    ICOMMAND(rpgtestlook, "ff", (float *yaw, float *pitch), { if(player1) { player1->yaw = *yaw; player1->pitch = *pitch; } });
+    static void rpg_testnpcpos(int *i) { float x = 0, y = 0, z = 0, yaw = 0; bool moving = false; rpg::npcpos(*i, x, y, z, yaw, moving); const rpg::npcdef *nd = rpg::npcat(*i); conoutf("rpgtestnpcpos: %d %s %.1f %.1f %.1f yaw %.1f moving %d", *i, nd ? nd->id : "?", x, y, z, yaw, moving ? 1 : 0); }
+    ICOMMAND(rpgtestnpcpos, "i", (int *i), rpg_testnpcpos(i));
+    ICOMMAND(rpgtesttalk, "i", (int *i), addmsg(N_RPG_TALK, "ri", *i));
     // TEST-ONLY: set the RPG monster target by clientnum (headless
     // harness cannot click). Same style as rpgtestteleport/rpgtestgod.
     ICOMMAND(rpgtesttarget, "i", (int *cn), { rpg::selecttarget(*cn); conoutf("rpgtesttarget: %d", *cn); });
@@ -1328,6 +1431,14 @@ namespace game
         loopv(clients)
         {
             fpsent *d = clients[i];
+            if(d && d != player1 && d->ai.type == ai::AI_TYPE_BOT)
+                { ai::bot::BotAiInfo *bai = d->ai.local ? ai::bot::getBotState(d) : NULL;
+                  fprintf(fp, "bot cn=%d name=%s team=%s hp=%d state=%d o=%.0f,%.0f,%.0f yaw=%.0f lastnode=%d aistate=%d targ=%d route=%d spot=%.0f,%.0f\n",
+                    d->clientnum, d->name, d->team, d->health, (int)d->state, d->o.x, d->o.y, d->o.z, d->yaw, d->lastnode,
+                    bai && !bai->state.empty() ? bai->state.last().type : -1,
+                    bai && !bai->state.empty() ? bai->state.last().target : -1,
+                    bai ? bai->route.length() : -1,
+                    bai ? bai->spot.x : -1, bai ? bai->spot.y : -1); }
             if(!d || d == player1 || d->ai.type != ai::AI_TYPE_MONSTER) continue;
             int best = -1; float bestd = 1e18f;
             loopj(rpg::spawnpointcount())
@@ -1512,16 +1623,50 @@ namespace game
     ICOMMAND(rpg_dlg_resp_line, "ii", (int *i, int *j),
         result(*i >= 0 && *i < rpg_dlg_nresp && *j >= 0 && *j < (int)rpg_dlg_resp_lines[*i].size() ? rpg_dlg_resp_lines[*i][*j].c_str() : ""));
     ICOMMAND(rpgdlgo, "", (), intret(rpg_dlg_open ? 1 : 0)); // 1 while the dialogue panel is open
+    int rpg_talkingnpc() { return rpg_dlg_open ? rpg_dlg_npcidx : -1; } // Dec 16: talking anim while dialogue open
     static bool rpg_isdlgo() { return rpg_dlg_open; } // v0.1.42: click-path dialogue gate
     ICOMMAND(rpgrespond, "i", (int *i), { if(!require_hardware_event("rpgrespond")) return; if(rpg_dlg_open && *i >= 0 && *i < rpg_dlg_nresp) addmsg(N_RPG_RESPOND, "ri", *i); });
     // v0.1.8: close dialogue from the X button (sends a -1 response to end)
     ICOMMAND(rpg_closerdlg, "", (), { if(rpg_dlg_open) { addmsg(N_RPG_RESPOND, "ri", -1); rpg_dlg_open = false; cleargui(1); } });
     // J-key quest log: a derived view (no new table). rpgjournal rebuilds the
     // lines from the client quest caches and opens the panel.
-    ICOMMAND(rpgjournal, "", (), { rpg::rpg_buildjournal(); showgui("rpgjournal"); });
+    ICOMMAND(rpgjournal, "", (), { addmsg(N_RPG_INVL, "r"); rpg::rpg_buildjournal(); showgui("rpgjournal"); });
+    // Dec 11 Lua journal: same sync request + rebuild as rpgjournal,
+    // without opening the CubeScript panel (lua_ui_frame_journal is
+    // the entry point; the newgui definition stays intact).
+    ICOMMAND(rpgjournalreq, "", (), { addmsg(N_RPG_INVL, "r"); rpg::rpg_buildjournal(); });
+    ICOMMAND(rpg_journal_rows, "", (), intret(rpg::rpg_journal_rows()));
+    // field: 0 qid, 1 pool, 2 stage, 3 have, 4 need
+    ICOMMAND(rpg_journal_row_int, "ii", (int *i, int *f),
+        { const rpg::journalrow *r = rpg::rpg_journal_row(*i);
+          int v = -1;
+          if(r) switch(*f) { case 0: v = r->qid; break; case 1: v = r->pool; break;
+              case 2: v = r->stage; break; case 3: v = r->have; break; case 4: v = r->need; break; }
+          intret(v); });
+    // field: 0 name, 1 giver, 2 detail
+    ICOMMAND(rpg_journal_row_str, "ii", (int *i, int *f),
+        { const rpg::journalrow *r = rpg::rpg_journal_row(*i);
+          result(!r ? "" : *f == 0 ? r->name : *f == 1 ? r->giver : r->detail); });
+    // TEST-ONLY: seed the client quest cache (the setclientquest path
+    // N_RPG_QUEST uses) so the Lua journal can be proofed headless.
+    ICOMMAND(rpgtestquest, "iiiii", (int *qid, int *st, int *have, int *need, int *pool),
+        { rpg::setclientquest(*qid, *st, *have, *need, *pool);
+          conoutf("rpgtestquest: qid %d stage %d pool %d", *qid, *st, *pool); });
     ICOMMAND(rpg_journal_lines, "", (), intret(rpg::rpg_journal_lines()));
     ICOMMAND(rpg_journal_line, "i", (int *i),
         { char b[256]; rpg::rpg_journal_line(*i, b, sizeof(b)); result(b); });
+    // Quest pools + abandon (Dec 11): pool is server-derived and
+    // cached from N_RPG_QUEST (0 none, 1 available, 2 active,
+    // 3 completed) for ! markers / quest board later. Abandon is a
+    // journal button click (user action, rpgsocialcmd precedent: no
+    // hardware gate); the server validates and re-syncs.
+    ICOMMAND(rpgquestpool, "i", (int *qid), intret(rpg::clientquestpool(*qid)));
+    ICOMMAND(rpgquestabandon, "i", (int *qid), { addmsg(N_RPG_QABANDON, "ri", *qid); });
+    ICOMMAND(rpg_journal_active, "", (), intret(rpg::rpg_journal_active()));
+    ICOMMAND(rpg_journal_active_qid, "i", (int *i), intret(rpg::rpg_journal_active_qid(*i)));
+    ICOMMAND(rpg_journal_active_name, "i", (int *i),
+        { const rpg::questdef *qd = rpg::questdefbyid(rpg::rpg_journal_active_qid(*i));
+          result(qd ? qd->name : ""); });
     // --- social window v1 (.148, Nov 25) ---
     // Open: request fresh data for every tab, then show the GUI. Buttons
     // call rpgsocialcmd, a raw N_TEXT slash send with no chat throttle or
@@ -1535,6 +1680,43 @@ namespace game
         showgui("rpgsocial");
     });
     ICOMMAND(rpgsocialreq, "is", (int *kind, char *arg), { addmsg(N_RPG_SOCREQ, "ris", *kind, arg ? arg : ""); });
+    // --- GM support Phase 1 (protocol 282, Dec 12) ---
+    // Support icon -> rpgsupport window: question/bug ticket chat.
+    // Lines are display-only text from the server (bot or Ed relay);
+    // nothing arriving here can execute script or gameplay actions.
+    static vector<char *> rpg_gm_lines;
+    static int rpg_gm_ticket = 0;
+    static void rpg_gm_addline(const char *who, const char *text)
+    {
+        // wrap at 40 chars on word boundaries for the support panel (Dec 12: 48 ran off at Ed res)
+        char buf[2048]; formatstring(buf)("%s: %s", who, text ? text : "");
+        char *cur = buf;
+        while(*cur)
+        {
+            int len = (int)strlen(cur);
+            if(len <= 40) { rpg_gm_lines.add(newstring(cur)); break; }
+            int cut = 40; while(cut > 16 && cur[cut] != ' ') cut--;
+            if(cur[cut] != ' ') cut = 40;
+            char save = cur[cut]; cur[cut] = '\0';
+            rpg_gm_lines.add(newstring(cur));
+            cur[cut] = save; cur += cut; while(*cur == ' ') cur++;
+        }
+        while(rpg_gm_lines.length() > 40) delete[] rpg_gm_lines.remove(0);
+    }
+    ICOMMAND(rpgsupport, "", (), { showgui("rpgsupport"); });
+    ICOMMAND(rpgsupport_send, "is", (int *kind, char *text), {
+        if(!text || !text[0]) return;
+        if(*kind != 2) rpg_gm_addline("You", text); // close: no echo line
+        addmsg(N_RPG_GM, "riis", *kind, rpg_gm_ticket, text);
+        if(*kind == 2) rpg_gm_ticket = 0;
+    });
+    ICOMMAND(rpgsupport_lines, "", (), intret(rpg_gm_lines.length()));
+    ICOMMAND(rpgsupport_line, "i", (int *i),
+        { result(*i >= 0 && *i < rpg_gm_lines.length() ? rpg_gm_lines[*i] : ""); });
+    ICOMMAND(rpgsupport_ticket, "", (), intret(rpg_gm_ticket));
+    // TEST-ONLY: seed support lines for headless screenshot proof.
+    ICOMMAND(rpgtestgm, "is", (int *ticket, char *text),
+        { rpg_gm_ticket = *ticket; rpg_gm_addline("GM Jarvis", text); });
     ICOMMAND(rpgsocialcmd, "C", (char *s), {
         if(!s || !s[0] || s[0] != '/') { conoutf("rpgsocialcmd: expected a /command"); return; }
         addmsg(N_TEXT, "rcs", player1, s);
@@ -1547,7 +1729,11 @@ namespace game
     ICOMMAND(rpgsocial_setsel, "i", (int *v), { rpg::rpg_social_setsel(*v); });
     ICOMMAND(rpgsocial_setranksel, "i", (int *v), { rpg::rpg_social_setrank_sel(*v); });
     // GUI state accessors (called as functions from rpg.cfg).
-    ICOMMAND(rpgsocial_inclan, "", (), { int id; int rank; string n; string t; intret(rpg::getclientclan(id, rank, n, t) ? 1 : 0); });
+    ICOMMAND(rpgsocial_inclan, "", (), { intret(rpg::rpg_social_inclan() ? 1 : 0); });
+    // Clan-create result push (SOC_CLANRESULT): message + ok flag for
+    // the clan window's visible result line.
+    ICOMMAND(rpgsocial_clanresult, "", (), { char b[256]; rpg::rpg_social_clanresult(b, sizeof(b), NULL); result(b); });
+    ICOMMAND(rpgsocial_clanresultok, "", (), { int ok = 0; rpg::rpg_social_clanresult(NULL, 0, &ok); intret(ok); });
     ICOMMAND(rpgsocial_tab, "", (), { intret(rpg::rpg_social_tab()); });
     ICOMMAND(rpgsocial_mode, "", (), { intret(rpg::rpg_social_mode()); });
     ICOMMAND(rpgsocial_showoff, "", (), { intret(rpg::rpg_social_showoff() ? 1 : 0); });
@@ -1838,8 +2024,7 @@ namespace game
         bool handled = rpg_chatslash(s);
         if(!handled)
         {
-            conoutf(CON_CHAT, "%s:\f0 %s", colorname(player1), s);
-            addmsg(N_TEXT, "rcs", player1, s);
+            addmsg(N_RPG_CHAT, "riss", CHAT_MSG_SAY, "", s); // typed, server copy echoes
         }
         conoutf("rpgtestchatsend: [%s] handled=%d tab %d -> %d (parser probe: no hardware gate, no throttle)", s, handled ? 1 : 0, tabbefore, rpg_chattabval());
     });
@@ -1875,7 +2060,14 @@ namespace game
             case 3: putint(p, N_RPG_WHISPER); putint(p, scn); sendstring("harness whisper probe", p); putint(p, 0); tab = RPG_CHAT_WHISPER; break;
             case 4: putint(p, N_RPG_WHISPER); putint(p, scn); sendstring("harness whisper-inform probe", p); putint(p, 1); tab = RPG_CHAT_WHISPER; break;
             case 5: putint(p, N_RPG_QMSG); sendstring("harness system probe", p); tab = RPG_CHAT_SYSTEM; break;
-            default: conoutf("rpgtestchatrecv: unknown kind %d (0..5)", *kind); return;
+            // Chat Phase B typed kinds 6..10: SAY/GUILD/WHISPER/INFORM/SYSTEM
+            case 6: putint(p, N_RPG_CHAT); putint(p, CHAT_MSG_SAY); putint(p, scn); sendstring("", p); sendstring("harness typed world probe", p); putint(p, 0); tab = RPG_CHAT_WORLD; break;
+            case 7: putint(p, N_RPG_CHAT); putint(p, CHAT_MSG_GUILD); putint(p, scn); sendstring("TAG", p); sendstring("harness typed clan probe", p); putint(p, 0); tab = RPG_CHAT_CLAN; break;
+            case 8: putint(p, N_RPG_CHAT); putint(p, CHAT_MSG_WHISPER); putint(p, scn); sendstring("", p); sendstring("harness typed whisper probe", p); putint(p, 0); tab = RPG_CHAT_WHISPER; break;
+            case 9: putint(p, N_RPG_CHAT); putint(p, CHAT_MSG_WHISPER_INFORM); putint(p, scn); sendstring("", p); sendstring("harness typed whisper-inform probe", p); putint(p, 1); tab = RPG_CHAT_WHISPER; break;
+            case 10: putint(p, N_RPG_CHAT); putint(p, CHAT_MSG_SYSTEM); putint(p, -1); sendstring("", p); sendstring("harness typed system probe", p); putint(p, 0); tab = RPG_CHAT_SYSTEM; break;
+            case 11: putint(p, N_RPG_CHAT); putint(p, CHAT_MSG_PARTY); putint(p, scn); sendstring("", p); sendstring("harness typed party probe", p); putint(p, 0); tab = RPG_CHAT_PARTY; break;
+            default: conoutf("rpgtestchatrecv: unknown kind %d (0..11)", *kind); return;
         }
         ucharbuf q(buf, p.length());
         parsemessages(-1, NULL, q);
@@ -1996,13 +2188,16 @@ namespace game
         if(player1->state == CS_ALIVE)
         {
             const rpg::npcdef *anchor = NULL;
+            int anchoridx = -1;
             bool closedlg = false, closevendor = false;
-            if(rpg_dlg_open && rpg_dlg_npcidx >= 0 && guishowing("rpgdialog")) { anchor = rpg::npcat(rpg_dlg_npcidx); closedlg = anchor != NULL; }
-            else if(guishowing("rpgvendor_pvp")) { anchor = rpg::npcat(rpg::npcindexbyid("blasque")); closevendor = anchor != NULL; }
-            else if(guishowing("rpgvendor")) { anchor = rpg::npcat(rpg::npcindexbyid("glimmer")); closevendor = anchor != NULL; }
+            if(rpg_dlg_open && rpg_dlg_npcidx >= 0 && guishowing("rpgdialog")) { anchoridx = rpg_dlg_npcidx; anchor = rpg::npcat(anchoridx); closedlg = anchor != NULL; }
+            else if(guishowing("rpgvendor_pvp")) { anchoridx = rpg::npcindexbyid("blasque"); anchor = rpg::npcat(anchoridx); closevendor = anchor != NULL; }
+            else if(guishowing("rpgvendor")) { anchoridx = rpg::npcindexbyid("glimmer"); anchor = rpg::npcat(anchoridx); closevendor = anchor != NULL; }
             if(anchor)
             {
-                float dx = player1->o.x - anchor->x, dy = player1->o.y - anchor->y;
+                float ax = anchor->x, ay = anchor->y, az = anchor->z, ayaw = anchor->yaw; bool amoving = false;
+                rpg::npcpos(anchoridx, ax, ay, az, ayaw, amoving); // patrol live pos (Dec 16)
+                float dx = player1->o.x - ax, dy = player1->o.y - ay;
                 if(dx*dx + dy*dy > 16.0f*16.0f)
                 {
                     if(closedlg) { addmsg(N_RPG_RESPOND, "ri", -1); rpg_dlg_open = false; rpg_dlg_npcidx = -1; cleargui(1); }
@@ -2127,63 +2322,91 @@ namespace game
         }
         camera1->pitch = rpg_campitch; // follow-cam elevation, applied every frame (see rpg_campitch note)
 
-        // Follow-camera facing (user design, Oct 19; Note 165 fix, Nov 18):
-        // the character faces the camera's forward direction; while a target
-        // is selected it faces the target instead, so strikes visibly play
-        // out toward the mob on screen. The old gate (auto-attack, or 1s
-        // after a manual cast) left the Ranger facing sideways between
-        // attacks whenever auto-attack was off, because the selection alone
-        // did not count as fighting. A selected target IS the fight, so
-        // face it whenever sel is set; deselect (or the target dying)
-        // returns the character to camera-facing.
+        // Follow-camera facing (user design, Oct 19; reworked Dec 11,
+        // .177 playtest): the character faces the camera's forward
+        // direction (movement heading). SELECTION ALONE NEVER ROTATES
+        // THE CHARACTER OR CAMERA: the old code steered player1->yaw to
+        // the selected target every frame ("a selected target IS the
+        // fight"), so merely selecting a mob locked facing onto it and
+        // the camera felt wrong while moving. Target facing now happens
+        // only inside the cast face-hold window (rpg_facetill, set by
+        // rpg_facetarget/rpg_facepoint at the moment of an actual cast
+        // or auto-attack swing) and only while standing still: moving
+        // (or A/D turning) hands facing back to the movement/camera
+        // heading immediately, even mid-hold, so the player can always
+        // run away from a selected mob facing where they are going.
+        bool rpg_targetdriven = false;
         {
-            fpsent *facesel = sel;
-            // Nov 18 (.140, Notes 218/219): A/D turning BREAKS the
-            // target lock. The old code steered the CHARACTER to the
-            // target every frame even while the player held A/D, so
-            // the character snapped back to the target and the player
-            // felt stuck locked (turning turned the camera, but the
-            // character would not stay turned). While A/D is held the
-            // character follows the camera instead, so the player can
-            // turn away and disengage; releasing A/D re-engages the
-            // lock and the character steers back to the target.
-            if(facesel && !turndir)
+            float hspeed = sqrtf(player1->vel.x*player1->vel.x + player1->vel.y*player1->vel.y);
+            bool moving = hspeed > 1.0f || player1->move != 0;
+            if(sel && !turndir && !moving && totalmillis < rpg_facetill)
             {
-                vec delta(facesel->o); delta.sub(player1->o); delta.z = 0;
+                vec delta(sel->o); delta.sub(player1->o); delta.z = 0;
                 if(delta.magnitude() > 0.01f)
                 {
                     float fyaw, fpitch;
                     vectoyawpitch(delta, fyaw, fpitch);
                     player1->yaw = rpg_steeryaw(player1->yaw, fyaw, rpg_faceturn * (curtime/1000.0f));
-                    // Combat camera (Nov 18): keep the camera behind the
-                    // player while a target is selected. The player turns
-                    // to face the target, but the camera yaw does not move
-                    // on its own, so without this the camera ends up beside
-                    // (or in front of) the player once the player has
-                    // turned. Steering the camera yaw to the same target
-                    // yaw, at the same rate, swings it around behind the
-                    // player so the fight plays out over the shoulder.
-                    // Nov 18 (.139, Note 202): A/D turning BREAKS the lock.
-                    // The old code steered the camera back to the target
-                    // every frame, so A/D could not look away — the steer
-                    // fought the turn and the player felt stuck on the
-                    // target. While the player holds A/D (turndir != 0),
-                    // skip the pull-back; the camera follows the turn.
-                    // Releasing A/D lets the lock re-engage.
-                    if(!turndir)
-                    {
-                        camera1->yaw = rpg_steeryaw(camera1->yaw, fyaw, rpg_faceturn * (curtime/1000.0f));
-                        while(camera1->yaw < 0.0f) camera1->yaw += 360.0f;
-                        while(camera1->yaw >= 360.0f) camera1->yaw -= 360.0f;
-                    }
+                    rpg_targetdriven = true;
+                    // Camera (Dec 7, Note 5): targeting is SELECTION-ONLY.
+                    // The camera is never steered to the target; it
+                    // follows the PLAYER per rpg_camfollow below.
                 }
             }
-            // Nov 18 (.142, Note 238): rpg_facetill is the 1s face hold
-            // set by rpg_facetarget() on every cast. It was write-only
-            // (never read), so this steer undid the cast facing on the
-            // next frame. While the hold is live, skip the camera-yaw
-            // steer and keep the facing the cast set (nearest mob).
-            else if(totalmillis >= rpg_facetill) player1->yaw = rpg_steeryaw(player1->yaw, camera1->yaw, rpg_faceturn * (curtime/1000.0f));
+            if(!rpg_targetdriven)
+                player1->yaw = rpg_steeryaw(player1->yaw, camera1->yaw, rpg_faceturn * (curtime/1000.0f));
+        }
+
+        // Camera Following Style (Ed, Dec 7, Note 5; WoW cameraSmoothStyle):
+        // the camera follows the PLAYER, never the target. It eases toward
+        // the character's facing at the combat turn rate, gated by
+        // rpg_camfollow: 0 Never (no recentring, the camera stays exactly
+        // where the player left it until they move it with the mouse or
+        // A/D), 1 Only when moving (default, the WoW default: recentre
+        // only while the player is actually moving, by horizontal
+        // velocity, so falling or jumping does not count), 2 Always
+        // (recentre whenever the camera is off the character's facing).
+        // Standing still and turning to face a target never moves the
+        // camera, so a target running around the player can no longer
+        // spin the view. A/D turning always wins: while A/D is held the
+        // player is deliberately turning the camera, so the recentring
+        // is skipped (it would otherwise fight the turn). Mouse-look
+        // needs no guard: it writes camera1->yaw and player->yaw together,
+        // so the two are already aligned after a mouse move.
+        // Dec 7, Note 7: the .170 fix was incomplete — the camera STILL
+        // followed the target until engage, then stopped. The direct
+        // steer is gone, but the recentring below followed the target
+        // INDIRECTLY: while a target is selected the character faces
+        // the target (the face-target steer above), so easing the camera
+        // toward the character's facing eased it toward the target. With
+        // the default Only-when-moving it ran while Ed walked up to the
+        // mob and stopped the moment he planted his feet to attack —
+        // exactly the reported "follows until engage, then stops".
+        // So the recentring is skipped only while the character's
+        // facing is actually target-driven (rpg_targetdriven: inside a
+        // cast face-hold, standing still). Dec 11 (.177 playtest):
+        // selection alone no longer drives facing, so a selected target
+        // must not block recentring either — the old !sel gate left the
+        // camera un-recentred for as long as a mob stayed selected,
+        // which read as the camera behaving weirdly around a selection.
+        // The camera recentres behind the player per rpg_camfollow
+        // whenever facing is the player's own; targeting is truly
+        // selection-only and the camera never follows the target
+        // before engage, during, or after.
+        if(rpg_camfollow > 0 && !turndir && !rpg_targetdriven && player1->state == CS_ALIVE)
+        {
+            bool recentre = rpg_camfollow == 2;
+            if(!recentre && rpg_camfollow == 1)
+            {
+                float hspeed = sqrtf(player1->vel.x*player1->vel.x + player1->vel.y*player1->vel.y);
+                recentre = hspeed > 1.0f;
+            }
+            if(recentre)
+            {
+                camera1->yaw = rpg_steeryaw(camera1->yaw, player1->yaw, rpg_faceturn * (curtime/1000.0f));
+                while(camera1->yaw < 0.0f) camera1->yaw += 360.0f;
+                while(camera1->yaw >= 360.0f) camera1->yaw -= 360.0f;
+            }
         }
 
         // Zone music (Nov 18): switch the music when the player crosses
@@ -2270,7 +2493,13 @@ namespace game
         if(hovChanged) { conoutf("rpg: frame: targeting done"); fflush(stdout); }
     }
     ICOMMAND(rpginventory, "", (), { addmsg(N_RPG_INVL, "r"); showgui("rpginv"); });
+    // Dec 11 Lua inventory: the sync half of rpginventory, no panel
+    // (rpgjournalreq precedent). The Lua panel opens itself.
+    ICOMMAND(rpginvreq, "", (), { addmsg(N_RPG_INVL, "r"); });
     ICOMMAND(rpgcharacter, "", (), { addmsg(N_RPG_INVL, "r"); showgui("rpgchar"); });
+    // Dec 11 Lua character sheet: the sync half of rpgcharacter, no
+    // panel (rpgjournalreq/rpginvreq precedent). Lua opens itself.
+    ICOMMAND(rpgcharreq, "", (), { addmsg(N_RPG_INVL, "r"); });
     // v0.1.23 vendor: buy/sell (server validates gold + ownership).
     ICOMMAND(rpgbuy, "s", (char *itemid), { if(!require_hardware_event("rpgbuy")) return; addmsg(N_RPG_BUY, "rs", itemid); });
     ICOMMAND(rpgsell, "s", (char *itemid), { if(!require_hardware_event("rpgsell")) return; addmsg(N_RPG_SELL, "rs", itemid); });
@@ -2639,8 +2868,11 @@ namespace game
     static string rpg_craftresult;
     static int rpg_craftresultok = 0;
     static bool rpg_craftresultset = false;
-    ICOMMAND(rpgcraftopen, "", (), { addmsg(N_RPG_INVL, "r"); addmsg(N_RPG_CRAFTL, "r"); showgui("rpgcraft"); });
-    ICOMMAND(rpgcraft, "", (), { addmsg(N_RPG_INVL, "r"); addmsg(N_RPG_CRAFTL, "r"); showgui("rpgcraft"); });
+    // Dec 11: Lua crafting panel replaces the entry point; the
+    // CubeScript newgui rpgcraft definition stays intact. Sync
+    // requests unchanged, then lua_ui_frame_craft opens the panel.
+    ICOMMAND(rpgcraftopen, "", (), { addmsg(N_RPG_INVL, "r"); addmsg(N_RPG_CRAFTL, "r"); execute("lua_ui_frame_craft"); });
+    ICOMMAND(rpgcraft, "", (), { addmsg(N_RPG_INVL, "r"); addmsg(N_RPG_CRAFTL, "r"); execute("lua_ui_frame_craft"); });
     ICOMMAND(rpgcraftadd, "i", (int *i), {
         if(!require_hardware_event("rpgcraftadd")) return;
         rpg_refreshcl();
@@ -2690,7 +2922,7 @@ namespace game
     {
         rpg_craftresult[0] = '\0'; rpg_craftresultok = 0; rpg_craftresultset = false;
         addmsg(N_RPG_CRAFT, "rss", rpg_craftslot[0], rpg_craftslot[1]);
-        showgui("rpgcraft");
+        execute("lua_ui_frame_craft"); // Dec 11: re-show lands on the Lua panel, stay-open rule kept
     }
     ICOMMAND(rpgcraftsend, "", (), {
         if(!require_hardware_event("rpgcraftsend")) return;
@@ -2762,7 +2994,7 @@ namespace game
     {
         copystring(rpg_craftresult, why, sizeof(string));
         rpg_craftresultok = 0; rpg_craftresultset = true;
-        showgui("rpgcraft");
+        execute("lua_ui_frame_craft"); // Dec 11: refuse re-show lands on the Lua panel
         return false;
     }
     // Fill both slots from recipe i and send. False = refused locally
@@ -2811,9 +3043,24 @@ namespace game
         static string p;
         if(id >= 0 && rpg_cleq[id] >= 0)
         {
-            const char *iid = rpg::item(rpg_cleq[id]).id;
-            const char *base = strchr(iid, '_');
-            formatstring(p)("packages/ui/rpg/icons/cell_%s.png", base ? base + 1 : iid);
+            // Same dead-path fallback as rpgcell (Note 93): the old
+            // first-underscore suffix returned cell_magi_book.png for
+            // pvp_magi_book, which does not exist, so the Lua sheet
+            // skipped the whole off-hand cell and Shoulder shifted
+            // into its place. Full id, last-underscore suffix, item
+            // icon, empty slot -- never a dead path.
+            const rpg::itemdef &it = rpg::item(rpg_cleq[id]);
+            formatstring(p)("packages/ui/rpg/icons/cell_%s.png", it.id);
+            if(!findfile(p, "e") && !fileexists(p, "r"))
+            {
+                const char *base = strrchr(it.id, '_');
+                if(base) formatstring(p)("packages/ui/rpg/icons/cell_%s.png", base + 1);
+                if(!base || (!findfile(p, "e") && !fileexists(p, "r")))
+                {
+                    if(it.icon && it.icon[0] && (findfile(it.icon, "e") || fileexists(it.icon, "r"))) copystring(p, it.icon);
+                    else copystring(p, "packages/ui/rpg/slots/slot.png");
+                }
+            }
             result(p);
         }
         else result("packages/ui/rpg/slots/slot.png");
@@ -2896,6 +3143,26 @@ namespace game
         rpg_refreshcl(); int id = rpg::slotid(s);
         intret(id >= 0 && rpg_cleq[id] >= 0 ? rpg::item(rpg_cleq[id]).armor : 0);
     });
+    // Local player's class for shop/spell display (Dec 18 2026):
+    // rpg::classforname reads the LOCAL DB, which may have no row (or
+    // an empty/unrecognized archetype) for a character created on
+    // another install, so the class-filtered shops showed nothing.
+    // Fall back to the selected model's dir (playermodeldir<playermodel>
+    // alias, the same source the character screen uses) first token
+    // via the shared render.cpp derivation. Display only: the server
+    // buy/equip gates are unchanged and still fail closed.
+    static void rpg_localclass(char *arch, int max)
+    {
+        if(!arch || max <= 0) return;
+        arch[0] = '\0';
+        if(!player1) return;
+        rpg::classforname(player1->name, arch, max);
+        if(arch[0]) return;
+        defformatstring(an)("playermodeldir%d", playermodel);
+        const char *dir = getalias(an);
+        const char *cls = dir ? rpg_classfrommodel(dir) : NULL;
+        if(cls) copystring(arch, cls, max);
+    }
     // --- RPG character screen (C key) WoW-style additions, read-only ---
     // rpgclass: character archetype ("Ranger"/"Warrior"/"Magi") for the
     // "Level N Class" header line and the class-filtered shop listings
@@ -2912,7 +3179,7 @@ namespace game
         else
         {
             char arch[32]; arch[0] = '\0';
-            rpg::classforname(player1->name, arch, sizeof(arch));
+            rpg_localclass(arch, sizeof(arch));
             result(arch);
         }
     });
@@ -3032,7 +3299,7 @@ namespace game
         if(player1 && *i >= 0)
         {
             char arch[32]; arch[0] = '\0';
-            rpg::classforname(player1->name, arch, sizeof(arch));
+            rpg_localclass(arch, sizeof(arch));
             if(arch[0])
             {
                 int ids[6]; int n = rpg::classabilities(arch, ids, 6);
@@ -3433,6 +3700,10 @@ namespace game
     void changemapserv(const char *name, int mode)        // forced map change from the server
     {
         diaglog("changemapserv: entry name='%s' mode=%d", name ? name : "", mode);
+        // Effekseer (Flamestrike proof, Dec 8): stop any live effect and
+        // drop the AoE entries so a map change cannot leave an effect
+        // playing.
+        rpg_clear_aoefxs();
         // Battlegrounds (v0.1.40): remember the previous map/mode for
         // the Abbott return spawn, and clear the queue display (the
         // match map load replaces it with the start countdown).
@@ -3518,9 +3789,10 @@ namespace game
         // fps-header warning, READ MAP, GAME MODE, RECORDING DEMO) is off
         // the screen. clearconsole pops only the visible conlines buffer:
         // log-file/stdout history is intact, and demo recording itself is
-        // NOT disabled. Gated on M_RPG so battleground/FPS loads keep their
-        // existing console behavior.
-        if(m_check(mode, M_RPG)) execute("clearconsole");
+        // NOT disabled. Gated on map identity (Dec 11, Ed), not mode:
+        // a wrong mode (FFA on rpg_01) used to skip the clear and leave
+        // load chatter over the spawn fade. FPS maps keep their console.
+        if(rpg::mapactive(name)) execute("clearconsole");
         // Battleground music: entering a battleground starts the battle
         // theme at once; leaving one resumes the normal playlist.
         // bgprevmode holds the mode we came from (set above, before
@@ -4005,11 +4277,22 @@ namespace game
     // gamedisconnect clears it.
     static bool rpg_intro_sent = false;
     bool rpg_introsent() { return rpg_intro_sent; }
+    // Battleground instances (Step D, Dec 8): true while a redirect is in
+    // flight. Set by the N_BG_REDIRECT handler before disconnecting, and
+    // read by the N_SERVINFO handler on the new server to re-enter with
+    // the remembered character name. Deliberately NOT cleared by
+    // gamedisconnect: the disconnect in the middle is part of the flow.
+    // It is cleared in the SERVINFO handler once the re-enter fires.
+    static bool bgredirect_pending = false;
 
     void gamedisconnect(bool cleanup)
     {
         if(remote) stopfollowing();
+        // Effekseer (Flamestrike proof, Dec 8): stop any live effect and
+        // drop the AoE entries on disconnect.
+        rpg_clear_aoefxs();
         connectionState = CONNECTION_STATE_NONE;
+        rpg_menu_disconnected(bgredirect_pending);
         remote = false;
         player1->clientnum = -1;
         sessionid = 0;
@@ -4075,21 +4358,45 @@ namespace game
     // "y" into the input by the same SDL_TEXTINPUT mechanism as "/") means a
     // "/w ..." typed after Y arrives as "y/w ..." and is NOT a command —
     // the player must delete the stray "y" first.
-    static string rpg_lastwhisperfrom; // name of the last whisper sender, for /r
+    static string rpg_lastwhisperfrom; // sticky whisper partner: last conversation (set on send AND receive), for /r and the Whisper tab
     static void rpg_sendwhisper(const char *target, const char *text) // raw send only: gate + throttle already passed by the caller
     {
-        if(!target || !target[0] || !text || !text[0]) return;
+        if(!target || !target[0]) { conoutf("rpg: Whisper to whom? Use /w <name> <message>."); return; }
+        if(!text || !text[0]) { conoutf("rpg: Usage: /w <name> <message>"); return; }
+        copystring(rpg_lastwhisperfrom, target); // sticky: sending starts/continues the conversation
         // no local echo: the server sends the inform packet back (the
         // CHAT_MSG_WHISPER_INFORM copy), so the sender's line is a real
         // server packet too. Errors come back as System-tab rpg_qmsg lines.
-        addmsg(N_RPG_WHISPER, "rss", target, text);
+        addmsg(N_RPG_CHAT, "riss", CHAT_MSG_WHISPER, target, text);
     }
-    static void rpg_sendclan(const char *text) // raw send + local echo: gate + throttle already passed by the caller
+    static void rpg_sendclan(const char *text) // raw send only: server inform copy echoes on confirm (Dec 11, mirror whisper)
     {
         if(!text || !text[0]) return;
-        conoutf(CON_TEAMCHAT, "%s:\f1 %s", colorname(player1), text);
-        addmsg(N_RPG_CLANSAY, "rs", text);
+        addmsg(N_RPG_CHAT, "riss", CHAT_MSG_GUILD, "", text);
     }
+    static void rpg_sendparty(const char *text) // raw send only: server inform copy echoes on confirm (Dec 22, mirror clan)
+    {
+        if(!text || !text[0]) return;
+        addmsg(N_RPG_CHAT, "riss", CHAT_MSG_PARTY, "", text);
+    }
+    // Dec 11: System tab input is blocked with a visible note, never broadcast.
+    ICOMMAND(rpgchatblocked, "", (), { conoutf("rpg: The System tab is read-only. Switch to World, Clan, Party or Whisper to chat."); });
+    // Dec 11: dynamic chat prompt so the sticky whisper target is visible.
+    // Dec 22: live version read by drawrpgchat every frame, so Tab cycling
+    // and tab clicks while typing update the prompt immediately.
+    const char *rpg_chatpromptlive()
+    {
+        extern int rpg_chattab;
+        static string p;
+        if(rpg_chattab == RPG_CHAT_WHISPER && rpg_lastwhisperfrom[0])
+            formatstring(p)("[Whisper: %s]", rpg_lastwhisperfrom);
+        else if(rpg_chattab == RPG_CHAT_SYSTEM) copystring(p, "[System: read-only]");
+        else if(rpg_chattab == RPG_CHAT_CLAN) copystring(p, "[Clan]");
+        else if(rpg_chattab == RPG_CHAT_PARTY) copystring(p, "[Party]");
+        else copystring(p, "[Chat]");
+        return p;
+    }
+    ICOMMAND(rpgchatprompt, "", (), { result(rpg_chatpromptlive()); });
     static bool rpg_chatslash(char *text)
     {
         if(!text || text[0] != '/') return false;
@@ -4098,13 +4405,18 @@ namespace game
         const char *sp = strchr(text, ' ');
         if(sp) { copystring(cmd, text, min(int(sp - text) + 1, (int)sizeof(cmd))); copystring(rest, sp + 1); }
         else { copystring(cmd, text); rest[0] = '\0'; }
+        // Dec 11: trim leading spaces (social window prefill "/w  Name  "
+        // gave an empty target and a silent drop). Never silent on error.
+        { const char *r = rest; while(*r == ' ') r++; if(r != rest) memmove(rest, r, strlen(r) + 1); }
         // ---- /w <name> <msg> (also /whisper, /t, /tell) ----
         if(!strcmp(cmd, "/w") || !strcmp(cmd, "/whisper") || !strcmp(cmd, "/t") || !strcmp(cmd, "/tell"))
         {
             const char *sp2 = strchr(rest, ' ');
-            if(!sp2 || !sp2[1]) { conoutf("rpg: Usage: /w <name> <message>"); return true; }
+            if(!sp2 || sp2 == rest) { conoutf("rpg: Whisper to whom? Use /w <name> <message>."); return true; }
+            const char *msg = sp2 + 1; while(*msg == ' ') msg++;
+            if(!msg[0]) { conoutf("rpg: Usage: /w <name> <message>"); return true; }
             string target; copystring(target, rest, min(int(sp2 - rest) + 1, (int)sizeof(target)));
-            rpg_sendwhisper(target, sp2 + 1);
+            rpg_sendwhisper(target, msg);
             return true;
         }
         // ---- /r <msg> (also /reply): reply to the last whisper sender ----
@@ -4123,13 +4435,22 @@ namespace game
             rpg_sendclan(rest);
             return true;
         }
+        // ---- /p <msg> (also /party): party chat (Dec 22) ----
+        // NOTE: /pinvite /paccept etc. are distinct commands and still
+        // fall through to the server dispatcher below.
+        if(!strcmp(cmd, "/p") || !strcmp(cmd, "/party"))
+        {
+            if(!rest[0]) { rpg_chatsettab(RPG_CHAT_PARTY); return true; } // bare /p: switch to the Party tab (WoW sticky type)
+            rpg_chatsettab(RPG_CHAT_PARTY);
+            rpg_sendparty(rest);
+            return true;
+        }
         // ---- channel aliases: /world, /clan, /system, /say ----
         if(!strcmp(cmd, "/world") || !strcmp(cmd, "/say"))
         {
             rpg_chatsettab(RPG_CHAT_WORLD);
             if(!rest[0]) return true; // bare alias: switch tab only
-            conoutf(CON_CHAT, "%s:\f0 %s", colorname(player1), rest);
-            addmsg(N_TEXT, "rcs", player1, rest);
+            addmsg(N_RPG_CHAT, "riss", CHAT_MSG_SAY, "", rest); // server copy echoes (Phase B)
             return true;
         }
         if(!strcmp(cmd, "/clan"))
@@ -4166,24 +4487,31 @@ namespace game
     // WoW chat Phase 1 (Nov 14): sending requires a hardware event (the
     // sandbox counter), so scripts, quests and timers cannot flood chat.
     // The edit-box Enter handler and key binds run at depth > 0.
-    void toserver(char *text) { if(!require_hardware_event("say")) return; if(!rpg_chatthrottle()) return; if(rpg_gps(text)) return; if(rpg_chatslash(text)) return; conoutf(CON_CHAT, "%s:\f0 %s", colorname(player1), text); addmsg(N_TEXT, "rcs", player1, text); }
+    static bool rpg_chatempty(char *text) { if(!text) return true; while(*text == ' ') text++; return !text[0]; } // Dec 11 empty-send guard (also trims in place via caller copy)
+    void toserver(char *text) { if(!require_hardware_event("say")) return; if(rpg_chatempty(text)) return; while(*text == ' ') text++; if(!rpg_chatthrottle()) return; if(rpg_gps(text)) return; if(rpg_chatslash(text)) return; addmsg(N_RPG_CHAT, "riss", CHAT_MSG_SAY, "", text); } // Phase B typed; server copy echoes, no local echo
     COMMANDN(say, toserver, "C");
 
-    void sayteam(char *text) { if(!require_hardware_event("sayteam")) return; if(!rpg_chatthrottle()) return; if(rpg_gps(text)) return; if(rpg_chatslash(text)) return; conoutf(CON_TEAMCHAT, "%s:\f1 %s", colorname(player1), text); addmsg(N_SAYTEAM, "rcs", player1, text); }
+    void sayteam(char *text) { if(!require_hardware_event("sayteam")) return; if(rpg_chatempty(text)) return; while(*text == ' ') text++; if(!rpg_chatthrottle()) return; if(rpg_gps(text)) return; if(rpg_chatslash(text)) return; addmsg(N_RPG_CHAT, "riss", CHAT_MSG_GUILD, "", text); } // Phase B: team say is the Clan channel, typed
     COMMAND(sayteam, "C");
 
     // WoW chat Phase 3 (Nov 25): Clan-tab send. Same gate + throttle as
     // say/sayteam; goes out as N_RPG_CLANSAY (dedicated clan packet) instead
     // of N_SAYTEAM, so a player with no clan gets a System-tab error from
     // the server instead of a silent drop through stock team chat.
-    void sayclan(char *text) { if(!require_hardware_event("sayclan")) return; if(!rpg_chatthrottle()) return; if(rpg_gps(text)) return; if(rpg_chatslash(text)) return; rpg_sendclan(text); }
+    void sayclan(char *text) { if(!require_hardware_event("sayclan")) return; if(rpg_chatempty(text)) return; while(*text == ' ') text++; if(!rpg_chatthrottle()) return; if(rpg_gps(text)) return; if(rpg_chatslash(text)) return; rpg_sendclan(text); }
     COMMAND(sayclan, "C");
+
+    // Party-tab send (Dec 22): same gate + throttle as sayclan; typed
+    // CHAT_MSG_PARTY, server validates party membership and echoes the
+    // inform copy, so a not-in-party line errors instead of showing sent.
+    void sayparty(char *text) { if(!require_hardware_event("sayparty")) return; if(rpg_chatempty(text)) return; while(*text == ' ') text++; if(!rpg_chatthrottle()) return; if(rpg_gps(text)) return; if(rpg_chatslash(text)) return; rpg_sendparty(text); }
+    COMMAND(sayparty, "C");
 
     // WoW chat Phase 3 (Nov 25): Whisper-tab send (rpg.cfg routes the
     // Whisper tab here). Plain text goes to the last whisper sender (WoW
     // sticky whisper); slash lines still parse first, so "/w ..." typed in
     // the Whisper tab works. No last sender -> a usage note, never a send.
-    void rpgwhisperreply(char *text) { if(!require_hardware_event("rpgwhisperreply")) return; if(!rpg_chatthrottle()) return; if(rpg_gps(text)) return; if(rpg_chatslash(text)) return; if(!rpg_lastwhisperfrom[0]) { conoutf("rpg: Whisper to whom? Use /w <name> <message>."); return; } rpg_sendwhisper(rpg_lastwhisperfrom, text); }
+    void rpgwhisperreply(char *text) { if(!require_hardware_event("rpgwhisperreply")) return; if(rpg_chatempty(text)) return; while(*text == ' ') text++; if(!rpg_chatthrottle()) return; if(rpg_gps(text)) return; if(rpg_chatslash(text)) return; if(!rpg_lastwhisperfrom[0]) { conoutf("rpg: Whisper to whom? Use /w <name> <message>."); return; } rpg_sendwhisper(rpg_lastwhisperfrom, text); }
     COMMANDN(rpgwhisperreply, rpgwhisperreply, "C");
 
     void sendposition(fpsent *d, packetbuf &q)
@@ -4423,6 +4751,15 @@ namespace game
                 updatepos(d);
                 if(smoothmove && d->smoothmillis>=0 && oldpos.dist(d->o) < smoothdist)
                 {
+                    // Godot item 23: track snapshot interval (EMA).
+                    if(d->snaplastmillis > 0)
+                    {
+                        float interval = float(lastmillis - d->snaplastmillis);
+                        if(interval >= 5 && interval <= 500)
+                            d->snapinterval = d->snapinterval > 0
+                                ? d->snapinterval*0.75f + interval*0.25f : interval;
+                    }
+                    d->snaplastmillis = lastmillis;
                     d->newpos = d->o;
                     d->newyaw = d->yaw;
                     d->newpitch = d->pitch;
@@ -4439,7 +4776,7 @@ namespace game
                     d->deltaroll = oldroll - d->newroll;
                     d->smoothmillis = lastmillis;
                 }
-                else d->smoothmillis = 0;
+                else { d->smoothmillis = 0; d->snaplastmillis = 0; d->snapinterval = 0; }
                 if(d->state==CS_LAGGED || d->state==CS_SPAWNING) d->state = CS_ALIVE;
                 break;
             }
@@ -4520,9 +4857,13 @@ namespace game
         // (fps.cpp) routes these lines without it, and the gate was letting
         // system lines leak to the top-left feed. The matchers below are
         // RPG-specific, so no gate is needed.
-        if(type & (CON_CHAT|CON_TEAMCHAT)) return false; // player chat keeps its own tab
+        if(type & (CON_CHAT|CON_TEAMCHAT|CON_WARN|CON_ERROR)) return false; // chat + errors stay visible (Ed Dec 16)
         if(line && strstr(line, "LEVEL UP")) return false; // Ed: level notification stays in the top-left feed
         if(line && strstr(line, "You craft")) return false; // v0.1.37 (Ed): craft results stay in the top-left feed, same precedent as LEVEL UP
+        // Suppress routine console noise from the on-screen feed; full
+        // console keeps everything. Inventory/action-bar drag lines are
+        // CON_INFO ("hotbar: ...", "rpg: hotbar drag ...").
+        if(type & (CON_INFO|CON_DEBUG|CON_INIT|CON_ECHO)) return true;
         if(line && !strncmp(line, "rpg: ", 5)) return true;
         if((type & CON_INFO) && rpg_serverline(line)) return true;
         return false;
@@ -4559,12 +4900,30 @@ namespace game
                 }
                 getstring(text, p);
                 copystring(servinfo, text);
-                // No-login (v0.1.162): N_CONNECT (sendintro) stays
-                // deferred until the player picks a character
-                // (rpg_enterworld sends it). Register this install's
-                // client id now, so the server knows it before
-                // N_CONNECT arrives.
-                rpg_send_hello();
+                // Account login (protocol 280): N_CONNECT
+                // (sendintro) stays deferred until login +
+                // character pick (rpg_enterworld sends it).
+                // Register this install's client id now and
+                // auto-login with the remembered token when one
+                // is saved; no character list until LOGINOK.
+                bool tokenlogin = rpg_send_hello();
+                // Battleground instances (Step D, Dec 8): a redirect
+                // is in flight, so re-enter with the remembered
+                // character name instead of waiting for character
+                // select — but only after the token LOGINOK on
+                // this server (protocol 280: entering requires
+                // the account). player1->name, playerclass and
+                // playermodel all survive gamedisconnect. The
+                // LOGINOK handler below sends sendintro() and
+                // cleargui; the server then sends N_MAPCHANGE
+                // for the BG map (or rpg_01 on the way home).
+                // No remembered token: the redirect cannot
+                // re-enter, land on the login screen.
+                if(bgredirect_pending && !tokenlogin)
+                {
+                    bgredirect_pending = false;
+                    rpg_on_loginfaill("badtoken", true);
+                }
                 break;
             }
 
@@ -4784,6 +5143,15 @@ namespace game
                 s->respawn(gamemode);
                 parsestate(s, p);
                 s->state = CS_ALIVE;
+                // Getting Started tutorial (Ed, Dec 13): a just-created
+                // character's first spawn in the RPG world opens the
+                // photo tutorial, unless the player checked "don't
+                // show again" on a previous character. Name match is
+                // the guard: respawns and battleground returns also
+                // arrive here, but closing the panel clears the
+                // pending name, so it fires once per new character.
+                if(s == player1 && gamemode == 16 && !strcmp(getclientmap(), "rpg_01"))
+                    rpg_tutorial_maybe_show(s->name);
                 // Battlegrounds (v0.1.40): first spawn after a battleground
                 // return lands IN FRONT OF Lady Abbott in the RPG world
                 // (Ed, Oct 30). This handler is the real spawn path:
@@ -5360,6 +5728,14 @@ namespace game
                 rpg::setmana(mana, maxmana);
                 break;
             }
+            case N_RPG_BREATH:
+            {
+                // Breath meter sync (Dec 26): server-authoritative,
+                // display only (fps.cpp drawrpghud).
+                int breathms = getint(p), maxms = getint(p), submerged = getint(p);
+                game::rpg_breathsync(breathms, maxms, submerged);
+                break;
+            }
             case N_RPG_CD:
             {
                 int ability = getint(p), waitms = getint(p);
@@ -5394,9 +5770,17 @@ namespace game
                     // from this same N_RPG_CD arrival as lastaction, so the two
                     // cannot drift apart. Must match the 2000ms delay in
                     // renderplayer (render.cpp).
-                    if(ability == 5 || ability == 6) { player1->lastattackgun = 6; rpg_facetill = totalmillis + 2000; }
+                    // Race/class anim scheme (Dec 17): attack 2 (slot 1)
+                    // is the spell clip and attack 7 (slot 6) the bow
+                    // draw on every race/class combo model, so every
+                    // Magi cast forces slot 1 and every Ranger shot
+                    // slot 6. The bow shots keep the 2000ms face hold
+                    // matching renderplayer's bow window (Note 264).
+                    if(ability == 5 || ability == 6 || ability == 13 || ability == 14 || ability == 15)
+                    { player1->lastattackgun = 6; rpg_facetill = totalmillis + 2000; } // Arrow/Venom/Crippling Shot, Volley, Heartseeker: bow draw
                     else if(ability == 8 || ability == 9) player1->lastattackgun = 0; // Quick Shot / Quick Slash: attack 1 (Release clip / Sword_Regular_A, v0.1.146)
-                    else if(ability == 4) player1->lastattackgun = 1;
+                    else if(ability == 1 || ability == 3 || ability == 4 || ability == 10 || ability == 11 || ability == 12)
+                        player1->lastattackgun = 1; // Spark/Arcane/Ice Bolt, Arcane Nova, Flamestrike, Blizzard: spell clip
                     // Warrior trio (Nov 30, fix 3): wire each ability to its
                     // anims.cfg slot (0-based) so the cast plays its own clip
                     // instead of the generic gunselect 1H swing.
@@ -5475,9 +5859,32 @@ namespace game
                 int dur = ae ? ae->durationms : 0;
                 fx.endat = fx.landat + dur + 2000; // fallback timeout (delay + duration + 2s)
                 fx.nextemit = lastmillis;
+                fx.efkhandle = -1;
+#ifdef WITH_EFFEKSEER
+                // Effekseer (Dec 8 Flamestrike proof, Dec 9 Arcane Nova):
+                // play the ability's effect at the target point when it
+                // has an efk path (see abilities.cpp). Flamestrike (11)
+                // plays through its 1.2s telegraph and bursts on AOELAND;
+                // Arcane Nova (10) is a self burst (delayms 0), so its
+                // pulses start at frame 0, with the damage. Every other
+                // ability stays effect-free until it gets a path.
+                // (Blizzard 12 and Volley 14 later — this check does not
+                // hardcode ability ids, so they need only the efk path.)
+                if(rpg::validability(fx.ability))
+                {
+                    const char *efk = rpg::ability(fx.ability).efk;
+                    if(efk && efk[0]) fx.efkhandle = effekseer_play_zup(efk, fx.pos.x, fx.pos.y, fx.pos.z);
+                }
+#endif
                 // Replace a stale entry with the same id (should not happen;
                 // the server never reuses an id, but a duplicate is harmless).
-                loopvrev(rpg_aoefxs) if(rpg_aoefxs[i].id == fx.id) rpg_aoefxs.remove(i);
+                loopvrev(rpg_aoefxs) if(rpg_aoefxs[i].id == fx.id)
+                {
+#ifdef WITH_EFFEKSEER
+                    if(rpg_aoefxs[i].efkhandle >= 0) effekseer_stop(rpg_aoefxs[i].efkhandle);
+#endif
+                    rpg_aoefxs.remove(i);
+                }
                 rpg_aoefxs.add(fx);
                 break;
             }
@@ -5502,7 +5909,38 @@ namespace game
             case N_RPG_AOEEND:
             {
                 int id = getint(p);
-                loopvrev(rpg_aoefxs) if(rpg_aoefxs[i].id == id) { rpg_aoefxs.remove(i); break; }
+                loopvrev(rpg_aoefxs) if(rpg_aoefxs[i].id == id)
+                {
+#ifdef WITH_EFFEKSEER
+                    // Do NOT stop the effect here — for a one-shot burst
+                    // AOEEND arrives in the same tick as AOELAND, so
+                    // stopping now kills the burst before its first frame.
+                    // Park the handle to play to its natural end
+                    // (Flamestrike EndFrame 170, Arcane Nova EndFrame 180);
+                    // updateaoefx stops it once finished, or at the 12s
+                    // fallback. The entry / ground disc still drop now, so
+                    // gameplay state is unchanged.
+                    if(rpg_aoefxs[i].efkhandle >= 0)
+                    {
+                        rpg_efkparked pend;
+                        pend.handle = rpg_aoefxs[i].efkhandle;
+                        // Fallback stop, 12s: a leak guard only — the
+                        // primary stop is Exists going false at the
+                        // effect's natural end (Flamestrike EndFrame 170,
+                        // 2.83s after Play at 60fps; Arcane Nova EndFrame
+                        // 180, 3.0s). 12s covers the slow-clock case too: headless renders at ~5fps, so the effect
+                        // clock runs ~20fps and natural end lands ~8.5s
+                        // after Play; a 5s fallback cut the burst tail
+                        // there (measured Dec 8). Never shorten this
+                        // below the effect's natural length at the
+                        // slowest supported frame rate.
+                        pend.stopat = lastmillis + 12000;
+                        rpg_efkpending.add(pend);
+                    }
+#endif
+                    rpg_aoefxs.remove(i);
+                    break;
+                }
                 break;
             }
             // Battlegrounds (v0.1.40): queue/start countdowns + floating
@@ -5538,6 +5976,32 @@ namespace game
                 conoutf("You left the battleground.");
                 disconnect();
                 localdisconnect();
+                break;
+            }
+            case N_BG_REDIRECT:
+            {
+                // Battleground instances (Step D, Dec 8): the server is
+                // moving us to another server (world -> instance at queue
+                // end, instance -> world at match end). Drop the queue
+                // overlay, disconnect, and connect to the new address.
+                // bgredirect_pending survives the disconnect: the
+                // SERVINFO handler on the new server re-enters with the
+                // remembered character name (player1->name persists
+                // through gamedisconnect). instance_id 0 = the world
+                // server (no instance). The getstring/getint order must
+                // match the server's sendf("risii"): ip, port, id. The
+                // ip is copied to a local first: disconnect() runs
+                // before connectserv() and must not be able to clobber
+                // the handler's static text buffer.
+                getstring(text, p);
+                int port = getint(p), instance_id = getint(p);
+                string redir_ip; copystring(redir_ip, text);
+                bgqueue_until = 0; bgqueue_mode = 0;
+                bgredirect_pending = true;
+                conoutf("Redirecting to battleground server %s:%d (instance %d)...", redir_ip, port, instance_id);
+                disconnect();
+                localdisconnect();
+                connectserv(redir_ip, port, "");
                 break;
             }
             case N_BG_POINT:
@@ -5623,7 +6087,9 @@ namespace game
                         // Nov 18 (.140, Note 208): the anchor z is the EYE
                         // position, not feet level (the server sends the
                         // spawn-table z, ground + eyeheight; the giant's
-                        // anchor is 2226 = ground 2176 + eyeheight 50).
+                        // anchor is 2224 = ground 2176 at the spawn points
+                        // + eyeheight 50, less the +2 nudge below - Dec 13
+                        // fix: the old 2176 anchor buried giants 48u).
                         // The old code added eyeheight again, so the mob
                         // floated eyeheight above the ground (the giant
                         // floated ~52u). Same double-eyeheight bug as the
@@ -5649,7 +6115,8 @@ namespace game
             case N_RPG_QUEST:
             {
                 int qid = getint(p), st = getint(p), kills = getint(p), need = getint(p);
-                rpg::setclientquest(qid, st, kills, need);
+                int pool = getint(p); // protocol 279: server-derived quest pool
+                rpg::setclientquest(qid, st, kills, need, pool);
                 break;
             }
             case N_RPG_BUFFS: // bundle (Oct 28): active buff sync (attr, expires, mag; -1 = clear all). v0.1.37 adds mag; clear-all stays 2 ints so only read mag for real buffs.
@@ -5687,9 +6154,10 @@ namespace game
                 // Failures qmsg their own message, which has no "You craft"
                 // substring and stays out of the feed: no success line,
                 // no spam.
-                // Re-show the window: the result line lives in rpgcraft, and
-                // the window must still be open when the result arrives.
-                showgui("rpgcraft");
+                // Re-show the window: the result line lives in the
+                // crafting panel, and the window must still be open
+                // when the result arrives. Dec 11: Lua panel.
+                execute("lua_ui_frame_craft");
                 break;
             }
             case N_RPG_RECIPES: // crafting Phase 1: discovered recipes, \n-separated lines
@@ -5753,7 +6221,57 @@ namespace game
                 }
                 break;
             }
-            case N_RPG_CLANCHAT:
+            case N_RPG_CHAT: // Chat Phase B typed delivery (type, sender cn, tag, text, inform)
+            {
+                int chattype = getint(p), scn = getint(p);
+                string tag, text;
+                getstring(tag, p);
+                getstring(text, p);
+                int inform = getint(p);
+                filtertext(text, text);
+                if(chattype == CHAT_MSG_SYSTEM) { rpg_chat_event(CHAT_MSG_SYSTEM, NULL, text); break; }
+                fpsent *d = getclient(scn);
+                if(!d) break;
+                if(chattype == CHAT_MSG_SAY && d->state!=CS_DEAD && d->state!=CS_SPECTATOR)
+                    particle_textcopy(d->abovehead(), text, PART_TEXT, 2000, 0x32FF64, 4.0f, -8);
+                if(chattype == CHAT_MSG_WHISPER || chattype == CHAT_MSG_WHISPER_INFORM)
+                    copystring(rpg_lastwhisperfrom, d->name); // sticky partner, in or out
+                rpg_chat_event(chattype, colorname(d), text, tag[0] ? tag : NULL);
+                (void)inform; // type already splits whisper in vs inform copy
+                break;
+            }
+            case N_RPG_GM: // GM support reply (kind 2, ticket, display-only text)
+            {
+                int kind = getint(p), ticket = getint(p);
+                // bigstring, not string: GM answers run past 259 chars.
+                // getstring now consumes the whole wire string either
+                // way, and the server/bot chunk replies to <=200, but
+                // a long line must display, never desync (Dec 12).
+                bigstring text; getstring(text, p);
+                filtertext(text, text, true, sizeof(text)-1);
+                if(kind == 3) // whitelist unstuck assist: village spawn
+                {
+                    if(player1 && player1->state == CS_ALIVE)
+                    {
+                        findplayerspawn(player1);
+                        player1->vel = vec(0, 0, 0);
+                    }
+                    rpg_gm_addline("GM Jarvis", text);
+                }
+                else if(kind == 4) // submit confirmation, distinct from GM reply
+                {
+                    if(ticket > 0) rpg_gm_ticket = ticket;
+                    rpg_gm_addline("System", text);
+                }
+                else if(kind == 2)
+                {
+                    if(ticket > 0) rpg_gm_ticket = ticket;
+                    rpg_gm_addline("GM Jarvis", text);
+                    rpg_chat_event(CHAT_MSG_SYSTEM, NULL, text);
+                }
+                break;
+            }
+            case N_RPG_CLANCHAT: // legacy receive (harness probe); server sends typed
             {
                 // clan channel: [TAG] Sender: text -> Clan tab (green)
                 int scn = getint(p);
@@ -5778,7 +6296,7 @@ namespace game
                 filtertext(text, text);
                 fpsent *d = getclient(scn);
                 if(!d) break;
-                if(inform) rpg_chat_event(CHAT_MSG_WHISPER_INFORM, colorname(d), text);
+                if(inform) { copystring(rpg_lastwhisperfrom, d->name); rpg_chat_event(CHAT_MSG_WHISPER_INFORM, colorname(d), text); }
                 else
                 {
                     copystring(rpg_lastwhisperfrom, d->name);
@@ -5795,6 +6313,32 @@ namespace game
                 rpg::setclientclan(id, rank, cname, ctag);
                 break;
             }
+            case N_RPG_NAMEPLATE: // nameplate clan line (Dec 13): clientnum, clan name ("" = none)
+            {
+                int cn = getint(p);
+                string cname;
+                getstring(cname, p);
+                filtertext(cname, cname);
+                fpsent *d = getclient(cn);
+                if(d) copystring(d->clanname, cname);
+                break;
+            }
+            case N_RPG_PARTY: // party frames roster sync (Dec 16)
+            {
+                string payload;
+                getstring(payload, p);
+                game::rpg_partysync(payload);
+                break;
+            }
+            case N_RPG_NPCPOS: // NPC patrol live position (Dec 16, protocol 285)
+            {
+                int ni = getint(p);
+                float nx = getint(p) / DMF, ny = getint(p) / DMF, nz = getint(p) / DMF;
+                float nyaw = getint(p) / DMF;
+                int nmoving = getint(p);
+                rpg::npcsetlive(ni, nx, ny, nz, nyaw, nmoving != 0, false);
+                break;
+            }
             case N_RPG_SOCSYNC: // social window v1 (.148): chunked data sync
             {
                 int kind = getint(p);
@@ -5804,7 +6348,36 @@ namespace game
                 break;
             }
 
-            case N_RPG_CHARLISTRES: // No-login character registration (v0.1.162): my characters from the server
+            case N_RPG_LOGINOK: // Account login (protocol 280): username, token, resetcode ("" token = logout ack)
+            {
+                string user, token, resetcode;
+                getstring(user, p);
+                getstring(token, p);
+                getstring(resetcode, p);
+                bool bg = bgredirect_pending;
+                if(bg) bgredirect_pending = false;
+                rpg_on_loginok(user, token, resetcode, bg);
+                if(bg && token[0])
+                {
+                    // Token login landed on the redirect target:
+                    // re-enter as the remembered character now.
+                    sendintro();
+                    cleargui();
+                }
+                break;
+            }
+
+            case N_RPG_LOGINFAIL: // Account login (protocol 280): reason code string
+            {
+                string reason;
+                getstring(reason, p);
+                bool bg = bgredirect_pending;
+                if(bg) bgredirect_pending = false;
+                rpg_on_loginfaill(reason, bg);
+                break;
+            }
+
+            case N_RPG_CHARLISTRES: // my account's characters from the server
             {
                 string payload;
                 getstring(payload, p);
@@ -5812,7 +6385,7 @@ namespace game
                 break;
             }
 
-            case N_RPG_CHARCREATERES: // No-login (v0.1.162): server create result (ok, reason)
+            case N_RPG_CHARCREATERES: // server create result (ok, reason)
             {
                 int ok = getint(p);
                 string reason;
@@ -5821,17 +6394,15 @@ namespace game
                 break;
             }
 
-            case N_RPG_CHARDELETERES: // No-login (v0.1.162): server delete result (ok)
+            case N_RPG_CHARDELETERES: // server delete result (ok)
             {
                 int ok = getint(p);
                 rpg_on_chardeleteres(ok);
                 break;
             }
-            // (N_RPG_SALT / N_RPG_LOGIN / N_RPG_LOGINOK / N_RPG_LOGINFAIL /
-            // N_RPG_RESETOK / N_RPG_RESETFAIL were the removed login
-            // exchange — no cases: the server never sends them and the
-            // client never asks. An old server is refused at N_SERVINFO
-            // by the protocol version check, so they cannot arrive.)
+            // (N_RPG_SALT / N_RPG_RESETOK / N_RPG_RESETFAIL stay
+            // removed — no cases: an old server is refused at
+            // N_SERVINFO by the protocol version check.)
 
             case N_BUY:
             {

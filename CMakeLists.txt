@@ -244,4 +244,33 @@ if(${RELEASE_BUILD})
     endif()
 endif()
 
+# Effekseer particle effects (Flamestrike proof, Dec 8): vendored tagged
+# release 1808 (1.80.8) in third_party/effekseer. Only the runtime libs are
+# built (core + RendererCommon + RendererGL); no viewer/editor/tools. With
+# BUILD_VIEWER off, the PNG texture loader uses bundled stb_image, so no
+# libpng/zlib ExternalProject is needed (that wrinkle exists only on the
+# 1.7 line / when the viewer is built).
+option(WITH_EFFEKSEER "Build with Effekseer particle effects (Flamestrike proof)" ON)
+if(WITH_EFFEKSEER AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/third_party/effekseer/Dev/Cpp/Effekseer/CMakeLists.txt)
+    set(EFFEKSEER_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/effekseer)
+    # The Effekseer lib CMakeLists call filterfolder() (IDE source grouping)
+    # and warnerror() (warning-as-error flags), both defined in Effekseer's
+    # own Dev/Cpp/CMakeLists.txt which we do not include. No-op them here;
+    # they affect only IDE grouping and Effekseer-internal warning flags.
+    function(filterfolder)
+    endfunction()
+    function(warnerror)
+    endfunction()
+    add_subdirectory(${EFFEKSEER_DIR}/Dev/Cpp/Effekseer)
+    add_subdirectory(${EFFEKSEER_DIR}/Dev/Cpp/EffekseerRendererCommon)
+    add_subdirectory(${EFFEKSEER_DIR}/Dev/Cpp/EffekseerRendererGL)
+    set_target_properties(Effekseer EffekseerRendererCommon EffekseerRendererGL PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+    # GL3 backend (desktop GL 3.x+); PUBLIC so it propagates to the client.
+    target_compile_definitions(EffekseerRendererGL PUBLIC __EFFEKSEER_RENDERER_GL3__)
+    message(STATUS "Effekseer enabled (${EFFEKSEER_DIR})")
+elseif(WITH_EFFEKSEER)
+    message(WARNING "WITH_EFFEKSEER is ON but third_party/effekseer is missing; building without Effekseer")
+    set(WITH_EFFEKSEER OFF)
+endif()
+
 add_subdirectory(src)

@@ -1,0 +1,569 @@
+[
+ {
+  "x": 382,
+  "y": 950,
+  "z": 2.8,
+  "slot": 4,
+  "model": "dcp/thorns",
+  "angle": 257,
+  "purpose": "choke"
+ },
+ {
+  "x": 388,
+  "y": 1062,
+  "z": 2.1,
+  "slot": 4,
+  "model": "dcp/thorns",
+  "angle": 23,
+  "purpose": "choke"
+ },
+ {
+  "x": 606,
+  "y": 1028,
+  "z": 8.1,
+  "slot": 4,
+  "model": "dcp/thorns",
+  "angle": 353,
+  "purpose": "choke"
+ },
+ {
+  "x": 1698,
+  "y": 1012,
+  "z": -0.1,
+  "slot": 4,
+  "model": "dcp/thorns",
+  "angle": 328,
+  "purpose": "choke"
+ },
+ {
+  "x": 411,
+  "y": 1468,
+  "z": 9.1,
+  "slot": 4,
+  "model": "dcp/thorns",
+  "angle": 133,
+  "purpose": "choke"
+ },
+ {
+  "x": 274,
+  "y": 1439,
+  "z": 14.0,
+  "slot": 4,
+  "model": "dcp/thorns",
+  "angle": 285,
+  "purpose": "choke"
+ },
+ {
+  "x": 374,
+  "y": 1561,
+  "z": 7.5,
+  "slot": 4,
+  "model": "dcp/thorns",
+  "angle": 45,
+  "purpose": "choke"
+ },
+ {
+  "x": 420,
+  "y": 1483,
+  "z": 8.4,
+  "slot": 4,
+  "model": "dcp/thorns",
+  "angle": 81,
+  "purpose": "choke"
+ },
+ {
+  "x": 273,
+  "y": 1576,
+  "z": 19.4,
+  "slot": 4,
+  "model": "dcp/thorns",
+  "angle": 281,
+  "purpose": "choke"
+ },
+ {
+  "x": 470,
+  "y": 1563,
+  "z": 9.1,
+  "slot": 4,
+  "model": "dcp/thorns",
+  "angle": 274,
+  "purpose": "choke"
+ },
+ {
+  "x": 1663,
+  "y": 615,
+  "z": 26.0,
+  "slot": 4,
+  "model": "dcp/thorns",
+  "angle": 214,
+  "purpose": "choke"
+ },
+ {
+  "x": 1754,
+  "y": 654,
+  "z": 31.0,
+  "slot": 4,
+  "model": "dcp/thorns",
+  "angle": 242,
+  "purpose": "choke"
+ },
+ {
+  "x": 1117,
+  "y": 794,
+  "z": 12.3,
+  "slot": 4,
+  "model": "dcp/thorns",
+  "angle": 216,
+  "purpose": "choke"
+ },
+ {
+  "x": 1051,
+  "y": 1243,
+  "z": 5.6,
+  "slot": 4,
+  "model": "dcp/thorns",
+  "angle": 205,
+  "purpose": "choke"
+ },
+ {
+  "x": 1054,
+  "y": 1242,
+  "z": 6.0,
+  "slot": 4,
+  "model": "dcp/thorns",
+  "angle": 183,
+  "purpose": "choke"
+ },
+ {
+  "x": 901,
+  "y": 1293,
+  "z": -0.8,
+  "slot": 4,
+  "model": "dcp/thorns",
+  "angle": 123,
+  "purpose": "choke"
+ },
+ {
+  "x": 978,
+  "y": 1267,
+  "z": 1.4,
+  "slot": 4,
+  "model": "dcp/thorns",
+  "angle": 235,
+  "purpose": "choke"
+ },
+ {
+  "x": 995,
+  "y": 1270,
+  "z": -0.4,
+  "slot": 4,
+  "model": "dcp/thorns",
+  "angle": 281,
+  "purpose": "choke"
+ },
+ {
+  "x": 573,
+  "y": 694,
+  "z": 6.6,
+  "slot": 35,
+  "model": "vegetation/tree03",
+  "angle": 322,
+  "purpose": "bank-channel"
+ },
+ {
+  "x": 1530,
+  "y": 1327,
+  "z": 14.2,
+  "slot": 35,
+  "model": "vegetation/tree03",
+  "angle": 90,
+  "purpose": "bank-channel"
+ },
+ {
+  "x": 533,
+  "y": 703,
+  "z": 15.8,
+  "slot": 35,
+  "model": "vegetation/tree03",
+  "angle": 340,
+  "purpose": "bank-channel-mirror"
+ },
+ {
+  "x": 1509,
+  "y": 1378,
+  "z": 5.1,
+  "slot": 35,
+  "model": "vegetation/tree03",
+  "angle": 68,
+  "purpose": "bank-channel"
+ },
+ {
+  "x": 592,
+  "y": 668,
+  "z": 10.9,
+  "slot": 35,
+  "model": "vegetation/tree03",
+  "angle": 64,
+  "purpose": "bank-channel-mirror"
+ },
+ {
+  "x": 1527,
+  "y": 1397,
+  "z": 6.1,
+  "slot": 35,
+  "model": "vegetation/tree03",
+  "angle": 125,
+  "purpose": "bank-channel"
+ },
+ {
+  "x": 594,
+  "y": 643,
+  "z": 18.4,
+  "slot": 35,
+  "model": "vegetation/tree03",
+  "angle": 82,
+  "purpose": "bank-channel-mirror"
+ },
+ {
+  "x": 1213,
+  "y": 1266,
+  "z": 3.3,
+  "slot": 35,
+  "model": "vegetation/tree03",
+  "angle": 241,
+  "purpose": "bank-channel"
+ },
+ {
+  "x": 847,
+  "y": 772,
+  "z": 9.7,
+  "slot": 35,
+  "model": "vegetation/tree03",
+  "angle": 41,
+  "purpose": "bank-channel-mirror"
+ },
+ {
+  "x": 1154,
+  "y": 1264,
+  "z": 3.4,
+  "slot": 35,
+  "model": "vegetation/tree03",
+  "angle": 322,
+  "purpose": "bank-channel"
+ },
+ {
+  "x": 886,
+  "y": 767,
+  "z": 10.5,
+  "slot": 35,
+  "model": "vegetation/tree03",
+  "angle": 308,
+  "purpose": "bank-channel-mirror"
+ },
+ {
+  "x": 749,
+  "y": 1619,
+  "z": 2.8,
+  "slot": 35,
+  "model": "vegetation/tree03",
+  "angle": 1,
+  "purpose": "bank-channel"
+ },
+ {
+  "x": 1066,
+  "y": 275,
+  "z": 5.3,
+  "slot": 35,
+  "model": "vegetation/tree03",
+  "angle": 194,
+  "purpose": "bank-channel-mirror"
+ },
+ {
+  "x": 745,
+  "y": 1590,
+  "z": 2.0,
+  "slot": 35,
+  "model": "vegetation/tree03",
+  "angle": 38,
+  "purpose": "bank-channel"
+ },
+ {
+  "x": 1122,
+  "y": 292,
+  "z": 2.7,
+  "slot": 35,
+  "model": "vegetation/tree03",
+  "angle": 92,
+  "purpose": "bank-channel-mirror"
+ },
+ {
+  "x": 730,
+  "y": 1562,
+  "z": 2.0,
+  "slot": 35,
+  "model": "vegetation/tree03",
+  "angle": 150,
+  "purpose": "bank-channel"
+ },
+ {
+  "x": 1464,
+  "y": 570,
+  "z": 4.8,
+  "slot": 35,
+  "model": "vegetation/tree03",
+  "angle": 163,
+  "purpose": "bank-channel-mirror"
+ },
+ {
+  "x": 638,
+  "y": 1481,
+  "z": 4.8,
+  "slot": 35,
+  "model": "vegetation/tree03",
+  "angle": 168,
+  "purpose": "bank-channel"
+ },
+ {
+  "x": 1458,
+  "y": 584,
+  "z": 7.1,
+  "slot": 35,
+  "model": "vegetation/tree03",
+  "angle": 333,
+  "purpose": "bank-channel-mirror"
+ },
+ {
+  "x": 601,
+  "y": 1396,
+  "z": 23.2,
+  "slot": 35,
+  "model": "vegetation/tree03",
+  "angle": 93,
+  "purpose": "bank-channel"
+ },
+ {
+  "x": 1431,
+  "y": 628,
+  "z": -0.3,
+  "slot": 35,
+  "model": "vegetation/tree03",
+  "angle": 67,
+  "purpose": "bank-channel-mirror"
+ },
+ {
+  "x": 558,
+  "y": 1331,
+  "z": 17.6,
+  "slot": 35,
+  "model": "vegetation/tree03",
+  "angle": 241,
+  "purpose": "bank-channel"
+ },
+ {
+  "x": 1530,
+  "y": 703,
+  "z": 9.8,
+  "slot": 35,
+  "model": "vegetation/tree03",
+  "angle": 340,
+  "purpose": "bank-channel-mirror"
+ },
+ {
+  "x": 531,
+  "y": 729,
+  "z": 6.6,
+  "slot": 35,
+  "model": "vegetation/tree03",
+  "angle": 332,
+  "purpose": "bank-channel"
+ },
+ {
+  "x": 1509,
+  "y": 1349,
+  "z": 6.9,
+  "slot": 35,
+  "model": "vegetation/tree03",
+  "angle": 316,
+  "purpose": "bank-channel-mirror"
+ },
+ {
+  "x": 625,
+  "y": 644,
+  "z": 4.9,
+  "slot": 35,
+  "model": "vegetation/tree03",
+  "angle": 23,
+  "purpose": "bank-channel"
+ },
+ {
+  "x": 1548,
+  "y": 1416,
+  "z": 3.2,
+  "slot": 35,
+  "model": "vegetation/tree03",
+  "angle": 337,
+  "purpose": "bank-channel-mirror"
+ },
+ {
+  "x": 605,
+  "y": 618,
+  "z": 18.8,
+  "slot": 35,
+  "model": "vegetation/tree03",
+  "angle": 233,
+  "purpose": "bank-channel"
+ },
+ {
+  "x": 1441,
+  "y": 1520,
+  "z": 6.9,
+  "slot": 35,
+  "model": "vegetation/tree03",
+  "angle": 313,
+  "purpose": "bank-channel-mirror"
+ },
+ {
+  "x": 714,
+  "y": 496,
+  "z": 16.2,
+  "slot": 35,
+  "model": "vegetation/tree03",
+  "angle": 146,
+  "purpose": "bank-channel"
+ },
+ {
+  "x": 1236,
+  "y": 1737,
+  "z": 6.2,
+  "slot": 35,
+  "model": "vegetation/tree03",
+  "angle": 78,
+  "purpose": "bank-channel-mirror"
+ },
+ {
+  "x": 919,
+  "y": 769,
+  "z": 9.8,
+  "slot": 35,
+  "model": "vegetation/tree03",
+  "angle": 285,
+  "purpose": "bank-channel"
+ },
+ {
+  "x": 1126,
+  "y": 1263,
+  "z": 2.8,
+  "slot": 35,
+  "model": "vegetation/tree03",
+  "angle": 238,
+  "purpose": "bank-channel-mirror"
+ },
+ {
+  "x": 985,
+  "y": 299,
+  "z": 3.1,
+  "slot": 35,
+  "model": "vegetation/tree03",
+  "angle": 280,
+  "purpose": "bank-channel"
+ },
+ {
+  "x": 1016,
+  "y": 1723,
+  "z": 2.1,
+  "slot": 35,
+  "model": "vegetation/tree03",
+  "angle": 72,
+  "purpose": "bank-channel-mirror"
+ },
+ {
+  "x": 1143,
+  "y": 779,
+  "z": 12.1,
+  "slot": 35,
+  "model": "vegetation/tree03",
+  "angle": 48,
+  "purpose": "bank-channel"
+ },
+ {
+  "x": 917,
+  "y": 1279,
+  "z": 2.8,
+  "slot": 35,
+  "model": "vegetation/tree03",
+  "angle": 274,
+  "purpose": "bank-channel-mirror"
+ },
+ {
+  "x": 1237,
+  "y": 777,
+  "z": 8.4,
+  "slot": 35,
+  "model": "vegetation/tree03",
+  "angle": 7,
+  "purpose": "bank-channel"
+ },
+ {
+  "x": 812,
+  "y": 1243,
+  "z": 3.2,
+  "slot": 35,
+  "model": "vegetation/tree03",
+  "angle": 340,
+  "purpose": "bank-channel-mirror"
+ },
+ {
+  "x": 1448,
+  "y": 597,
+  "z": 5.0,
+  "slot": 35,
+  "model": "vegetation/tree03",
+  "angle": 48,
+  "purpose": "bank-channel"
+ },
+ {
+  "x": 617,
+  "y": 1499,
+  "z": 7.6,
+  "slot": 35,
+  "model": "vegetation/tree03",
+  "angle": 216,
+  "purpose": "bank-channel-mirror"
+ },
+ {
+  "x": 1548,
+  "y": 684,
+  "z": 20.6,
+  "slot": 35,
+  "model": "vegetation/tree03",
+  "angle": 150,
+  "purpose": "bank-channel"
+ },
+ {
+  "x": 566,
+  "y": 1362,
+  "z": 24.3,
+  "slot": 35,
+  "model": "vegetation/tree03",
+  "angle": 116,
+  "purpose": "bank-channel-mirror"
+ },
+ {
+  "x": 1536,
+  "y": 717,
+  "z": 6.3,
+  "slot": 35,
+  "model": "vegetation/tree03",
+  "angle": 61,
+  "purpose": "bank-channel"
+ },
+ {
+  "x": 533,
+  "y": 1315,
+  "z": 18.6,
+  "slot": 35,
+  "model": "vegetation/tree03",
+  "angle": 280,
+  "purpose": "bank-channel-mirror"
+ }
+]

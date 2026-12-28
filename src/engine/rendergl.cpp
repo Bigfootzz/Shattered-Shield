@@ -1,6 +1,10 @@
 // rendergl.cpp: core opengl rendering stuff
 
 #include "engine.h"
+#include "terrain.h"
+#ifdef WITH_EFFEKSEER
+#include "effekseer_hook.h"
+#endif
 #include "rpg/rpg.h"
 #include "version.h"
 #include "jsonNews.h"
@@ -1881,6 +1885,17 @@ void drawminimap()
             bbmax[k] = max(bbmax[k], va->geommax[k]);
         }
     }
+    // Heightfield terrain (Riverbend) is ground the octree bounds do
+    // not cover: include it, or the minimap centre/radius -- and the
+    // top-down render below -- clip the playable map.
+    {
+        vec tmin, tmax;
+        if(terrainbounds(tmin, tmax)) loopk(3)
+        {
+            bbmin[k] = min(bbmin[k], int(floor(tmin[k])));
+            bbmax[k] = max(bbmax[k], int(ceil(tmax[k])));
+        }
+    }
     if(minimapclip)
     {
         ivec clipmin(worldsize, worldsize, worldsize), clipmax(0, 0, 0);
@@ -1950,6 +1965,12 @@ void drawminimap()
             transplayer();
         }
         rendergeom();
+        // Heightfield terrain layer, same order as the main pass
+        // (rendergl draw): without it a heightfield map's minimap
+        // texture holds only the octree base -- Riverbend read as a
+        // grey wedge with a black sector (.221 shots), no terrain,
+        // river or paths. Also draws the terrain water surface.
+        renderterrainheightfield();
         rendermapmodels();
         renderwater();
         rendermaterials();
@@ -2178,10 +2199,12 @@ static void gl_drawframe_real(int w, int h)
     fovy = 2*atan2(tan(curfov/2*RAD), aspect)/RAD;
     
     int fogmat = lookupmaterial(camera1->o)&(MATF_VOLUME|MATF_INDEX), abovemat = MAT_AIR;
+    bool terrainunderwater = !isliquid(fogmat&MATF_VOLUME) && terrainwaterat(camera1->o.x, camera1->o.y, camera1->o.z);
+    if(terrainunderwater) fogmat = MAT_WATER;
     float fogblend = 1.0f, causticspass = 0.0f;
     if(isliquid(fogmat&MATF_VOLUME))
     {
-        float z = findsurface(fogmat, camera1->o, abovemat) - WATER_OFFSET;
+        float z = terrainunderwater ? terrainwaterlevel() : findsurface(fogmat, camera1->o, abovemat) - WATER_OFFSET;
         if(camera1->o.z < z + 1) fogblend = min(z + 1 - camera1->o.z, 1.0f);
         else fogmat = abovemat;
         if(caustics && (fogmat&MATF_VOLUME)==MAT_WATER && camera1->o.z < z)
@@ -2195,7 +2218,7 @@ static void gl_drawframe_real(int w, int h)
         fovy += blend*sinf(lastmillis/1000.0)*2.0f;
         aspect += blend*sinf(lastmillis/1000.0+PI)*0.1f;
     }
-    gl_drawzombieframe(fovy, aspect);
+    if(game::isinfected()) gl_drawzombieframe(fovy, aspect); // infected-only wobble; ungated it waved the whole screen for everyone (Ed .209 note 4)
 
     farplane = worldsize*2;
 
@@ -2235,6 +2258,7 @@ static void gl_drawframe_real(int w, int h)
 
     // MMO editor layer: hide world geometry in edit mode
     if(!editmode || layergeometry) rendergeom(causticspass);
+    renderterrainheightfield(); // heightfield terrain layer (terrain.h)
 
     extern int outline;
     if(!wireframe && editmode && outline) renderoutline();
@@ -2279,6 +2303,12 @@ static void gl_drawframe_real(int w, int h)
     if(wireframe && editmode) glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
 
     renderparticles(true);
+
+    // Effekseer particle effects (Flamestrike proof, Dec 8): main pass
+    // only. The hook itself returns early while reflecting/refracting.
+#ifdef WITH_EFFEKSEER
+    effekseer_render_frame(fovy, aspect, farplane);
+#endif
 
     glDisable(GL_FOG);
     glDisable(GL_CULL_FACE);
@@ -2966,13 +2996,17 @@ void gl_drawhud(int w, int h)
         // the client): it hides while the news ticker is showing, so
         // the two never overlap bottom-right. The green dot is a small
         // filled square (no circle glyph exists in the Cinzel font).
-        draw_textf("\fav0.1.162-test - Shattered Shield", 10, conh-(FONTH*2));
+        draw_textf("\fav0.1.180-test - Shattered Shield - Cube 3 engine", 10, conh-(FONTH*2));
         if(!jsonNews::newsItems.length())
         {
             int ssw = 0, ssh = 0;
             text_bounds("AMERICA - ONLINE", ssw, ssh);
             int sdot = FONTH/3;
-            int sx = conw - ssw - 10;
+            // (Ed, Dec 6: the final "E" was clipped at the right edge.
+            // text_bounds sums advances, but the Cinzel "E" ink
+            // overhangs its advance, so the text runs wider than ssw.
+            // One FONTH of extra margin covers the overhang.)
+            int sx = conw - ssw - 10 - FONTH;
             int sy = conh-(FONTH*2);
             int dx = sx - sdot - FONTH/2;
             int dy = sy + (FONTH - sdot)/2;

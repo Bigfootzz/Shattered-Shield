@@ -13,7 +13,8 @@ enum
     CON_FRAG_SELF  = 1<<11,
     CON_FRAG_OTHER = 1<<12,
     CON_TEAMKILL   = 1<<13,
-    CON_WHISPER    = 1<<14 // WoW chat Phase 3 (Nov 25): whisper lines -> Whisper tab
+    CON_WHISPER    = 1<<14, // WoW chat Phase 3 (Nov 25): whisper lines -> Whisper tab
+    CON_PARTY      = 1<<15  // Party chat (Dec 22): party lines -> Party tab
 };
 
 // network quantization scale
@@ -116,8 +117,14 @@ namespace game
     extern const playerclassinfo &getplayerclassinfo(fpsstate *);
     extern const playermodelinfo *getplayermodelinfo(int n);
     extern const int NUMPLAYERMODELS;
+    // Class from a model dir/path first '_' token (render.cpp):
+    // "Ranger"/"Warrior"/"Magi" (wizard/sorceress -> Magi), NULL unknown.
+    const char *rpg_classfrommodel(const char *path);
     void rpg_shownotice(const char *str); // HUD notice (fps.cpp): big red fading text under the target area
+    void rpg_partysync(const char *payload); // party frames roster (fps.cpp), N_RPG_PARTY handler
+    void rpg_breathsync(int breathms, int maxms, int submerged); // breath meter state (fps.cpp), N_RPG_BREATH handler; display only, server is authoritative
     void rpg_chat_event(int ev, const char *sender, const char *text, const char *tag = NULL); // WoW chat Phase 3 (fps.cpp): CHAT_MSG_* event -> tab + prefix, via conoutf
+    const char *rpg_chatpromptlive(); // client.cpp: live sticky-channel prompt for the chat input field
 };
 
 
@@ -314,10 +321,10 @@ inline const GameMode *getGameModeS(const char *shortName)
     return NULL;
 }
 
-#ifdef CLIENT
-
 #define DEFAULT_MAP "rpg_01"
 #define DEFAULT_MODE 16
+
+#ifdef CLIENT
 
 /**
  * Paths to the models
@@ -674,9 +681,10 @@ enum
 {
     RPG_CHAT_WORLD = 0,
     RPG_CHAT_CLAN = 1,
-    RPG_CHAT_SYSTEM = 2,
+    RPG_CHAT_PARTY = 2,   // Dec 22: party channel tab (sticky routing + unread)
     RPG_CHAT_WHISPER = 3,
-    RPG_CHAT_NTABS = 4
+    RPG_CHAT_SYSTEM = 4,
+    RPG_CHAT_NTABS = 5
 };
 
 // WoW chat Phase 3 (Nov 25): CHAT_MSG_* events (research report §7.4).
@@ -685,11 +693,12 @@ enum
 // persistence apply unchanged.
 enum
 {
-    CHAT_MSG_SAY = 0,            // World channel (N_TEXT)
-    CHAT_MSG_GUILD,              // Clan channel (N_SAYTEAM / N_RPG_CLANCHAT)
-    CHAT_MSG_WHISPER,            // incoming whisper (N_RPG_WHISPER, inform 0)
-    CHAT_MSG_WHISPER_INFORM,     // outgoing whisper copy (N_RPG_WHISPER, inform 1)
-    CHAT_MSG_SYSTEM              // system lines (N_RPG_QMSG, "rpg: " prefix)
+    CHAT_MSG_SAY = 0,            // World channel (typed N_RPG_CHAT)
+    CHAT_MSG_GUILD,              // Clan channel (typed N_RPG_CHAT)
+    CHAT_MSG_WHISPER,            // incoming whisper (typed, inform 0)
+    CHAT_MSG_WHISPER_INFORM,     // outgoing whisper copy (typed, inform 1)
+    CHAT_MSG_SYSTEM,             // system lines (typed, sender cn -1)
+    CHAT_MSG_PARTY               // party channel (typed, protocol 286; appended, no wire value moves)
 };
 
 enum
@@ -746,7 +755,7 @@ enum
     // Shattered Shield quest engine v2 (additive, Oct 21)
     N_RPG_TALK,    // c->s: talk to an NPC (npc index); server replies with N_RPG_DIALOG
     N_RPG_QMSG,    // s->c: quest dialogue/event line for the System tab (string)
-    N_RPG_QUEST,   // s->c: per-quest sync (qid, stage, progress, target)
+    N_RPG_QUEST,   // s->c: per-quest sync (qid, stage, progress, target, pool)
     N_RPG_DIALOG,  // s->c: dialogue node (nodeid, npcname, text, nresp, 4 responses); nodeid -1 = close
     N_RPG_RESPOND, // c->s: dialogue response button index
     N_RPG_QTEXT,   // s->c: quest objective display text (qid, text)
@@ -786,17 +795,22 @@ enum
     // recipe) — no new packet per list, and no fixed-size arrays.
     N_RPG_SOCREQ, // c->s: social data request (kind int, arg string)
     N_RPG_SOCSYNC, // s->c: social data sync (kind int, payload string)
-    // MMO phase 2 (Nov 27): account login, before character select.
-    // REMOVED in v0.1.162 (Dec 3, Ed: remove the sign-in system). The
-    // enum values are KEPT so no later wire value moves; no code sends
-    // them and no handler reads them (server ignores them, client
-    // never sends them). See N_RPG_HELLO / N_RPG_CHARLIST /
-    // N_RPG_CHARCREATE / N_RPG_CHARDELETE for the replacement.
+    // Account login (protocol 280, Dec 12): online-only accounts,
+    // reusing the v0.1.162-removed LOGIN wire values so no later
+    // value moves. LOGIN c->s: mode int, username, secret, extra,
+    // clientid strings. Modes: 0 login (secret=password), 1 create
+    // account (secret=password), 2 token login (secret=token),
+    // 3 reset (secret=reset code, extra=new password), 4 logout
+    // (secret=token, revokes it). LOGINOK s->c: username, token,
+    // resetcode (resetcode only on create/reset, else ""; token ""
+    // is the logout ack). LOGINFAIL s->c: reason code string.
+    // Characters are owned by "acct:<username>"; CHARLIST/CREATE/
+    // DELETE and entering the world require a logged-in account.
     N_RPG_SALTREQ, // REMOVED v0.1.162: was c->s salt request (account name)
     N_RPG_SALT,    // REMOVED v0.1.162: was s->c salt for the account
-    N_RPG_LOGIN,   // REMOVED v0.1.162: was c->s login attempt
-    N_RPG_LOGINOK, // REMOVED v0.1.162: was s->c login accepted
-    N_RPG_LOGINFAIL, // REMOVED v0.1.162: was s->c login refused
+    N_RPG_LOGIN,   // c->s: account login/create/token/reset/logout (above)
+    N_RPG_LOGINOK, // s->c: login accepted (username, token, resetcode)
+    N_RPG_LOGINFAIL, // s->c: login refused (reason code string)
     // MMO phase 2 recovery code (Nov 28): REMOVED v0.1.162 with the
     // login system (see above). Enum value kept, no handler.
     N_RPG_RECOVERYACK, // REMOVED v0.1.162: was c->s recovery-code confirm
@@ -824,13 +838,66 @@ enum
     // CHARLIST carries the client's local character names so the server
     // can claim pre-removal legacy rows (owner empty) for this client.
     // CHARCREATE replies "not available" when the name is taken.
-    N_RPG_HELLO, // c->s: register client id (clientid string), before N_CONNECT
-    N_RPG_CHARLIST, // c->s: request my characters (clientid, local names \x1f-separated)
+    N_RPG_HELLO, // c->s: register client id (clientid string), before N_CONNECT; no charlist until LOGINOK
+    N_RPG_CHARLIST, // c->s: request my account's characters (clientid, local import entries \x1f-separated); login required
     N_RPG_CHARLISTRES, // s->c: my characters (one "name|level|arch|model" per char, \x1f-separated; "" = none)
-    N_RPG_CHARCREATE, // c->s: create character (name, archetype, model, clientid)
+    N_RPG_CHARCREATE, // c->s: create character under the account (name, archetype, model, clientid); login required
     N_RPG_CHARCREATERES, // s->c: create result (ok int, reason string: "" or "not available" / "slots full")
-    N_RPG_CHARDELETE, // c->s: delete character (name, clientid)
+    N_RPG_CHARDELETE, // c->s: delete my account's character (name, clientid); login required
     N_RPG_CHARDELETERES, // s->c: delete result (ok int)
+    // Battleground instances (Step D, Dec 8): appended last so no
+    // existing wire value moves. s->c: redirect to a battleground
+    // instance (ip string, port int, instance_id int; instance_id 0
+    // = return to the world server). The client disconnects and
+    // connects to the given address, re-entering as the same
+    // character (see N_BG_REDIRECT in client.cpp).
+    N_BG_REDIRECT,
+    // Quest pools + abandon (Dec 11): appended last so no existing
+    // wire value moves. N_RPG_QUEST also grew a pool int (protocol
+    // 279). c->s: abandon an active quest by id; server validates
+    // and re-syncs quest state either way.
+    N_RPG_QABANDON, // c->s: abandon quest (qid)
+    // Chat Phase B (protocol 281): one typed chat packet for every
+    // channel, appended last so no existing wire value moves.
+    // c->s: type int (CHAT_MSG_SAY/GUILD/WHISPER; SYSTEM is read-only
+    // and refused), target string (whisper name, else ""), text string.
+    // s->c: type int (CHAT_MSG_*), sender cn int (-1 = system), tag
+    // string (clan tag for GUILD, else ""), text string, inform int
+    // (whisper 0 = incoming / 1 = outgoing copy, else 0). The sender
+    // receives the server copy on every channel (no local echo), so a
+    // flood-muted or rejected line never shows as sent. Legacy
+    // N_TEXT/N_SAYTEAM/N_RPG_WHISPER/N_RPG_CLANSAY sends stay accepted
+    // server-side (slash commands ride N_TEXT) and fan out typed.
+    N_RPG_CHAT,
+    // GM support Phase 1 (protocol 282, Dec 12): support icon window
+    // ticket chat. c->s: kind int (0 question, 1 bug), ticket int
+    // (0 new / open ticket id), text string. s->c: kind 2 reply,
+    // ticket id, display-only text. Server bridges to the VPS GM
+    // service on localhost; Discord token never reaches a client.
+    N_RPG_GM,
+    // Nameplates (protocol 283, Dec 13, Ed): s->c clan name for one
+    // client (clientnum, clan name string; "" = no clan), so every
+    // client can draw "<name>\n<clan>" over other players. Appended
+    // last so no existing wire value moves.
+    N_RPG_NAMEPLATE,
+    // Party frames (protocol 284, Dec 16, Ed): s->c party roster sync
+    // (payload string; "" = no party and no pending invite). First
+    // line "party\x1f<id>\x1f<leader>" or "invite\x1f<leader>",
+    // then one line per member: name, leader 0/1, hp, maxhp, mana,
+    // maxmana, level, modeldir, online 0/1 (\x1f-separated).
+    // Appended last so no existing wire value moves.
+    N_RPG_PARTY,
+    // NPC patrol (protocol 285, Dec 16, Ed): s->c live patrol NPC
+    // position (npc index, x/y/z/yaw as DMF ints, moving 0/1), sent
+    // ~5x/sec for patrolling NPCs only. Appended last so no existing
+    // wire value moves.
+    N_RPG_NPCPOS,
+    // Breath/drowning (protocol 287, Dec 26): s->c breath meter sync
+    // (breathms, maxms, submerged 0/1), sent to the owning client
+    // only while breath is draining/refilling or on state change.
+    // Server-authoritative (server.cpp env tick); the client only
+    // draws the meter. Appended last so no existing wire value moves.
+    N_RPG_BREATH,
     NUMSV
 };
 
@@ -842,7 +909,8 @@ enum
     SOC_WHO,        // online-player list (arg = zone filter substring, "" = all)
     SOC_LOG,        // clan action log (newest first)
     SOC_RANKS,      // clan rank list (rank, name, privs)
-    SOC_IGNORE      // ignore list (mute/block rows)
+    SOC_IGNORE,     // ignore list (mute/block rows)
+    SOC_CLANRESULT  // clan-create result push (ok int field, message); s->c only, no request
 };
 
 static const int msgsizes[] =               // size inclusive message token, 0 for variable or not-checked sizes
@@ -877,14 +945,22 @@ static const int msgsizes[] =               // size inclusive message token, 0 f
     N_RPG_CAST, 4, // (ability id, client-advisory yaw, advisory selected target, -1 = none)
     N_RPG_EQUIP, 0, N_RPG_UNEQUIP, 2, N_RPG_USE, 0, N_RPG_DROP, 0, N_RPG_INVL, 1,
     N_RPG_INV, 0, N_RPG_GOLD, 2, N_RPG_VENDOR, 2, N_RPG_BUY, 0, N_RPG_SELL, 0, N_RPG_LOOT, 6, N_RPG_UNLOOT, 2, N_RPG_VWEP, 0, N_RPG_APPEAR, 3, N_RPG_ARMOR, 0, N_RPG_MANA, 3, N_RPG_CD, 3, N_RPG_HPMAX, 2,
-    N_RPG_TALK, 2, N_RPG_QMSG, 0, N_RPG_QUEST, 5, N_RPG_DIALOG, 0, N_RPG_RESPOND, 2, N_RPG_QTEXT, 0, N_RPG_CLANCHAT, 0, N_RPG_CLAN, 0, N_RPG_HP, 2, N_RPG_MOBHOME, 5,
+    N_RPG_TALK, 2, N_RPG_QMSG, 0, N_RPG_QUEST, 6, N_RPG_DIALOG, 0, N_RPG_RESPOND, 2, N_RPG_QTEXT, 0, N_RPG_CLANCHAT, 0, N_RPG_CLAN, 0, N_RPG_HP, 2, N_RPG_MOBHOME, 5,
     N_RPG_PROJ, 8, N_RPG_PROJHIT, 4, N_RPG_PROJFIZZLE, 2,
     N_RPG_CRAFT, 0, N_RPG_CRAFTL, 1, N_RPG_RECIPES, 0, N_RPG_CRAFTRESULT, 0,
     N_BG_QUEUE, 3, N_BG_START, 2, N_BG_CANCEL, 1, N_BG_LEAVE, 1, N_BG_LEFT, 1, N_RPG_FLOATDMG, 5, N_RPG_EMBERS, 2, N_RPG_NOTICE, 0, N_BG_POINT, 8, N_RPG_WHISPER, 0, N_RPG_CLANSAY, 0, N_RPG_SOCREQ, 0, N_RPG_SOCSYNC, 0,
-    N_RPG_SALTREQ, 0, N_RPG_SALT, 0, N_RPG_LOGIN, 0, N_RPG_LOGINOK, 2, N_RPG_LOGINFAIL, 0,
+    N_RPG_SALTREQ, 0, N_RPG_SALT, 0, N_RPG_LOGIN, 0, N_RPG_LOGINOK, 0, N_RPG_LOGINFAIL, 0,
     N_RPG_RECOVERYACK, 1, N_RPG_RESETREQ, 0, N_RPG_RESETOK, 0, N_RPG_RESETFAIL, 0,
     N_RPG_CASTGROUND, 5, N_RPG_AOE, 8, N_RPG_AOELAND, 2, N_RPG_AOEEND, 2, N_RPG_INVMOVE, 3,
     N_RPG_HELLO, 0, N_RPG_CHARLIST, 0, N_RPG_CHARLISTRES, 0, N_RPG_CHARCREATE, 0, N_RPG_CHARCREATERES, 0, N_RPG_CHARDELETE, 0, N_RPG_CHARDELETERES, 0,
+    N_BG_REDIRECT, 3,
+    N_RPG_QABANDON, 2,
+    N_RPG_CHAT, 0,
+    N_RPG_GM, 0,
+    N_RPG_NAMEPLATE, 0,
+    N_RPG_PARTY, 0,
+    N_RPG_NPCPOS, 7,
+    N_RPG_BREATH, 4,
     -1
 };
 
@@ -893,14 +969,17 @@ static const int msgsizes[] =               // size inclusive message token, 0 f
 #define RR_SERVINFO_PORT 16961
 
 #define RR_MASTER_PORT 16963
-// SS dedicated-server master (Dec 3): the default master is the PC master
-// on Ed's game PC (Tailscale 100.99.77.23), the only master our server
-// registers with. The old public Revelade master never lists it, so a
-// fresh install could never find the server via auto-connect. These are
-// defaults only: mastername / masterport remain user-overridable.
-#define RR_MASTER_HOST "100.99.77.23"
+// SS dedicated-server master: PUBLIC route (Dec 11, Ed: tailnet-only is
+// dumb, real players are not on our tailnet). Default master is the game
+// PC's public address; router forwards TCP 16963 (master) and UDP
+// 16980-16993 (world + battlegrounds + info) to the PC. The public IP is
+// dynamic (changed .62 -> .38 between Dec 2 and Dec 11), so this wants a
+// DDNS hostname once Ed picks one; until then update on change. Defaults
+// only: mastername / masterport remain user-overridable, and
+// rpg_autoconnect migrates a saved tailnet mastername to this default.
+#define RR_MASTER_HOST "135.126.196.208"
 
-#define PROTOCOL_VERSION 277            // bump when protocol changes (277: login removed, WoW-style server-side character name registration — N_RPG_HELLO/CHARLIST/CHARCREATE/CHARDELETE — Dec 3; an old client refuses a 277 server at N_SERVINFO, and the dedicated server must be rebuilt for it)
+#define PROTOCOL_VERSION 287            // bump when protocol changes (287: breath/drowning N_RPG_BREATH meter sync, Dec 26; 286: party chat CHAT_MSG_PARTY typed channel + Party tab, Dec 22; 285: NPC patrol N_RPG_NPCPOS live position, Dec 16; 284: party frames N_RPG_PARTY roster sync, Dec 16; 283: nameplate clan sync N_RPG_NAMEPLATE, Dec 13; 282: GM support N_RPG_GM ticket chat, Dec 12; 281: Chat Phase B typed N_RPG_CHAT + SOC_CLANRESULT clan-create result, Dec 12; 280: account login reusing N_RPG_LOGIN/LOGINOK/LOGINFAIL, online-only characters owned by acct:<user>, Dec 12; 279: quest pools + abandon — N_RPG_QUEST grew a pool int, N_RPG_QABANDON added, Dec 11; 278: battleground instances, Dec 8; an old client refuses a newer server at N_SERVINFO, and the dedicated server must be rebuilt for it)
 #define DEMO_VERSION 1                  // bump when demo format changes
 #define DEMO_MAGIC "REVREV_DEMO"
 
@@ -1166,11 +1245,14 @@ struct fpsent : dynent, fpsstate
     editinfo *edit;
     float deltayaw, deltapitch, deltaroll, newyaw, newpitch, newroll;
     int smoothmillis;
+    // Godot item 23: snapshot-interval EMA for adaptive smoothing.
+    int snaplastmillis; float snapinterval;
 
     int initialSpeed;
     
     int follow;
     string name, team, info;
+    string clanname; // nameplate clan line (Dec 13, Ed): synced per client via N_RPG_NAMEPLATE, "" = no clan
     int ownernum, lastnode;
 
     vec muzzle;
@@ -1189,7 +1271,7 @@ struct fpsent : dynent, fpsstate
         frags(0), flags(0), deaths(0), totaldamage(0), totalshots(0),
         edit(NULL),
         deltayaw(0), deltapitch(0), newyaw(0), newpitch(0),
-        smoothmillis(-1),
+        smoothmillis(-1), snaplastmillis(0), snapinterval(0),
         
         initialSpeed(-1),
         
@@ -1198,7 +1280,7 @@ struct fpsent : dynent, fpsstate
         muzzle(-1, -1, -1),
         pvpglowpos(-1, -1, -1)
     {
-        name[0] = team[0] = info[0] = 0;
+        name[0] = team[0] = info[0] = clanname[0] = 0;
         respawn(0);
     }
     ~fpsent()
@@ -1511,11 +1593,23 @@ namespace game
     // rpg_introsent() reports whether sendintro() has run on the
     // current connection.
     extern const char *rpg_clientid();
-    extern void rpg_send_hello();
+    // Account login (protocol 280): rpg_send_hello registers the
+    // client id and auto-logs-in with the remembered token
+    // (rpg_account.txt) when one is saved; returns true when a
+    // token login was sent (the BG redirect waits for LOGINOK
+    // before re-entering). rpg_on_loginok / rpg_on_loginfaill
+    // handle the replies; bgredirect suppresses the menu gui so
+    // the redirect re-enter is not yanked back to main/login.
+    extern bool rpg_send_hello();
+    extern void rpg_on_loginok(const char *username, const char *token, const char *resetcode, bool bgredirect);
+    extern void rpg_on_loginfaill(const char *reason, bool bgredirect);
+    extern void rpg_menu_disconnected(bool bgredirect = false); // clear menu/account session state on disconnect (bgredirect keeps the session for token re-login)
     extern void rpg_on_charlistres(const char *payload);
     extern void rpg_on_charcreateres(int ok, const char *reason);
     extern void rpg_on_chardeleteres(int ok);
+    extern void rpg_tutorial_maybe_show(const char *name); // spawn handler: open tutorial for a pending new character
     extern bool rpg_introsent();
+    extern int rpg_talkingnpc(); // NPC index with open dialogue, -1 none (client.cpp); render plays ANIM_TALK
     extern void rpg_drawaoe(); // Magi AoE (Nov 29): draw live AoE discs + the placing ring (client.cpp); called from render.cpp's RPG block
     extern void sendmapinfo();
     extern void stopdemo();
@@ -1619,7 +1713,10 @@ namespace server
     extern bool delayspawn(int type);
 
     struct clientinfo;
-    extern void dodamage(clientinfo *target, clientinfo *actor, int damage, int gun, const vec &hitpush = vec(0, 0, 0), bool special = false);
+    // Returns true when the damage actually landed; false when a gate
+    // dropped it entirely (no-PvP world, monster friendly fire, evade
+    // immunity), so ability callers never claim a hit that did not land.
+    extern bool dodamage(clientinfo *target, clientinfo *actor, int damage, int gun, const vec &hitpush = vec(0, 0, 0), bool special = false, int envdamage = 0); // envdamage: SUICIDE_TYPE_DROWN/ENVFALL or 0 - % of max HP, armour pool does not absorb it; N_DIED carries the type
 
     struct clientinfo;
     extern void flushevents(clientinfo *ci, int millis);

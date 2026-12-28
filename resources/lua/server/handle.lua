@@ -167,13 +167,26 @@ function Handle:setBotBalance(balance)
     self.native.set_botbalance(balance and 1 or 0)
 end
 
+-- Battleground instances (Dec 7, 2026): startup map/mode from server.lua.
+-- Stored via the auto-generated FFI accessors; serverinit() loads the map
+-- before the first client connects. Empty map = default behaviour.
+function Handle:setStartMap(map)
+    self.native.set_startmap(map)
+end
+
+function Handle:setStartMode(mode)
+    self.native.set_startmode(mode)
+end
+
 local settingsMapping = {
     port = "setPort",
     maximumClients = "setMaxClients",
     name = "setServerName",
     host = "setHostName",
     botLimit = "setBotLimit",
-    botBalance = "setBotBalance"
+    botBalance = "setBotBalance",
+    map = "setStartMap",
+    mode = "setStartMode"
 }
 function Handle:setSetting(name, value)
     local f = settingsMapping[name]

@@ -103,8 +103,8 @@ if(${BUILD_SERVER})
         add_subdirectory(libraries/OpenDBX-uv)
         add_subdirectory(libraries/OpenDBX-uv-lua)
     endif()
-    add_subdirectory(libraries/luvit)
-    add_subdirectory(libraries/luapp)
+    # Option B: LuaJIT 2.1 + luv + luvit-compat shim (replaces libraries/luvit, libraries/luapp)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/../cmake/LuvitCompat.cmake)
 endif()
 
 if(${BUILD_CLIENT})
@@ -191,7 +191,9 @@ if(SPHINX_FOUND)
     add_subdirectory(docs)
 endif()
 
-if (${BUILD_SERVER})
+if (${BUILD_SERVER} AND LUAPP_BINARY_NAME)
+    # cfgfix needs the missing `cubescript` module anyway; dev-only target,
+    # only defined if someone provides a luapp-style runner.
     add_custom_target(cfgcheck
         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/..
         DEPENDS ${LUAPP_BINARY_NAME}

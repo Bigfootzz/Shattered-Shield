@@ -66,6 +66,42 @@ namespace rpg
     int charcreate_owner(const char *name, const char *archetype, const char *model, const char *clientid, int &reason);
     bool chardelete_owner(const char *name, const char *clientid);
     int charlist_owner(const char *clientid, const char **localnames, int nlocal, char names[][64], int *levels, char archetypes[][32], char models[][64], int max);
+    // Behind-scenes local import (Dec 12): register a local-only
+    // character for this client, preserving supplied progression.
+    // Never steals or overwrites an existing row; unclaimed rows are
+    // claimed as-is. Returns true when the row is owned by clientid.
+    // Delete tombstones (Dec 23 2026): chardelete_owner records the
+    // deleted name in rpg_char_tombstones and this import (and
+    // claimchar_owner) refuse tombstoned names, so a stale local
+    // row cannot resurrect a deleted character on a charlist
+    // refresh. Only a successful manual charcreate_owner clears a
+    // tombstone, keeping the name reusable by hand.
+    bool charimport_owner(const char *name, int level, int xp, int copper, int embers, const char *archetype, const char *model, const char *hotbar, const char *clientid);
+    // --- accounts (protocol 280, Dec 12): online-only login. The
+    // accounts table is keyed by lower-cased username; passwords
+    // are stored as iterated SHA-256 over a per-account salt, the
+    // reset code and the session token only as hashes (token with
+    // an expiry). account_login modes mirror the wire: 0 login
+    // (secret=password), 1 create (secret=password), 2 token
+    // login (secret=token), 3 reset (secret=reset code,
+    // extra=new password). Returns 1 on success (outuser = stored
+    // lower-case username, outtoken = fresh session token,
+    // outreset = new plain reset code on create/reset, else "")
+    // and 0 on failure with a reason CODE in reason
+    // (badusername/weakpassword/usertaken/badcredentials/
+    // badtoken/badresetcode/servererror). Username 3-24 chars
+    // [A-Za-z0-9_], password >= 6. Every success rotates the
+    // token, so a remembered token works across a battleground
+    // redirect reconnect and nowhere else once reused.
+    // account_logout revokes the stored token. The owner string
+    // for characters is "acct:<username>": the *_owner functions
+    // above take it in their clientid parameter.
+    // account_transfer_clientid moves rows owned by the raw
+    // per-install client id to the account owner, cap 3, and
+    // never touches rows owned by anyone else; returns moved.
+    int account_login(int mode, const char *username, const char *secret, const char *extra, char *outuser, int outusermax, char *outtoken, int outtokenmax, char *outreset, int outresetmax, char *reason, int reasonmax);
+    bool account_logout(const char *username);
+    int account_transfer_clientid(const char *clientid, const char *owner);
     // Battlegrounds (v0.1.40, Slice 3): set a character's archetype row
     // (bots are created by onconnect with an empty archetype; the class
     // gate in rpg_cast reads this column). No-op when the row is missing.
@@ -152,6 +188,8 @@ namespace rpg
     // Per-character balance (characters.embers); spent at Blasque only.
     int getembers(const char *name);              // total Embers, -1 when unknown
     int addembers(const char *name, int amount);  // returns new total, -1 when unknown
+    void gm_audit(const char *event, const char *name, const char *detail);
+    bool gm_grant_once(int ticket, const char *name, const char *action, const char *detail);
     bool spendembers(const char *name, int amount); // false when insufficient
     // --- class derivation for the PvP shop purchase gate (Oct 31) ---
     // Same derivation as the weapon equip gate (archetype first, model-dir
@@ -180,17 +218,109 @@ namespace rpg
     bool spendmana(const char *name, int cost);  // false when mana < cost
     void regen(int now);                         // mana regen tick for all cached chars
 
-    // --- mob behaviour + player regen (Oct 20 design rules, additive) ---
+    // --- mob behaviour + player regen (Oct 20 design, Dec 16 revision) ---
     // World mobs on RPG maps are anchored to their spawn point: they stay
-    // within MOB_ROAM_RADIUS of home while idle, engage only when damaged
-    // (level <= 10 types), and break off + reset once a fight carries them
-    // or their foe past MOB_LEASH_RANGE from home. AGGRO is the design unit
-    // the leash derives from (leash = 2 x aggro, measured from the spawn
-    // point, per the user's rule). Shared by the client AI (movement) and
-    // the server (authoritative reset/regen), hence constants live here.
-    const float MOB_AGGRO_RANGE = 30.0f;  // combat-zone unit around a mob's home
-    const float MOB_LEASH_RANGE = 60.0f;  // 2 x aggro from the spawn point: break off + reset
+    // within MOB_ROAM_RADIUS of home while idle. Dec 16 (Ed): ALL mobs
+    // aggro on sight (reverses the Oct 20 passive rule) within
+    // MOB_AGGRO_RANGE of the mob itself, or MOB_AGGRO_FAR in its front
+    // cone, line of sight required. Ambient mobs (level <= 10) leash at
+    // MOB_LEASH_RANGE from home; the foe side is loosened by
+    // MOB_LEASH_FOE_EXTRA so ranged pulls work. The forest giant keeps
+    // its tighter MOB_PERIMETER_RANGE (Nov 18 rule). Shared by the
+    // client AI (movement) and the server (authoritative reset/regen),
+    // hence constants live here.
+    const float MOB_AGGRO_RANGE = 30.0f;  // sight aggro radius from the mob, any angle (equal level)
+    const float MOB_AGGRO_FAR = 48.0f;    // sight aggro in the front cone (angle < 135, equal level)
+    const float MOB_LEASH_RANGE = 120.0f; // ambient mob break-off distance from home
+    const float MOB_LEASH_FOE_EXTRA = 60.0f; // foe may be this much farther before leash
+    const float MOB_PERIMETER_RANGE = 60.0f; // forest giant perimeter (Nov 18 rule)
     const float MOB_ROAM_RADIUS = 12.0f;  // anchored home roam radius while idle
+
+    // --- Phase 1 MaNGOS behaviour layer (Dec 16, Ed authorized) ---
+    // Concepts reimplemented from MaNGOS-family design (GPL: no code
+    // copied): react state per type, level-scaled aggro radius, respawn
+    // aggro delay, threat table with 110/130 switch, evade state machine,
+    // call-for-assistance, flee-to-assistance, unreachable anti-kite.
+    // The table + pure helpers live here because BOTH sides need them:
+    // the owning client runs movement/threat (MonsterAi::rpgthink), the
+    // server owns HP/reset and must agree on leash/evade (server.cpp
+    // rpg_behaveval / evade immunity in dodamage).
+    enum MobReact { MOB_REACT_PASSIVE = 0, MOB_REACT_NEUTRAL, MOB_REACT_AGGRESSIVE };
+    enum MobFlags
+    {
+        MOB_FLAG_NO_AGGRO = 1<<0,    // never aggro on sight (retaliation still applies unless passive)
+        MOB_FLAG_NO_CALL_ASSIST = 1<<1, // never calls same-family help
+        MOB_FLAG_NO_JOIN_ASSIST = 1<<2, // never answers a same-family call
+        MOB_FLAG_FLEE_TO_ASSIST = 1<<3  // at low HP, flee toward same-family help once per fight
+    };
+    struct MobBehavior
+    {
+        int react;      // MobReact
+        int flags;      // MobFlags bitmask
+        int family;     // assist family id (0 = none; only same family assists)
+        float leash;    // mob break-off distance from home (evade trigger)
+        float foeextra; // foe may be this much farther from home before evade
+        float roam;     // idle roam radius around home (0 = stands at home)
+    };
+    // Parallel to monstertypes[] in src/fpsgame/ai/monster.cpp:
+    // zombie 1-7, rat, juggernaut, imp, puglin, forest giant. This table
+    // REPLACES the old level<=10 passive gate: react/leash/roam are data.
+    // Imps/puglins/giants aggressive (Ed, Dec 16); the rat is the neutral
+    // critter example; quest NPCs are not monsters and never reach here.
+    inline const MobBehavior &mobbehavior(int type)
+    {
+        static const MobBehavior table[] =
+        {
+            { MOB_REACT_AGGRESSIVE, 0, 1, MOB_LEASH_RANGE, MOB_LEASH_FOE_EXTRA, MOB_ROAM_RADIUS }, // zombie 1 (incl. Rotting Champion)
+            { MOB_REACT_AGGRESSIVE, 0, 1, MOB_LEASH_RANGE, MOB_LEASH_FOE_EXTRA, MOB_ROAM_RADIUS }, // zombie 2
+            { MOB_REACT_AGGRESSIVE, 0, 1, MOB_LEASH_RANGE, MOB_LEASH_FOE_EXTRA, MOB_ROAM_RADIUS }, // zombie 3
+            { MOB_REACT_AGGRESSIVE, 0, 1, MOB_LEASH_RANGE, MOB_LEASH_FOE_EXTRA, MOB_ROAM_RADIUS }, // zombie 4
+            { MOB_REACT_AGGRESSIVE, 0, 1, MOB_LEASH_RANGE, MOB_LEASH_FOE_EXTRA, MOB_ROAM_RADIUS }, // zombie 5
+            { MOB_REACT_AGGRESSIVE, 0, 1, MOB_LEASH_RANGE, MOB_LEASH_FOE_EXTRA, MOB_ROAM_RADIUS }, // zombie 6
+            { MOB_REACT_AGGRESSIVE, 0, 1, MOB_LEASH_RANGE, MOB_LEASH_FOE_EXTRA, MOB_ROAM_RADIUS }, // zombie 7
+            { MOB_REACT_NEUTRAL, MOB_FLAG_NO_CALL_ASSIST|MOB_FLAG_NO_JOIN_ASSIST, 2, MOB_LEASH_RANGE, MOB_LEASH_FOE_EXTRA, MOB_ROAM_RADIUS }, // rat
+            { MOB_REACT_AGGRESSIVE, MOB_FLAG_NO_CALL_ASSIST|MOB_FLAG_NO_JOIN_ASSIST, 3, MOB_LEASH_RANGE, MOB_LEASH_FOE_EXTRA, MOB_ROAM_RADIUS }, // juggernaut
+            { MOB_REACT_AGGRESSIVE, 0, 4, MOB_LEASH_RANGE, MOB_LEASH_FOE_EXTRA, MOB_ROAM_RADIUS }, // imp (pack: calls + joins)
+            { MOB_REACT_AGGRESSIVE, MOB_FLAG_FLEE_TO_ASSIST, 5, MOB_LEASH_RANGE, MOB_LEASH_FOE_EXTRA, MOB_ROAM_RADIUS }, // puglin (flees to help)
+            { MOB_REACT_AGGRESSIVE, MOB_FLAG_NO_CALL_ASSIST|MOB_FLAG_NO_JOIN_ASSIST, 6, MOB_PERIMETER_RANGE, 0, 0 }, // forest giant (perimeter, stands home)
+        };
+        if(type < 0 || type >= (int)(sizeof(table)/sizeof(table[0]))) type = 0;
+        return table[type];
+    }
+    const int MOB_RESPAWN_AGGRO_DELAY_MS = 5000; // no sight aggro for 5s after (re)spawn/reset
+    const float MOB_ASSIST_RADIUS = 48.0f;       // same-family call-for-assistance radius
+    const int MOB_ASSIST_DELAY_MS = 1500;        // helpers join this long after the call
+    const float MOB_FLEE_SEEK_RADIUS = 240.0f;   // fleeing mob looks this far for same-family help
+    const int MOB_FLEE_HP_PCT = 20;              // flee at/below this % HP (once per fight)
+    const int MOB_FLEE_MS = 7000;                // flee duration before turning back
+    const int MOB_UNREACHABLE_MS = 8000;         // no closing progress this long -> evade (anti-kite)
+    const float MOB_THREAT_INITIAL = 10.0f;      // threat seeded on sight/assist aggro
+    // Level-scaled aggro radius (MaNGOS concept: ~20yd equal level,
+    // +-1yd per level diff, floored). Adapted: 30u any-angle at equal
+    // level, +-1.5u per level of (mob - player), clamped [10, 60]; the
+    // front-cone radius is 1.6x that, clamped [16, 96]. Low-level
+    // players fear giants; high-level players walk past imps.
+    inline float mobaggroany(int moblevel, int playerlevel)
+    {
+        int diff = moblevel - playerlevel;
+        if(diff > 25) diff = 25;
+        if(diff < -25) diff = -25;
+        float r = MOB_AGGRO_RANGE + 1.5f*diff;
+        return r < 10.0f ? 10.0f : (r > 60.0f ? 60.0f : r);
+    }
+    inline float mobaggrofar(int moblevel, int playerlevel)
+    {
+        float r = mobaggroany(moblevel, playerlevel)*1.6f;
+        return r < 16.0f ? 16.0f : (r > 96.0f ? 96.0f : r);
+    }
+    // Threat switch rule (MaNGOS concept): a challenger must exceed the
+    // current target's threat by 10% in melee range, 30% at range, so
+    // the mob does not flip-flop between near-equal attackers.
+    inline bool mobthreatswitch(float current, float challenger, bool challengermelee)
+    {
+        if(current <= 0) return challenger > 0;
+        return challenger > current*(challengermelee ? 1.10f : 1.30f);
+    }
     // Out-of-combat regen: no damage dealt or taken for REGEN_DELAY_MS, then
     // health and mana climb at REGEN_RATE_PCT of max per second (min
     // REGEN_RATE_MIN points/s) back to full. Wisdom's in-combat mana regen
@@ -347,7 +477,45 @@ namespace rpg
         float yaw;         // facing (degrees, engine yaw convention)
         char dialogue[64]; // root dialogue graph name ("maren_main"); "vendor_main" = vendor marker
         char type[32];     // "questgiver", "vendor", "ambient" (editor Phase 1; behaviour in Phase 2/3)
+        // Weapon/shield swap (Dec 17, Ed): optional attach model paths
+        // ("npcs/attachments/sword_01") rendered on the model's
+        // tag_weapon / tag_offhand joints. "" = none (the default for
+        // every NPC without ss_npc_weapon / ss_npc_shield cfg lines).
+        char weapon[128];
+        char shield[128];
+        // Town patrol (Dec 16, Ed): optional waypoint loop. npatrol >= 2
+        // makes the NPC walk the loop server-side (position replicated
+        // via N_RPG_NPCPOS, pause while talked to, resume after).
+        // Points are feet positions; the first point is the start/home.
+        // Dec 17: dense navmesh-following loops (Edmund: 74 points every
+        // ~30-40u so straight segments stay on roads/ground instead of
+        // cutting corners through walls and floating over dips), so the
+        // cap is 128 and each point carries its own pause: dense points
+        // pause 0, main stops pause patrolpause-length. patrolpauses[i]
+        // < 0 means "use patrolpause" (old 3-arg ss_npc_patrol lines).
+        enum { MAXPATROL = 128 };
+        float patrol[MAXPATROL][3];
+        float patrolpauses[MAXPATROL]; // per-point pause seconds, <0 = patrolpause
+        int npatrol;
+        float patrolspeed; // units/sec (0 = default 32)
+        float patrolpause; // default seconds standing at a point (0 = none)
     };
+    // Live (patrol) position: server tick writes it, clients receive it
+    // via N_RPG_NPCPOS and interpolate. npcpos returns the live feet
+    // position when valid, else the cfg position. Static NPCs never
+    // get a live entry, so every existing caller is unchanged.
+    void npcsetlive(int i, float x, float y, float z, float yaw, bool moving, bool immediate);
+    void npcclearlive();
+    bool npcpos(int i, float &x, float &y, float &z, float &yaw, bool &moving);
+    // Solid NPC bodies (Dec 17, Ed): push a player circle (centre px,py,
+    // feet/head z, radius pradius) out of every NPC body cylinder at its
+    // live (patrol) position. The notice board is excluded: it is
+    // wall-mounted, its z is its centre, and talk range must reach the
+    // wall. Returns true with the pushed centre in outx/outy on overlap;
+    // outx/outy are px/py otherwise. Client-side only (no protocol
+    // change); talk range (16u) still reaches past the minimum centre
+    // distance (pradius + NPC body radius).
+    bool npccollidepush(float px, float py, float pfeet, float phead, float pradius, float &outx, float &outy);
     int npccount();
     const npcdef *npcat(int i); // NULL when out of range
     int npcindexbyid(const char *id); // -1 when unknown
@@ -526,6 +694,43 @@ namespace rpg
     // bgwin -> wins/1; bgwinmodes -> distinct modes won/modes required;
     // fetch -> min(have,amount)/amount; talk/none -> 0/0.
     void questprogress(const char *name, int qid, int &have, int &need);
+    // --- quest pools (Dec 11, quest-system checklist): available /
+    // active / completed as a query, derived from quest state +
+    // dialogue conditions, server-side where the authority lives.
+    // A quest is AVAILABLE when stage is 0 and some dialogue response
+    // would accept it right now: a response whose actions setstage it
+    // above 0, with that node's when-clauses and the response's own
+    // conditions all met for this character (level gates, questdone
+    // chains, repeatable cooldowns all fall out of the dialogue data).
+    // Reachability/entry shadowing is NOT modelled: if the offer
+    // response exists and its conditions hold, the quest counts as
+    // takeable, which is the semantics ! markers and a quest board
+    // want. ACTIVE is 0 < stage < finalstage, COMPLETED is
+    // stage == finalstage, NONE is everything else (unknown quest,
+    // or stage 0 but not currently offerable, e.g. repeatable on
+    // cooldown or a chain prerequisite unmet). The pool rides the
+    // N_RPG_QUEST sync so the client cache can answer marker/board
+    // queries without evaluating conditions itself.
+    enum { QUESTPOOL_NONE = 0, QUESTPOOL_AVAILABLE, QUESTPOOL_ACTIVE,
+           QUESTPOOL_COMPLETED };
+    struct questpoolentry
+    {
+        int qid, pool, stage, have, need, giver; // giver = npc index
+    };
+    bool questavailable(const char *name, int qid);
+    int questpoolof(const char *name, int qid); // QUESTPOOL_*
+    // Fill up to max entries of one pool, quest-definition order.
+    // Returns how many were filled.
+    int questpool(const char *name, int pool, questpoolentry *out, int max);
+    // Abandon an active quest (Dec 11): stage/progress reset to 0 so
+    // the quest is offerable again. Completed and never-started
+    // quests refuse (false). Unlike a repeatable turn-in this does
+    // NOT stamp the repeatable cooldown, and the rolled fetch item
+    // is kept, so abandon + re-accept cannot re-roll for a better
+    // fetch (repeatableroll keeps an un-turned-in roll). Quest items
+    // already granted stay in the bag. BGWINALL mode rows clear,
+    // same as a stage-0 reset.
+    bool questabandon(const char *name, int qid);
     // Battleground mode wins (Call to Arms quest 9): one row per (character,
     // mode) won while the quest is active. INSERT OR IGNORE (a repeat win in
     // the same mode adds nothing). Rows are cleared when the quest's stage
@@ -632,8 +837,12 @@ namespace rpg
     // newest first.
     void clan_log(int id, const char *actor, const char *action, const char *target);
     int clan_loglist(int id, char lines[][256], int max);
-    // Friends (rpg_friends): no existence check on the target — an offline
-    // or mistyped name just shows as offline, WoW-style.
+    // Canonical character name for a typed name (case-insensitive,
+    // characters table); false when no such character exists. Dec 15:
+    // friend/clan commands resolve through this so a mistyped case
+    // cannot create a dead "never online" entry.
+    bool resolvecharname(const char *name, char *out, int outlen);
+    // Friends (rpg_friends): callers resolve the target first.
     bool friend_add(const char *owner, const char *target);
     bool friend_remove(const char *owner, const char *target);
     bool friend_is(const char *owner, const char *target);
@@ -650,6 +859,10 @@ namespace rpg
     // Filled by N_RPG_SOCSYNC; the GUI reads it through the accessors below.
     void rpg_social_sync(int kind, const char *payload);
     int rpg_social_tab(); void rpg_social_settab(int tab); // 0 Friends, 1 Clan, 2 Who
+    bool rpg_social_inclan(); // client clan cache OR synced roster header
+    // Clan-create result (SOC_CLANRESULT push): last outcome message
+    // for the clan window; ok 1 = founded, 0 = rejected ("" = none yet).
+    void rpg_social_clanresult(char *buf, int buflen, int *ok);
     int rpg_social_mode(); void rpg_social_setmode(int mode); // 0 Player Status, 1 Guild Status
     bool rpg_social_showoff(); void rpg_social_setshowoff(bool on);
     bool rpg_social_control(); void rpg_social_setcontrol(bool on);
@@ -685,6 +898,7 @@ namespace rpg
     // comes from the server instead (charlist_owner via N_RPG_CHARLIST),
     // so the server's registry is the authority there.
     int charlist(char names[][64], int *levels, char archetypes[][32], char models[][64], int max);
+    int charlist_details(char names[][64], int *levels, int *xps, int *coppers, int *embers, char archetypes[][32], char models[][64], char hotbars[][128], int max);
     bool charexists(const char *name); // true if a character row with this name exists
     bool chararchetype(const char *name, char *out, int max); // archetype for one character ("" if unknown)
     bool charmodel(const char *name, char *out, int max); // model dir for one character ("" if unknown)
@@ -696,6 +910,14 @@ namespace rpg
     // and updates the DB; returns false when the character/model is unknown.
     bool applyoutfit(const char *name, const char *suffix, char *outmodel, int maxout);
     bool charcreate(const char *name, const char *archetype, const char *model); // local create: false if name taken or 3+ chars in the local DB
+    // Mirror a server-listed character's archetype/appearance into the
+    // local DB (Dec 18 2026): upsert touching ONLY those two columns,
+    // bypassing charcreate's 3-row cap (stale local rows must not block
+    // the mirror; the account list is the authority). A character
+    // created on another install then resolves classforname locally,
+    // so the class-filtered shops work. Empty values never clobber a
+    // stored one. False on bad name / DB failure (caller logs).
+    bool charmirror(const char *name, const char *archetype, const char *model);
     bool chardelete(const char *name); // local delete (solo/offline path; server deletes go through chardelete_owner)
     // Champion tracking (server-side session state; the champion is a real
     // monster client spawned by the quest system, not a test spawn).
@@ -727,7 +949,7 @@ namespace rpg
     // Per-quest sync from the server (N_RPG_QUEST + N_RPG_QTEXT). Drives the
     // on-screen quest tracker, the radar's quest-mob highlight, and the J-key
     // quest log (a derived view - no new table).
-    void setclientquest(int qid, int state, int kills, int need);
+    void setclientquest(int qid, int state, int kills, int need, int pool);
     void setclientquesttext(int qid, const char *text); // objective display text
     // Bundle (Oct 28): HUD buff display, client presentation cache (never
     // authoritative). One entry per active buff type the server has told
@@ -742,6 +964,7 @@ namespace rpg
     int getclientquests(int *qids, int *states, int *kills, int *needs, int max); // up to max in-progress quests, lowest-id first (multi-quest tracker)
     bool getclientquesttext(int qid, char *buf, int buflen);
     int clientqueststate(int qid); // -1 when the client has no row for qid
+    int clientquestpool(int qid);  // QUESTPOOL_* from the last sync, NONE when unknown
     // True when a monster with this display name is a current quest target.
     bool isquestmobtarget(const char *monname);
     // --- radar combat tracking (Oct 21): client-side "in combat with" set ---
@@ -756,4 +979,20 @@ namespace rpg
     void rpg_buildjournal(); // rebuild the J-key log from the quest caches
     int rpg_journal_lines();
     void rpg_journal_line(int i, char *buf, int buflen);
+    // Active quests as structured rows (journal Abandon buttons):
+    // recorded by rpg_buildjournal, definition order.
+    int rpg_journal_active();          // count
+    int rpg_journal_active_qid(int i); // qid, -1 out of range
+    // Structured journal rows (Dec 11 Lua journal): recorded by
+    // rpg_buildjournal, ordered Active, Available, Completed (pool
+    // from the server sync; definition order inside each pool).
+    struct journalrow
+    {
+        int qid, pool, stage, have, need; // pool = QUESTPOOL_*
+        char name[96];
+        char giver[96];   // quest giver display name, "" when unknown
+        char detail[320]; // stage journal / donetext / speak-with line
+    };
+    int rpg_journal_rows();                    // count
+    const journalrow *rpg_journal_row(int i);  // NULL out of range
 }

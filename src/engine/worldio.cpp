@@ -59,7 +59,7 @@ bool loadents(const char *fname, vector<entity> &ents, uint *crc)
     if(f->read(&hdr, 7*sizeof(int)) != 7*sizeof(int)) { conoutf(CON_ERROR, "map %s has malformatted header", ogzname); delete f; return false; }
     lilswap(&hdr.version, 6);
     if(memcmp(hdr.magic, "OCTA", 4) || hdr.worldsize <= 0|| hdr.numents < 0) { conoutf(CON_ERROR, "map %s has malformatted header", ogzname); delete f; return false; }
-    if(hdr.version>MAPVERSION) { conoutf(CON_ERROR, "map %s requires a newer version of Cube 2: Sauerbraten", ogzname); delete f; return false; }
+    if(hdr.version>MAPVERSION) { conoutf(CON_ERROR, "map %s requires a newer version of the Cube 3 engine", ogzname); delete f; return false; }
     compatheader chdr;
     if(hdr.version <= 28)
     {
@@ -159,6 +159,8 @@ bool loadents(const char *fname, vector<entity> &ents, uint *crc)
     return true;
 }
 
+enum { OCTSAV_CHILDREN = 0, OCTSAV_EMPTY, OCTSAV_SOLID, OCTSAV_NORMAL, OCTSAV_LODCUBE };
+
 #ifndef STANDALONE
 string ogzname, bakname, cfgname, picname, bgname;
 
@@ -204,8 +206,6 @@ void backup(char *name, char *backupname)
     remove(backupfile);
     rename(findfile(name, "wb"), backupfile);
 }
-
-enum { OCTSAV_CHILDREN = 0, OCTSAV_EMPTY, OCTSAV_SOLID, OCTSAV_NORMAL, OCTSAV_LODCUBE };
 
 static int savemapprogress = 0;
 
@@ -367,6 +367,10 @@ void savec(cube *c, const ivec &o, int size, stream *f, bool nolms)
     }
 }
 
+#endif // !STANDALONE
+
+// ---- shared with the dedicated server (worldio_server.cpp): octree cube loader ----
+// loadc/loadchildren must stay byte-identical between client and server.
 struct surfacecompat
 {
     uchar texcoords[8];
@@ -387,6 +391,7 @@ struct mergecompat
 
 cube *loadchildren(stream *f, const ivec &co, int size, bool &failed);
 
+#ifndef STANDALONE
 void convertoldsurfaces(cube &c, const ivec &co, int size, surfacecompat *srcsurfs, int hassurfs, normalscompat *normals, int hasnorms, mergecompat *merges, int hasmerges)
 {
     surfaceinfo dstsurfs[6];
@@ -486,6 +491,13 @@ void convertoldsurfaces(cube &c, const ivec &co, int size, surfacecompat *srcsur
     }
     setsurfaces(c, dstsurfs, verts, totalverts);
 }
+#else
+// server: pre-v33 maps only. Surface/lightmap info is render-only; edges, textures and
+// materials are already read by loadc before this call, so skipping it does not change geometry.
+void convertoldsurfaces(cube &c, const ivec &co, int size, surfacecompat *srcsurfs, int hassurfs, normalscompat *normals, int hasnorms, mergecompat *merges, int hasmerges)
+{
+}
+#endif
 
 static inline int convertoldmaterial(int mat)
 {
@@ -729,6 +741,8 @@ cube *loadchildren(stream *f, const ivec &co, int size, bool &failed)
     }
     return c;
 }
+
+#ifndef STANDALONE
 
 VAR(dbgvars, 0, 0, 1);
 
@@ -1026,8 +1040,14 @@ bool load_world(const char *mname, const char *cname)        // still supports a
 
     resetmap();
 
+    // Overall loading bar (Dec 17, Ed): weighted stages across the
+    // whole load. Model preload dominates a cold load, so it owns
+    // most of the bar; map file/octree/lightmaps are quick. Cached
+    // stages (warm session) simply jump their slice.
+    loadprogressbegin();
     Texture *mapshot = textureload(picname, 3, true, false), *bgshot = textureload(bgname, 3, true, false);
     renderbackground("loading...", mapshot, bgshot, mname, game::getmapinfo());
+    loadprogressstage(0.00f, 0.04f);   // vars/entities/slots/octree/validate
 
     setvar("mapversion", hdr.version, true, false);
 
@@ -1216,6 +1236,7 @@ bool load_world(const char *mname, const char *cname)        // still supports a
 
     if(!failed)
     {
+        loadprogressstage(0.04f, 0.08f);   // lightmaps
         if(hdr.version >= 7) loopi(hdr.lightmaps)
         {
             renderprogress(i/(float)hdr.lightmaps, "loading lightmaps...");
@@ -1248,6 +1269,7 @@ bool load_world(const char *mname, const char *cname)        // still supports a
 
     clearmainmenu();
 
+    loadprogressstage(0.12f, 0.03f);   // map cfg
     identflags |= IDF_OVERRIDDEN;
     execfile("data/default_map_settings.cfg", false);
     execfile(cfgname, false);
@@ -1259,17 +1281,21 @@ bool load_world(const char *mname, const char *cname)        // still supports a
     extern void fixrotatedlightmaps();
     if(hdr.version <= 31) fixrotatedlightmaps();
 
+    loadprogressstage(0.15f, 0.20f);   // mapmodels
     preloadusedmapmodels(true);
     RPGPROF("mapmodels preload");
 
     game::preload();
     RPGPROF("game preload (queue)");
+    loadprogressstage(0.35f, 0.53f);   // player/NPC/monster/armor models
     flushpreloadedmodels();
     RPGPROF("model decode + GPU upload");
 
+    loadprogressstage(0.88f, 0.03f);   // map sounds
     preloadmapsounds();
     RPGPROF("map sounds");
 
+    loadprogressstage(0.91f, 0.06f);   // entities + lights + geometry
     entitiesinoctanodes();
     attachentities();
     initlights();
@@ -1280,8 +1306,10 @@ bool load_world(const char *mname, const char *cname)        // still supports a
 
     if(maptitle[0] && strcmp(maptitle, "Untitled Map by Unknown")) conoutf(CON_ECHO, "%s", maptitle);
 
+    loadprogressstage(0.97f, 0.03f);   // startmap + minimap
     startmap(cname ? cname : mname);
     RPGPROF("startmap (incl drawminimap)");
+    loadprogressdone();
 
 #undef RPGPROF
     return true;
@@ -1298,7 +1326,7 @@ void writeobj(char *name)
     defformatstring(fname)("%s.obj", name);
     stream *f = openfile(path(fname), "w");
     if(!f) return;
-    f->printf("# obj file of Cube 2 level\n\n");
+    f->printf("# obj file of Cube 3 level\n\n");
     defformatstring(mtlname)("%s.mtl", name);
     path(mtlname);
     f->printf("mtllib %s\n\n", mtlname);
@@ -1384,7 +1412,7 @@ void writeobj(char *name)
 
     f = openfile(mtlname, "w");
     if(!f) return;
-    f->printf("# mtl file of Cube 2 level\n\n");
+    f->printf("# mtl file of Cube 3 level\n\n");
     loopv(usedmtl)
     {
         VSlot &vslot = lookupvslot(usedmtl[i], false);

@@ -1,6 +1,7 @@
 #include "game.h"
 #include "rpg/rpg.h"
 #include "rpg/abilities.h"
+#include "rpg/navmesh.h" // mesh navigation (Recast/Detour) route fallback
 
 namespace ai
 {
@@ -115,12 +116,12 @@ namespace ai
                 fpsent *e = players[i];
                 if(targets.find(e->clientnum) >= 0) continue;
                 if(teams && d && !isteam(d->team, e->team)) continue;
-                if(members) (*members)++;
                 if(e == d || !e->ai.local || e->ai.type != AI_TYPE_BOT || e->state != CS_ALIVE) continue;
                 aistate &b = getBotState(e)->getstate();
                 if(state >= 0 && b.type != state) continue;
                 if(target >= 0 && b.target != target) continue;
                 if(targtype >=0 && b.targtype != targtype) continue;
+                if(members) (*members)++; // Fortress: was counted for every teammate before the state filter, so herd cap always rejected DEFEND
                 targets.add(e->clientnum);
             }
             return !targets.empty();
@@ -128,6 +129,7 @@ namespace ai
         
         bool makeroute(fpsent *d, aistate &b, int node, bool changed, int retries)
         {
+            if(node == d->lastnode && iswaypoint(node)) return true; // Fortress: already at goal node (defender at flag); route() fails goal==start and defender fell through to pursuing an enemy across the map
             if(!iswaypoint(d->lastnode)) return false;
             BotAiInfo *ai = getBotState(d);
             if(changed && ai->route.length() > 1 && ai->route[0] == node) return true;
@@ -144,7 +146,31 @@ namespace ai
         bool makeroute(fpsent *d, aistate &b, const vec &pos, bool changed, int retries)
         {
             int node = closestwaypoint(pos, SIGHTMIN, true);
-            return makeroute(d, b, node, changed, retries);
+            if(makeroute(d, b, node, changed, retries)) return true;
+            // Mesh navigation fallback (Ed: "You added mesh navigation
+            // to the game"): if the waypoint graph cannot route (or the
+            // bot has no lastnode), ask the baked Detour navmesh for a
+            // path and convert its points to nearest waypoint nodes.
+            // Maps without a .nav (CRC-checked in navload) fall through.
+            if(rpg::navload(getclientmap()))
+            {
+                static float pts[64][3];
+                vec feet = d->feetpos();
+                int n = rpg::navpath(feet.x, feet.y, feet.z, pos.x, pos.y, pos.z, pts, 64);
+                if(n > 0)
+                {
+                    BotAiInfo *ai = getBotState(d);
+                    ai->route.setsize(0);
+                    // route is stored backward: goal first, start last
+                    for(int i = n-1; i >= 0; i--)
+                    {
+                        int wn = closestwaypoint(vec(pts[i][0], pts[i][1], pts[i][2]), SIGHTMAX, true);
+                        if(iswaypoint(wn) && (ai->route.empty() || ai->route.last() != wn)) ai->route.add(wn);
+                    }
+                    if(!ai->route.empty()) { b.override = false; return true; }
+                }
+            }
+            return false;
         }
         
         bool randomnode(fpsent *d, aistate &b, const vec &pos, float guard, float wander)
@@ -281,6 +307,7 @@ namespace ai
 
         void assist(fpsent *d, aistate &b, vector<interest> &interests, bool all, bool force)
         {
+            if(m_ctf && ((d->clientnum>>1) & 1)) return; // Fortress: role defenders guard the flag, not a teammate
             loopv(players)
             {
                 fpsent *e = players[i];
@@ -357,7 +384,7 @@ namespace ai
                 case AI_S_DEFEND: // don't get into herds
                 {
                     int members = 0;
-                    proceed = !checkothers(targets, d, n.state, n.targtype, n.target, true, &members) && members > 1;
+                    checkothers(targets, d, n.state, n.targtype, n.target, true, &members); proceed = members < (n.targtype == AI_T_AFFINITY ? 4 : 2); // Fortress: flag defenders are role-assigned (3 per team), herd cap 2 pushed the third defender into attacking
                     break;
                 }
                 default: break;
@@ -416,7 +443,7 @@ namespace ai
                     case AI_S_DEFEND: // don't get into herds
                     {
                         int members = 0;
-                        proceed = !checkothers(targets, d, n.state, n.targtype, n.target, true, &members) && members > 1;
+                        checkothers(targets, d, n.state, n.targtype, n.target, true, &members); proceed = members < (n.targtype == AI_T_AFFINITY ? 4 : 2); // Fortress: flag defenders are role-assigned (3 per team), herd cap 2 pushed the third defender into attacking
                         break;
                     }
                     default: break;
@@ -529,7 +556,7 @@ namespace ai
             ai->clear(true); // ensure they're clean
             if(check(d, b) || find(d, b)) return 1;
             if(target(d, b, 4, false)) return 1;
-            if(target(d, b, 4, true)) return 1;
+            if(!(m_ctf || m_koth || m_tff) && target(d, b, 4, true)) return 1; // Fortress: forced pursue of nearest enemy regardless of sight dragged flag defenders across the map
             if(randomnode(d, b, SIGHTMIN, 1e16f))
             {
                 ai->switchstate(b, AI_S_INTEREST, AI_T_NODE, ai->route[0]);
@@ -643,10 +670,11 @@ namespace ai
                     
                     case AI_T_PLAYER:
                     {
-                        //if(check(d, b)) return 1;
+                        if(check(d, b)) return 1; // Fortress: lets CTF recall role defenders from fixed-target pursue when own flag is home
                         fpsent *e = getclient(b.target);
                         if(e && e->state == CS_ALIVE)
                         {
+                            if(m_ctf && ((d->clientnum>>1) & 1) && d->feetpos().squaredist(e->feetpos()) > 512.f*512.f) break; // Fortress: role defender leash, pop back to flag defend instead of chasing one enemy across town
                             float guard = SIGHTMIN, wander = weapons[d->gunselect].range;
                             if(WEAP_IS_MELEE(d->gunselect)) guard = 0.f;
                             return patrol(d, b, e->feetpos(), guard, wander) ? 1 : 0;
@@ -663,7 +691,7 @@ namespace ai
         {
             vec pos = d->feetpos();
             int node1 = -1, node2 = -1;
-            float mindist1 = CLOSEDIST*CLOSEDIST, mindist2 = CLOSEDIST*CLOSEDIST;
+            float mindist1 = FARDIST*FARDIST, mindist2 = FARDIST*FARDIST; // Fortress: was CLOSEDIST (32) with nodes 128 apart, so hunt() almost never found its route node and bots fell back to anynode random walk in their own keep
             BotAiInfo *ai = getBotState(d);
             loopv(ai->route) if(iswaypoint(ai->route[i]))
             {

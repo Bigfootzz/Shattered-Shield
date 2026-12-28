@@ -34,6 +34,18 @@ struct bgpointclientmode : clientmode
         findplayerspawn(d, -1, tag);
     }
 
+    void preload() { if(m_koth) { preloadmodel("gamemodels/capturebanner/neutral"); preloadmodel("gamemodels/capturebanner/wolf"); preloadmodel("gamemodels/capturebanner/raven"); } }
+    void rendergame()
+    {
+        if(!m_koth) return; // capture banner is King of the Hill only (Ed, Dec 25)
+        static const vec pos[3] = { vec(1024,1024,1169), vec(400,1650,1161), vec(1650,400,1178) };
+        loopi(min(bg_npoints,3))
+        {
+            const char *mdl = bg_points[i].owner==1 ? "gamemodels/capturebanner/wolf" : bg_points[i].owner==2 ? "gamemodels/capturebanner/raven" : "gamemodels/capturebanner/neutral";
+            float trans = (bg_points[i].capteam && bg_points[i].capteam != bg_points[i].owner) ? 0.55f+0.45f*fabsf(sinf(lastmillis/280.0f)) : 1.0f;
+            rendermodel(NULL, mdl, ANIM_MAPMODEL|ANIM_LOOP, pos[i], 0, 0, MDL_DYNSHADOW|MDL_CULL_VFC|MDL_CULL_OCCLUDED|MDL_LIGHT, NULL, NULL, 0, 0, trans);
+        }
+    }
     bool hidefrags() { return true; }
     int getteamscore(const char *team) { int s = bg_team_score_for(team); return s >= 0 ? s : 0; }
     void getteamscores(vector<teamscore> &scores)

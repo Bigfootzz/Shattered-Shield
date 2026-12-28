@@ -5,10 +5,14 @@
 #include "stats.h"
 #include "abilities.h"
 #include "items.h"
+#include "events.h"
 #include "sqlite3.h"
 #include "cube.h"
 #include "diaglog.h"
 
+#ifdef _WIN32
+extern "C" int rand_s(unsigned int *);
+#endif
 #include <ctime>
 #include <map>
 #include <set>
@@ -17,7 +21,11 @@
 
 // Load-path profiling flag (Oct 22, fix-list item 1); defined in
 // fpsgame/client.cpp as VARP(rpg_loadprofile) inside namespace game.
+// Client-only: the dedicated server has no rpg_loadprofile (and no SDL),
+// so the profiling branches below are compiled out of the server build.
+#ifdef CLIENT
 namespace game { extern int rpg_loadprofile; }
+#endif
 // MMO phase 2 (Nov 27): the engine's challenge-response helper lives
 // in ::server (server.cpp, declared in fpsgame/game.h). Declared here
 // so the login check can use the exact same shape; callers pass every
@@ -203,6 +211,7 @@ namespace rpg
     {
         return db != NULL;
     }
+    static void acct_ensure_schema(sqlite3 *cdb); // accounts (protocol 280), defined with the account functions below
 
     static bool execsql(const char *sql)
     {
@@ -414,6 +423,11 @@ namespace rpg
         // copper/embers/bot/hotbar: ALTER fails harmlessly when the
         // column already exists.
         { char *err = NULL; sqlite3_exec(db, "ALTER TABLE characters ADD COLUMN owner TEXT NOT NULL DEFAULT ''", NULL, NULL, &err); sqlite3_free(err); }
+        // Accounts (protocol 280, Dec 12): online-only login table
+        // (username PK lower-case, salt, iterated-SHA256 passhash,
+        // reset-code hash, token hash + expiry, created). A legacy
+        // MMO phase 2 accounts table is renamed aside inside.
+        acct_ensure_schema(db);
         // --- inventory & equipment v1 (milestone step 4) ---
         execsql("CREATE TABLE IF NOT EXISTS rpg_inventory("
                 "name TEXT NOT NULL,"
@@ -514,6 +528,27 @@ namespace rpg
         { char *err = NULL; sqlite3_exec(db, "ALTER TABLE rpg_clans ADD COLUMN info TEXT NOT NULL DEFAULT ''", NULL, NULL, &err); sqlite3_free(err); }
         { char *err = NULL; sqlite3_exec(db, "ALTER TABLE rpg_clan_members ADD COLUMN note TEXT NOT NULL DEFAULT ''", NULL, NULL, &err); sqlite3_free(err); }
         { char *err = NULL; sqlite3_exec(db, "ALTER TABLE rpg_clan_members ADD COLUMN onote TEXT NOT NULL DEFAULT ''", NULL, NULL, &err); sqlite3_free(err); }
+        // Character-delete tombstones (Dec 23 2026): a server-side
+        // delete records the name here so the behind-scenes local
+        // import (one-time migration of pre-account local rows) can
+        // never resurrect a deleted character from a stale client
+        // local DB. Only an explicit manual create clears a
+        // tombstone, so the name stays reusable by hand. Additive:
+        // CREATE TABLE IF NOT EXISTS is harmless on existing DBs;
+        // the tombstone helpers also ensure it lazily on the second
+        // handle, so a delete/import before init() still sees it.
+        execsql("CREATE TABLE IF NOT EXISTS rpg_char_tombstones("
+                "name TEXT PRIMARY KEY COLLATE NOCASE,"
+                "owner TEXT NOT NULL DEFAULT '',"
+                "deleted_at INTEGER NOT NULL DEFAULT 0)");
+        // GM support audit (Dec 12): verified-restore evidence + idempotent grants.
+        execsql("CREATE TABLE IF NOT EXISTS rpg_gm_audit("
+                "id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, event TEXT NOT NULL,"
+                "character TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '')");
+        execsql("CREATE TABLE IF NOT EXISTS rpg_gm_grants("
+                "ticket INTEGER NOT NULL, character TEXT NOT NULL, action TEXT NOT NULL,"
+                "detail TEXT NOT NULL DEFAULT '', ts INTEGER NOT NULL,"
+                "PRIMARY KEY(ticket, action))");
         conoutf("rpg: character database open at %s (sqlite %s)", (const char *)dbfile, sqlite3_libversion());
     }
 
@@ -580,11 +615,135 @@ namespace rpg
     bool claimchar_owner(const char *clientid, const char *name);
     int charcount_owner(const char *clientid);
 
+
+    // Battleground instances (Dec 13, 2026): character snapshot from the
+    // world database. Instance rpg.db files start empty (Step E: an
+    // instance must never write world state), so without this a
+    // redirected player loaded as a fresh level 1 with starter gear and
+    // an empty bag ("naked, inventory gone"). When SS_WORLD_DB is set
+    // (BG instances only; never on the world itself), onconnect first
+    // copies the character row (minus map/position), inventory and
+    // equipment from the world DB, opened read-only, into this
+    // instance's DB. All instance writes stay local and are discarded;
+    // Embers still bank back through the master (Step E). The copy
+    // overwrites any stale local-import row for the same name.
+    static void snapshot_from_world(const char *name)
+    {
+        const char *path = getenv("SS_WORLD_DB");
+        if(!path || !path[0] || !db || !name || !name[0]) return;
+        char uri[1024];
+        snprintf(uri, sizeof(uri), "file:%s?mode=ro", path);
+        sqlite3 *wdb = NULL;
+        if(sqlite3_open_v2(uri, &wdb, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, NULL) != SQLITE_OK)
+        {
+            conoutf(CON_ERROR, "rpg: could not open world database '%s' for BG snapshot: %s", path, wdb ? sqlite3_errmsg(wdb) : "out of memory");
+            if(wdb) sqlite3_close(wdb);
+            return;
+        }
+        sqlite3_busy_timeout(wdb, 5000);
+        sqlite3_stmt *st = NULL;
+        bool found = false;
+        if(sqlite3_prepare_v2(wdb, "SELECT level, xp, copper, embers, archetype, appearance, hotbar, owner FROM characters WHERE name=?1", -1, &st, NULL) == SQLITE_OK)
+        {
+            sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
+            if(sqlite3_step(st) == SQLITE_ROW)
+            {
+                found = true;
+                int level = sqlite3_column_int(st, 0), xp = sqlite3_column_int(st, 1);
+                int copper = sqlite3_column_int(st, 2), embers = sqlite3_column_int(st, 3);
+                const char *arch = (const char *)sqlite3_column_text(st, 4);
+                const char *appear = (const char *)sqlite3_column_text(st, 5);
+                const char *hotbar = (const char *)sqlite3_column_text(st, 6);
+                const char *owner = (const char *)sqlite3_column_text(st, 7);
+                char archbuf[64], appearbuf[128], hotbarbuf[256], ownerbuf[64];
+                copystring(archbuf, arch ? arch : "", sizeof(archbuf));
+                copystring(appearbuf, appear ? appear : "", sizeof(appearbuf));
+                copystring(hotbarbuf, hotbar ? hotbar : "", sizeof(hotbarbuf));
+                copystring(ownerbuf, owner ? owner : "", sizeof(ownerbuf));
+                sqlite3_finalize(st); st = NULL;
+                execsql("BEGIN");
+                if(sqlite3_prepare_v2(db, "INSERT INTO characters(name, level, xp, copper, embers, archetype, appearance, hotbar, owner, created_at, last_seen) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10) ON CONFLICT(name) DO UPDATE SET level=?2, xp=?3, copper=?4, embers=?5, archetype=?6, appearance=?7, hotbar=?8, owner=?9", -1, &st, NULL) == SQLITE_OK)
+                {
+                    sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
+                    sqlite3_bind_int(st, 2, level); sqlite3_bind_int(st, 3, xp);
+                    sqlite3_bind_int(st, 4, copper); sqlite3_bind_int(st, 5, embers);
+                    sqlite3_bind_text(st, 6, archbuf, -1, SQLITE_TRANSIENT);
+                    sqlite3_bind_text(st, 7, appearbuf, -1, SQLITE_TRANSIENT);
+                    sqlite3_bind_text(st, 8, hotbarbuf, -1, SQLITE_TRANSIENT);
+                    sqlite3_bind_text(st, 9, ownerbuf, -1, SQLITE_TRANSIENT);
+                    sqlite3_bind_int64(st, 10, (sqlite3_int64)time(NULL));
+                    stepdone(db, st, "snapshot character");
+                    sqlite3_finalize(st); st = NULL;
+                }
+                // Inventory + equipment: replace local rows with the world's.
+                const char *tables[2] = { "rpg_inventory", "rpg_equipment" };
+                loopi(2)
+                {
+                    defformatstring(del)("DELETE FROM %s WHERE name=?1", tables[i]);
+                    if(sqlite3_prepare_v2(db, del, -1, &st, NULL) == SQLITE_OK)
+                    {
+                        sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
+                        stepdone(db, st, "snapshot clear");
+                        sqlite3_finalize(st); st = NULL;
+                    }
+                }
+                if(sqlite3_prepare_v2(wdb, "SELECT item, count, ord FROM rpg_inventory WHERE name=?1", -1, &st, NULL) == SQLITE_OK)
+                {
+                    sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
+                    while(sqlite3_step(st) == SQLITE_ROW)
+                    {
+                        const char *item = (const char *)sqlite3_column_text(st, 0);
+                        char itembuf[128]; copystring(itembuf, item ? item : "", sizeof(itembuf));
+                        int count = sqlite3_column_int(st, 1), ord = sqlite3_column_int(st, 2);
+                        sqlite3_stmt *ins = NULL;
+                        if(sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO rpg_inventory(name, item, count, ord) VALUES(?1,?2,?3,?4)", -1, &ins, NULL) == SQLITE_OK)
+                        {
+                            sqlite3_bind_text(ins, 1, name, -1, SQLITE_TRANSIENT);
+                            sqlite3_bind_text(ins, 2, itembuf, -1, SQLITE_TRANSIENT);
+                            sqlite3_bind_int(ins, 3, count); sqlite3_bind_int(ins, 4, ord);
+                            stepdone(db, ins, "snapshot inventory");
+                            sqlite3_finalize(ins);
+                        }
+                    }
+                    sqlite3_finalize(st); st = NULL;
+                }
+                if(sqlite3_prepare_v2(wdb, "SELECT slot, item FROM rpg_equipment WHERE name=?1", -1, &st, NULL) == SQLITE_OK)
+                {
+                    sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
+                    while(sqlite3_step(st) == SQLITE_ROW)
+                    {
+                        int slot = sqlite3_column_int(st, 0);
+                        const char *item = (const char *)sqlite3_column_text(st, 1);
+                        char itembuf[128]; copystring(itembuf, item ? item : "", sizeof(itembuf));
+                        sqlite3_stmt *ins = NULL;
+                        if(sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO rpg_equipment(name, slot, item) VALUES(?1,?2,?3)", -1, &ins, NULL) == SQLITE_OK)
+                        {
+                            sqlite3_bind_text(ins, 1, name, -1, SQLITE_TRANSIENT);
+                            sqlite3_bind_int(ins, 2, slot);
+                            sqlite3_bind_text(ins, 3, itembuf, -1, SQLITE_TRANSIENT);
+                            stepdone(db, ins, "snapshot equipment");
+                            sqlite3_finalize(ins);
+                        }
+                    }
+                    sqlite3_finalize(st); st = NULL;
+                }
+                execsql("COMMIT");
+                conoutf("rpg: BG snapshot for '%s' from world database (level %d, xp %d)", name, level, xp);
+            }
+        }
+        if(st) sqlite3_finalize(st);
+        if(!found) conoutf("rpg: BG snapshot: '%s' not in world database, keeping local row", name);
+        sqlite3_close(wdb);
+    }
+
     bool onconnect(const char *name, const char *clientid)
     {
         if(!db || !name || !name[0]) return false;
+        snapshot_from_world(name); // BG instances only (SS_WORLD_DB); no-op elsewhere
         // Load-path profiling (Oct 22, fix-list item 1): gated, silent by default.
+#ifdef CLIENT
         int t0 = game::rpg_loadprofile ? SDL_GetTicks() : 0;
+#endif
         int level = 1, xp = 0;
         char archbuf[32]; archbuf[0] = '\0';
         bool existed = loadrow(name, level, xp, archbuf, sizeof(archbuf));
@@ -694,9 +853,15 @@ namespace rpg
             }
             int bowid = finditem("wooden_bow");
             int staffid = finditem("wooden_staff");
+            int swordid = finditem("warrior_sword");
+            // Class restrictions hold from level 1 (Ed, Dec 17 2026):
+            // Ranger bow, Magi staff, Warrior sword. The uncategorized
+            // puglin stick is only the fallback if a class weapon item
+            // is missing from the item table.
             const char *starter = (!strcmp(arch, "Ranger") && bowid >= 0)
                 ? "wooden_bow" : (!strcmp(arch, "Magi") && staffid >= 0)
-                ? "wooden_staff" : "puglin_stick";
+                ? "wooden_staff" : (!strcmp(arch, "Warrior") && swordid >= 0)
+                ? "warrior_sword" : "puglin_stick";
             additem(name, starter, 1);
             equipitem(name, starter);
             // Magi also start with the Liber Umbrarum in the off-hand
@@ -789,8 +954,28 @@ namespace rpg
                         conoutf("rpg: '%s' (Warrior) issued an Iron Buckler", name);
                 }
             }
+            // Warrior Sword migration (Dec 17 2026, class restrictions):
+            // Warriors created before the sword starter kit hold the
+            // uncategorized puglin stick. Grant + equip the Warrior
+            // Sword only when the main hand is empty or still that
+            // stick, so a Warrior who already earned a mace/sword is
+            // never downgraded. Nothing is removed (equip swaps the
+            // stick back into the pack).
+            if(!strcmp(march, "Warrior") &&
+               finditem("warrior_sword") >= 0 && itemcount(name, "warrior_sword") <= 0)
+            {
+                int mainhand = equippeditem(name, SLOT_MAINHAND);
+                if(mainhand < 0 || !strcmp(item(mainhand).id, "puglin_stick"))
+                {
+                    additem(name, "warrior_sword", 1);
+                    if(equipitem(name, "warrior_sword"))
+                        conoutf("rpg: '%s' (Warrior) issued a Warrior Sword", name);
+                }
+            }
         }
+#ifdef CLIENT
         if(game::rpg_loadprofile) conoutf("rpgprof: rpg::onconnect(%s): character+inventory+quest DB load %dms", name, SDL_GetTicks()-t0);
+#endif
         return existed;
     }
 
@@ -1042,6 +1227,36 @@ namespace rpg
         saveembers(name, cc->embers);
         return cc->embers;
     }
+    void gm_audit(const char *event, const char *name, const char *detail)
+    {
+        if(!db || !event || !name) return;
+        sqlite3_stmt *st = NULL;
+        if(sqlite3_prepare_v2(db, "INSERT INTO rpg_gm_audit(ts,event,character,detail) VALUES(strftime('%s','now'),?1,?2,?3)", -1, &st, NULL) == SQLITE_OK)
+        {
+            sqlite3_bind_text(st, 1, event, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(st, 2, name, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(st, 3, detail ? detail : "", -1, SQLITE_TRANSIENT);
+            stepdone(db, st, "gm_audit"); sqlite3_finalize(st);
+        }
+        conoutf("rpg: gm-audit %s character=%s %s", event, name, detail ? detail : "");
+    }
+    // True only first time per (ticket,action): idempotent GM grants.
+    bool gm_grant_once(int ticket, const char *name, const char *action, const char *detail)
+    {
+        if(!db || ticket <= 0 || !name || !action) return false;
+        sqlite3_stmt *st = NULL; bool first = false;
+        if(sqlite3_prepare_v2(db, "INSERT OR IGNORE INTO rpg_gm_grants(ticket,character,action,detail,ts) VALUES(?1,?2,?3,?4,strftime('%s','now'))", -1, &st, NULL) == SQLITE_OK)
+        {
+            sqlite3_bind_int(st, 1, ticket);
+            sqlite3_bind_text(st, 2, name, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(st, 3, action, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(st, 4, detail ? detail : "", -1, SQLITE_TRANSIENT);
+            if(sqlite3_step(st) == SQLITE_DONE) first = sqlite3_changes(db) > 0;
+            sqlite3_finalize(st);
+        }
+        if(first) gm_audit("gm_grant", name, detail);
+        return first;
+    }
     bool spendembers(const char *name, int amount)
     {
         if(amount < 0) return false;
@@ -1286,6 +1501,22 @@ namespace rpg
         }
         cc->inv[id] += count;
         saveinv(name);
+        // Fetch objectives progress on item gain (Dec 11): emit for
+        // every active fetch quest whose rolled item just arrived.
+        // (Losses do not emit; the tracker resyncs on the next sync.)
+        loopi(questdefcount())
+        {
+            const questdef *qd = questdefbyindex(i);
+            const queststage *qs = queststageof(qd, queststate(name, qd->qid));
+            if(!qs || qs->objtype != QOBJ_FETCH) continue;
+            char rolled[64]; int amount = 0;
+            if(!repeatableget(name, qd->qid, rolled, sizeof(rolled), &amount)) continue;
+            if(strcmp(rolled, itemid)) continue;
+            int have = itemcount(name, rolled);
+            if(have > amount) have = amount;
+            events::emit(events::EV_QUEST_OBJECTIVE_UPDATED, name, qd->name,
+                         qd->qid, have, float(amount));
+        }
         return true;
     }
 
@@ -1432,27 +1663,39 @@ namespace rpg
         return *raw == '\0' || *raw == '_';
     }
 
-    static bool classfor(const char *name, char *out, int max)
+    // Class from one raw string (archetype or model dir) by PREFIX,
+    // case-insensitive. NOTE 129 (.131): the old code stripped only
+    // the LAST "_" suffix, so an outfit model dir
+    // (warrior_female_ranger, ranger_female, etc.) reduced to
+    // "warrior_female" / "ranger_female" — which matches no class, so
+    // classfor failed and the character saw the wrong shop (or no
+    // class shop at all). Every model dir starts with its class base
+    // name (warrior_*, ranger_*, wizard_*, sorceress_*), and a clean
+    // archetype ("Warrior") is just the prefix with nothing after it.
+    static bool classfromraw(const char *raw, char *out, int max)
     {
-        if(out && max > 0) out[0] = '\0';
-        if(!name || !name[0] || !out || max <= 0) return false;
-        char raw[64]; raw[0] = '\0';
-        if((!chararchetype(name, raw, sizeof(raw)) || !raw[0]) &&
-           (!charmodel(name, raw, sizeof(raw)) || !raw[0])) return false;
-        // NOTE 129 (.131): the old code stripped only the LAST "_" suffix,
-        // so an outfit model dir (warrior_female_ranger, ranger_female,
-        // etc.) reduced to "warrior_female" / "ranger_female" — which
-        // matches no class, so classfor failed and the character saw the
-        // wrong shop (or no class shop at all). The vendor setup must be
-        // the same for ALL characters, so derive the class from the PREFIX
-        // instead: every model dir starts with its class base name
-        // (warrior_*, ranger_*, wizard_*, sorceress_*), and a clean
-        // archetype ("Warrior") is just the prefix with nothing after it.
+        if(!raw || !raw[0]) return false;
         if(classprefix(raw, "ranger")) copystring(out, "Ranger", max);
         else if(classprefix(raw, "warrior")) copystring(out, "Warrior", max);
         else if(classprefix(raw, "magi") || classprefix(raw, "wizard") || classprefix(raw, "sorceress")) copystring(out, "Magi", max);
         else return false;
         return true;
+    }
+
+    static bool classfor(const char *name, char *out, int max)
+    {
+        if(out && max > 0) out[0] = '\0';
+        if(!name || !name[0] || !out || max <= 0) return false;
+        // Archetype first, but an UNRECOGNIZED archetype (not just an
+        // empty one) falls through to the model dir (Dec 18 2026): a
+        // stored value that matches no class used to block the model
+        // fallback entirely and the character saw no class shop.
+        char raw[64]; raw[0] = '\0';
+        if(chararchetype(name, raw, sizeof(raw)) && classfromraw(raw, out, max)) return true;
+        raw[0] = '\0';
+        if(charmodel(name, raw, sizeof(raw)) && classfromraw(raw, out, max)) return true;
+        out[0] = '\0';
+        return false;
     }
 
     // Public accessor for the static classfor above (Oct 31, PvP shop):
@@ -1801,10 +2044,114 @@ namespace rpg
         return item(id).vwep; // NULL when the weapon has no model path
     }
 
+    // Race/class armor attach (Dec 17, Ed approved wiring): race gives
+    // the armor GEOMETRY (attach model fitted to the race body), class
+    // gives the masked-repaint TEXTURE set. Native combos keep the item
+    // attach unchanged. Cross combos (Elf Ranger/Warrior, Human
+    // Warrior/Magi, Dwarf Ranger/Magi) render the raceclass attach dir
+    // for the slot whenever an armor piece is equipped there, even a
+    // stats-only piece (Ranger tunic/pants/helm): the native-race item
+    // geometry does not fit the cross body. Human has gentle capsule
+    // torso + legs/feet/head shells (Dec 18 Quat Human). Elf
+    // shoulder is NULL too (the elf torso attach carries its pauldron).
+    // Returns a static buffer; callers send it immediately per slot.
+    static const char *raceclassattach(const char *modeldir, int slot)
+    {
+        const char *combo = NULL;
+        bool dwarf = false;
+        if(!strcmp(modeldir, "ranger_male_elf") || !strcmp(modeldir, "ranger_female_elf")) combo = "elf-ranger";
+        else if(!strcmp(modeldir, "warrior_male_elf") || !strcmp(modeldir, "warrior_female_elf")) combo = "elf-warrior";
+        else if(!strcmp(modeldir, "warrior_male_human") || !strcmp(modeldir, "warrior_female_human")) combo = "human-warrior";
+        else if(!strcmp(modeldir, "magi_male_human") || !strcmp(modeldir, "magi_female_human")) combo = "human-magi";
+        else if(!strcmp(modeldir, "ranger_male_dwarf") || !strcmp(modeldir, "ranger_female_dwarf")) { combo = "dwarf-ranger"; dwarf = true; }
+        else if(!strcmp(modeldir, "magi_male_dwarf") || !strcmp(modeldir, "magi_female_dwarf")) { combo = "dwarf-magi"; dwarf = true; }
+        if(!combo) return NULL; // native or unknown: item attach as before
+        const char *sex = strstr(modeldir, "_female") ? "female" : "male";
+        const char *slotname = NULL;
+        switch(slot)
+        {
+            case SLOT_HEAD: slotname = "head"; break;
+            case SLOT_TORSO: slotname = "torso"; break; // capsule torso attach (Dec 18)
+            case SLOT_LEGS: slotname = "legs"; break;
+            case SLOT_FEET: slotname = "feet"; break;
+            case SLOT_SHOULDER:
+                // Shoulder items resolve to race/sex-fitted geometry in
+                // equippedattach below (Dec 18 layering fix); the old
+                // suppression (Elf/Human) and dwarf repaint override are
+                // gone so the equipped item itself shows on every race.
+                return NULL;
+            default: return NULL; // cape/offhand/etc: item attach as before
+        }
+        static char path[160];
+        snprintf(path, sizeof(path),
+            "playermodels/attachments/armor/raceclass/%s/%s/%s/%s",
+            combo, sex, slotname, dwarf ? "02" : "01");
+        return path;
+    }
+
     const char *equippedattach(const char *name, int slot)
     {
+        // Shoulder items are STAT ONLY (Dec 18, Ed: "Don't add them
+        // until we actually fix them. Make it stat only."): the item
+        // still equips and gives its stats/tooltip, but no pauldron
+        // mesh path is ever sent, so nothing renders on any race,
+        // class or sex (same pattern as the cape). The fitted
+        // geometry below stays in place for when shoulders are
+        // properly fixed and re-enabled.
+        if(slot == SLOT_SHOULDER) return NULL;
+        // Human head armor is STAT ONLY (Dec 18, Ed: "If that's a
+        // weird hood just keep it off"): the CG Human head shell was
+        // a head-clone that read as scalp painted class color and
+        // hid the hair. No head mesh path is sent for Human combos,
+        // so hair always shows; equip/stats/tooltip intact, same
+        // pattern as shoulders. Elf hood / Dwarf helm unchanged.
+        // Shell geometry stays on disk for a proper hood later.
+        if(slot == SLOT_HEAD)
+        {
+            char modeldir[64]; modeldir[0] = '\0';
+            if(charmodel(name, modeldir, sizeof(modeldir)) &&
+               (!strcmp(modeldir, "ranger_male") || !strcmp(modeldir, "ranger_female") ||
+                strstr(modeldir, "_human")))
+                return NULL;
+        }
         int id = equippeditem(name, slot);
         if(id < 0) return NULL;
+        // Human Magi Classic robe (Dec 23): Human-fitted geometry both
+        // sexes. Human Magi is a cross combo, so raceclassattach would
+        // override it with the capsule shell; bypass that for these
+        // items on Human Magi only. Elf/Dwarf Magi keep their existing
+        // native/capsule fallback below (robe does not fit those bodies).
+        if(item(id).id && !strncmp(item(id).id, "classic_magi_", 13))
+        {
+            char modeldir[64]; modeldir[0] = '\0';
+            bool humanmagi = charmodel(name, modeldir, sizeof(modeldir)) &&
+                (!strcmp(modeldir, "magi_male_human") || !strcmp(modeldir, "magi_female_human"));
+            if(!humanmagi)
+            {
+                const char *rc = modeldir[0] ? raceclassattach(modeldir, slot) : NULL;
+                if(rc) return rc;
+                // Elf native Magi fallback: existing capsule set.
+                static char path[160];
+                const char *sex = strstr(modeldir, "_female") || !strcmp(modeldir, "sorceress_female") ? "female" : "male";
+                const char *slotname = slot == SLOT_TORSO ? "torso" : slot == SLOT_LEGS ? "legs" : "feet";
+                snprintf(path, sizeof(path),
+                    "playermodels/attachments/armor/magi/%s/%s/01", sex, slotname);
+                return path;
+            }
+            // Human Magi: fall through to the item attach below.
+        }
+        else
+        {
+        // Race/class cross combos: race geometry + class texture set.
+        {
+            char modeldir[64]; modeldir[0] = '\0';
+            if(charmodel(name, modeldir, sizeof(modeldir)) && modeldir[0])
+            {
+                const char *rc = raceclassattach(modeldir, slot);
+                if(rc) return rc[0] ? rc : NULL;
+            }
+        }
+        }
         // Enhanced variants share their base item's attach model: an
         // enhanced piece carries no ss_item_attach of its own.
         const itemdef *def = &item(id);
@@ -1821,6 +2168,29 @@ namespace rpg
             char modeldir[64]; modeldir[0] = '\0';
             if(charmodel(name, modeldir, sizeof(modeldir)) && strstr(modeldir, "_male"))
                 return def->attach_male;
+        }
+        // Shoulder layering fit (Dec 18): one rigid shoulder bake cannot
+        // sit over the capsule pauldron on Elf, Human and Dwarf alike, so
+        // each shoulder variant has fitted geometry per race/sex at
+        // attachments/shoulder/<variant>_<race>_<sex> (same texture).
+        // Unknown/legacy model dirs keep the base attach.
+        if(slot == SLOT_SHOULDER && def->attach && strstr(def->attach, "attachments/shoulder/"))
+        {
+            char modeldir[64]; modeldir[0] = '\0';
+            if(charmodel(name, modeldir, sizeof(modeldir)) && modeldir[0])
+            {
+                const char *race = NULL;
+                if(strstr(modeldir, "_elf") || !strcmp(modeldir, "wizard_male") || !strcmp(modeldir, "sorceress_female")) race = "elf";
+                else if(strstr(modeldir, "_human") || !strcmp(modeldir, "ranger_male") || !strcmp(modeldir, "ranger_female")) race = "human";
+                else if(strstr(modeldir, "_dwarf")) race = "dwarf";
+                if(race)
+                {
+                    static char shoulderpath[192];
+                    snprintf(shoulderpath, sizeof(shoulderpath), "%s_%s_%s",
+                        def->attach, race, strstr(modeldir, "_female") ? "female" : "male");
+                    return shoulderpath;
+                }
+            }
         }
         return def->attach; // NULL when the armor piece has no model path
     }
@@ -2322,9 +2692,11 @@ namespace rpg
         // v0.1.24: the five southern spawns were on high ground (z 2277-2383)
         // that players cannot reach on foot (Ed: "most of the imps are on
         // top of a mountain"). They are relocated to flat outskirts ground
-        // (z 2116, the village ground level) in the east/north fields, clear
-        // of the player spawn, NPCs, and existing spawn points.
-        { "imp"   , 2800.0f, 2400.0f, 2116.0f, "east field" },
+        // in the east/north fields, clear of the player spawn, NPCs, and
+        // existing spawn points. (Dec 8: the old "village ground level"
+        // 2116 was wrong for the east-field imp at (2800,2400) — the real
+        // ground there is 2051, so its anchor is 2063 = 2051 + eyeheight 12.)
+        { "imp"   , 2800.0f, 2400.0f, 2063.0f, "east field" }, // Dec 8: was 2116, 65u above the real ground (2051) — the imp fell and the Z safety net rescued it forever, and Flamestrike aimed at its feetpos() spawned 53u in the sky
         { "imp"   , 1300.0f, 2050.0f, 2192.0f, "west forest edge" }, // Nov 18: was 2180, feet 8u inside terrain -> fell through and died every ~64s
         { "puglin", 1120.0f, 2420.0f, 2191.0f, "west forest" }, // Nov 18: was 2181, feet 6u embedded (lived, but on the edge)
         { "imp"   , 1480.0f, 2520.0f, 2192.0f, "west forest edge north" }, // Nov 18: was 2180, feet 8u embedded
@@ -2335,16 +2707,20 @@ namespace rpg
         { "imp"   , 2000.0f, 3000.0f, 2124.0f, "northwest field" }, // Nov 18: was 2116, feet 4u embedded (lived, but on the edge)
         // Forest Giants (Nov 17, Ed): 4 in the clearing just outside the
         // village, reached by a cave path. GPS from Ed's playtest (Notes
-        // 168-171), all z 2191 in his GPS = eye position; ground is 2176
-        // (flat, measured from rpg_01.ogz). z = ground + eyeheight (50) so
-        // the feet land on the ground: 2176 + 50 = 2226. Level 14, so the
+        // 168-171) put his eye at z 2191 = ground 2176 + player eyeheight,
+        // and the .ogz octree top at all four anchors is flat 2176
+        // (measured Dec 13). The Dec 7 anchor 2176 buried the giants:
+        // eye 2178, feet 2128, 48u inside the solid clearing terrain, so
+        // they sank/fell through and were invisible. z = 2224, so the
+        // spawn (z + 2) lands the eye at 2226 with feet on the ground.
+        // Level 14, so the
         // stock AI hunts on sight (AGGRESSIVE, Ed's call) - rpgthink only
         // runs for level <= 10. They respawn on the 60s ambient timer like
         // the other mobs; quest 12 (Corvin) needs 3 giant kills.
-        { "forest giant", 1419.0f, 3554.0f, 2226.0f, "giant clearing 1" },
-        { "forest giant", 1568.0f, 3764.0f, 2226.0f, "giant clearing 2" },
-        { "forest giant", 1715.0f, 3765.0f, 2226.0f, "giant clearing 3" },
-        { "forest giant", 1719.0f, 3634.0f, 2226.0f, "giant clearing 4" },
+        { "forest giant", 1419.0f, 3554.0f, 2224.0f, "giant clearing 1" },
+        { "forest giant", 1568.0f, 3764.0f, 2224.0f, "giant clearing 2" },
+        { "forest giant", 1715.0f, 3765.0f, 2224.0f, "giant clearing 3" },
+        { "forest giant", 1719.0f, 3634.0f, 2224.0f, "giant clearing 4" },
     };
     static const int FALLBACK_SPAWN_COUNT = sizeof(FALLBACK_SPAWNS)/sizeof(FALLBACK_SPAWNS[0]);
 
@@ -2556,6 +2932,7 @@ namespace rpg
         if(!name || !name[0] || !validquest(qid)) return;
         const questdef *qd = questdefbyid(qid);
         if(!qd || stage < 0 || stage > qd->finalstage) return;
+        int oldstage = queststate(name, qid);
         qrow r; r.state = stage; r.kills = 0;
         questcache[std::string(name)][qid] = r;
         questsave(name, qid);
@@ -2572,6 +2949,20 @@ namespace rpg
                 bgclearmodewins(name);
                 break;
             }
+        }
+        // Quest lifecycle events (Dec 11), beside EV_QUEST_COMPLETED:
+        // 0 -> stage is the accept (every accept path funnels through
+        // here); a mid-quest stage advance is an objective change.
+        // Turn-in (stage == finalstage) and resets to 0 emit neither:
+        // completion has its own event, abandon/reset is silent here.
+        if(oldstage == 0 && stage > 0 && stage < qd->finalstage)
+            events::emit(events::EV_QUEST_ACCEPTED, name, qd->name, qid, stage);
+        else if(oldstage > 0 && stage > oldstage && stage < qd->finalstage)
+        {
+            int have = 0, need = 0;
+            questprogress(name, qid, have, need);
+            events::emit(events::EV_QUEST_OBJECTIVE_UPDATED, name, qd->name,
+                         qid, have, float(need));
         }
     }
 
@@ -2628,6 +3019,8 @@ namespace rpg
         if(!qs || (qs->objtype != QOBJ_KILL && qs->objtype != QOBJ_BGKILL && qs->objtype != QOBJ_BGWIN)) return;
         it->second.kills += n;
         questsave(name, qid);
+        events::emit(events::EV_QUEST_OBJECTIVE_UPDATED, name, qd->name,
+                     qid, it->second.kills, float(qs->objcount));
     }
 
     bool questiscomplete(const char *name, int qid)
@@ -2658,6 +3051,27 @@ namespace rpg
                 need = amount;
             }
         }
+    }
+
+    bool questabandon(const char *name, int qid)
+    {
+        if(!name || !name[0] || !validquest(qid)) return false;
+        const questdef *qd = questdefbyid(qid);
+        int st = queststate(name, qid);
+        if(!qd || st <= 0 || st == qd->finalstage) return false;
+        // Deliberately NOT questsetstage(name, qid, 0): that stamps
+        // the repeatable cooldown (turn-in semantics). Abandon keeps
+        // the cooldown clock and the rolled fetch item untouched, so
+        // the quest is re-offerable at once but cannot be re-rolled.
+        qrow r; r.state = 0; r.kills = 0;
+        questcache[std::string(name)][qid] = r;
+        questsave(name, qid);
+        loopi(qd->nstages) if(qd->stages[i].objtype == QOBJ_BGWINALL)
+        {
+            bgclearmodewins(name);
+            break;
+        }
+        return true;
     }
 
     // --- crafting recipes (Phase 1): discovered-recipe rows, direct SQL
@@ -2791,6 +3205,16 @@ namespace rpg
         diaglog("rpg: dlgdiag: repeatableroll qid %d qd %s npool %d poolmin %d poolmax %d",
                 qid, qd ? "ok" : "NULL", qd ? qd->npool : -1, qd ? qd->poolmin : -1, qd ? qd->poolmax : -1);
         if(!qd || qd->npool <= 0 || qd->poolmax < qd->poolmin) return false;
+        // Abandon + re-accept must not re-roll the fetch (Dec 11): a
+        // roll that was never turned in (readyat still 0) is kept.
+        // Turn-in stamps readyat via repeatablesetcooldown, so the
+        // first accept after a completed cooldown rolls fresh.
+        {
+            std::map<int, rprow> &m = rpcache[std::string(name)];
+            std::map<int, rprow>::iterator it = m.find(qid);
+            if(it != m.end() && it->second.readyat == 0 && it->second.item[0])
+                return true;
+        }
         rprow r;
         copystring(r.item, qd->pool[rnd(qd->npool)], sizeof(r.item));
         r.amount = qd->poolmin + rnd(qd->poolmax - qd->poolmin + 1);
@@ -2803,6 +3227,7 @@ namespace rpg
 
     bool repeatableget(const char *name, int qid, char *item, int itemlen, int *amount)
     {
+        if(!name || !name[0] || !item || itemlen <= 0) return false;
         std::map<int, rprow> &m = rpcache[std::string(name)];
         std::map<int, rprow>::iterator it = m.find(qid);
         if(it == m.end()) return false;
@@ -2899,6 +3324,9 @@ namespace rpg
                 bgrecordmodewin(name, mode);
                 if(bgmodewincount(name) > before)
                 {
+                    events::emit(events::EV_QUEST_OBJECTIVE_UPDATED, name,
+                                 qd->name, qd->qid, bgmodewincount(name),
+                                 float(qs->objcount));
                     if(n < maxcounted) counted[n] = qd->qid;
                     n++;
                 }
@@ -3375,6 +3803,18 @@ namespace rpg
         sqlite3_finalize(st);
         return n;
     }
+    bool resolvecharname(const char *name, char *out, int outlen)
+    {
+        if(out && outlen > 0) out[0] = '\0';
+        if(!db || !name || !name[0] || !out || outlen <= 0) return false;
+        sqlite3_stmt *st = NULL;
+        if(sqlite3_prepare_v2(db, "SELECT name FROM characters WHERE name=? COLLATE NOCASE", -1, &st, NULL) != SQLITE_OK) return false;
+        sqlite3_bind_text(st, 1, name, -1, SQLITE_STATIC);
+        bool ok = sqlite3_step(st) == SQLITE_ROW;
+        if(ok) copystring(out, (const char *)sqlite3_column_text(st, 0), outlen);
+        sqlite3_finalize(st);
+        return ok && out[0];
+    }
     bool friend_add(const char *owner, const char *target)
     {
         if(!db || !owner || !owner[0] || !target || !target[0] || !strcmp(owner, target)) return false;
@@ -3537,6 +3977,70 @@ namespace rpg
         sqlite3_busy_timeout(cdb, 5000);
         return cdb;
     }
+    // --- character-delete tombstones (Dec 23 2026) ---
+    // chardelete_owner (server-side delete) records the name here;
+    // charimport_owner and claimchar_owner refuse tombstoned names,
+    // so a stale local DB row offered on the next charlist refresh
+    // (the delete reply had not removed it yet, a second install,
+    // a disconnect before the reply) cannot re-register a deleted
+    // character and re-take its slot. The local import is a
+    // one-time migration for characters that were never on the
+    // server; a name that WAS on the server and was deleted must
+    // only come back through an explicit manual create, and
+    // charcreate_owner clears the tombstone on success so the
+    // name is reusable. Name match is case-insensitive (the
+    // delete-confirm UI already treats names that way), so a
+    // case-variant stale row cannot slip past either.
+    static void tombstone_ensure(sqlite3 *cdb)
+    {
+        char *err = NULL;
+        sqlite3_exec(cdb, "CREATE TABLE IF NOT EXISTS rpg_char_tombstones("
+                          "name TEXT PRIMARY KEY COLLATE NOCASE,"
+                          "owner TEXT NOT NULL DEFAULT '',"
+                          "deleted_at INTEGER NOT NULL DEFAULT 0)", NULL, NULL, &err);
+        sqlite3_free(err);
+    }
+    static bool char_tombstoned(sqlite3 *cdb, const char *name)
+    {
+        if(!cdb || !name || !name[0]) return false;
+        tombstone_ensure(cdb);
+        bool found = false;
+        sqlite3_stmt *st = NULL;
+        if(sqlite3_prepare_v2(cdb, "SELECT 1 FROM rpg_char_tombstones WHERE name=?1", -1, &st, NULL) == SQLITE_OK)
+        {
+            sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
+            found = sqlite3_step(st) == SQLITE_ROW;
+            sqlite3_finalize(st);
+        }
+        return found;
+    }
+    static void tombstone_add(sqlite3 *cdb, const char *name, const char *owner)
+    {
+        if(!cdb || !name || !name[0]) return;
+        tombstone_ensure(cdb);
+        sqlite3_stmt *st = NULL;
+        if(sqlite3_prepare_v2(cdb, "INSERT OR REPLACE INTO rpg_char_tombstones(name, owner, deleted_at) VALUES(?1, ?2, ?3)", -1, &st, NULL) == SQLITE_OK)
+        {
+            sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(st, 2, owner ? owner : "", -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int64(st, 3, (sqlite3_int64)time(NULL));
+            stepdone(cdb, st, "char tombstone");
+            sqlite3_finalize(st);
+        }
+        else conoutf(CON_ERROR, "rpg: could not record delete tombstone for '%s': %s", name, sqlite3_errmsg(cdb));
+    }
+    static void tombstone_clear(sqlite3 *cdb, const char *name)
+    {
+        if(!cdb || !name || !name[0]) return;
+        tombstone_ensure(cdb);
+        sqlite3_stmt *st = NULL;
+        if(sqlite3_prepare_v2(cdb, "DELETE FROM rpg_char_tombstones WHERE name=?1", -1, &st, NULL) == SQLITE_OK)
+        {
+            sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
+            stepdone(cdb, st, "char tombstone clear");
+            sqlite3_finalize(st);
+        }
+    }
     // --- no-login ownership (v0.1.162, Dec 3) ---
     // The server's characters.owner column holds the persistent
     // per-install client id ("" = unclaimed: created before the login
@@ -3612,6 +4116,15 @@ namespace rpg
         if(charcount_owner(clientid) >= 3) return false;
         sqlite3 *cdb = chardb_open();
         if(!cdb) return false;
+        // Delete tombstone (Dec 23 2026): never auto-claim a name
+        // that was deleted server-side, even if an unclaimed row
+        // somehow exists again. Manual create is the only way back.
+        if(char_tombstoned(cdb, name))
+        {
+            conoutf("rpg: claim of deleted character '%s' refused (tombstone)", name);
+            sqlite3_close(cdb);
+            return false;
+        }
         bool ok = false;
         sqlite3_stmt *st = NULL;
         if(sqlite3_prepare_v2(cdb, "UPDATE characters SET owner=?1 WHERE name=?2 AND owner='' AND bot=0", -1, &st, NULL) == SQLITE_OK)
@@ -3713,6 +4226,36 @@ namespace rpg
             if(levels) levels[n] = sqlite3_column_int(st, 1);
             if(archetypes) copystring(archetypes[n], (const char *)sqlite3_column_text(st, 2), 32);
             if(models) copystring(models[n], (const char *)sqlite3_column_text(st, 3), 64);
+            n++;
+        }
+        sqlite3_finalize(st);
+        sqlite3_close(cdb);
+        return n;
+    }
+    int charlist_details(char names[][64], int *levels, int *xps, int *coppers, int *embers, char archetypes[][32], char models[][64], char hotbars[][128], int max)
+    {
+        if(max <= 0) return 0;
+        sqlite3 *cdb = chardb_open();
+        if(!cdb) return 0;
+        sqlite3_stmt *st = NULL;
+        if(sqlite3_prepare_v2(cdb, "SELECT name, level, xp, copper, embers, archetype, appearance, hotbar, bot FROM characters ORDER BY last_seen DESC", -1, &st, NULL) != SQLITE_OK)
+        {
+            sqlite3_close(cdb);
+            return charlist(names, levels, archetypes, models, max);
+        }
+        int n = 0;
+        while(n < max && sqlite3_step(st) == SQLITE_ROW)
+        {
+            const char *nm = (const char *)sqlite3_column_text(st, 0);
+            if(sqlite3_column_int(st, 8) != 0 || charlist_isbot(nm)) continue;
+            copystring(names[n], nm, 64);
+            if(levels) levels[n] = sqlite3_column_int(st, 1);
+            if(xps) xps[n] = sqlite3_column_int(st, 2);
+            if(coppers) coppers[n] = sqlite3_column_int(st, 3);
+            if(embers) embers[n] = sqlite3_column_int(st, 4);
+            if(archetypes) copystring(archetypes[n], (const char *)sqlite3_column_text(st, 5), 32);
+            if(models) copystring(models[n], (const char *)sqlite3_column_text(st, 6), 64);
+            if(hotbars) copystring(hotbars[n], (const char *)sqlite3_column_text(st, 7), 128);
             n++;
         }
         sqlite3_finalize(st);
@@ -4166,6 +4709,88 @@ namespace rpg
         sqlite3_close(cdb);
         return ok;
     }
+    // Server-list mirror (Dec 18 2026, see rpg.h): upsert ONLY
+    // archetype/appearance, no 3-row cap. Insert defaults fill the
+    // rest (level 1, copper 0: display/cache row only, the server
+    // row is the authority for progress and currency).
+    bool charmirror(const char *name, const char *archetype, const char *model)
+    {
+        if(!name || !name[0] || strlen(name) > 32) return false;
+        sqlite3 *cdb = chardb_open();
+        if(!cdb) return false;
+        bool ok = false;
+        sqlite3_stmt *st = NULL;
+        if(sqlite3_prepare_v2(cdb, "INSERT INTO characters(name, archetype, appearance) VALUES(?1, ?2, ?3) "
+                                   "ON CONFLICT(name) DO UPDATE SET "
+                                   "archetype=CASE WHEN excluded.archetype<>'' THEN excluded.archetype ELSE characters.archetype END, "
+                                   "appearance=CASE WHEN excluded.appearance<>'' THEN excluded.appearance ELSE characters.appearance END",
+                              -1, &st, NULL) == SQLITE_OK)
+        {
+            sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(st, 2, archetype ? archetype : "", -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(st, 3, model ? model : "", -1, SQLITE_TRANSIENT);
+            ok = sqlite3_step(st) == SQLITE_DONE;
+            sqlite3_finalize(st);
+        }
+        sqlite3_close(cdb);
+        return ok;
+    }
+    bool charimport_owner(const char *name, int level, int xp, int copper, int embers, const char *archetype, const char *model, const char *hotbar, const char *clientid)
+    {
+        if(!name || !name[0] || strlen(name) > 32 || !clientid || !clientid[0] || charlist_isbot(name)) return false;
+        // Delete tombstone (Dec 23 2026): this import is the
+        // one-time migration for local-only characters. A name
+        // deleted server-side must not be re-registered from a
+        // stale local row (that resurrected JasonSlashzz the same
+        // second the delete landed, via the charlist refresh).
+        // Manual create clears the tombstone; import never does.
+        {
+            sqlite3 *tdb = chardb_open();
+            if(!tdb) return false;
+            bool tombstoned = char_tombstoned(tdb, name);
+            sqlite3_close(tdb);
+            if(tombstoned)
+            {
+                conoutf("rpg: local import of deleted character '%s' refused (tombstone)", name);
+                return false;
+            }
+        }
+        char owner[64]; owner[0] = '\0';
+        if(charowner(name, owner, sizeof(owner)))
+        {
+            if(owner[0]) return !strcmp(owner, clientid); // mine: keep server progress; other's: conflict, never steal
+            return claimchar_owner(clientid, name); // legacy unclaimed: claim as-is, do not overwrite
+        }
+        if(charcount_owner(clientid) >= 3) return false;
+        if(level < 1) level = 1; if(level > MAX_LEVEL) level = MAX_LEVEL;
+        if(xp < 0) xp = 0; if(xp > 100000000) xp = 100000000;
+        if(copper < 0) copper = 0; if(copper > 1000000000) copper = 1000000000;
+        if(embers < 0) embers = 0; if(embers > 1000000000) embers = 1000000000;
+        const char *arch = archetype ? archetype : "";
+        if(strcmp(arch, "Warrior") && strcmp(arch, "Ranger") && strcmp(arch, "Magi") && strcmp(arch, "Wizard") && strcmp(arch, "Sorceress")) arch = "";
+        sqlite3 *cdb = chardb_open();
+        if(!cdb) return false;
+        bool ok = false;
+        sqlite3_stmt *st = NULL;
+        if(sqlite3_prepare_v2(cdb, "INSERT INTO characters(name, level, xp, copper, embers, archetype, appearance, hotbar, created_at, last_seen, owner) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10)", -1, &st, NULL) == SQLITE_OK)
+        {
+            sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int(st, 2, level);
+            sqlite3_bind_int(st, 3, xp);
+            sqlite3_bind_int(st, 4, copper);
+            sqlite3_bind_int(st, 5, embers);
+            sqlite3_bind_text(st, 6, arch, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(st, 7, model ? model : "", -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(st, 8, hotbar ? hotbar : "", -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int64(st, 9, (sqlite3_int64)time(NULL));
+            sqlite3_bind_text(st, 10, clientid, -1, SQLITE_TRANSIENT);
+            ok = sqlite3_step(st) == SQLITE_DONE;
+            sqlite3_finalize(st);
+        }
+        sqlite3_close(cdb);
+        if(ok) conoutf("rpg: local character '%s' imported for client", name);
+        return ok;
+    }
     // Server-side character creation (v0.1.162, WoW-style name check):
     // the server checks the name against ITS player database and
     // registers the character there, owned by this client id. reason
@@ -4180,7 +4805,15 @@ namespace rpg
         // Already mine: idempotent success (a retried create after a
         // lost reply must not report the name as taken).
         char owner[64]; owner[0] = '\0';
-        if(charowner(name, owner, sizeof(owner)) && owner[0] && !strcmp(owner, clientid)) { reason = 0; return 1; }
+        if(charowner(name, owner, sizeof(owner)) && owner[0] && !strcmp(owner, clientid))
+        {
+            // Already mine: any stale delete tombstone for the name
+            // is moot — clear it so a later import/claim is not
+            // refused for a character that legitimately exists.
+            sqlite3 *tdb = chardb_open();
+            if(tdb) { tombstone_clear(tdb, name); sqlite3_close(tdb); }
+            reason = 0; return 1;
+        }
         if(charcount_owner(clientid) >= 3) { reason = 2; return 0; }
         sqlite3 *cdb = chardb_open();
         if(!cdb) return 0;
@@ -4197,6 +4830,12 @@ namespace rpg
             ok = sqlite3_step(st) == SQLITE_DONE;
             sqlite3_finalize(st);
         }
+        // Manual create is the one way a deleted name comes back
+        // (Dec 23 2026): clear its tombstone so the recreated
+        // character imports/claims normally from here on. Only on
+        // success — a refused create (name taken / slots full)
+        // must not lift the block on stale local imports.
+        if(ok) tombstone_clear(cdb, name);
         sqlite3_close(cdb);
         if(ok) { reason = 0; return 1; }
         // INSERT failed: the name is taken (PRIMARY KEY) or the DB is
@@ -4255,25 +4894,512 @@ namespace rpg
         sqlite3 *cdb = chardb_open();
         if(!cdb) return false;
         chardelete_rows(cdb, name);
+        // Tombstone the name (Dec 23 2026) on the same handle,
+        // before replying: the client's charlist refresh right
+        // after this delete still offers its stale local row for
+        // behind-scenes import, which used to re-register the
+        // character the same second and the slot never freed.
+        // Import/claim now refuse the name; a manual create
+        // clears the tombstone, so the name is reusable by hand.
+        tombstone_add(cdb, name, clientid);
         sqlite3_close(cdb);
         conoutf("rpg: character '%s' deleted, name available again", name);
         return true;
     }
 
+    // --- accounts (protocol 280, Dec 12): online-only login ---
+    // No SHA-256 util existed in the tree (crypto.cpp hashstring is
+    // Tiger, for the master-auth challenge), so this is a small
+    // self-contained SHA-256. Passwords: iterated SHA-256 over
+    // salt+password. Reset code / session token: only hashes are
+    // stored, the plain values are shown/sent once.
+    struct acct_sha256
+    {
+        unsigned int h[8];
+        unsigned long long len;
+        unsigned char buf[64];
+        int buflen;
+        static unsigned int rotr(unsigned int x, int n) { return (x >> n) | (x << (32 - n)); }
+        void init()
+        {
+            h[0]=0x6a09e667; h[1]=0xbb67ae85; h[2]=0x3c6ef372; h[3]=0xa54ff53a;
+            h[4]=0x510e527f; h[5]=0x9b05688c; h[6]=0x1f83d9ab; h[7]=0x5be0cd19;
+            len = 0; buflen = 0;
+        }
+        void block(const unsigned char *p)
+        {
+            static const unsigned int k[64] = {
+                0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+                0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+                0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+                0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+                0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+                0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+                0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+                0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2 };
+            unsigned int w[64];
+            loopi(16) w[i] = ((unsigned int)p[i*4] << 24) | ((unsigned int)p[i*4+1] << 16) | ((unsigned int)p[i*4+2] << 8) | (unsigned int)p[i*4+3];
+            for(int i = 16; i < 64; i++)
+            {
+                unsigned int s0 = rotr(w[i-15], 7) ^ rotr(w[i-15], 18) ^ (w[i-15] >> 3);
+                unsigned int s1 = rotr(w[i-2], 17) ^ rotr(w[i-2], 19) ^ (w[i-2] >> 10);
+                w[i] = w[i-16] + s0 + w[i-7] + s1;
+            }
+            unsigned int a=h[0],b=h[1],c=h[2],d=h[3],e=h[4],f=h[5],g=h[6],hh=h[7];
+            loopi(64)
+            {
+                unsigned int S1 = rotr(e,6) ^ rotr(e,11) ^ rotr(e,25);
+                unsigned int ch = (e & f) ^ (~e & g);
+                unsigned int t1 = hh + S1 + ch + k[i] + w[i];
+                unsigned int S0 = rotr(a,2) ^ rotr(a,13) ^ rotr(a,22);
+                unsigned int maj = (a & b) ^ (a & c) ^ (b & c);
+                unsigned int t2 = S0 + maj;
+                hh=g; g=f; f=e; e=d+t1; d=c; c=b; b=a; a=t1+t2;
+            }
+            h[0]+=a; h[1]+=b; h[2]+=c; h[3]+=d; h[4]+=e; h[5]+=f; h[6]+=g; h[7]+=hh;
+        }
+        void update(const unsigned char *p, int n)
+        {
+            len += n;
+            while(n > 0)
+            {
+                int take = 64 - buflen; if(take > n) take = n;
+                memcpy(buf + buflen, p, take);
+                buflen += take; p += take; n -= take;
+                if(buflen == 64) { block(buf); buflen = 0; }
+            }
+        }
+        void final(unsigned char out[32])
+        {
+            unsigned long long bits = len * 8;
+            unsigned char pad = 0x80;
+            update(&pad, 1); len -= 1; // padding is not message
+            pad = 0;
+            while(buflen != 56) { int before = buflen; update(&pad, 1); len -= 1; if(buflen == before) break; }
+            unsigned char lb[8];
+            loopi(8) lb[i] = (unsigned char)(bits >> (56 - i*8));
+            // feed the length without counting it as message
+            loopi(8)
+            {
+                buf[buflen++] = lb[i];
+                if(buflen == 64) { block(buf); buflen = 0; }
+            }
+            loopi(8)
+            {
+                out[i*4] = (unsigned char)(h[i] >> 24);
+                out[i*4+1] = (unsigned char)(h[i] >> 16);
+                out[i*4+2] = (unsigned char)(h[i] >> 8);
+                out[i*4+3] = (unsigned char)h[i];
+            }
+        }
+    };
+    static void acct_sha256_hex(const char *data, int datalen, char out[65])
+    {
+        acct_sha256 s; s.init();
+        s.update((const unsigned char *)data, datalen);
+        unsigned char digest[32]; s.final(digest);
+        static const char *hexd = "0123456789abcdef";
+        loopi(32) { out[i*2] = hexd[digest[i] >> 4]; out[i*2+1] = hexd[digest[i] & 15]; }
+        out[64] = '\0';
+    }
+    // Iterated salted hash (hex). iters total SHA-256 rounds.
+    static void acct_hash_iter(const char *salt, const char *secret, int iters, char out[65])
+    {
+        char buf[512];
+        snprintf(buf, sizeof(buf), "%s:%s", salt ? salt : "", secret ? secret : "");
+        acct_sha256_hex(buf, (int)strlen(buf), out);
+        for(int i = 1; i < iters; i++)
+        {
+            char prev[65]; copystring(prev, out, sizeof(prev));
+            acct_sha256_hex(prev, 64, out);
+        }
+    }
+    static bool acct_cteq(const char *a, const char *b)
+    {
+        if(!a || !b) return false;
+        size_t la = strlen(a), lb = strlen(b);
+        unsigned int diff = (unsigned int)(la ^ lb);
+        size_t n = la < lb ? la : lb;
+        for(size_t i = 0; i < n; i++) diff |= (unsigned char)(a[i] ^ b[i]);
+        return diff == 0 && la > 0;
+    }
+    // Random bytes for salts/tokens/reset codes: OS source first
+    // (/dev/urandom, rand_s on Windows), engine PRNG+clock only as
+    // a last resort so account creation never hard-fails.
+    static void acct_random(unsigned char *out, int n)
+    {
+        int got = 0;
+#ifdef _WIN32
+        while(got < n)
+        {
+            unsigned int v = 0;
+            if(rand_s(&v) != 0) break;
+            for(int i = 0; i < 4 && got < n; i++) out[got++] = (unsigned char)(v >> (i*8));
+        }
+#else
+        FILE *f = fopen("/dev/urandom", "rb");
+        if(f) { got = (int)fread(out, 1, n, f); fclose(f); }
+#endif
+        while(got < n)
+        {
+            unsigned int v = (unsigned int)rnd(0x7fffffff) ^ (unsigned int)time(NULL) ^ (unsigned int)(got * 2654435761u);
+            for(int i = 0; i < 4 && got < n; i++) out[got++] = (unsigned char)(v >> (i*8));
+        }
+    }
+    static void acct_random_hex(char *out, int hexchars)
+    {
+        unsigned char bytes[32];
+        int nbytes = (hexchars + 1) / 2;
+        if(nbytes > (int)sizeof(bytes)) nbytes = (int)sizeof(bytes);
+        acct_random(bytes, nbytes);
+        static const char *hexd = "0123456789abcdef";
+        loopi(hexchars) out[i] = hexd[(bytes[i/2] >> (i % 2 ? 0 : 4)) & 15];
+        out[hexchars] = '\0';
+    }
+    // Accounts schema. A pre-v0.1.162 database may still carry the
+    // MMO phase 2 accounts table (id PK, username UNIQUE, salt,
+    // hash, created): that shape cannot hold the new columns
+    // (hash is NOT NULL with no default), so it is renamed aside
+    // untouched (accounts_legacy_v162) and the new table created.
+    // Fresh/current databases take the CREATE + harmless ALTERs.
+    static void acct_ensure_schema(sqlite3 *cdb)
+    {
+        if(!cdb) return;
+        bool exists = false, haspasshash = false;
+        sqlite3_stmt *st = NULL;
+        if(sqlite3_prepare_v2(cdb, "PRAGMA table_info(accounts)", -1, &st, NULL) == SQLITE_OK)
+        {
+            while(sqlite3_step(st) == SQLITE_ROW)
+            {
+                exists = true;
+                const unsigned char *col = sqlite3_column_text(st, 1);
+                if(col && !strcmp((const char *)col, "passhash")) haspasshash = true;
+            }
+            sqlite3_finalize(st);
+        }
+        if(exists && !haspasshash)
+        {
+            char *err = NULL;
+            sqlite3_exec(cdb, "ALTER TABLE accounts RENAME TO accounts_legacy_v162", NULL, NULL, &err);
+            if(err)
+            {
+                sqlite3_free(err); err = NULL;
+                defformatstring(sql)("ALTER TABLE accounts RENAME TO accounts_legacy_v162_%d", (int)time(NULL));
+                sqlite3_exec(cdb, sql, NULL, NULL, &err);
+                sqlite3_free(err);
+            }
+            conoutf("rpg: legacy accounts table renamed aside, creating account table (protocol 280)");
+        }
+        char *err = NULL;
+        sqlite3_exec(cdb,
+            "CREATE TABLE IF NOT EXISTS accounts("
+            "username TEXT PRIMARY KEY,"
+            "salt TEXT NOT NULL,"
+            "passhash TEXT NOT NULL,"
+            "resetcode_hash TEXT NOT NULL DEFAULT '',"
+            "token_hash TEXT NOT NULL DEFAULT '',"
+            "token_expiry INTEGER NOT NULL DEFAULT 0,"
+            "created INTEGER NOT NULL DEFAULT 0)",
+            NULL, NULL, &err);
+        sqlite3_free(err);
+        const char *alters[] = {
+            "ALTER TABLE accounts ADD COLUMN salt TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE accounts ADD COLUMN passhash TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE accounts ADD COLUMN resetcode_hash TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE accounts ADD COLUMN token_hash TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE accounts ADD COLUMN token_expiry INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE accounts ADD COLUMN created INTEGER NOT NULL DEFAULT 0",
+            NULL
+        };
+        for(int i = 0; alters[i]; i++) { err = NULL; sqlite3_exec(cdb, alters[i], NULL, NULL, &err); sqlite3_free(err); }
+    }
+    // Shared accounts DB (Dec 13 BG login fix): world + battleground
+    // instances are separate processes with separate per-instance
+    // rpg.db files (BG copies are empty/stale by design, Step E).
+    // Accounts must NOT live there: a token issued by the world was
+    // unknown to the BG instance, so every BG redirect token login
+    // failed badtoken and dumped the player at the login screen.
+    // When SS_ACCOUNTS_DB is set, all instances open that one file
+    // for account rows only; character state stays per-instance.
+    // Unset (single server / client local import) keeps the legacy
+    // accounts-in-rpg.db behaviour.
+    static sqlite3 *acctdb_open()
+    {
+        const char *path = getenv("SS_ACCOUNTS_DB");
+        if(!path || !path[0]) return chardb_open();
+        sqlite3 *cdb = NULL;
+        if(sqlite3_open(path, &cdb) != SQLITE_OK)
+        {
+            conoutf(CON_ERROR, "rpg: could not open shared accounts database '%s': %s", path, cdb ? sqlite3_errmsg(cdb) : "out of memory");
+            if(cdb) sqlite3_close(cdb);
+            return NULL;
+        }
+        sqlite3_busy_timeout(cdb, 5000);
+        char *err = NULL;
+        sqlite3_exec(cdb, "PRAGMA journal_mode=WAL", NULL, NULL, &err);
+        sqlite3_free(err);
+        return cdb;
+    }
+    static bool acct_valid_username(const char *user, char lower[32])
+    {
+        if(!user) return false;
+        size_t n = strlen(user);
+        if(n < 3 || n > 24) return false;
+        loopi((int)n)
+        {
+            char c = user[i];
+            bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+            if(!ok) return false;
+            lower[i] = (c >= 'A' && c <= 'Z') ? c + 32 : c;
+        }
+        lower[n] = '\0';
+        return true;
+    }
+    // Reset codes are shown grouped XXXX-XXXX-XXXX-XXXX (upper
+    // hex); hashing uses the normalized form (no dashes, upper).
+    static void acct_resetcode_plain(char out[20])
+    {
+        char hex[17]; acct_random_hex(hex, 16);
+        loopi(16) if(hex[i] >= 'a' && hex[i] <= 'f') hex[i] -= 32;
+        snprintf(out, 20, "%.4s-%.4s-%.4s-%.4s", hex, hex+4, hex+8, hex+12);
+    }
+    static void acct_resetcode_norm(const char *code, char out[64])
+    {
+        int n = 0;
+        if(code) for(const char *p = code; *p && n < 63; p++)
+        {
+            char c = *p;
+            if(c == '-' || c == ' ') continue;
+            if(c >= 'a' && c <= 'z') c -= 32;
+            out[n++] = c;
+        }
+        out[n] = '\0';
+    }
+    // Issue + store a fresh session token (30 days). Returns the
+    // plain token in outtoken; only its hash is stored.
+    static bool acct_issue_token(sqlite3 *cdb, const char *user, char *outtoken, int outtokenmax)
+    {
+        char token[65]; acct_random_hex(token, 64);
+        char thash[65]; acct_sha256_hex(token, 64, thash);
+        sqlite3_stmt *st = NULL;
+        bool ok = false;
+        if(sqlite3_prepare_v2(cdb, "UPDATE accounts SET token_hash=?1, token_expiry=?2 WHERE username=?3", -1, &st, NULL) == SQLITE_OK)
+        {
+            sqlite3_bind_text(st, 1, thash, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int64(st, 2, (sqlite3_int64)time(NULL) + 30*24*3600);
+            sqlite3_bind_text(st, 3, user, -1, SQLITE_TRANSIENT);
+            ok = sqlite3_step(st) == SQLITE_DONE && sqlite3_changes(cdb) > 0;
+            sqlite3_finalize(st);
+        }
+        if(ok && outtoken && outtokenmax > 0) copystring(outtoken, token, outtokenmax);
+        return ok;
+    }
+    int account_login(int mode, const char *username, const char *secret, const char *extra, char *outuser, int outusermax, char *outtoken, int outtokenmax, char *outreset, int outresetmax, char *reason, int reasonmax)
+    {
+        if(outuser && outusermax > 0) outuser[0] = '\0';
+        if(outtoken && outtokenmax > 0) outtoken[0] = '\0';
+        if(outreset && outresetmax > 0) outreset[0] = '\0';
+        if(reason && reasonmax > 0) copystring(reason, "servererror", reasonmax);
+        char user[32];
+        if(mode < 0 || mode > 3 || !acct_valid_username(username, user))
+        {
+            if(reason && reasonmax > 0) copystring(reason, "badusername", reasonmax);
+            return 0;
+        }
+        if(!secret) secret = "";
+        if(!extra) extra = "";
+        if(strlen(secret) > 256 || strlen(extra) > 256)
+        {
+            if(reason && reasonmax > 0) copystring(reason, "badcredentials", reasonmax);
+            return 0;
+        }
+        sqlite3 *cdb = acctdb_open();
+        if(!cdb) return 0;
+        acct_ensure_schema(cdb);
+        // Load the row (if any).
+        char salt[128] = "", passhash[128] = "", resethash[128] = "", tokenhash[128] = "";
+        long long tokenexpiry = 0;
+        bool found = false;
+        {
+            sqlite3_stmt *st = NULL;
+            if(sqlite3_prepare_v2(cdb, "SELECT salt, passhash, resetcode_hash, token_hash, token_expiry FROM accounts WHERE username=?1", -1, &st, NULL) == SQLITE_OK)
+            {
+                sqlite3_bind_text(st, 1, user, -1, SQLITE_TRANSIENT);
+                if(sqlite3_step(st) == SQLITE_ROW)
+                {
+                    found = true;
+                    const unsigned char *v;
+                    v = sqlite3_column_text(st, 0); copystring(salt, v ? (const char *)v : "", sizeof(salt));
+                    v = sqlite3_column_text(st, 1); copystring(passhash, v ? (const char *)v : "", sizeof(passhash));
+                    v = sqlite3_column_text(st, 2); copystring(resethash, v ? (const char *)v : "", sizeof(resethash));
+                    v = sqlite3_column_text(st, 3); copystring(tokenhash, v ? (const char *)v : "", sizeof(tokenhash));
+                    tokenexpiry = sqlite3_column_int64(st, 4);
+                }
+                sqlite3_finalize(st);
+            }
+            else { sqlite3_close(cdb); return 0; }
+        }
+        int result = 0;
+        if(mode == 1) // create account
+        {
+            if(strlen(secret) < 6) { if(reason && reasonmax > 0) copystring(reason, "weakpassword", reasonmax); }
+            else if(found) { if(reason && reasonmax > 0) copystring(reason, "usertaken", reasonmax); }
+            else
+            {
+                char newsalt[33]; acct_random_hex(newsalt, 32);
+                char newpass[65]; acct_hash_iter(newsalt, secret, 100000, newpass);
+                char plaincode[20]; acct_resetcode_plain(plaincode);
+                char norm[64]; acct_resetcode_norm(plaincode, norm);
+                char newreset[65]; acct_hash_iter(newsalt, norm, 10000, newreset);
+                sqlite3_stmt *st = NULL;
+                bool ok = false;
+                if(sqlite3_prepare_v2(cdb, "INSERT INTO accounts(username, salt, passhash, resetcode_hash, token_hash, token_expiry, created) VALUES(?1, ?2, ?3, ?4, '', 0, ?5)", -1, &st, NULL) == SQLITE_OK)
+                {
+                    sqlite3_bind_text(st, 1, user, -1, SQLITE_TRANSIENT);
+                    sqlite3_bind_text(st, 2, newsalt, -1, SQLITE_TRANSIENT);
+                    sqlite3_bind_text(st, 3, newpass, -1, SQLITE_TRANSIENT);
+                    sqlite3_bind_text(st, 4, newreset, -1, SQLITE_TRANSIENT);
+                    sqlite3_bind_int64(st, 5, (sqlite3_int64)time(NULL));
+                    ok = sqlite3_step(st) == SQLITE_DONE;
+                    sqlite3_finalize(st);
+                }
+                if(ok && acct_issue_token(cdb, user, outtoken, outtokenmax))
+                {
+                    if(outreset && outresetmax > 0) copystring(outreset, plaincode, outresetmax);
+                    result = 1;
+                }
+                else if(reason && reasonmax > 0) copystring(reason, ok ? "servererror" : "usertaken", reasonmax);
+            }
+        }
+        else if(mode == 0) // password login
+        {
+            char calc[65];
+            // Dummy iteration for a missing user keeps the timing
+            // shape of a real check.
+            acct_hash_iter(found ? salt : "00000000000000000000000000000000", secret, 100000, calc);
+            if(found && acct_cteq(calc, passhash) && acct_issue_token(cdb, user, outtoken, outtokenmax)) result = 1;
+            else if(reason && reasonmax > 0) copystring(reason, "badcredentials", reasonmax);
+        }
+        else if(mode == 2) // token login (battleground redirect reconnect)
+        {
+            char calc[65]; acct_sha256_hex(secret, (int)strlen(secret), calc);
+            if(found && tokenhash[0] && tokenexpiry > (long long)time(NULL) && acct_cteq(calc, tokenhash)
+               && acct_issue_token(cdb, user, outtoken, outtokenmax)) result = 1;
+            else if(reason && reasonmax > 0) copystring(reason, "badtoken", reasonmax);
+        }
+        else if(mode == 3) // reset with code, extra = new password
+        {
+            if(strlen(extra) < 6) { if(reason && reasonmax > 0) copystring(reason, "weakpassword", reasonmax); }
+            else
+            {
+                char norm[64]; acct_resetcode_norm(secret, norm);
+                char calc[65];
+                acct_hash_iter(found ? salt : "00000000000000000000000000000000", norm, 10000, calc);
+                if(found && resethash[0] && acct_cteq(calc, resethash))
+                {
+                    char newpass[65]; acct_hash_iter(salt, extra, 100000, newpass);
+                    char plaincode[20]; acct_resetcode_plain(plaincode);
+                    char newnorm[64]; acct_resetcode_norm(plaincode, newnorm);
+                    char newreset[65]; acct_hash_iter(salt, newnorm, 10000, newreset);
+                    sqlite3_stmt *st = NULL;
+                    bool ok = false;
+                    if(sqlite3_prepare_v2(cdb, "UPDATE accounts SET passhash=?1, resetcode_hash=?2 WHERE username=?3", -1, &st, NULL) == SQLITE_OK)
+                    {
+                        sqlite3_bind_text(st, 1, newpass, -1, SQLITE_TRANSIENT);
+                        sqlite3_bind_text(st, 2, newreset, -1, SQLITE_TRANSIENT);
+                        sqlite3_bind_text(st, 3, user, -1, SQLITE_TRANSIENT);
+                        ok = sqlite3_step(st) == SQLITE_DONE && sqlite3_changes(cdb) > 0;
+                        sqlite3_finalize(st);
+                    }
+                    if(ok && acct_issue_token(cdb, user, outtoken, outtokenmax))
+                    {
+                        if(outreset && outresetmax > 0) copystring(outreset, plaincode, outresetmax);
+                        result = 1;
+                    }
+                }
+                else if(reason && reasonmax > 0) copystring(reason, "badresetcode", reasonmax);
+            }
+        }
+        if(result && outuser && outusermax > 0) copystring(outuser, user, outusermax);
+        sqlite3_close(cdb);
+        return result;
+    }
+    bool account_logout(const char *username)
+    {
+        char user[32];
+        if(!acct_valid_username(username, user)) return false;
+        sqlite3 *cdb = acctdb_open();
+        if(!cdb) return false;
+        acct_ensure_schema(cdb);
+        bool ok = false;
+        sqlite3_stmt *st = NULL;
+        if(sqlite3_prepare_v2(cdb, "UPDATE accounts SET token_hash='', token_expiry=0 WHERE username=?1", -1, &st, NULL) == SQLITE_OK)
+        {
+            sqlite3_bind_text(st, 1, user, -1, SQLITE_TRANSIENT);
+            ok = sqlite3_step(st) == SQLITE_DONE;
+            sqlite3_finalize(st);
+        }
+        sqlite3_close(cdb);
+        return ok;
+    }
+    // Move this install's pre-account characters (owner = raw
+    // client id) into the account, cap 3. Rows owned by anyone
+    // else are never touched.
+    int account_transfer_clientid(const char *clientid, const char *owner)
+    {
+        if(!clientid || !clientid[0] || !owner || !owner[0] || !strcmp(clientid, owner)) return 0;
+        int count = charcount_owner(owner);
+        if(count >= 3) return 0;
+        sqlite3 *cdb = chardb_open();
+        if(!cdb) return 0;
+        char names[16][64]; int n = 0;
+        sqlite3_stmt *st = NULL;
+        if(sqlite3_prepare_v2(cdb, "SELECT name FROM characters WHERE owner=?1 AND bot=0 ORDER BY last_seen DESC", -1, &st, NULL) == SQLITE_OK)
+        {
+            sqlite3_bind_text(st, 1, clientid, -1, SQLITE_TRANSIENT);
+            while(n < 16 && sqlite3_step(st) == SQLITE_ROW)
+            {
+                const unsigned char *nm = sqlite3_column_text(st, 0);
+                if(nm && !charlist_isbot((const char *)nm)) copystring(names[n++], (const char *)nm, 64);
+            }
+            sqlite3_finalize(st);
+        }
+        int moved = 0;
+        loopi(n)
+        {
+            if(count >= 3) break;
+            sqlite3_stmt *up = NULL;
+            if(sqlite3_prepare_v2(cdb, "UPDATE characters SET owner=?1 WHERE name=?2 AND owner=?3 AND bot=0", -1, &up, NULL) == SQLITE_OK)
+            {
+                sqlite3_bind_text(up, 1, owner, -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(up, 2, names[i], -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(up, 3, clientid, -1, SQLITE_TRANSIENT);
+                if(sqlite3_step(up) == SQLITE_DONE && sqlite3_changes(cdb) > 0) { moved++; count++; }
+                sqlite3_finalize(up);
+            }
+        }
+        sqlite3_close(cdb);
+        if(moved) conoutf("rpg: transferred %d character(s) from client id to account", moved);
+        return moved;
+    }
+
     // --- quest engine v2: client presentation caches (never authoritative) ---
     // One entry per quest the server has told us about. The tracker shows the
     // lowest-id active quest; the journal (J key) lists all of them.
-    struct clquest { int state; int kills; int need; char objtext[160]; };
+    struct clquest { int state; int kills; int need; int pool; char objtext[160]; };
     static std::map<int, clquest> clquests;
-    void setclientquest(int qid, int state, int kills, int need)
+    void rpg_buildjournal(); // defined with the journal view below
+    void setclientquest(int qid, int state, int kills, int need, int pool)
     {
         clquest &c = clquests[qid];
-        c.state = state; c.kills = kills; c.need = need;
+        c.state = state; c.kills = kills; c.need = need; c.pool = pool;
+        rpg_buildjournal(); // keep an open journal live (abandon result)
     }
     void setclientquesttext(int qid, const char *text)
     {
         if(!text) return;
         copystring(clquests[qid].objtext, text, sizeof(clquests[qid].objtext));
+        rpg_buildjournal();
     }
     // --- bundle (Oct 28): HUD buff display, client presentation cache ---
     // One entry per active buff type the server has told us about (attr ->
@@ -4350,6 +5476,11 @@ namespace rpg
         std::map<int, clquest>::iterator it = clquests.find(qid);
         return it == clquests.end() ? -1 : it->second.state;
     }
+    int clientquestpool(int qid)
+    {
+        std::map<int, clquest>::iterator it = clquests.find(qid);
+        return it == clquests.end() ? QUESTPOOL_NONE : it->second.pool;
+    }
     bool isquestmobtarget(const char *monname)
     {
         if(!monname || !monname[0]) return false;
@@ -4394,7 +5525,10 @@ namespace rpg
     static std::vector<std::string> journalines;
     static void journaladdwrapped(const char *prefix, const char *text)
     {
-        // Wrap at ~58 chars on word boundaries; continuation lines indent.
+        // Wrap at ~50 chars on word boundaries; continuation lines indent.
+        // (Dec 11 journal layout pass: 58 chars at 0.6 scale spilled past
+        // the steel frame's dark interior; 50 at 0.65 stays inside the
+        // 34-FONTW column with padding and reads larger.)
         char line[256];
         const char *p = text;
         bool first = true;
@@ -4402,7 +5536,7 @@ namespace rpg
         {
             const char *pre = first ? prefix : "  ";
             size_t prelen = strlen(pre);
-            size_t maxw = 58 > prelen ? 58 - prelen : 10;
+            size_t maxw = 50 > prelen ? 50 - prelen : 10;
             size_t len = strlen(p);
             if(len > maxw)
             {
@@ -4419,9 +5553,13 @@ namespace rpg
         }
         if(first) journalines.push_back(std::string(prefix)); // empty text
     }
+    static std::vector<int> journalactive; // qids, definition order
+    static std::vector<journalrow> journalrows; // structured, Lua journal
     void rpg_buildjournal()
     {
         journalines.clear();
+        journalactive.clear();
+        journalrows.clear();
         journalines.push_back("=== Active Quests ===");
         bool anyactive = false, anydone = false;
         int nq = questdefcount();
@@ -4433,6 +5571,7 @@ namespace rpg
             if(st > 0 && st != qd->finalstage)
             {
                 anyactive = true;
+                journalactive.push_back(qd->qid);
                 journalines.push_back(std::string(qd->name));
                 const queststage *qs = queststageof(qd, st);
                 char obj[192] = "";
@@ -4468,6 +5607,68 @@ namespace rpg
             }
         }
         if(!anydone) journaladdwrapped("  ", "(none)");
+        // Structured rows for the Lua journal: Active, Available,
+        // Completed. Pool comes from the server sync cache; state
+        // derives the pool when no sync has landed yet (local world
+        // before first sync), so active/completed never vanish.
+        static const int poolorder[3] = { QUESTPOOL_ACTIVE, QUESTPOOL_AVAILABLE, QUESTPOOL_COMPLETED };
+        loopk(3)
+        {
+            loopi(nq)
+            {
+                const questdef *qd = questdefbyindex(i);
+                std::map<int, clquest>::iterator it = clquests.find(qd->qid);
+                int st = (it == clquests.end()) ? -1 : it->second.state;
+                int pool = (it == clquests.end()) ? QUESTPOOL_NONE : it->second.pool;
+                if(pool == QUESTPOOL_NONE)
+                {
+                    if(st > 0 && st != qd->finalstage) pool = QUESTPOOL_ACTIVE;
+                    else if(st == qd->finalstage) pool = QUESTPOOL_COMPLETED;
+                }
+                if(pool != poolorder[k]) continue;
+                journalrow row;
+                memset(&row, 0, sizeof(row));
+                row.qid = qd->qid; row.pool = pool; row.stage = st > 0 ? st : 0;
+                row.have = it == clquests.end() ? 0 : it->second.kills;
+                row.need = it == clquests.end() ? 0 : it->second.need;
+                const queststage *qs = queststageof(qd, st > 0 ? st : 1);
+                if(row.need <= 0 && qs) row.need = qs->objcount;
+                copystring(row.name, qd->name, sizeof(row.name));
+                const npcdef *nd = qd->giver >= 0 ? npcat(qd->giver) : NULL;
+                if(nd) copystring(row.giver, nd->name, sizeof(row.giver));
+                if(pool == QUESTPOOL_ACTIVE)
+                {
+                    char obj[192] = "";
+                    if(it != clquests.end() && it->second.objtext[0]) copystring(obj, it->second.objtext, sizeof(obj));
+                    else if(qs && qs->objtype == QOBJ_KILL) formatstring(obj)("%d/%d slain", row.have, qs->objcount);
+                    else if(qs && qs->objtype == QOBJ_BGKILL) formatstring(obj)("%d/%d enemies defeated", row.have, row.need);
+                    else if(qs && qs->objtype == QOBJ_BGWIN) formatstring(obj)("%d/%d battleground wins", row.have, row.need);
+                    else if(qs && qs->objtype == QOBJ_BGWINALL) formatstring(obj)("%d/%d modes won", row.have, row.need);
+                    formatstring(row.detail)("%s%s%s%s", qs ? qs->journal : "",
+                        obj[0] ? " [" : "", obj, obj[0] ? "]" : "");
+                }
+                else if(pool == QUESTPOOL_AVAILABLE)
+                {
+                    // First-stage journal line as the teaser; the
+                    // giver rides the meta line, so no duplication.
+                    const queststage *first = queststageof(qd, 1);
+                    copystring(row.detail, first ? first->journal : "", sizeof(row.detail));
+                }
+                else
+                    copystring(row.detail, qd->donetext, sizeof(row.detail));
+                journalrows.push_back(row);
+            }
+        }
+    }
+    int rpg_journal_rows() { return (int)journalrows.size(); }
+    const journalrow *rpg_journal_row(int i)
+    {
+        return (i >= 0 && i < (int)journalrows.size()) ? &journalrows[i] : NULL;
+    }
+    int rpg_journal_active() { return (int)journalactive.size(); }
+    int rpg_journal_active_qid(int i)
+    {
+        return (i >= 0 && i < (int)journalactive.size()) ? journalactive[i] : -1;
     }
     int rpg_journal_lines() { return (int)journalines.size(); }
     void rpg_journal_line(int i, char *buf, int buflen)
@@ -4491,6 +5692,8 @@ namespace rpg
     static int soc_clancount = 0, soc_clanonline = 0, soc_myprivs = 0;
     static int soc_tab = 0, soc_mode = 0, soc_sel = -1, soc_ranksel = -1;
     static bool soc_showoff = true, soc_control = false, soc_infoopen = false;
+    static string soc_clanresult; // clan-create outcome for the window ("" = none)
+    static int soc_clanresultok = 0;
     // Split one \x1f-field line into fields, preserving empty fields.
     // Returns the field count (max 10).
     static int soc_split(char *line, char *fields[], int maxfields)
@@ -4540,6 +5743,7 @@ namespace rpg
                 case 3: soc_log.clear(); break;
                 case 4: soc_ranks.clear(); break;
                 case 5: soc_ignore.clear(); break;
+                case 6: soc_clanresult[0] = '\0'; soc_clanresultok = 0; break;
                 default: break;
             }
             return;
@@ -4621,6 +5825,9 @@ namespace rpg
                 case 5: // ignore: "name\x1fkind"
                     if(nf >= 2) soc_ignore.push_back(std::string(line));
                     break;
+                case 6: // clan-create result: "ok\x1fmessage"
+                    if(nf >= 2) { soc_clanresultok = atoi(f[0]) ? 1 : 0; copystring(soc_clanresult, f[1], sizeof(soc_clanresult)); }
+                    break;
                 default: break;
             }
             line = nl ? nl + 1 : NULL;
@@ -4630,6 +5837,15 @@ namespace rpg
         if(soc_ranksel >= (int)soc_ranks.size()) soc_ranksel = -1;
     }
     int rpg_social_tab() { return soc_tab; }
+    // Dec 11 redesign verify: login clan-cache packet can miss (INCLAN 0
+    // with roster synced), hiding the whole Clan pane. Roster header is
+    // server-synced presentation data, so it is a safe fallback gate.
+    bool rpg_social_inclan() { int id, rank; return getclientclan(id, rank, NULL, NULL) || soc_clanname[0]; }
+    void rpg_social_clanresult(char *buf, int buflen, int *ok)
+    {
+        if(buf && buflen > 0) copystring(buf, soc_clanresult, buflen);
+        if(ok) *ok = soc_clanresultok;
+    }
     void rpg_social_settab(int tab) { if(tab >= 0 && tab <= 2) { soc_tab = tab; soc_sel = -1; soc_control = false; soc_infoopen = false; } }
     int rpg_social_mode() { return soc_mode; }
     void rpg_social_setmode(int mode) { if(mode == 0 || mode == 1) soc_mode = mode; }
@@ -4756,7 +5972,7 @@ namespace rpg
             {
                 if(row < 0 || row >= (int)soc_friends.size()) return;
                 const soc_friend &fr = soc_friends[row];
-                formatstring(buf)("%s%-16s %3d  %-7s  %s",
+                formatstring(buf)("%s%s%-16s %3d  %-7s  %s", fr.online ? "\f0+ " : "\f4- ",
                     soc_classcolor(fr.cls.c_str()), fr.name.c_str(), fr.level, fr.cls.c_str(), fr.lastseen.c_str());
                 return;
             }
@@ -4768,14 +5984,14 @@ namespace rpg
                 if(soc_mode == 0)
                 {
                     soc_trunc(zone, m.zone.c_str(), 12);
-                    formatstring(buf)("%s%-16s %-12s %3d  %-7s",
+                    formatstring(buf)("%s%s%-16s %-12s %3d  %-7s", m.online ? "\f0+ " : "\f4- ",
                         soc_classcolor(m.cls.c_str()), m.name.c_str(), zone, m.level, m.cls.c_str());
                 }
                 else
                 {
                     soc_trunc(rank, m.rankname.c_str(), 9);
                     soc_trunc(note, m.note.c_str(), 20);
-                    formatstring(buf)("%s%-16s %-9s %-20s %s",
+                    formatstring(buf)("%s%s%-16s %-9s %-20s %s", m.online ? "\f0+ " : "\f4- ",
                         soc_classcolor(m.cls.c_str()), m.name.c_str(), rank, note, m.lastseen.c_str());
                 }
                 return;
@@ -4785,7 +6001,7 @@ namespace rpg
                 if(row < 0 || row >= (int)soc_who.size()) return;
                 const soc_friend &fr = soc_who[row];
                 soc_trunc(zone, fr.zone.c_str(), 12);
-                formatstring(buf)("%s%-16s %-12s %3d  %-7s",
+                formatstring(buf)("%s%s%-16s %-12s %3d  %-7s", fr.online ? "\f0+ " : "\f4- ",
                     soc_classcolor(fr.cls.c_str()), fr.name.c_str(), zone, fr.level, fr.cls.c_str());
                 return;
             }

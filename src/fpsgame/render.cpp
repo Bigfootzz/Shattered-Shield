@@ -28,6 +28,33 @@ namespace game
     static const int allplayermodels = 0;
 #endif
     VARP(hidedead, 0, 0, 1);
+    // Nameplates (Dec 13, Ed): character name on one line, clan name
+    // under it, over every player's head (own included). V key and
+    // Options > Graphics toggle it; off = no one's plate shows.
+    // Persisted via VARP (config.cfg), default on.
+    VARP(rpgnameplates, 0, 1, 1);
+
+    // One nameplate (Dec 14, Ed): WoW-style, much smaller and with
+    // the lines tight together -- name above, <clan> under it, both
+    // in the same color. Blue for everyone in the RPG world and for
+    // your own battleground team; red only for the battleground
+    // opposition. clan "" = name only.
+    static void rpg_drawnameplate(fpsent *d, const char *name, const char *clan, int namecolor)
+    {
+        if(!rpgnameplates) return;
+        bool opposition = rpg::bgmap(getclientmap()) && d != player1 &&
+            d->team[0] && player1->team[0] && strcmp(d->team, player1->team);
+        int color = opposition ? 0xFF4B19 :
+            (rpg::mapactive(getclientmap()) ? 0x6496FF : namecolor);
+        vec pos = d->abovehead();
+        if(clan && clan[0])
+        {
+            defformatstring(clanline)("<%s>", clan);
+            particle_textcopy(vec(pos).add(vec(0, 0, -1.2f)), name, PART_TEXT, 1, color, 1.4f);
+            particle_textcopy(vec(pos).add(vec(0, 0, -2.6f)), clanline, PART_TEXT, 1, color, 1.2f);
+        }
+        else particle_textcopy(vec(pos).add(vec(0, 0, -2.2f)), name, PART_TEXT, 1, color, 1.4f); // Fortress Scout: plate read tiny/high on wall ahead; larger + closer to head
+    }
 
     vector<fpsent *> ragdolls;
 
@@ -88,6 +115,63 @@ namespace game
         }
     }
 
+    // --- Race/class wiring (Dec 17, Ed): any race, any class. ------
+    // Class and race are derived from the MODEL DIR, not the
+    // character DB: rpg::classforname reads the local DB
+    // (archetype/model), which knows nothing about remote clients,
+    // while d->playermodel is broadcast (N_RPG_APPEAR), so every
+    // client derives the same class/race for every player from
+    // mdl.ffa ("playermodels/<dir>"). Combo dirs keep the class as
+    // the FIRST '_' token (ranger_male_elf, magi_male_dwarf,
+    // warrior_male_ranger outfit) so outfit/race tokens later in
+    // the name can never reclassify the character; legacy dirs map
+    // wizard/sorceress -> Magi. Race is any later exact token
+    // elf/forestelf or dwarf/mountaindwarf; no race token = Human
+    // (legacy ranger_male/female, whose quiver is built into the
+    // body mesh). Unknown class returns NULL and callers fail safe
+    // (no quiver hide, no quiver attach).
+    static bool rpg_tokenis(const char *tok, int len, const char *word)
+    {
+        int i = 0;
+        for(; i < len && word[i]; i++)
+        {
+            char a = tok[i] >= 'A' && tok[i] <= 'Z' ? tok[i] + 32 : tok[i];
+            if(a != word[i]) return false;
+        }
+        return i == len && !word[i];
+    }
+    static const char *rpg_modelbasename(const char *path)
+    {
+        if(!path) return "";
+        const char *base = path;
+        for(const char *p = path; *p; p++) if(*p == '/') base = p + 1;
+        return base;
+    }
+    const char *rpg_classfrommodel(const char *path) // shared: game.h (client.cpp shop/spell fallback)
+    {
+        const char *base = rpg_modelbasename(path);
+        int len = 0;
+        while(base[len] && base[len] != '_') len++;
+        if(rpg_tokenis(base, len, "ranger")) return "Ranger";
+        if(rpg_tokenis(base, len, "warrior")) return "Warrior";
+        if(rpg_tokenis(base, len, "magi") || rpg_tokenis(base, len, "wizard") ||
+           rpg_tokenis(base, len, "sorceress")) return "Magi";
+        return NULL;
+    }
+    static const char *rpg_racefrommodel(const char *path)
+    {
+        const char *base = rpg_modelbasename(path);
+        for(const char *tok = base; *tok; )
+        {
+            int len = 0;
+            while(tok[len] && tok[len] != '_') len++;
+            if(rpg_tokenis(tok, len, "elf") || rpg_tokenis(tok, len, "forestelf")) return "elf";
+            if(rpg_tokenis(tok, len, "dwarf") || rpg_tokenis(tok, len, "mountaindwarf")) return "dwarf";
+            tok += len + (tok[len] == '_' ? 1 : 0);
+        }
+        return "human";
+    }
+
     void preloadplayermodel()
     {
         diaglog("preloadplayermodel: entry");
@@ -97,20 +181,23 @@ namespace game
         bool rpgmap = rpg::mapactive(getincomingmapname());
         // Load-time fix (Nov 18, stdout.txt profiling): the armor preload
         // below used to queue EVERY item's attach (both sexes, all three
-        // classes) - 37 models, ~30s of the ~60s load. On the RPG world
-        // map (rpg_01) the player is solo and can only wear their own
+        // classes) - 37 models, ~30s of the ~60s load. Offline on the
+        // RPG world map (rpg_01) the player can only wear their own
         // class's armor, so preload only that class + the player's sex.
-        // Battleground maps keep the old behavior (bots wear random
-        // models), as does multiplayer or an unknown class.
+        // Online the world is a shared MMO map now (Dec 13, Ed:
+        // players visible), so multiplayer preloads every class/sex -
+        // another player's armor must not load synchronously on first
+        // sight. Battleground maps and unknown class do the same.
         bool bgmap = rpg::bgmap(getincomingmapname());
         const char *playerclass = NULL; // "Ranger"|"Warrior"|"Magi", NULL = unknown
         bool playermale = true;
         const playermodelinfo *pmi = getplayermodelinfo(playermodel);
         if(pmi && pmi->ffa && pmi->ffa[0])
         {
-            if(strstr(pmi->ffa, "ranger")) playerclass = "Ranger";
-            else if(strstr(pmi->ffa, "warrior")) playerclass = "Warrior";
-            else if(strstr(pmi->ffa, "wizard") || strstr(pmi->ffa, "sorceress")) playerclass = "Magi";
+            // First-token derivation (Dec 17): strstr misclassified
+            // combo/outfit dirs (warrior_male_ranger read as Ranger,
+            // magi_* matched neither wizard nor sorceress).
+            playerclass = rpg_classfrommodel(pmi->ffa);
             playermale = !strstr(pmi->ffa, "_female");
         }
         bool filterarmor = rpgmap && !bgmap && playerclass && !multiplayer(false);
@@ -131,15 +218,60 @@ namespace game
         // maps). The shoulder pauldron preloads here the same way.
         if(rpgmap)
         {
+            // Ranger quiver attaches (Dec 17): Elf/Dwarf Rangers wear
+            // the static quiver at tag_quiver; preload both so the
+            // first Ranger met does not hitch. Human Ranger keeps
+            // the built-in body quiver mesh, no attach to preload.
+            preloadmodel("playermodels/attachments/quiver/elf");
+            preloadmodel("playermodels/attachments/quiver/dwarf");
+            // Race/class armor attaches (Dec 17, Ed approved wiring):
+            // cross-combo armor paths come from rpg::equippedattach,
+            // not item ss_item_attach lines, so the data-driven loop
+            // below never queues them. Preload all six combos (both
+            // sexes) like the quivers: another player's armor must not
+            // load synchronously on first sight in the shared world.
+            {
+                static const char *rccombos[6] = { "elf-ranger", "elf-warrior",
+                    "human-warrior", "human-magi", "dwarf-ranger", "dwarf-magi" };
+                loopi(6) loopj(2)
+                {
+                    const char *sex = j ? "female" : "male";
+                    bool dwarf = i >= 4, human = i == 2 || i == 3;
+                    const char *variant = dwarf ? "02" : "01";
+                    string rcpath;
+                    // Human head armor is stat-only (equippedattach sends
+                    // no head path for Humans): never preload its shell.
+                    if(!human)
+                    {
+                        formatstring(rcpath)("playermodels/attachments/armor/raceclass/%s/%s/head/%s", rccombos[i], sex, variant);
+                        preloadmodel(rcpath);
+                    }
+                    formatstring(rcpath)("playermodels/attachments/armor/raceclass/%s/%s/torso/%s", rccombos[i], sex, variant);
+                    preloadmodel(rcpath);
+                    if(!human)
+                    {
+                        formatstring(rcpath)("playermodels/attachments/armor/raceclass/%s/%s/legs/%s", rccombos[i], sex, variant);
+                        preloadmodel(rcpath);
+                    }
+                    formatstring(rcpath)("playermodels/attachments/armor/raceclass/%s/%s/feet/%s_l", rccombos[i], sex, variant);
+                    preloadmodel(rcpath);
+                    formatstring(rcpath)("playermodels/attachments/armor/raceclass/%s/%s/feet/%s_r", rccombos[i], sex, variant);
+                    preloadmodel(rcpath);
+                }
+                // Shoulders are stat-only (Dec 18): no shoulder attach
+                // ever renders, so do not preload the dwarf pauldrons.
+            }
             loopi(rpg::itemcount())
             {
                 const rpg::itemdef &def = rpg::item(i);
                 // Armor attach (female default) and male variant (.132):
                 // boots split into _l/_r, same as the render code.
-                // When filterarmor is set (RPG world, solo, known class),
+                // When filterarmor is set (offline RPG world, known class),
                 // skip other classes' armor (armorclass gate) and preload
                 // only the player's sex variant; otherwise both variants.
                 if(filterarmor && def.armorclass && def.armorclass[0] && strcmp(def.armorclass, playerclass)) continue;
+                // Shoulder attaches are stat-only and never render.
+                if(def.slot == rpg::SLOT_SHOULDER) continue;
                 const char *attaches[2];
                 int nattach = 0;
                 if(filterarmor)
@@ -205,10 +337,14 @@ namespace game
             // selectable models, and their first rendered frame then loaded
             // those bodies + vweps synchronously and froze the RPG world
             // for ~10s at fill time. On RPG maps (rpg_01, krpg,
-            // ctf_twinkeeps_b1 — the whole queue flow), warm all selectable
-            // models at world entry so the cost lands on the loading screen
-            // (with progress) instead. FPS solo maps keep the old behavior.
-            if(i != playermodel && ((!multiplayer(false) && !rpgmap) || forceplayermodels || (!mdl->selectable && !allplayermodels) || (rpgmap && !bgmap))) continue;
+            // ctf_twinkeeps_b1), warm all selectable models at map entry
+            // so the cost lands on the loading screen (with progress)
+            // instead. This used to skip other models on the RPG world
+            // map because it was solo; since Dec 13 (Ed) the world is a
+            // shared MMO map with players visible, so their bodies must
+            // be warm too or the first player met freezes the frame.
+            // FPS solo maps keep the old behavior.
+            if(i != playermodel && ((!multiplayer(false) && !rpgmap) || forceplayermodels || (!mdl->selectable && !allplayermodels))) continue;
             diaglog("preloadplayermodel: model i=%d ffa='%s' vwep='%s'", i, mdl->ffa ? mdl->ffa : "", mdl->vwep ? mdl->vwep : "");
             if(m_teammode)
             {
@@ -303,11 +439,22 @@ namespace game
             if(rpg::classforname(d->name, arch, sizeof(arch)) && !strcmp(arch, "Warrior"))
                 hold = ANIM_HOLD1|ANIM_LOOP;
         }
-        // v0.1.10 fix 4: BowDraw anim (41 frames @ speed 20) runs ~2s; the
-        // 300ms vwep window cut it off before it was visible. Extend the
-        // window for bow shots (lastattackgun==6) so the full draw plays.
-        if(rpg::mapactive(getclientmap()) && d == player1 && d->lastattackgun == 6)
-            delay = 2000;
+        // Attack anim window (Dec 19, Ed .210 notes 3+7): slot 6 is BOTH
+        // the Ranger bow draw and Warrior Shield Smash. The old blanket
+        // 2000ms window for slot 6 held the shield clip's end pose frozen
+        // for ~1.5s after its 0.46s motion (Ed: "holds shield up doesn't
+        // move"), while the Human bow clip (103f @ 20 = 5.15s) never
+        // reached its release inside 2s (damage landed before the draw).
+        // Bow clip is now Load+Release 62f @ 75 = 0.83s and shield bash
+        // 55f @ 75 = 0.73s; size the window to the clip, by class.
+        if(rpg::mapactive(getclientmap()) && d == player1)
+        {
+            const char *rpgcls = mdl.ffa ? rpg_classfrommodel(mdl.ffa) : NULL;
+            if(rpgcls && !strcmp(rpgcls, "Ranger") && d->lastattackgun == 6)
+                delay = 900;
+            else if(rpgcls && !strcmp(rpgcls, "Warrior"))
+                delay = 800;
+        }
 
         // --- RPG: Shattered Shield (additive, Oct 22; RPG maps only) ---
         // 1) Ability anim slots: the N_RPG_CD handler forces lastattackgun to
@@ -364,7 +511,21 @@ namespace game
             hold = attack = ANIM_TAUNT;
             delay = 1000;
         }
-        modelattach a[13]; // 12 entries max (weapon, tip, powerup, shield, shoulder, offhand, muzzle, helm, torso, legs, boot_l, boot_r) + terminator
+        // Body model name first (moved up from below the attaches,
+        // Dec 17): the weapon tag choice and the quiver class/race
+        // derivation need it before the attach list is built.
+        const char *mdlname = mdl.ffa;
+        switch(testteam ? testteam-1 : team)
+        {
+            case 1: mdlname = mdl.blueteam; break;
+            case 2: mdlname = mdl.redteam; break;
+        }
+        // Quiver class/race from the model dir (see helpers above):
+        // works for remote clients, unlike the DB-backed
+        // rpg::classforname. NULL class = unknown, fail safe.
+        const char *rpgclass = rpg::mapactive(getclientmap()) ? rpg_classfrommodel(mdlname) : NULL;
+        const char *rpgrace = rpgclass ? rpg_racefrommodel(mdlname) : NULL;
+        modelattach a[16]; // 13 entries max (weapon, tip, powerup, shield, shoulder, offhand, quiver, muzzle, helm, torso, legs, boot_l, boot_r) + terminator + headroom
         // v0.1.16: Revelade FPS vweps removed (Ed). Vweps organized by class:
         // ranger/bow, warrior/mace, magi/ (empty, for future staff). The array
         // is sized for the weapon slots; unused slots fall back to the first
@@ -383,9 +544,40 @@ namespace game
                 vtime = lastaction;
             }
             // RPG vwep (computed above) overrides the model default; falls back to model/gun vwep.
-            a[ai++] = modelattach("tag_weapon", rpgvwep && rpgvwep[0] ? rpgvwep : (mdl.vwep ? mdl.vwep : vweps[
+            const char *vweppath = rpgvwep && rpgvwep[0] ? rpgvwep : (mdl.vwep ? mdl.vwep : vweps[
                 d->gunselect + (d->gunselect == WEAP_FIST && d->ammo[d->gunselect] < 1 ? sizeof(vweps)/sizeof(vweps[0]) - 1 : 0)
-            ]), vanim, vtime);
+            ]);
+            // Hand choice (Dec 17, Ed): bow in the LEFT hand, draw
+            // right, every race; sword/staff in the right hand.
+            // Combo models define tag_bowhand (left) and
+            // tag_mainhand (right); a bow vwep ("/bow/" in its path)
+            // attaches at tag_bowhand, anything else at
+            // tag_mainhand. Old/NPC models define neither, so fall
+            // back to tag_weapon when the chosen tag is missing --
+            // link() silently skips a missing tag and the weapon
+            // must never vanish. loadmodel is the same cached load
+            // renderclient does below; NULL also falls back.
+            const char *weapontag = "tag_weapon";
+            // Applies to the model-default vwep too (Dec 17 2026):
+            // an unequipped Human Warrior default sword hung in the
+            // left (bow) hand and an Elf Ranger default bow would
+            // sit in the draw hand without this.
+            if(vweppath && vweppath[0])
+            {
+                // Staff rides its own animated tag (Dec 18, Ed: held
+                // like the Elf on every race). Sword/mace ride
+                // tag_swordhand (Dec 18, Ed: standardize like the
+                // Dwarf Warrior -- Elf/Human animated tags hold the
+                // Dwarf idle blade-down axes, attack clips preserve
+                // the swing; Dwarf has no such tag and falls back
+                // to tag_mainhand = its keyframed tag_weapon).
+                const char *wanttag = strstr(vweppath, "/bow/") ? "tag_bowhand" :
+                                      strstr(vweppath, "/staff/") ? "tag_staffhand" :
+                                      (strstr(vweppath, "/sword/") || strstr(vweppath, "/mace/")) ? "tag_swordhand" : "tag_mainhand";
+                model *bodymdl = mdlname ? loadmodel(mdlname) : NULL;
+                if(bodymdl && bodymdl->hastag(wanttag)) weapontag = wanttag;
+            }
+            a[ai++] = modelattach(weapontag, vweppath, vanim, vtime);
             // PvP glow readout: MUST come after the tag_weapon attach above.
             // link() recurses into already-linked parts, so this entry finds
             // tag_tip inside the just-attached vwep and records its world
@@ -428,7 +620,36 @@ namespace game
             // no off-hand item. Fail-safe: link() returns false when
             // tag_offhand is missing and the entry is skipped.
             const char *offhand = rpg::offhandfor(d->clientnum);
-            if(offhand && offhand[0]) a[ai++] = modelattach("tag_offhand", offhand);
+            // Spellbook rides its own animated tag (Dec 18, Ed: held
+            // like the Elf on every race). Shields ride
+            // tag_shieldhand (Dec 18, Ed: standardize like the
+            // Dwarf -- disc outboard on the forearm, face outward;
+            // Dwarf falls back to its keyframed tag_offhand).
+            if(offhand && offhand[0])
+            {
+                const char *offtag = "tag_offhand";
+                const char *wantoff = strstr(offhand, "/book") ? "tag_bookhand" :
+                                      strstr(offhand, "/shield/") ? "tag_shieldhand" : NULL;
+                if(wantoff)
+                {
+                    model *bodymdl = mdlname ? loadmodel(mdlname) : NULL;
+                    if(bodymdl && bodymdl->hastag(wantoff)) offtag = wantoff;
+                }
+                a[ai++] = modelattach(offtag, offhand);
+            }
+            // --- Quiver (Dec 17, Ed): Ranger class only, every
+            // race; opening faces the right (draw) shoulder. Elf
+            // and Dwarf bodies have no quiver mesh, so the static
+            // attach rides tag_quiver (chest bone, identity offset
+            // in the combo iqm.cfg; geometry baked chest-local).
+            // Human Ranger keeps the built-in Quiver body mesh (no
+            // attach); Warrior/Magi get neither -- the built-in
+            // mesh is hidden by bit 32 below. Fail-safe: link()
+            // skips the entry when tag_quiver is missing.
+            if(rpgclass && !strcmp(rpgclass, "Ranger") && rpgrace && strcmp(rpgrace, "human"))
+                a[ai++] = modelattach("tag_quiver", !strcmp(rpgrace, "dwarf") ?
+                    "playermodels/attachments/quiver/dwarf" :
+                    "playermodels/attachments/quiver/elf");
         }
         // --- RPG armor (class-based, .132): attach equipped armor pieces
         // to body tags and hide the body meshes underneath. The server
@@ -449,17 +670,27 @@ namespace game
         // clients, so other players and bots render their armor too.
         // Boot paths must outlive the loop: modelattach keeps the pointer.
         hiddenplayermeshes = 0;
+        // Quiver hide (Dec 17): the Human body's built-in Quiver
+        // mesh shows only for Ranger; Warrior/Magi hide it (bit
+        // 32, hiddenmeshbit in engine/skelmodel.h). Unknown class
+        // leaves it visible (fail safe, legacy behavior). Set
+        // after the reset above, same as the armor bits below.
+        if(rpgclass && strcmp(rpgclass, "Ranger")) hiddenplayermeshes |= 32;
+        // Boot path buffers live in THIS scope, not the if block below:
+        // modelattach keeps the raw pointer and renderclient runs after
+        // the block closes (Dec 13 crash suspect: dangling bootl/bootr
+        // handed loadmodel() garbage stack bytes every frame).
+        string bootl, bootr;
         if(rpg::mapactive(getclientmap()))
         {
             static const struct { int slot; const char *tag; int hidden; } armorslots[] =
             {
                 { rpg::SLOT_HEAD,  "tag_helm",   16 },
-                { rpg::SLOT_TORSO, "tag_torso",  2 },
+                { rpg::SLOT_TORSO, "tag_torso",  2|64 }, // torso+arms swap (Dec 19)
                 { rpg::SLOT_LEGS,  "tag_legs",   4 },
                 { rpg::SLOT_FEET,  "tag_boot_l", 8 },
                 { rpg::SLOT_FEET,  "tag_boot_r", 8 },
             };
-            string bootl, bootr;
             loopi(sizeof(armorslots)/sizeof(armorslots[0]))
             {
                 const char *path = rpg::armorfor(d->clientnum, armorslots[i].slot);
@@ -496,12 +727,6 @@ namespace game
         {
             d->muzzle = vec(-1, -1, -1);
             a[ai++] = modelattach("tag_muzzle", &d->muzzle);
-        }
-        const char *mdlname = mdl.ffa;
-        switch(testteam ? testteam-1 : team)
-        {
-            case 1: mdlname = mdl.blueteam; break;
-            case 2: mdlname = mdl.redteam; break;
         }
         if(diag_rp_log) diaglog("renderplayer: model clientnum=%d d->playermodel=%d global playermodel=%d mdl.ffa=%s mdl.vwep=%s hiddenbits=%d", d->clientnum, d->playermodel, playermodel, mdl.ffa ? mdl.ffa : "(null)", mdl.vwep ? mdl.vwep : "(null)", hiddenplayermeshes);
         renderclient(d, mdlname, a[0].tag ? a : NULL, hold, attack, delay, lastaction, intermission && d->state!=CS_DEAD ? 0 : showpain, fade, ragdoll && mdl.ragdoll, d==player1);
@@ -603,6 +828,123 @@ namespace game
     VAR(renderBall, 0, 1, 1);
     #endif
     
+
+    // Quest markers (Dec 12): "!" over a quest giver with an AVAILABLE
+    // quest (the server-derived pool cached from N_RPG_QUEST), "?" when
+    // this NPC's dialogue can advance or complete an in-progress quest
+    // right now. Turn-in readiness is read from the dialogue data
+    // itself (quests.cfg is loaded client-side): a response whose
+    // actions completequest, reset the quest (setstage 0, the
+    // repeatable turn-in), or advance its stage, with the node's
+    // when-clauses and the response's conditions all holding in the
+    // client caches (stage / hasitem / questdone / objready).
+    // Conditions the client cannot evaluate (level, recipes, cooldown)
+    // count as unmet, so "?" never promises a turn-in the server would
+    // refuse; entry-node shadowing is not modelled (the same semantics
+    // the pool API documents for "!"). Display only: the server
+    // re-validates everything on talk. "?" wins over "!" when both
+    // apply, so a ready turn-in is never hidden behind a new offer.
+    static bool rpg_marker_cmp(int op, int a, int b)
+    {
+        switch(op)
+        {
+            case rpg::CMP_EQ: return a == b;
+            case rpg::CMP_GE: return a >= b;
+            case rpg::CMP_LE: return a <= b;
+            case rpg::CMP_LT: return a < b;
+            case rpg::CMP_GT: return a > b;
+        }
+        return false;
+    }
+    static int rpg_marker_itemcount(const char *id)
+    {
+        int iid = rpg::finditem(id);
+        if(iid < 0) return 0;
+        rpg::itemstack inv[64];
+        int n = 0, eq[rpg::SLOT_COUNT];
+        if(!rpg::getclientinv(inv, 64, n, eq)) return 0;
+        int c = 0;
+        loopi(n) if(inv[i].item == iid) c += inv[i].count;
+        return c;
+    }
+    static bool rpg_marker_objready(int qid)
+    {
+        const rpg::questdef *qd = rpg::questdefbyid(qid);
+        int st = rpg::clientqueststate(qid);
+        if(!qd || st <= 0 || st == qd->finalstage) return false;
+        const rpg::queststage *qs = rpg::queststageof(qd, st);
+        if(!qs) return false;
+        if(qs->objtype == rpg::QOBJ_TALK) return true; // talking IS the turn-in (server objready)
+        // Kill/fetch/battleground progress rides the journal rows,
+        // rebuilt on every N_RPG_QUEST sync (setclientquest).
+        loopi(rpg::rpg_journal_rows())
+        {
+            const rpg::journalrow *r = rpg::rpg_journal_row(i);
+            if(r && r->qid == qid) return r->need > 0 && r->have >= r->need;
+        }
+        return false;
+    }
+    static bool rpg_marker_cond(const rpg::dlgcond &c)
+    {
+        switch(c.verb)
+        {
+            case rpg::CND_STAGE:
+            {
+                int st = rpg::clientqueststate(c.qid);
+                return rpg_marker_cmp(c.op, st < 0 ? 0 : st, c.n);
+            }
+            case rpg::CND_HASITEM: return rpg_marker_cmp(c.op, rpg_marker_itemcount(c.item), c.n);
+            case rpg::CND_QUESTDONE:
+            {
+                const rpg::questdef *qd = rpg::questdefbyid(c.qid);
+                return qd && (rpg::clientquestpool(c.qid) == rpg::QUESTPOOL_COMPLETED ||
+                              rpg::clientqueststate(c.qid) == qd->finalstage);
+            }
+            case rpg::CND_OBJREADY: return rpg_marker_objready(c.qid);
+            default: return false; // level / recipes / cooldown: not client-evaluable
+        }
+    }
+    static bool rpg_npc_turninready(const rpg::npcdef *nd)
+    {
+        const rpg::dlggraph *g = rpg::questgraph(nd->dialogue);
+        if(!g) return false; // vendors and ambient NPCs have no graph
+        loopi(g->nnodes)
+        {
+            const rpg::dlgnode &node = g->nodes[i];
+            bool ok = true;
+            loopj(node.nwhen) if(!rpg_marker_cond(node.when[j])) { ok = false; break; }
+            if(!ok) continue;
+            loopj(node.nresp)
+            {
+                const rpg::dlgresponse &resp = node.resp[j];
+                bool rok = true;
+                loopk(resp.ncond) if(!rpg_marker_cond(resp.cond[k])) { rok = false; break; }
+                if(!rok) continue;
+                loopk(resp.nact)
+                {
+                    const rpg::dlgaction &act = resp.act[k];
+                    if(act.qid <= 0) continue;
+                    const rpg::questdef *qd = rpg::questdefbyid(act.qid);
+                    int st = rpg::clientqueststate(act.qid);
+                    if(!qd || st <= 0 || st >= qd->finalstage) continue; // offers (stage 0) are "!", not "?"
+                    if(act.verb == rpg::ACT_COMPLETEQUEST) return true;
+                    if(act.verb == rpg::ACT_SETSTAGE && (act.n == 0 || act.n > st)) return true;
+                }
+            }
+        }
+        return false;
+    }
+    static const char *rpg_npc_questmarker(int ni, const rpg::npcdef *nd)
+    {
+        if(rpg_npc_turninready(nd)) return "?";
+        loopi(rpg::questdefcount())
+        {
+            const rpg::questdef *qd = rpg::questdefbyindex(i);
+            if(qd && qd->giver == ni && rpg::clientquestpool(qd->qid) == rpg::QUESTPOOL_AVAILABLE) return "!";
+        }
+        return NULL;
+    }
+
     void rendergame(bool mainpass)
     {
         if(mainpass) ai::render();
@@ -618,6 +960,12 @@ namespace game
         startmodelbatches();
 
         fpsent *exclude = isthirdperson() ? NULL : followingplayer();
+        // Shared world (Dec 13, Ed, reversing the Dec 7 solo world):
+        // testers want a traditional MMO, so other players render on
+        // the RPG map too, nameplates included. The no-PvP rule
+        // outside battlegrounds is enforced server-side in dodamage()
+        // and by the targeting gates in client.cpp (players are never
+        // selectable targets in the world), not by hiding anyone here.
         loopv(players)
         {
             fpsent *d = players[i];
@@ -629,7 +977,7 @@ namespace game
             renderplayer(d, getplayermodelinfo(d), team, 1, mainpass);
             copystring(d->info, colorname(d));
             if (d->isInfected()) concatstring(d->info, "  infected");
-            if(d->state!=CS_DEAD && d->ai.type != ai::AI_TYPE_MONSTER) particle_text(d->abovehead(), d->info, PART_TEXT, 1, team ? (team==1 ? 0x6496FF : 0xFF4B19) : 0x1EC850, 2.0f);
+            if(d->state!=CS_DEAD && d->ai.type != ai::AI_TYPE_MONSTER) rpg_drawnameplate(d, d->info, d->clanname, team ? (team==1 ? 0x6496FF : 0xFF4B19) : 0x1EC850);
             // Step 4 (Dec 3, 2026): edit-mode mob labels. Monsters get no
             // name label in play; in edit mode label them "<type> #<nearest
             // spawn>" so Ed can tell them apart and see which spawn point
@@ -653,6 +1001,8 @@ namespace game
         loopv(ragdolls)
         {
             fpsent *d = ragdolls[i];
+            // Dead players' ragdolls render in the shared world too
+            // (Dec 13); same visibility as the living player above.
             int team = 0;
             if(teamskins || m_teammode) team = d->isInfected() ? 0 : !strcmp(hudplayer()->team, TEAM_0) ? 1 : 2;
             float fade = 1.0f;
@@ -664,7 +1014,35 @@ namespace game
         // the stock 0.3 fade made the player ghostly/transparent, reading as
         // "untextured" or "missing skin". Render fully opaque on RPG maps.
         float playerfade = (rpg::mapactive(getclientmap()) || player1->state==CS_DEAD) ? 1 : 0.3;
-        if(isthirdperson() && !followingplayer() && (player1->state!=CS_DEAD || !hidedead)) renderplayer(player1, getplayermodelinfo(player1), (teamskins || m_teammode) && !player1->isInfected() ? 1 : 0, playerfade, mainpass);
+        // Camera-collision near fade (Dec 26, Riverbend rail proof):
+        // collidecamera() pulls the follow cam in when geometry is
+        // behind the player (e.g. backing into a bridge rail), and
+        // with no minimum distance the lens ends up ~2 units behind
+        // the eye, inside the head/hair, filling the screen. Fade
+        // the own model out as the camera closes in - opaque at
+        // >=10 units, gone at <=4 - and skip the draw entirely at
+        // the bottom end (alpha 0 would still write depth via the
+        // alphadepth pre-pass, leaving an invisible occluder).
+        // Normal follow distance is 15..60, so this only ever
+        // engages when collision has pulled the camera in. Main
+        // pass only: the shadow pass keeps the full model.
+        if(mainpass && camera1 && camera1 != player1)
+        {
+            float camdist = camera1->o.dist(player1->o);
+            playerfade *= clamp((camdist - 4.0f) / 6.0f, 0.0f, 1.0f);
+        }
+        if(playerfade > 0.01f && isthirdperson() && !followingplayer() && (player1->state!=CS_DEAD || !hidedead)) renderplayer(player1, getplayermodelinfo(player1), (teamskins || m_teammode) && !player1->isInfected() ? 1 : 0, playerfade, mainpass);
+        // Own nameplate (Dec 13, Ed): same two lines over your own
+        // head on RPG maps. Clan comes from the authoritative own-
+        // clan cache (N_RPG_CLAN), falling back to the nameplate
+        // sync copy. V / Graphics toggle hides it with everyone
+        // else's (rpg_drawnameplate checks rpgnameplates).
+        if(mainpass && player1->state!=CS_DEAD && rpg::mapactive(getclientmap()) && !rpg::bgmap(getclientmap())) // own plate floats ahead in BG third-person (Scout); others still show
+        {
+            int cid, crank; string cname, ctag;
+            const char *clan = rpg::getclientclan(cid, crank, cname, ctag) ? cname : player1->clanname;
+            rpg_drawnameplate(player1, colorname(player1), clan, 0x1EC850);
+        }
         // --- RPG: Shattered Shield quest chain v1 (additive) ---
         // NPC quest givers are static data (src/rpg), not entities: idle each
         // one's model at its map position on RPG maps only. NULL light gets
@@ -687,6 +1065,10 @@ namespace game
                 // NPCs get no label in play; in edit mode show "<name> [<type>]"
                 // above the model. A model-less NPC still gets its label plus
                 // an orange PART_EDIT splash, so it is never invisible.
+                // Patrol NPCs (Dec 16) render at their live position with
+                // walk/idle anim; edit mode keeps the authored cfg spot.
+                float nx = nd->x, ny = nd->y, nz = nd->z, nyaw = nd->yaw; bool nmoving = false;
+                if(!editmode) rpg::npcpos(ni, nx, ny, nz, nyaw, nmoving);
                 if(editmode && layerspawners)
                 {
                     int npccolor = !strcmp(nd->type, "vendor") ? 0xFFD700 : (!strcmp(nd->type, "questgiver") ? 0x1EC850 : 0xFFFFFF);
@@ -695,19 +1077,43 @@ namespace game
 
                     if(!nd->model[0]) regular_particle_splash(PART_EDIT, 2, 40, vec(nd->x, nd->y, nd->z + 10), 0xFF8000, 1.5f);
                 }
+                // Quest marker (Dec 12): "!" available / "?" turn-in
+                // over the giver in play (edit mode keeps its label
+                // above instead). Main pass only, so it never doubles
+                // in a shadow pass; particle_text distance-gates it
+                // like the nameplates. Humanoid feet are at nd->z and
+                // the edit label sits at z+70; the Call to Arms board's
+                // z is its model centre (npcs_rpg_01.cfg), so its
+                // marker sits just over the board top.
+                if(mainpass && !editmode)
+                {
+                    const char *marker = rpg_npc_questmarker(ni, nd);
+                    if(marker) particle_text(vec(nx, ny, nz + (!strcmp(nd->id, "board") ? 16 : 70)), marker, PART_TEXT, 1, 0xFFD700, 3.5f);
+                }
                 if(!nd->model[0]) continue;
                 if(editmode && !layerspawners) continue; // Spawners layer off: hide the model in edit mode
                 while(npcglowpos.length() <= ni) npcglowpos.add(vec(-1, -1, -1));
-                modelattach *na = NULL;
-                modelattach nat[2];
+                // Weapon/shield swap (Dec 17, Ed): optional attach models
+                // from the NPC cfg (ss_npc_weapon / ss_npc_shield), same
+                // pattern as the player vwep/offhand attaches above -
+                // attached in BOTH passes so they cast shadows; only the
+                // tag_tip glow readout is mainpass-only. tag_tip comes
+                // AFTER the weapon so link() can recurse into the
+                // attached weapon; a base-model tag_tip (imp staff)
+                // still wins, link() checks the base meshes first.
+                // Empty path = no attach; a missing tag or model file
+                // is skipped by link()/rendermodel, body still renders.
+                modelattach nat[4]; // weapon, shield, tip + terminator
+                int nai = 0;
+                if(nd->weapon[0]) nat[nai++] = modelattach("tag_weapon", nd->weapon);
+                if(nd->shield[0]) nat[nai++] = modelattach("tag_offhand", nd->shield);
                 if(mainpass)
                 {
                     if(npcglowpos[ni].x >= 0) spawnpvpglow(npcglowpos[ni]);
                     npcglowpos[ni] = vec(-1, -1, -1);
-                    nat[0] = modelattach("tag_tip", &npcglowpos[ni]);
-                    na = nat;
+                    nat[nai++] = modelattach("tag_tip", &npcglowpos[ni]);
                 }
-                rendermodel(NULL, nd->model, ANIM_IDLE|ANIM_LOOP, vec(nd->x, nd->y, nd->z), nd->yaw, 0, MDL_CULL_VFC|MDL_CULL_DIST|MDL_CULL_OCCLUDED|MDL_LIGHT, NULL, na);
+                rendermodel(NULL, nd->model, (nmoving ? (ANIM_WALK|ANIM_LOOP) : (rpg_talkingnpc() == ni ? ((ANIM_TALK|ANIM_LOOP)|((ANIM_IDLE|ANIM_LOOP)<<ANIM_SECONDARY)) : (ANIM_IDLE|ANIM_LOOP))), vec(nx, ny, nz), nyaw, 0, MDL_CULL_VFC|MDL_CULL_DIST|MDL_CULL_OCCLUDED|MDL_LIGHT, NULL, nai ? nat : NULL);
             }
             // Step 4: spawn-point markers. A spawn point whose mob is dead or
             // not yet spawned has no visible model; mark it in edit mode so
@@ -760,7 +1166,9 @@ namespace game
                     const rpg::npcdef *nd = rpg::npcat(seln);
                     if(nd)
                     {
-                        ringpos = vec(nd->x, nd->y, nd->z);
+                        float nx = 0, ny = 0, nz = 0, nyaw = 0; bool nmoving = false;
+                        rpg::npcpos(seln, nx, ny, nz, nyaw, nmoving);
+                        ringpos = vec(nx, ny, nz);
                         ringr = 7.0f;
                         ringnpc = true;
                     }

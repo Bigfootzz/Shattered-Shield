@@ -9,6 +9,19 @@ if(${WITH_BULLET})
     set(BUILD_EXTRA_LIBS "${BUILD_EXTRA_LIBS};${BULLET_LIBRARIES}")
 endif()
 
+# Lua UI proof-of-concept (Ed, Dec 4): LuaJIT is embedded in the client
+# for the first time. The paths come from -DLUAJIT_INCLUDE_DIRS /
+# -DLUAJIT_LIBRARIES (Windows) or pkg-config (Linux, top-level CMakeLists).
+if(DEFINED LUAJIT_INCLUDE_DIRS AND LUAJIT_INCLUDE_DIRS)
+    include_directories(${LUAJIT_INCLUDE_DIRS})
+    message(STATUS "LuaJIT enabled (${LUAJIT_INCLUDE_DIRS})")
+endif()
+# On Linux pkg-config gives -lluajit, so the library dir must be on the
+# link path (the top-level CMakeLists only adds ENET/UV/YAJL dirs).
+if(DEFINED LUAJIT_LIBRARY_DIRS AND LUAJIT_LIBRARY_DIRS)
+    link_directories(${LUAJIT_LIBRARY_DIRS})
+endif()
+
 if(${BUILD_CC})
     add_definitions(-DRR_USE_CV=1)
 endif()
@@ -40,9 +53,13 @@ set(CLIENT_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/../engine/decal
     ${CMAKE_CURRENT_SOURCE_DIR}/../engine/dynlight
     ${CMAKE_CURRENT_SOURCE_DIR}/../engine/grass
+    ${CMAKE_CURRENT_SOURCE_DIR}/../engine/heightmap
+    ${CMAKE_CURRENT_SOURCE_DIR}/../engine/terrain
     ${CMAKE_CURRENT_SOURCE_DIR}/../engine/main
     ${CMAKE_CURRENT_SOURCE_DIR}/../engine/material
     ${CMAKE_CURRENT_SOURCE_DIR}/../engine/menus
+    ${CMAKE_CURRENT_SOURCE_DIR}/../engine/lua_ui
+    ${CMAKE_CURRENT_SOURCE_DIR}/../engine/ui_frame
     ${CMAKE_CURRENT_SOURCE_DIR}/../engine/movie
     ${CMAKE_CURRENT_SOURCE_DIR}/../engine/normal
     ${CMAKE_CURRENT_SOURCE_DIR}/../engine/octa
@@ -51,6 +68,7 @@ set(CLIENT_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/../engine/physics
     ${CMAKE_CURRENT_SOURCE_DIR}/../engine/pvs
     ${CMAKE_CURRENT_SOURCE_DIR}/../engine/rendergl
+    ${CMAKE_CURRENT_SOURCE_DIR}/../engine/effekseer_hook
     ${CMAKE_CURRENT_SOURCE_DIR}/../engine/rendermodel
     ${CMAKE_CURRENT_SOURCE_DIR}/../engine/renderparticles
     ${CMAKE_CURRENT_SOURCE_DIR}/../engine/rendersky
@@ -130,9 +148,30 @@ target_link_libraries(${RR_CLIENT_BINARY}
     ${TOMCRYPT_LIBRARIES}
     ${HTTP_PARSER_LIBRARIES}
     ${YAJL_LIBRARIES}
+    ${LUAJIT_LIBRARIES}
     ${BUILD_EXTRA_LIBS}
     rpg
 )
+
+# Effekseer particle effects (Flamestrike proof, Dec 8). The hook TU is the
+# only one that includes Effekseer headers, so it alone gets C++17 (the
+# hook header itself is plain C and leaks no Effekseer types). Include dirs
+# cover both styles: Dev/Cpp for the "Effekseer/..." nested includes inside
+# the umbrella headers, and the two lib dirs for <Effekseer.h> /
+# <EffekseerRendererGL.h> themselves.
+if(WITH_EFFEKSEER)
+    add_definitions(-DWITH_EFFEKSEER)
+    include_directories(${EFFEKSEER_DIR}/Dev/Cpp ${EFFEKSEER_DIR}/Dev/Cpp/Effekseer ${EFFEKSEER_DIR}/Dev/Cpp/EffekseerRendererGL)
+    set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/../engine/effekseer_hook.cpp PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+    target_link_libraries(${RR_CLIENT_BINARY} EffekseerRendererGL Effekseer)
+    # EffekseerRendererGL includes <GL/gl.h> itself. On Linux the system
+    # mesa dev headers are gone (VM replacement); the only GL/gl.h is the
+    # one shipped with the workspace SDL2 copy (build-deps/sdl2/include),
+    # which the game already gets via SDL_INCLUDE_DIRS. Give the renderer
+    # target the same dir so it finds GL/gl.h. Harmless on Windows (the
+    # llvm-mingw headers already provide GL/gl.h there).
+    target_include_directories(EffekseerRendererGL PRIVATE ${SDL_INCLUDE_DIRS})
+endif()
 
 # SDL 1.2 built without x11-shared needs X11 at final link.
 if(NOT ${BUILD_TARGET_WINDOWS} AND NOT ${BUILD_TARGET_OSX})

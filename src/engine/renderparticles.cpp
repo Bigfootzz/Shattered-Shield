@@ -873,7 +873,7 @@ static partrenderer *parts[] =
     &metervs,                                                                                      // meter vs.
     &flares,                                                                                       // lens flares - must be done last
 
-    new quadrenderer("data/particles/snow.png", PT_PART|PT_GLARE|PT_FLIP), // snow
+    new quadrenderer("data/particles/snow.png", PT_PART|PT_GLARE|PT_FLIP, -1), // snow: Godot 38 ground clamp (hide below floor val; weather/regularshape already set val=floor, other spawns val=0)
     new trailrenderer("data/particles/rain.png", PT_TRAIL|PT_LERP, 77),
     new trailrenderer("data/particles/flare.png", PT_TRAIL),
     new trailrenderer("data/particles/tele.png", PT_TRAIL),                  // teleport

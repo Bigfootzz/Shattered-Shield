@@ -366,6 +366,11 @@ vector<const char *> preloadmodels;
 void preloadmodel(const char *name)
 {
     if(!name || !name[0] || mdllookup.access(name)) return;
+    // Dec 19 load fix: dedupe against the QUEUE too. Item tiers share
+    // attach paths and every combo queues the same vweps, so the queue
+    // held many duplicates; each one re-scanned its cfg for pre-decode
+    // and re-ran loadmodel/preloadmeshes + diag printf/fflush in flush.
+    loopv(preloadmodels) if(!strcmp(preloadmodels[i], name)) return;
     preloadmodels.add(newstring(name));
 }
 
@@ -428,19 +433,19 @@ namespace
     // nothing to pre-decode for them.
     void scancfgtextures(const char *modelname, std::vector<std::string> &keys)
     {
-        string cfgpath, dir;
+        string cfgpath;
         formatstring(cfgpath)("packages/models/%s/iqm.cfg", modelname);
-        formatstring(dir)("packages/models/%s", modelname);
+        string dir0; formatstring(dir0)("packages/models/%s", modelname);
         std::ifstream f(cfgpath);
         if(!f) return; // no cfg (non-IQM, default parts): main thread loads as today
-        std::string line;
+        std::string line; std::string dir = dir0;
         while(std::getline(f, line))
         {
             size_t p = line.find_first_not_of(" \t\r");
             if(p == std::string::npos) continue;
             size_t e = line.find_first_of(" \t\r", p);
             std::string cmd = line.substr(p, e == std::string::npos ? std::string::npos : e - p);
-            if(cmd != "iqmskin" && cmd != "iqmbumpmap") continue;
+            if(cmd != "iqmskin" && cmd != "iqmbumpmap" && cmd != "iqmdir") continue;
             std::vector<std::string> tok;
             size_t i = e;
             while(i != std::string::npos)
@@ -451,14 +456,27 @@ namespace
                 tok.push_back(line.substr(i, j == std::string::npos ? std::string::npos : j - i));
                 i = j;
             }
-            if(cmd == "iqmskin")
+            if(cmd == "iqmdir")
             {
-                if(tok.size() >= 2) addcfgkey(keys, dir, tok[1].c_str());
+                // Combo models point iqmdir at the race dir; their skins
+                // resolve there, not in the combo dir (Dec 19 load fix:
+                // without this the parallel pre-decode missed them and
+                // the main thread decoded serially in phase 2).
+                if(tok.size() >= 1)
+                {
+                    std::string d = tok[0];
+                    if(d.size() >= 2 && d[0] == '"' && d[d.size()-1] == '"') d = d.substr(1, d.size()-2);
+                    dir = std::string("packages/models/") + d;
+                }
+            }
+            else if(cmd == "iqmskin")
+            {
+                if(tok.size() >= 2) addcfgkey(keys, dir.c_str(), tok[1].c_str());
             }
             else // iqmbumpmap: <mesh> <normal> <skin>
             {
-                if(tok.size() >= 2) addcfgkey(keys, dir, tok[1].c_str());
-                if(tok.size() >= 3) addcfgkey(keys, dir, tok[2].c_str());
+                if(tok.size() >= 2) addcfgkey(keys, dir.c_str(), tok[1].c_str());
+                if(tok.size() >= 3) addcfgkey(keys, dir.c_str(), tok[2].c_str());
             }
         }
     }
@@ -545,20 +563,20 @@ void flushpreloadedmodels(bool msg)
     }
     loopv(preloadmodels)
     {
-        loadprogress = float(i+1)/preloadmodels.length();
+        // Fraction BEFORE model i loads, not after: the bar must not
+        // claim a model is done while it is still loading.
+        loadprogress = float(i)/preloadmodels.length();
         int pt0 = SDL_GetTicks(); // boot-perf instrumentation (Oct 21)
         // DIAG .85: flush each step so a crash during a model load or
         // mesh preload leaves the model name and stage in stdout.txt.
-        printf("[DIAG] flushpreload: loading '%s'\n", preloadmodels[i]); fflush(stdout);
         model *m = loadmodel(preloadmodels[i], -1, msg);
         if(!m) { if(msg) conoutf(CON_WARN, "could not load model: %s", preloadmodels[i]); }
         else
         {
-            printf("[DIAG] flushpreload: preloadmeshes '%s'\n", preloadmodels[i]); fflush(stdout);
             m->preloadmeshes();
-            printf("[DIAG] flushpreload: done '%s'\n", preloadmodels[i]); fflush(stdout);
         }
-        printf("Init: [model] '%s' took %dms\n", preloadmodels[i], SDL_GetTicks() - pt0);
+        int took = SDL_GetTicks() - pt0;
+        if(took >= 50) printf("Init: [model] '%s' took %dms\n", preloadmodels[i], took);
     }
     endstagedtextures();
     preloadmodels.deletearrays();
@@ -587,7 +605,7 @@ void preloadusedmapmodels(bool msg, bool bih)
     }
     loopv(mapmodels)
     {
-        loadprogress = float(i+1)/mapmodels.length();
+        loadprogress = float(i)/mapmodels.length();
         int mmindex = mapmodels[i];
         mapmodelinfo *mmi = getmminfo(mmindex);
         if(!mmi) { if(msg) conoutf(CON_WARN, "could not find map model: %d", mmindex); }
@@ -1260,12 +1278,69 @@ void loadskin(const char *dir, const char *altdir, Texture *&skin, Texture *&mas
 // convenient function that covers the usual anims for players/monsters/npcs
 
 VAR(animoverride, -1, 0, NUMANIMS-1);
+// Godot item 8 proof hook: blend testanimblend (anim index) over the
+// player's current clip at testanimblendweight 0..1. -1 = off.
+VAR(testanimblend, -1, -1, NUMANIMS-1);
+FVAR(testanimblendweight, 0, 0.5f, 1);
+// Godot item 18 proof hook: additive-clip delta over the player's pose.
+VAR(testanimadd, -1, -1, NUMANIMS-1);
+FVAR(testanimaddweight, 0, 0.5f, 1);
+// Godot item 15 BlendSpace1D: idle/walk/run nodes on ground speed
+// (units/sec). Models without walk+run clips keep the old forward
+// clip exactly. locostride: gait cycle length = speed*locostride
+// units (clamped), so foot phase tracks ground speed.
+VAR(locomotionblend, 0, 1, 1);
+FVAR(locowalkspeed, 1, 35, 200);
+FVAR(locorunspeed, 2, 95, 300);
+FVAR(locostride, 0.1f, 0.62f, 2);
+VAR(locodebug, 0, 0, 1);
 VAR(testanims, 0, 0, 1);
 VAR(testpitch, -90, 0, 90);
 VAR(dumpanims, 0, 0, 1);
 
 VARP(testp, -180, 0, 180);
 VARP(testy, -180, 0, 180);
+
+// Per-race held-item scale (Dec 18, Ed): weapons are authored at
+// Human size (Human = 1.0 baseline, most NPCs are Human); Elves
+// are a little bigger than Humans so held items scale up ever so
+// slightly, Dwarves scale down. Factors are per race per item
+// class, tuned from measured body heights (bind pose: Elf
+// 66.8/63.9, Human 63.9/62.5, Dwarf 53.3/51.8 M/F units) and
+// Ed's reads: sword tiny on Elf / normal on Dwarf (so sword
+// moves least for Dwarf, most for Elf), bow gigantic on Dwarf
+// (extra down), bow a little big on Human but works (kept at
+// the 1.0 baseline). Applied as modelattach::scale about the
+// tag origin, so the grip never drifts; armor/quiver/shoulder
+// attaches are not held items and keep scale 1. Race comes from
+// the model dir tokens (same rule as fpsgame render.cpp), plus
+// wizard/sorceress = Elf Magi (no elf token in those dir names).
+// Unknown item paths keep 1.0 (fail safe, never vanish/shrink).
+static float helditemscale(const char *mdlname, const char *item)
+{
+    if(!mdlname || !item) return 1;
+    const char *base = mdlname;
+    for(const char *p = mdlname; *p; p++) if(*p == '/') base = p + 1;
+    int race = 1; // 0 elf, 1 human, 2 dwarf
+    if(!strncmp(base, "wizard", 6) || !strncmp(base, "sorceress", 9)) race = 0;
+    else for(const char *tok = base; *tok; )
+    {
+        int len = 0;
+        while(tok[len] && tok[len] != '_') len++;
+        if(len == 3 && !strncmp(tok, "elf", 3)) race = 0;
+        else if(len == 5 && !strncmp(tok, "dwarf", 5)) race = 2;
+        tok += len + (tok[len] == '_' ? 1 : 0);
+    }
+    if(race == 1) return 1; // Human baseline
+    //                         elf    dwarf
+    if(strstr(item, "/bow/"))    return race == 0 ? 1.04f : 0.80f;
+    if(strstr(item, "/sword/"))  return race == 0 ? 1.15f : 0.90f;
+    if(strstr(item, "/mace/"))   return race == 0 ? 1.10f : 0.88f;
+    if(strstr(item, "/shield/")) return race == 0 ? 1.08f : 0.85f;
+    if(strstr(item, "/staff/"))  return race == 0 ? 1.04f : 0.80f;
+    if(strstr(item, "/book"))    return race == 0 ? 1.04f : 0.85f;
+    return 1;
+}
 
 void renderclient(dynent *d, const char *mdlname, modelattach *attachments, int hold, int attack, int attackdelay, int lastaction, int lastpain, float fade, bool ragdoll, bool py)
 {
@@ -1275,6 +1350,9 @@ void renderclient(dynent *d, const char *mdlname, modelattach *attachments, int 
     if (py && (testp || testy)) { yaw = d->yaw+testy; pitch = testp; }
     vec o = d->feetpos();
     int basetime = 0;
+    bool loco = false;
+    float locospeed = 0, locoweight = 0;
+    int locobase = ANIM_IDLE, locoblend = ANIM_WALK;
     if(animoverride) anim = (animoverride<0 ? ANIM_ALL : animoverride)|ANIM_LOOP;
     else if(d->state==CS_DEAD)
     {
@@ -1308,13 +1386,84 @@ void renderclient(dynent *d, const char *mdlname, modelattach *attachments, int 
             basetime = lastaction;
         }
 
-        if(d->inwater && d->physstate<=PHYS_FALL) anim |= (((game::allowmove(d) && (d->move || d->strafe)) || d->vel.z+d->falling.z>0 ? ANIM_SWIM : ANIM_SINK)|ANIM_LOOP)<<ANIM_SECONDARY;
-        else if(d->timeinair>100) anim |= (ANIM_JUMP|ANIM_END)<<ANIM_SECONDARY;
-        else if(game::allowmove(d) && (d->move || d->strafe))
+        // Godot item 15: BlendSpace1D locomotion. Forward ground
+        // movement only (strafe/back/jump/swim/attack keep their old
+        // clips), only on models defining walk+run. Base = lower node,
+        // blend slot = upper node; gait phase is shared and advanced
+        // by ground speed below, so the nodes stay cyclically synced.
+        bool attacking = attack < 0 || (d->type != ENT_AI && lastmillis-lastaction < attackdelay);
+        if(locomotionblend && !attacking && !d->inwater && d->timeinair<=100 && game::allowmove(d))
         {
-            if(d->move>0) anim |= (ANIM_FORWARD|ANIM_LOOP)<<ANIM_SECONDARY;
-            else if(d->strafe) anim |= ((d->strafe>0 ? ANIM_LEFT : ANIM_RIGHT)|ANIM_LOOP)<<ANIM_SECONDARY;
-            else if(d->move<0) anim |= (ANIM_BACKWARD|ANIM_LOOP)<<ANIM_SECONDARY;
+            float hspeed = sqrtf(d->vel.x*d->vel.x + d->vel.y*d->vel.y);
+            vec fwd; vecfromyawpitch(d->yaw, 0, 1, 0, fwd);
+            float fspeed = d->vel.x*fwd.x + d->vel.y*fwd.y;
+            bool fwdinput = d->move>0 && !d->strafe;
+            bool decelerating = !d->move && !d->strafe && hspeed>8;
+            if(locodebug && d->move>0)
+            {
+                static int lastlocodbg = 0;
+                if(lastmillis-lastlocodbg>=1000) { lastlocodbg = lastmillis; model *m2 = loadmodel(mdlname); conoutf("locodbg: mdl %s walk %d run %d hspeed %.1f fspeed %.1f strafe %d water %d air %d allow %d", mdlname, m2 ? m2->hasanim(ANIM_WALK) : -1, m2 ? m2->hasanim(ANIM_RUN) : -1, hspeed, fspeed, d->strafe, d->inwater, d->timeinair, game::allowmove(d) ? 1 : 0); }
+            }
+            if(fwdinput || (decelerating && fspeed > 0.5f*hspeed))
+            {
+                model *mdl = loadmodel(mdlname);
+                if(mdl && mdl->hasanim(ANIM_WALK) && mdl->hasanim(ANIM_RUN))
+                {
+                    loco = true;
+                    locospeed = hspeed;
+                    if(hspeed < locowalkspeed) { locobase = ANIM_IDLE; locoblend = ANIM_WALK; locoweight = hspeed/locowalkspeed; }
+                    else { locobase = ANIM_WALK; locoblend = ANIM_RUN; locoweight = clamp((hspeed-locowalkspeed)/max(locorunspeed-locowalkspeed, 1.0f), 0.0f, 1.0f); }
+                }
+            }
+        }
+
+        // Godot item 30 (Dec 11): secondary (lower-body) state
+        // selection as one explicit transition table, evaluated in
+        // priority order; first match wins. Pure function of
+        // replicated entity state + loco inputs, so clients cannot
+        // diverge. Semantics identical to the old if/else chain
+        // (forward beats strafe beats backward; swim beats jump
+        // beats locomotion). Primary attack/hold/dead selection
+        // above is unchanged.
+        {
+            enum { AS_SWIM, AS_JUMP, AS_LOCO, AS_FORWARD, AS_STRAFE, AS_BACKWARD };
+            static const struct { const char *name; int cond; } animstates[] =
+            {
+                { "swim/sink", AS_SWIM },
+                { "jump",      AS_JUMP },
+                { "loco",      AS_LOCO },
+                { "forward",   AS_FORWARD },
+                { "strafe",    AS_STRAFE },
+                { "backward",  AS_BACKWARD },
+            };
+            loopi(sizeof(animstates)/sizeof(animstates[0]))
+            {
+                int secondary = 0;
+                switch(animstates[i].cond)
+                {
+                    case AS_SWIM:
+                        if(d->inwater && d->physstate<=PHYS_FALL)
+                            secondary = (((game::allowmove(d) && (d->move || d->strafe)) || d->vel.z+d->falling.z>0 ? ANIM_SWIM : ANIM_SINK)|ANIM_LOOP);
+                        break;
+                    case AS_JUMP:
+                        if(d->timeinair>100) secondary = (ANIM_JUMP|ANIM_END);
+                        break;
+                    case AS_LOCO:
+                        if(loco) secondary = (locobase|ANIM_LOOP);
+                        break;
+                    case AS_FORWARD:
+                        if(game::allowmove(d) && d->move>0) secondary = (ANIM_FORWARD|ANIM_LOOP);
+                        break;
+                    case AS_STRAFE:
+                        if(game::allowmove(d) && d->move<=0 && d->strafe)
+                            secondary = ((d->strafe>0 ? ANIM_LEFT : ANIM_RIGHT)|ANIM_LOOP);
+                        break;
+                    case AS_BACKWARD:
+                        if(game::allowmove(d) && !d->strafe && d->move<0) secondary = (ANIM_BACKWARD|ANIM_LOOP);
+                        break;
+                }
+                if(secondary) { anim |= secondary<<ANIM_SECONDARY; break; }
+            }
         }
 
         if((anim&ANIM_INDEX)==ANIM_IDLE && (anim>>ANIM_SECONDARY)&ANIM_INDEX) anim >>= ANIM_SECONDARY;
@@ -1328,6 +1477,36 @@ void renderclient(dynent *d, const char *mdlname, modelattach *attachments, int 
     if(d->state==CS_LAGGED) fade = min(fade, 0.3f);
     else flags |= MDL_DYNSHADOW;
     if(modelpreviewing) flags &= ~(MDL_LIGHT | MDL_FULLBRIGHT | MDL_CULL_VFC | MDL_CULL_OCCLUDED | MDL_CULL_QUERY | MDL_CULL_DIST | MDL_DYNSHADOW);
+    if(loco)
+    {
+        // Advance the shared gait phase once per millis (renderclient
+        // can run several times a frame: shadow/ghost passes).
+        if(d->animphase<0) { d->animphase = 0; d->animphasemillis = lastmillis; }
+        else if(d->animphasemillis!=lastmillis)
+        {
+            int dt = clamp(lastmillis-d->animphasemillis, 0, 100);
+            d->animphasemillis = lastmillis;
+            float stride = clamp(locospeed*locostride, 30.0f, 78.0f);
+            d->animphase += locospeed*dt/1000.0f/stride;
+            d->animphase -= floorf(d->animphase);
+        }
+        d->setanimblend(locoblend|ANIM_LOOP, 0, locoweight);
+        if(locodebug && d==player)
+        {
+            static int lastlocolog = 0;
+            if(lastmillis-lastlocolog>=500) { lastlocolog = lastmillis; conoutf("loco: speed %.1f base %s blend %s w %.2f phase %.2f", locospeed, animnames[locobase], animnames[locoblend], locoweight, d->animphase); }
+        }
+    }
+    static bool testblendactive = false;
+    if(testanimblend>=0 && d==player) { d->setanimblend(testanimblend|ANIM_LOOP, 0, testanimblendweight); testblendactive = true; }
+    // Blend slot is owned by locomotion/test hook here; clear it when
+    // neither drives it so it never leaks over attack/death poses.
+    else if(!loco && d->animblendweight>0) { d->setanimblend(0, 0, 0); testblendactive = false; }
+    static bool testaddactive = false;
+    if(testanimadd>=0 && d==player) { d->setanimadd(testanimadd|ANIM_LOOP, 0, testanimaddweight); testaddactive = true; }
+    else if(testaddactive && d==player) { d->setanimadd(0, 0, 0); testaddactive = false; }
+    if(attachments) for(int i = 0; attachments[i].tag; i++)
+        if(attachments[i].name) attachments[i].scale = helditemscale(mdlname, attachments[i].name);
     rendermodel(NULL, mdlname, anim, o, yaw, pitch, flags, d, attachments, basetime, 0, fade);
     if (player->irsm) rendermodel(NULL, mdlname, anim, o, yaw, pitch, MDL_GHOST | MDL_CULL_VFC | MDL_LIGHT, d, attachments, basetime, 0, fade <= 1.f ? fade*0.6f*min((float)player->irsm/800.f, 1.f) : 1.f);
 

@@ -67,12 +67,12 @@ namespace game
     static const playermodelinfo playermodels[] =
     {
         {
-            "playermodels/ranger_male",  "playermodels/ranger_male",  "playermodels/ranger_male",  "playermodels/advent/hudguns",  "playermodels/vwep/warrior/mace/01",   NULL,
+            "playermodels/ranger_male",  "playermodels/ranger_male",  "playermodels/ranger_male",  "playermodels/advent/hudguns",  "playermodels/vwep/ranger/bow/01",   NULL,
             { NULL, NULL, NULL },
             "playermodels/ranger_male",  "playermodels/ranger_male",  "playermodels/ranger_male",  NULL,   false,  true,   3.0f,   15.0f,   1.0f
         },
         {
-            "playermodels/ranger_female",  "playermodels/ranger_female",  "playermodels/ranger_female",  "playermodels/advent/hudguns",  "playermodels/vwep/warrior/mace/01",   NULL,
+            "playermodels/ranger_female",  "playermodels/ranger_female",  "playermodels/ranger_female",  "playermodels/advent/hudguns",  "playermodels/vwep/ranger/bow/01",   NULL,
             { NULL, NULL, NULL },
             "playermodels/ranger_female",  "playermodels/ranger_female",  "playermodels/ranger_female",  NULL,   false,  true,   3.0f,   15.0f,   1.0f
         },
@@ -87,12 +87,12 @@ namespace game
             "playermodels/warrior_female_dwarf",  "playermodels/warrior_female_dwarf",  "playermodels/warrior_female_dwarf",  NULL,   false,  true,   3.0f,   15.0f,   1.0f
         },
         {
-            "playermodels/wizard_male",  "playermodels/wizard_male",  "playermodels/wizard_male",  "playermodels/advent/hudguns",  "playermodels/vwep/warrior/mace/01",   NULL,
+            "playermodels/wizard_male",  "playermodels/wizard_male",  "playermodels/wizard_male",  "playermodels/advent/hudguns",  "playermodels/vwep/magi/staff/01",   NULL,
             { NULL, NULL, NULL },
             "playermodels/wizard_male",  "playermodels/wizard_male",  "playermodels/wizard_male",  NULL,   false,  true,   3.0f,   15.0f,   1.0f
         },
         {
-            "playermodels/sorceress_female",  "playermodels/sorceress_female",  "playermodels/sorceress_female",  "playermodels/advent/hudguns",  "playermodels/vwep/warrior/mace/01",   NULL,
+            "playermodels/sorceress_female",  "playermodels/sorceress_female",  "playermodels/sorceress_female",  "playermodels/advent/hudguns",  "playermodels/vwep/magi/staff/01",   NULL,
             { NULL, NULL, NULL },
             "playermodels/sorceress_female",  "playermodels/sorceress_female",  "playermodels/sorceress_female",  NULL,   false,  true,   3.0f,   15.0f,   1.0f
         },
@@ -117,6 +117,78 @@ namespace game
             "playermodels/warrior_female_peasant",  "playermodels/warrior_female_peasant",  "playermodels/warrior_female_peasant",  "playermodels/advent/hudguns",  "playermodels/vwep/warrior/sword/01",   NULL,
             { NULL, NULL, NULL },
             "playermodels/warrior_female_peasant",  "playermodels/warrior_female_peasant",  "playermodels/warrior_female_peasant",  NULL,   false,  false,   3.0f,   15.0f,   1.0f
+        },
+        // Race/class combos (indices 10-21, Dec 17 2026, Ed: any race,
+        // any class). Order MUST match data/game_fps.cfg
+        // playermodeldir10..21: the server resolves a character's model
+        // dir to an index from that file and broadcasts it
+        // (N_RPG_APPEAR), and this table is what the index renders.
+        // selectable=true: these are character-creation models, and
+        // getplayermodelinfo() falls back to the local player's model
+        // for non-selectable entries, which would render every combo
+        // character as the viewer's own body. vwep follows the class
+        // (bow Ranger, sword Warrior, staff Magi -- class restrictions
+        // hold for the model default too, Ed Dec 17 2026: an unequipped
+        // Ranger/Magi must never fall back to a Warrior mace).
+        {
+            "playermodels/ranger_male_elf",  "playermodels/ranger_male_elf",  "playermodels/ranger_male_elf",  "playermodels/advent/hudguns",  "playermodels/vwep/ranger/bow/01",   NULL,
+            { NULL, NULL, NULL },
+            "playermodels/ranger_male_elf",  "playermodels/ranger_male_elf",  "playermodels/ranger_male_elf",  NULL,   false,  true,   3.0f,   15.0f,   1.0f
+        },
+        {
+            "playermodels/ranger_female_elf",  "playermodels/ranger_female_elf",  "playermodels/ranger_female_elf",  "playermodels/advent/hudguns",  "playermodels/vwep/ranger/bow/01",   NULL,
+            { NULL, NULL, NULL },
+            "playermodels/ranger_female_elf",  "playermodels/ranger_female_elf",  "playermodels/ranger_female_elf",  NULL,   false,  true,   3.0f,   15.0f,   1.0f
+        },
+        {
+            "playermodels/warrior_male_elf",  "playermodels/warrior_male_elf",  "playermodels/warrior_male_elf",  "playermodels/advent/hudguns",  "playermodels/vwep/warrior/sword/01",   NULL,
+            { NULL, NULL, NULL },
+            "playermodels/warrior_male_elf",  "playermodels/warrior_male_elf",  "playermodels/warrior_male_elf",  NULL,   false,  true,   3.0f,   15.0f,   1.0f
+        },
+        {
+            "playermodels/warrior_female_elf",  "playermodels/warrior_female_elf",  "playermodels/warrior_female_elf",  "playermodels/advent/hudguns",  "playermodels/vwep/warrior/sword/01",   NULL,
+            { NULL, NULL, NULL },
+            "playermodels/warrior_female_elf",  "playermodels/warrior_female_elf",  "playermodels/warrior_female_elf",  NULL,   false,  true,   3.0f,   15.0f,   1.0f
+        },
+        {
+            "playermodels/ranger_male_dwarf",  "playermodels/ranger_male_dwarf",  "playermodels/ranger_male_dwarf",  "playermodels/advent/hudguns",  "playermodels/vwep/ranger/bow/01",   NULL,
+            { NULL, NULL, NULL },
+            "playermodels/ranger_male_dwarf",  "playermodels/ranger_male_dwarf",  "playermodels/ranger_male_dwarf",  NULL,   false,  true,   3.0f,   15.0f,   1.0f
+        },
+        {
+            "playermodels/ranger_female_dwarf",  "playermodels/ranger_female_dwarf",  "playermodels/ranger_female_dwarf",  "playermodels/advent/hudguns",  "playermodels/vwep/ranger/bow/01",   NULL,
+            { NULL, NULL, NULL },
+            "playermodels/ranger_female_dwarf",  "playermodels/ranger_female_dwarf",  "playermodels/ranger_female_dwarf",  NULL,   false,  true,   3.0f,   15.0f,   1.0f
+        },
+        {
+            "playermodels/warrior_male_human",  "playermodels/warrior_male_human",  "playermodels/warrior_male_human",  "playermodels/advent/hudguns",  "playermodels/vwep/warrior/sword/01",   NULL,
+            { NULL, NULL, NULL },
+            "playermodels/warrior_male_human",  "playermodels/warrior_male_human",  "playermodels/warrior_male_human",  NULL,   false,  true,   3.0f,   15.0f,   1.0f
+        },
+        {
+            "playermodels/warrior_female_human",  "playermodels/warrior_female_human",  "playermodels/warrior_female_human",  "playermodels/advent/hudguns",  "playermodels/vwep/warrior/sword/01",   NULL,
+            { NULL, NULL, NULL },
+            "playermodels/warrior_female_human",  "playermodels/warrior_female_human",  "playermodels/warrior_female_human",  NULL,   false,  true,   3.0f,   15.0f,   1.0f
+        },
+        {
+            "playermodels/magi_male_dwarf",  "playermodels/magi_male_dwarf",  "playermodels/magi_male_dwarf",  "playermodels/advent/hudguns",  "playermodels/vwep/magi/staff/01",   NULL,
+            { NULL, NULL, NULL },
+            "playermodels/magi_male_dwarf",  "playermodels/magi_male_dwarf",  "playermodels/magi_male_dwarf",  NULL,   false,  true,   3.0f,   15.0f,   1.0f
+        },
+        {
+            "playermodels/magi_female_dwarf",  "playermodels/magi_female_dwarf",  "playermodels/magi_female_dwarf",  "playermodels/advent/hudguns",  "playermodels/vwep/magi/staff/01",   NULL,
+            { NULL, NULL, NULL },
+            "playermodels/magi_female_dwarf",  "playermodels/magi_female_dwarf",  "playermodels/magi_female_dwarf",  NULL,   false,  true,   3.0f,   15.0f,   1.0f
+        },
+        {
+            "playermodels/magi_male_human",  "playermodels/magi_male_human",  "playermodels/magi_male_human",  "playermodels/advent/hudguns",  "playermodels/vwep/magi/staff/01",   NULL,
+            { NULL, NULL, NULL },
+            "playermodels/magi_male_human",  "playermodels/magi_male_human",  "playermodels/magi_male_human",  NULL,   false,  true,   3.0f,   15.0f,   1.0f
+        },
+        {
+            "playermodels/magi_female_human",  "playermodels/magi_female_human",  "playermodels/magi_female_human",  "playermodels/advent/hudguns",  "playermodels/vwep/magi/staff/01",   NULL,
+            { NULL, NULL, NULL },
+            "playermodels/magi_female_human",  "playermodels/magi_female_human",  "playermodels/magi_female_human",  NULL,   false,  true,   3.0f,   15.0f,   1.0f
         },
     };
 

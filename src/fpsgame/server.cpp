@@ -6,9 +6,13 @@
 
 // --- RPG: Shattered Shield persistence (milestone steps 1+2, additive; see src/rpg) ---
 #include "rpg/rpg.h"
+#include "rpg/events.h"
+#include "rpg/systems.h"
 #include "rpg/abilities.h"
 #include "rpg/stats.h"
 #include "rpg/crafting.h"
+#include "rpg/navmesh.h"
+#include "rpg/envdamage.h" // breath/drowning + fall damage tuning (Dec 26)
 
 #ifdef SERVER
 #include "server/lua.h"
@@ -37,6 +41,9 @@ namespace game
     const char *gameident() { return "fps"; }
 }
 
+#ifdef STANDALONE
+extern bool haveworldoctree(); // worldio_server.cpp (global); load check below
+#endif
 namespace server
 {
     using game::demodir;
@@ -51,19 +58,65 @@ namespace server
     static const int DEATHMILLIS = 300;
 
     // Battlegrounds queue/match state (v0.1.40, Slices 2+3).
-    // All server-side, single listen-server game at a time; the
-    // bot fill runs at queue-end minus 10s (bg_fillbots, Slice 3).
-    static bool bg_queue_active = false;
-    static int bg_queue_mode = 0;        // gamemode (7 = CTF)
-    static int bg_queue_until = 0;       // totalmillis deadline
-    static vector<int> bg_queue_members; // clientnums
+    // Load balancing (Ed, Dec 13, 2026): queues are a list, not one
+    // global queue. A queue forms per mode/map selection, reserves an
+    // idle instance from the pool as soon as it forms (the instance
+    // loads that mode/map while the countdown runs), and redirects its
+    // members at queue end. A different mode forms its own queue and
+    // reserves another instance; a queue that fills (bg_bot_teamsize*2
+    // humans) closes early and the next joiner of that mode forms a
+    // new queue on another instance. If no instance is idle the queue
+    // keeps retrying (forming, then waiting) instead of dissolving.
+    struct bg_queue
+    {
+        int mode;                  // gamemode (7/17/18)
+        int until;                 // totalmillis queue-end deadline
+        vector<int> members;       // clientnums
+        bool waiting;              // countdown over, no instance yet
+        int wait_until;            // give up waiting at this totalmillis
+        int reserve_id;            // reserved instance id (0 = none)
+        std::string reserve_ip;    // reserved instance address
+        int reserve_port;
+        int reserve_retry;         // next reservation attempt (totalmillis)
+        int overlay_refresh;       // next waiting-overlay refresh
+        bool wait_notified;
+        bg_queue(int m, int u) : mode(m), until(u), waiting(false), wait_until(0),
+            reserve_id(0), reserve_port(0), reserve_retry(0), overlay_refresh(0),
+            wait_notified(false) {}
+    };
+    static vector<bg_queue *> bg_queues;
+    static bg_queue *bg_reserve_for = NULL; // queue with a reservation request in flight
+    static int bg_reserve_until = 0;        // Lua answer deadline for that request
+    static vector<int> bg_release_pending;  // instance ids to hand back to the pool
+    static int bg_release_until = 0;        // Lua ack deadline for the raised release
     static bool bg_botfilled = false;    // BOTS SLICE hook point
     static vector<int> bg_bots;          // clientnums of battleground bots (Slice 3)
     VAR(bg_bot_teamsize, 1, 10, 10);      // players per team a full game targets (10v10 standard, Ed Nov 6)
     static bool bg_match_active = false; // a match is running
     static std::map<std::string, int> bg_pending; // pending Embers per character name; declared here because changemap() clears it (defined here, used below)
+    // Step E (Dec 8): match results for the master. On an instance the
+    // Embers are NOT banked locally: the instance's rpg.db is a stale
+    // copy of the world's, and the instance must never write RPG world
+    // state. Instead the per-player earnings are recorded here at match
+    // end (bg_pending_bank / bg_grantwin), checkintermission finalises
+    // winner/scores, and the instance's Lua reports the JSON to the
+    // master; the WORLD then banks the Embers into its authoritative
+    // rpg.db (bg_bank_embers) and marks the result applied.
+    struct bg_result_player { string name; int team; int embers; bool won; };
+    static vector<bg_result_player> bg_match_results;
+    static int bg_match_winner = 0;
+    static int bg_match_score1 = 0, bg_match_score2 = 0;
+    static int bg_match_ended_at = 0; // unix time, set once at match end
+    static bool bg_match_results_ready = false;
+    static void bg_result_add(const char *name, int team, int embers, bool won);
     static void bg_deletebots(); // defined with bg_fillbots below; changemap() calls it
+    void changemap(const char *s, int mode); // defined below; serverinit() calls it for the startup map
     static void rpg_clearambients(); // defined with the ambient spawner below; changemap() calls it
+    static void rpg_patrolreset(); // NPC patrol (Dec 16): defined with the talk sessions; changemap() calls it
+    static void rpg_patroltick();  // NPC patrol (Dec 16): serverupdate() calls it
+    static void rpg_env_loadmapwater(); // breath/fall (Dec 26): parse terrainwater from map cfg; loaditems() calls it
+    static void rpg_env_tick();    // breath/drowning tick; serverupdate() calls it
+    static void rpg_env_postrack(clientinfo *cp, const vec &pos, int physstate); // fall tracking; N_POS handler calls it
     static void rpg_aoetick(); // Magi AoE (Nov 29): tick live AoEs (delayed bursts + zones); defined before rpg_cast
     static void rpg_purgeaoes(); // Magi AoE (Nov 29): end + clear all AoEs (changemap / intermission); defined before rpg_cast
     static void bg_grantwin(int winnerteam); // Embers win reward, defined above checkintermission
@@ -299,9 +352,13 @@ namespace server
     struct clientinfo
     {
         int clientnum, ownernum, connectmillis, sessionid, overflow;
-        string clientid; // No-login (v0.1.162): persistent per-install client id from N_RPG_HELLO ("" until the hello arrives; bots never send one)
+        string clientid; // persistent per-install client id from N_RPG_HELLO / N_RPG_LOGIN ("" until it arrives; bots never send one). Pre-account characters are owned by this id and transfer into the account on login.
+        string account; // account login (protocol 280): lower-case username, "" = not logged in. Character owner is "acct:<account>".
+        int loginattempts, loginwindow; // account login rate limit: attempts in the current window (totalmillis start)
+        int chatcount, chatwindow, chatmuteduntil; // Chat Phase B server flood mute (totalmillis window/deadline)
         int botgeneration; // MMO ambient fix (Nov 28): bot-slot generation, stamped fresh by aiman::getFreeSlot on every addai; ambient records match on (clientnum, generation) so a recycled slot never binds to a stale record
         string name, team, mapvote;
+        string clanname; // nameplate clan line cache (Dec 13): last clan name broadcast via N_RPG_NAMEPLATE, "" = none
         int modevote;
         int privilege;
         int connectionState;
@@ -328,6 +385,20 @@ namespace server
         int lastclipboard, needclipboard;
         stream *clientCertificate;
         int maploaded;
+        // Environmental damage state (Dec 26, server-authoritative):
+        // breathms counts down while the head is underwater and
+        // refills 3x at the surface; envlasttick/envdrownacc drive
+        // the 100ms env tick and the 1s drowning ticks; envbreathsent
+        // /envsubsent throttle N_RPG_BREATH syncs. Fall tracking:
+        // envfalling while physstate reports PHYS_FALL, envfallpeak
+        // the highest feet z since leaving the ground, envlastpos/
+        // envlastposms the previous N_POS sample (teleport/reset
+        // detection). All reset on mapchange/death (env tick).
+        int breathms, envlasttick, envdrownacc, envbreathsent;
+        bool envsubsent, envfalling, envhavepos;
+        float envfallpeak;
+        vec envlastpos;
+        int envlastposms;
         vector<AppliedWeaponEffect> effects;
         clientinfo() : getdemo(NULL), getmap(NULL), clipboard(NULL), clientCertificate(NULL) { reset(); }
         ~clientinfo() { events.deletecontents(); cleanclipboard(); DELETEP(clientCertificate); }
@@ -399,6 +470,16 @@ namespace server
             warned = false;
             gameclip = false;
             maploaded = 0;
+            breathms = rpg::env::BREATH_MAX_MS;
+            envlasttick = 0;
+            envdrownacc = 0;
+            envbreathsent = -1; // force a breath sync on the next env tick
+            envsubsent = false;
+            envfalling = false;
+            envhavepos = false;
+            envfallpeak = 0;
+            envlastpos = vec(0, 0, 0);
+            envlastposms = 0;
         }
 
         void reassign()
@@ -417,10 +498,13 @@ namespace server
 
         void reset()
         {
-            name[0] = team[0] = 0;
+            name[0] = team[0] = clanname[0] = 0;
             privilege = PRIV_NONE;
             connectionState = CONNECTION_STATE_NONE;
-            clientid[0] = '\0'; // No-login (v0.1.162): no client id until N_RPG_HELLO arrives
+            clientid[0] = '\0'; // no client id until N_RPG_HELLO / N_RPG_LOGIN arrives
+            account[0] = '\0'; // account login (protocol 280): not logged in
+            loginattempts = 0; loginwindow = 0;
+            chatcount = 0; chatwindow = 0; chatmuteduntil = 0;
             local = false;
             position.setsize(0);
             messages.setsize(0);
@@ -482,11 +566,85 @@ namespace server
     #define MM_COOPSERV (MM_AUTOAPPROVE | MM_PUBSERV | (1<<MM_LOCKED))
 
     bool notgotitems = true;        // true when map has changed and waiting for clients to send item
-    int gamemode = 0;
+    // Fresh server starts in RPG mode (Dec 11, Ed): rotatemap on first
+    // connect loads DEFAULT_MAP with this mode; 0 meant FFA on rpg_01.
+    // BG instances override via startmap/startmode in serverinit.
+    int gamemode = DEFAULT_MODE;
     int gamemillis = 0, gamelimit = 0, nextexceeded = 0, gamespeed = 100;
     bool gamepaused = false, shouldstep = true, waitingForMapLoad = false;
 
     string smapname = "";
+    // Battleground instances (Dec 7, 2026): startup map/mode from server.lua.
+    // A dedicated BG instance sets map/mode in its server.lua (e.g. map =
+    // "ctf_twinkeeps_b1", mode = 7); serverinit() loads it before the first
+    // client connects. Empty startmap = default behaviour (first connect
+    // rotates to DEFAULT_MAP), so the RPG world server is untouched.
+    // On the server build these get FFI get_/set_ accessors for free
+    // (shared/command_server.h); on the client build they are plain vars.
+    SVAR(startmap, "");
+    VAR(startmode, MIN_GAMEMODE, 0, MAX_GAMEMODE);
+    // --- Battleground instances (Step D, Dec 8): queue -> redirect ---
+    // The world server's queue no longer changemaps into a BG. The
+    // bg_redirect_* vars are the original queue-end assignment channel;
+    // load balancing (Dec 13, below) supersedes it with reservation at
+    // queue formation, but the vars stay so an older Lua module still
+    // answers instead of hanging a queue. The instance arms its match
+    // start when its Lua module sees the master list it as queueing,
+    // and starts the match once the redirected players arrive (grace
+    // window, then the normal changemap load-completion path). All of
+    // these are VARs so the Lua side gets FFI get_/set_ accessors.
+    static bool bg_isinstance() { return startmap[0] != 0; } // only instances start on a BG map
+    VAR(bg_redirect_state, 0, 0, 18);   // 0 idle, else queued mode awaiting assignment (world)
+    VAR(bg_redirect_count, 0, 0, 128);  // queued members at queue end (world)
+    VAR(bg_redirect_go, 0, 0, 1);       // Lua sets 1 when the instance address is ready
+    SVAR(bg_redirect_ip, "");           // instance ip (Lua)
+    VAR(bg_redirect_port, 0, 0, 65535);  // instance port (Lua)
+    VAR(bg_redirect_id, 0, 0, 1000000);  // instance id (Lua)
+    VAR(bg_redirect_failed, 0, 0, 1);    // Lua sets 1 when no instance is available
+    VAR(bg_redirect_armed, 0, 0, 1);     // Lua sets 1 on assignment (instance); C++ clears on start/expire
+    SVAR(bg_world_ip, "");              // world return address (Lua, from master)
+    VAR(bg_world_port, 0, 0, 65535);     // world return port (Lua)
+    // Load balancing (Dec 13, 2026): reservation channel (world). C++
+    // raises bg_reserve_state = mode when a queue forms (and retries
+    // while no instance is idle); the Lua module picks ANY idle pool
+    // instance (preferring one already on that bg_type, else retyping
+    // another idle instance in the master: status=queueing plus
+    // bg_type/map/mode in one POST), then answers go+ip/port/id or
+    // failed. bg_release_id hands a reserved instance back (queue
+    // dissolved); Lua POSTs status=idle and clears it. On the instance,
+    // bg_assign_mode/bg_assign_map carry the assigned mode/map from the
+    // master entry (Lua sets them when arming); C++ preloads that
+    // map/mode while the queue countdown runs and starts the match on
+    // it, so a pool instance is never stuck on its startup type.
+    VAR(bg_reserve_state, 0, 0, 18);     // 0 idle, else mode awaiting a reservation (world)
+    VAR(bg_reserve_go, 0, 0, 1);         // Lua sets 1 when the reserved address is ready
+    SVAR(bg_reserve_ip, "");             // reserved instance ip (Lua)
+    VAR(bg_reserve_port, 0, 0, 65535);   // reserved instance port (Lua)
+    VAR(bg_reserve_id, 0, 0, 1000000);   // reserved instance id (Lua)
+    VAR(bg_reserve_failed, 0, 0, 1);     // Lua sets 1 when no instance is idle
+    VAR(bg_release_id, 0, 0, 1000000);   // instance id to release; Lua clears after POST (world)
+    VAR(bg_assign_mode, 0, 0, 18);       // assigned mode (instance, from master via Lua)
+    SVAR(bg_assign_map, "");             // assigned map (instance, from master via Lua)
+    static bool bg_assign_loaded = false; // assigned map/mode already preloaded this arm
+    static vector<int> bg_redirect_members;        // clientnums at queue end (world)
+    static vector<std::string> bg_redirect_names;  // character names at queue end (world)
+    static int bg_redirect_until = 0;      // totalmillis deadline for the Lua answer
+    static int bg_redirect_arm_time = 0;   // totalmillis when the instance was armed
+    static int bg_redirect_first_seen = 0; // totalmillis first human connected after arming
+    // Lua-visible match state (the Lua bginstances module polls this to
+    // flip the master status idle -> in_progress -> idle). match_starting
+    // is true from the instance's match-start changemap until load
+    // completion, when it clears and match_active sets in the same
+    // breath, so there is no gap: the module can tell "starting" apart
+    // from "assignment expired". Server build only: on the client build
+    // VAR is a plain console var and EXPORT does not exist, and the
+    // listen-server path never runs the Lua module.
+#ifndef CLIENT
+    EXPORT(int get_bg_match_active()) { return bg_match_active ? 1 : 0; }
+    EXPORT(int get_bg_match_starting()) { return bg_match_starting ? 1 : 0; }
+#endif
+    // The redirect helpers live below, after the `clients` declaration
+    // (they loop over clients); all callers are below that point too.
     int interm = 0;
     enet_uint32 lastsend = 0;
     int mastermode = MM_OPEN, mastermask = MM_PRIVSERV;
@@ -505,6 +663,43 @@ namespace server
         bannedips.add(b);
     }
     vector<clientinfo *> connects, clients, bots;
+    // Send every connected human back to the world server. Falls back to
+    // N_BG_LEFT (disconnect to the menu) when the world address was never
+    // learned from the master.
+    static void bg_redirect_to_world()
+    {
+        loopv(clients)
+        {
+            clientinfo *ci = clients[i];
+            if(!ci || ci->connectionState != CONNECTION_STATE_CONNECTED || ci->state.ai.type != ai::AI_TYPE_NONE) continue;
+            if(bg_world_ip[0] && bg_world_port > 0)
+            {
+                sendf(ci->clientnum, 1, "risii", N_BG_REDIRECT, bg_world_ip, bg_world_port, 0);
+                conoutf("bg: returning '%s' to the world (%s:%d)", ci->name, (const char *)bg_world_ip, bg_world_port);
+            }
+            else
+            {
+                sendf(ci->clientnum, 1, "ri", N_BG_LEFT);
+                conoutf("bg: world address unknown, disconnecting '%s' to the menu", ci->name);
+            }
+        }
+    }
+    // Reset match state on an instance without a changemap (the changemap
+    // path clears these itself; the redirect path must do it explicitly so
+    // the next assignment starts clean). Pending Embers were already banked
+    // by checkintermission before the scoreboard, so the clear is a no-op
+    // there; it covers the last-human-leave path, where they are forfeited.
+    static void bg_reset_match()
+    {
+        bg_match_active = false;
+        bg_points_reset(0, smapname);
+        bg_deletebots();
+        bg_pending.clear();
+        bg_winner = 0;
+        bg_pending_winner = 0;
+        bg_hold_ms[0] = bg_hold_ms[1] = 0;
+        bg_score[0] = bg_score[1] = 0;
+    }
     void kickclients(uint ip, clientinfo *actor = NULL, int priv = PRIV_NONE)
     {
         loopvrev(clients)
@@ -876,7 +1071,7 @@ namespace server
     // client needs as world state (teams, map, scores, appearance,
     // disconnects, chat) stays a full broadcast.
     static const float RPG_NEAR_RADIUS = 100.0f; // loot, bolts, effects, fire, teleports, buys
-    static const float RPG_FAR_RADIUS = 200.0f;  // deaths, damage numbers
+    static const float RPG_FAR_RADIUS = 200.0f;  // deaths, damage numbers, AoE visuals (must cover 120u cast range + AoE radius, Dec 23)
     static void sendfnear(const vec &o, float radius, int chan, int exclude, const char *format, ...)
     {
         loopv(clients)
@@ -893,6 +1088,7 @@ namespace server
     }
 
 // --- RPG: Shattered Shield persistence (milestone steps 1+2, additive; see src/rpg) ---
+    #ifdef CLIENT
     void rpgstats_cmd(tagval *args, int numargs)
     {
         if(numargs < 1 || !args[0].getstr()[0]) { conoutf("usage: rpgstats <name>"); return; }
@@ -902,9 +1098,11 @@ namespace server
         else conoutf("rpgstats: %s -- level %d, xp %d", args[0].getstr(), level, xp);
     }
     COMMANDN(rpgstats, rpgstats_cmd, "sV");
+    #endif
 
     static void rpg_syncinv(clientinfo *cq); // defined with the inventory ops below
     static void rpg_qmsg(clientinfo *cq, const char *line); // quest engine v2, defined below
+    static void rpg_toast(clientinfo *cq, bool ok, const char *msg); // social action toasts, defined below
     struct rpg_party;
     static rpg_party *rpg_findparty(const char *name);
     static clientinfo *rpg_findclient(const char *name);
@@ -952,6 +1150,15 @@ namespace server
         cname[0] = ctag[0] = '\0';
         if(id > 0) rpg::clan_info(id, cname, ctag, NULL);
         sendf(cq->clientnum, 1, "ri3ss", N_RPG_CLAN, id, rank, cname, ctag);
+        // Nameplates (Dec 13, Ed): everyone else needs this client's
+        // clan name for the second line over their head. Broadcast
+        // only on change (rpg_syncclan also rides every inventory
+        // sync); clientinfo.clanname is the cache.
+        if(strcmp(cq->clanname, cname))
+        {
+            copystring(cq->clanname, cname);
+            sendf(-1, 1, "riis", N_RPG_NAMEPLATE, cq->clientnum, cname);
+        }
     }
     static void rpg_clan_broadcast(int clan_id, const char *line, clientinfo *except = NULL)
     {
@@ -1212,6 +1419,87 @@ namespace server
         }
     }
 
+    // Chat Phase B (protocol 281): one typed delivery for every channel.
+    // type is a CHAT_MSG_* value; sender cn -1 = system line; tag rides
+    // only on clan lines; inform only distinguishes whisper in/out.
+    static void rpg_sendchat(clientinfo *to, int type, int sendercn, const char *tag, const char *text, int inform = 0)
+    {
+        if(!to || !text || !text[0]) return;
+        sendf(to->clientnum, 1, "ri3ssi", N_RPG_CHAT, type, sendercn, tag ? tag : "", text, inform);
+    }
+
+    // Chat Phase B server flood mute: the client throttle (3 per 2 s)
+    // is advisory, so the server enforces the same budget on every
+    // chat-bearing packet (typed chat, legacy whisper/clan/team, and
+    // N_TEXT world + slash lines on RPG maps). A 4th line inside the
+    // window mutes chat for 30 s; the player is told once, dropped
+    // lines during the mute get no reply (no flood amplification).
+    // Returns true when the line may proceed.
+    static bool rpg_chatfloodgate(clientinfo *cq)
+    {
+        if(!cq || cq->state.ai.type != ai::AI_TYPE_NONE) return true; // bots never chat
+        if(totalmillis < cq->chatmuteduntil) return false;
+        if(totalmillis - cq->chatwindow > 2000) { cq->chatwindow = totalmillis; cq->chatcount = 0; }
+        if(++cq->chatcount > 3)
+        {
+            cq->chatmuteduntil = totalmillis + 30000;
+            cq->chatcount = 0; cq->chatwindow = totalmillis;
+            rpg_sendchat(cq, CHAT_MSG_SYSTEM, -1, "", "You are sending messages too quickly. Chat muted for 30 seconds.");
+            conoutf("rpg: chat flood mute: %s muted 30s", cq->name);
+            return false;
+        }
+        return true;
+    }
+
+    // Chat Phase B: World fan-out, shared by the typed packet and the
+    // legacy N_TEXT path. Sender included (server inform copy, no
+    // local echo); per-recipient mute filtering as before.
+    static void rpg_worldsay(clientinfo *cq, const char *text)
+    {
+        if(!cq || !text || !text[0]) return;
+        loopv(clients)
+        {
+            clientinfo *t = clients[i];
+            if(t->state.ai.type != ai::AI_TYPE_NONE) continue;
+            if(t != cq && t->state.state == CS_SPECTATOR) continue;
+            if(t != cq && rpg::ismuted(t->name, cq->name)) continue;
+            rpg_sendchat(t, CHAT_MSG_SAY, cq->clientnum, "", text);
+        }
+    }
+
+    // Chat Phase B friend-online push: when a character enters the
+    // world (connect or character switch), every online player who
+    // has them friended gets a System-tab line plus a fresh friends
+    // sync, so an open Friends window flips them online live.
+    static void rpg_friendonline_push(clientinfo *cq)
+    {
+        if(!cq || !cq->name[0] || cq->state.ai.type != ai::AI_TYPE_NONE) return;
+        rpg::events::emit(rpg::events::EV_FRIEND_ONLINE, cq->name);
+        loopv(clients)
+        {
+            clientinfo *t = clients[i];
+            if(t == cq || t->connectionState != CONNECTION_STATE_CONNECTED) continue;
+            if(t->state.ai.type != ai::AI_TYPE_NONE || !t->name[0]) continue;
+            if(!rpg::friend_is(t->name, cq->name)) continue;
+            defformatstring(m)("%s has come online.", cq->name);
+            rpg_sendchat(t, CHAT_MSG_SYSTEM, -1, "", m);
+            rpg_social_sync(t, SOC_FRIENDS, "");
+        }
+    }
+
+    // Clan-create result: System-tab line (as before) plus a push into
+    // the clan window, so a rejection is visible where the player is
+    // looking instead of only in chat behind the window.
+    static void rpg_clanresult(clientinfo *cq, bool ok, const char *msg)
+    {
+        if(!cq || !msg) return;
+        rpg_qmsg(cq, msg);
+        rpg_toast(cq, ok, msg);
+        string payload;
+        formatstring(payload)("%d\x1f%s", ok ? 1 : 0, msg);
+        rpg_social_send(cq, SOC_CLANRESULT, payload);
+    }
+
     // WoW chat Phase 3 (Nov 25): whisper delivery. Shared by the
     // N_RPG_WHISPER packet handler and the /w fallback in rpg_chatcmd (raw
     // N_TEXT "/w ..."). Delivers a real server packet to the target
@@ -1226,19 +1514,20 @@ namespace server
         if(!t) { defformatstring(m)("No player named '%s' is online.", target); rpg_qmsg(cq, m); return false; }
         if(t == cq) { rpg_qmsg(cq, "You can't whisper yourself."); return false; }
         if(rpg::ismuted(t->name, cq->name) || rpg::isblocked(t->name, cq->name)) { rpg_qmsg(cq, "That player is not accepting whispers from you."); return false; }
-        sendf(t->clientnum, 1, "riisi", N_RPG_WHISPER, cq->clientnum, text, 0);
-        sendf(cq->clientnum, 1, "riisi", N_RPG_WHISPER, t->clientnum, text, 1);
+        rpg_sendchat(t, CHAT_MSG_WHISPER, cq->clientnum, "", text, 0);
+        rpg_sendchat(cq, CHAT_MSG_WHISPER_INFORM, t->clientnum, "", text, 1);
         return true;
     }
 
     // WoW chat Phase 3 (Nov 25): clan send. Shared by the N_RPG_CLANSAY
     // packet handler, the /g fallback in rpg_chatcmd, and the N_SAYTEAM
     // clan branch. Fans the line out as N_RPG_CLANCHAT to online clan
-    // members only. The sender is skipped: they already saw the local
-    // echo (the old N_SAYTEAM branch did not skip, so clan senders saw
-    // their line twice — once plain, once with [TAG]). Not in a clan ->
+    // members only, sender included (inform copy). Not in a clan ->
     // false, no line printed here; the caller decides the feedback (the
     // packet path errors, the N_SAYTEAM path falls through to stock).
+    // Dec 11: the sender gets the server copy too (inform model, like
+    // whisper CHAT_MSG_WHISPER_INFORM in MaNGOS) and the client no longer
+    // echoes locally, so a rejected clan line never shows as sent.
     static bool rpg_clansay(clientinfo *cq, const char *text)
     {
         if(!cq || !text || !text[0]) return false;
@@ -1249,11 +1538,350 @@ namespace server
         loopi(n)
         {
             clientinfo *t = rpg_findclient(names[i]);
-            if(!t || t == cq || t->state.state == CS_SPECTATOR) continue;
+            if(!t || t->state.state == CS_SPECTATOR) continue; // sender included: server inform copy
             if(rpg::ismuted(t->name, cq->name)) continue;
-            sendf(t->clientnum, 1, "riiss", N_RPG_CLANCHAT, cq->clientnum, ctag, text);
+            rpg_sendchat(t, CHAT_MSG_GUILD, cq->clientnum, ctag, text);
         }
         return true;
+    }
+
+    // Party chat (Dec 22, protocol 286): typed CHAT_MSG_PARTY delivery.
+    // Server validates the sender is in a party, fans out to party
+    // members only, sender included (inform copy, no local echo), with
+    // delivery-time mute/block filtering like clan. Flood mute is the
+    // shared rpg_chatfloodgate at the packet handler. Not in a party ->
+    // false; the caller sends the feedback line.
+    static bool rpg_partysaychat(clientinfo *cq, const char *text)
+    {
+        if(!cq || !text || !text[0]) return false;
+        rpg_party *p = rpg_findparty(cq->name);
+        if(!p) return false;
+        loopi(p->nmembers)
+        {
+            clientinfo *t = rpg_findclient(p->members[i]);
+            if(!t || t->state.state == CS_SPECTATOR) continue; // sender included: server inform copy
+            if(t != cq && (rpg::ismuted(t->name, cq->name) || rpg::isblocked(t->name, cq->name))) continue;
+            rpg_sendchat(t, CHAT_MSG_PARTY, cq->clientnum, "", text);
+        }
+        return true;
+    }
+
+    static void rpg_syncquest(clientinfo *cq); // fwd for GM assist
+    // GM support Phase 1 (protocol 282, Dec 12): bridge to the GM bot
+    // service. Bot hosts on Ed's PC (formerly game masters); PC opens an
+    // outbound SSH reverse tunnel to the VPS, so this server connects to
+    // 127.0.0.1:GM_BRIDGE_PORT on the VPS and reaches the PC bot with no
+    // inbound CGNAT path. Newline JSON, shared secret from env
+    // GM_SHARED_SECRET, server name GM_SERVER_NAME. If the PC/bot is
+    // down, tickets queue in memory (bounded) and flush on reconnect;
+    // player is told support is delayed, never silently dropped.
+    static ENetSocket rpg_gm_sock = ENET_SOCKET_NULL;
+    static std::string rpg_gm_rx, rpg_gm_tx;
+    static vector<char *> rpg_gm_queue;
+    static int rpg_gm_nexttry = 0;
+    // Ack/retry (Dec 12): every ticket carries a msgid and stays here
+    // until the bot acks it; resent on reconnect and every 10s. Bot
+    // dedupes by msgid. Replies reverse the same scheme (seen set).
+    struct rpg_gm_unacked { std::string msgid, line; int lastsend; };
+    static vector<rpg_gm_unacked> rpg_gm_unackedq;
+    static vector<std::string> rpg_gm_seenreplies;
+    static int rpg_gm_msgcounter = 0;
+    static const char *rpg_gm_env(const char *k, const char *dflt)
+    {
+        const char *v = getenv(k);
+        return v && v[0] ? v : dflt;
+    }
+    static std::string rpg_gm_jsonesc(const char *s)
+    {
+        std::string o;
+        for(const char *p = s ? s : ""; *p; p++)
+        {
+            unsigned char c = *p;
+            if(c == '"' || c == '\\') { o += '\\'; o += c; }
+            else if(c == '\n') o += "\\n";
+            else if(c < 0x20) { char b[8]; snprintf(b, sizeof(b), "\\u%04x", c); o += b; }
+            else o += c;
+        }
+        return o;
+    }
+    static bool rpg_gm_jsonstr(const std::string &j, const char *key, std::string &out)
+    {
+        std::string pat = std::string("\"") + key + "\":";
+        size_t i = j.find(pat);
+        if(i == std::string::npos) return false;
+        i += pat.size();
+        while(i < j.size() && (j[i] == ' ' || j[i] == '\t')) i++;
+        if(i >= j.size() || j[i] != '"') return false;
+        i++; out.clear();
+        for(; i < j.size() && j[i] != '"'; i++)
+        {
+            if(j[i] == '\\' && i + 1 < j.size())
+            {
+                i++;
+                if(j[i] == 'n') out += '\n';
+                else if(j[i] == 't') out += '\t';
+                else out += j[i];
+            }
+            else out += j[i];
+        }
+        return true;
+    }
+    static int rpg_gm_jsonint(const std::string &j, const char *key, int dflt)
+    {
+        std::string pat = std::string("\"") + key + "\":";
+        size_t i = j.find(pat);
+        if(i == std::string::npos) return dflt;
+        i += pat.size();
+        while(i < j.size() && (j[i] == ' ' || j[i] == '\t')) i++;
+        return atoi(j.c_str() + i);
+    }
+    static void rpg_gm_sendline(const std::string &line)
+    {
+        if(rpg_gm_sock == ENET_SOCKET_NULL)
+        {
+            if(rpg_gm_queue.length() < 100) rpg_gm_queue.add(newstring(line.c_str()));
+            return;
+        }
+        rpg_gm_tx += line; rpg_gm_tx += '\n';
+    }
+    // GM replies are chunked to <=200 chars per packet: the client
+    // string buffer is 260, and an over-long reply once desynced the
+    // packet stream and disconnected the player (Dec 12). The bot
+    // chunks too; this is the server-side guarantee for any sender.
+    static void rpg_gm_sendreply(clientinfo *cq, int kind, int ticket, const std::string &text)
+    {
+        size_t pos = 0;
+        if(text.empty()) { sendf(cq->clientnum, 1, "ri3s", N_RPG_GM, kind, ticket, ""); return; }
+        while(pos < text.size())
+        {
+            size_t n = text.size() - pos;
+            if(n > 200)
+            {
+                n = 200;
+                size_t sp = text.rfind(' ', pos + n);
+                if(sp != std::string::npos && sp > pos + 100) n = sp - pos;
+            }
+            std::string chunk = text.substr(pos, n);
+            sendf(cq->clientnum, 1, "ri3s", N_RPG_GM, kind, ticket, chunk.c_str());
+            pos += n;
+            while(pos < text.size() && text[pos] == ' ') pos++;
+        }
+    }
+    static void rpg_gm_handle(const std::string &j)
+    {
+        std::string secret, type, character, text, action, msgid;
+        if(!rpg_gm_jsonstr(j, "secret", secret) || secret != rpg_gm_env("GM_SHARED_SECRET", ""))
+        {
+            conoutf("rpg: gm bridge msg REFUSED bad secret (len %d)", (int)j.size());
+            return;
+        }
+        rpg_gm_jsonstr(j, "msgid", msgid);
+        rpg_gm_jsonstr(j, "type", type);
+        rpg_gm_jsonstr(j, "character", character);
+        rpg_gm_jsonstr(j, "text", text);
+        int ticket = rpg_gm_jsonint(j, "ticket", 0);
+        if(type == "gm_ack")
+        {
+            loopvrev(rpg_gm_unackedq) if(rpg_gm_unackedq[i].msgid == msgid) rpg_gm_unackedq.remove(i);
+            return;
+        }
+        if(!msgid.empty() && (type == "gm_reply" || type == "gm_assist"))
+        {
+            // ack every copy, handle only the first (bot retries until ack)
+            std::string ack = std::string("{\"type\":\"gm_ack\",\"server\":\"") +
+                rpg_gm_jsonesc(rpg_gm_env("GM_SERVER_NAME", "world")) +
+                "\",\"msgid\":\"" + rpg_gm_jsonesc(msgid.c_str()) +
+                "\",\"secret\":\"" + rpg_gm_jsonesc(rpg_gm_env("GM_SHARED_SECRET", "")) + "\"}";
+            rpg_gm_tx += ack; rpg_gm_tx += '\n';
+            loopv(rpg_gm_seenreplies) if(rpg_gm_seenreplies[i] == msgid) return;
+            rpg_gm_seenreplies.add(msgid);
+            if(rpg_gm_seenreplies.length() > 200) rpg_gm_seenreplies.remove(0);
+        }
+        clientinfo *cq = character.empty() ? NULL : rpg_findclient(character.c_str());
+        conoutf("rpg: gm bridge msg type=%s character=%s ticket=%d online=%d",
+                type.c_str(), character.c_str(), ticket, cq ? 1 : 0);
+        if(!cq) return;
+        if(type == "gm_reply")
+        {
+            rpg_gm_sendreply(cq, 2, ticket, text);
+        }
+        else if(type == "gm_assist")
+        {
+            rpg_gm_jsonstr(j, "action", action);
+            // Whitelist re-validated server-side; nothing else executes.
+            if(action == "unstuck_village")
+            {
+                sendf(cq->clientnum, 1, "ri3s", N_RPG_GM, 3, ticket,
+                      "Moving you to the village spawn.");
+                conoutf("rpg: gm assist unstuck_village for %s ticket %d", cq->name, ticket);
+            }
+            else if(action == "refresh_quest")
+            {
+                rpg_syncquest(cq);
+                sendf(cq->clientnum, 1, "ri3s", N_RPG_GM, 2, ticket,
+                      "Your quest objectives have been refreshed.");
+                conoutf("rpg: gm assist refresh_quest for %s ticket %d", cq->name, ticket);
+            }
+            else if(action == "restore_item")
+            {
+                std::string item; rpg_gm_jsonstr(j, "item", item);
+                int count = rpg_gm_jsonint(j, "count", 1);
+                if(count < 1) count = 1; if(count > 20) count = 20; // cap
+                defformatstring(ad)("ticket=%d action=restore_item item=%s count=%d", ticket, item.c_str(), count);
+                if(!rpg_gm_jsonint(j, "verified", 0))
+                    conoutf("rpg: gm assist REFUSED unverified restore ticket %d", ticket);
+                else if(rpg::gm_grant_once(ticket, cq->name, "restore_item", ad))
+                {
+                    if(rpg::additem(cq->name, item.c_str(), count))
+                    {
+                        rpg_syncinv(cq);
+                        sendf(cq->clientnum, 1, "ri3s", N_RPG_GM, 2, ticket, "Verified in logs. Your item has been restored.");
+                    }
+                    else sendf(cq->clientnum, 1, "ri3s", N_RPG_GM, 2, ticket, "Restore verified but your bag is full. Free a slot and reply here.");
+                }
+                else sendf(cq->clientnum, 1, "ri3s", N_RPG_GM, 2, ticket, "That restore was already granted for this ticket.");
+            }
+            else if(action == "grant_embers")
+            {
+                int amount = rpg_gm_jsonint(j, "amount", 0);
+                if(amount < 1) amount = 0; if(amount > 100) amount = 100; // cap: one BG win
+                defformatstring(ad)("ticket=%d action=grant_embers amount=%d", ticket, amount);
+                if(!amount || !rpg_gm_jsonint(j, "verified", 0))
+                    conoutf("rpg: gm assist REFUSED unverified embers ticket %d", ticket);
+                else if(rpg::gm_grant_once(ticket, cq->name, "grant_embers", ad))
+                {
+                    int total = rpg::addembers(cq->name, amount);
+                    if(total >= 0) sendf(cq->clientnum, 1, "ri2", N_RPG_EMBERS, total);
+                    sendf(cq->clientnum, 1, "ri3s", N_RPG_GM, 2, ticket, "Verified in logs. Your missing Embers have been granted.");
+                }
+                else sendf(cq->clientnum, 1, "ri3s", N_RPG_GM, 2, ticket, "Those Embers were already granted for this ticket.");
+            }
+            else conoutf("rpg: gm assist REFUSED unknown action '%s'", action.c_str());
+        }
+    }
+    static void rpg_gm_tick()
+    {
+        if(rpg_gm_sock == ENET_SOCKET_NULL)
+        {
+            if(totalmillis < rpg_gm_nexttry) return;
+            rpg_gm_nexttry = totalmillis + 5000;
+            ENetSocket s = enet_socket_create(ENET_SOCKET_TYPE_STREAM);
+            if(s == ENET_SOCKET_NULL) return;
+            ENetAddress addr;
+            addr.host = ENET_HOST_TO_NET_32(0x7F000001);
+            addr.port = atoi(rpg_gm_env("GM_BRIDGE_PORT", "17171"));
+            // Blocking connect to localhost tunnel: instant success or instant
+            // refuse. Nonblocking connect + immediate send failed every time,
+            // destroying the socket and retrying every 5s forever (Dec 12).
+            if(enet_socket_connect(s, &addr) < 0) { enet_socket_destroy(s); return; }
+            enet_socket_set_option(s, ENET_SOCKOPT_NONBLOCK, 1);
+            rpg_gm_sock = s;
+            // hello so the bot learns this server name on this connection
+            std::string hello = std::string("{\"type\":\"gm_hello\",\"server\":\"") +
+                rpg_gm_jsonesc(rpg_gm_env("GM_SERVER_NAME", "world")) +
+                "\",\"secret\":\"" + rpg_gm_jsonesc(rpg_gm_env("GM_SHARED_SECRET", "")) + "\"}";
+            rpg_gm_tx = hello + "\n" + rpg_gm_tx;
+            loopv(rpg_gm_queue) { rpg_gm_tx += rpg_gm_queue[i]; rpg_gm_tx += '\n'; delete[] rpg_gm_queue[i]; }
+            rpg_gm_queue.setsize(0);
+            loopv(rpg_gm_unackedq) { rpg_gm_tx += rpg_gm_unackedq[i].line; rpg_gm_tx += '\n'; rpg_gm_unackedq[i].lastsend = totalmillis; }
+            if(rpg_gm_unackedq.length()) conoutf("rpg: gm bridge resent %d unacked ticket(s)", rpg_gm_unackedq.length());
+            // Server log only, throttled: dedicated stdout, never client System tab.
+            static int rpg_gm_lastlog = -300000;
+            if(totalmillis - rpg_gm_lastlog >= 300000)
+            {
+                rpg_gm_lastlog = totalmillis;
+                conoutf("rpg: gm bridge connecting to 127.0.0.1:%d as %s",
+                        addr.port, rpg_gm_env("GM_SERVER_NAME", "world"));
+            }
+        }
+        loopv(rpg_gm_unackedq) if(totalmillis - rpg_gm_unackedq[i].lastsend >= 10000)
+        {
+            rpg_gm_tx += rpg_gm_unackedq[i].line; rpg_gm_tx += '\n';
+            rpg_gm_unackedq[i].lastsend = totalmillis;
+            conoutf("rpg: gm bridge retry unacked ticket msgid=%s", rpg_gm_unackedq[i].msgid.c_str());
+        }
+        if(!rpg_gm_tx.empty())
+        {
+            ENetBuffer buf; buf.data = (void *)rpg_gm_tx.data(); buf.dataLength = rpg_gm_tx.size();
+            int n = enet_socket_send(rpg_gm_sock, NULL, &buf, 1);
+            if(n > 0) rpg_gm_tx.erase(0, n);
+            else if(n < 0) { conoutf("rpg: gm bridge send failed, reconnecting; %d unacked kept", rpg_gm_unackedq.length()); enet_socket_destroy(rpg_gm_sock); rpg_gm_sock = ENET_SOCKET_NULL; rpg_gm_tx.clear(); return; }
+        }
+        // ENet receive returns 0 on would-block too, so only recv when
+        // readable; 0 then really means the bot closed the connection.
+        enet_uint32 waitcond = ENET_SOCKET_WAIT_RECEIVE;
+        if(enet_socket_wait(rpg_gm_sock, &waitcond, 0) < 0 || !(waitcond & ENET_SOCKET_WAIT_RECEIVE)) return;
+        char tmp[8192];
+        ENetBuffer buf; buf.data = tmp; buf.dataLength = sizeof(tmp);
+        int n = enet_socket_receive(rpg_gm_sock, NULL, &buf, 1);
+        if(n > 0)
+        {
+            rpg_gm_rx.append(tmp, n);
+            size_t pos;
+            while((pos = rpg_gm_rx.find('\n')) != std::string::npos)
+            {
+                std::string line = rpg_gm_rx.substr(0, pos);
+                rpg_gm_rx.erase(0, pos + 1);
+                if(!line.empty()) rpg_gm_handle(line);
+            }
+            if(rpg_gm_rx.size() > 65536) rpg_gm_rx.clear();
+        }
+        else if(n == 0)
+        {
+            enet_socket_destroy(rpg_gm_sock); rpg_gm_sock = ENET_SOCKET_NULL; rpg_gm_rx.clear();
+        }
+    }
+    static void rpg_gm_ticket(clientinfo *cq, int kind, int ticket, const char *text)
+    {
+        if(!cq || !cq->account[0])
+        {
+            if(cq) sendf(cq->clientnum, 1, "ri3s", N_RPG_GM, 2, 0,
+                         "Log in first, then speak to GM Jarvis.");
+            return;
+        }
+        int level = 0, xp = 0; rpg::getstats(cq->name, level, xp);
+        char arch[64] = ""; rpg::chararchetype(cq->name, arch, sizeof(arch));
+        string ctag; rpg::clan_tagof(cq->name, ctag);
+        rpg::questpoolentry qe[8];
+        int nq = rpg::questpool(cq->name, rpg::QUESTPOOL_ACTIVE, qe, 8);
+        std::string quests = "[";
+        loopi(nq) { char qb[96]; snprintf(qb, sizeof(qb), "%s{\"qid\":%d,\"stage\":%d,\"have\":%d,\"need\":%d}",
+                     i ? "," : "", qe[i].qid, qe[i].stage, qe[i].have, qe[i].need); quests += qb; }
+        quests += "]";
+        char snap[1536];
+        snprintf(snap, sizeof(snap),
+            "{\"level\":%d,\"xp\":%d,\"class\":\"%s\",\"map\":\"%s\",\"x\":%.1f,\"y\":%.1f,\"z\":%.1f,"
+            "\"health\":%d,\"copper\":%d,\"embers\":%d,\"clan\":\"%s\",\"protocol\":%d,\"time\":%d,\"active_quests\":%s}",
+            level, xp, rpg_gm_jsonesc(arch).c_str(), rpg_gm_jsonesc(smapname).c_str(),
+            cq->state.o.x, cq->state.o.y, cq->state.o.z, cq->state.health,
+            rpg::getcopper(cq->name), rpg::getembers(cq->name), rpg_gm_jsonesc(ctag).c_str(),
+            PROTOCOL_VERSION, (int)time(NULL), quests.c_str());
+        char msgidb[96]; snprintf(msgidb, sizeof(msgidb), "%s-%d-%d",
+            rpg_gm_env("GM_SERVER_NAME", "world"), (int)time(NULL), ++rpg_gm_msgcounter);
+        std::string j = std::string("{\"type\":\"gm_ticket\",\"msgid\":\"") + msgidb + "\",\"server\":\"" +
+            rpg_gm_jsonesc(rpg_gm_env("GM_SERVER_NAME", "world")) +
+            "\",\"secret\":\"" + rpg_gm_jsonesc(rpg_gm_env("GM_SHARED_SECRET", "")) +
+            "\",\"account\":\"" + rpg_gm_jsonesc(cq->account) +
+            "\",\"character\":\"" + rpg_gm_jsonesc(cq->name) +
+            "\",\"kind\":\"" + (kind == 1 ? "bug" : kind == 2 ? "close" : "question") +
+            "\",\"ticket\":" + std::to_string(ticket) +
+            ",\"text\":\"" + rpg_gm_jsonesc(text) +
+            "\",\"snapshot\":" + snap + "}";
+        if(rpg_gm_unackedq.length() < 100)
+        {
+            rpg_gm_unacked u; u.msgid = msgidb; u.line = j; u.lastsend = totalmillis;
+            rpg_gm_unackedq.add(u);
+        }
+        else conoutf("rpg: gm bridge unacked queue FULL, ticket from %s not retryable", cq->account);
+        bool queued = rpg_gm_sock == ENET_SOCKET_NULL;
+        // No immediate auto-ack (Ed Dec 13): GM Jarvis replies
+        // instantly, so a "Message received" line before every reply
+        // was pure fluff. The offline/queued notice below stays --
+        // that one tells the player something they don't know.
+        rpg_gm_sendline(j);
+        conoutf("rpg: gm ticket from %s/%s kind=%d queued=%d", cq->account, cq->name, kind, queued ? 1 : 0);
+        if(queued) sendf(cq->clientnum, 1, "ri3s", N_RPG_GM, 4, ticket,
+                         "Support bot is offline right now. Your ticket is queued and will be sent when it returns.");
     }
 
     static void rpg_syncquest(clientinfo *cq); // quest engine v2, defined below
@@ -1261,6 +1889,7 @@ namespace server
     static void rpg_spawnchampion(clientinfo *cq); // defined with the mob spawns below
     void rpg_respond(clientinfo *cq, int idx); // quest engine v2, defined below
     void rpg_talk(clientinfo *cq, int npcidx); // quest engine v2, defined below
+    #ifdef CLIENT
     void rpggrantxp_cmd(tagval *args, int numargs)
     {
         if(numargs < 2) { conoutf("usage: rpggrantxp <name> <amount>"); return; }
@@ -1287,11 +1916,13 @@ namespace server
         }
     }
     COMMANDN(rpggrantxp, rpggrantxp_cmd, "siV");
+    #endif
 
     // --- RPG: Shattered Shield ability layer (milestone step 3, additive; see src/rpg) ---
     // TEST-ONLY helpers for the scripted harness. Harmless in production: they
     // use the same spawn path as the game modes. Not part of the shipped design.
     void makeInfected(clientinfo *victim, int infectionType, bool forceNetworking); // defined below
+    #ifdef CLIENT
     void rpgmana_cmd(tagval *args, int numargs)
     {
         if(numargs < 1) { conoutf("usage: rpgmana_sv <name>"); return; }
@@ -1300,6 +1931,7 @@ namespace server
         conoutf("rpgmana: %s -- %d/%d", args[0].getstr(), mana, maxmana);
     }
     COMMANDN(rpgmana_sv, rpgmana_cmd, "sV");
+    #endif
 
     // TEST-ONLY HP pin for rpgspawnmonster <hp>: applied inside sendspawn
     // (after spawnstate resets health to the monster-type default), so the
@@ -1312,6 +1944,7 @@ namespace server
     // override for deterministic tests). Uses the mode spawn path
     // (aiman::addai + makeInfected); the normal reinitai/spawn pipeline
     // broadcasts it on the next serverupdate.
+    #ifdef CLIENT
     void rpgspawnmonster_cmd(tagval *args, int numargs)
     {
         if(!rpg::connected()) { conoutf("rpgspawnmonster: character database is not open"); return; }
@@ -1350,9 +1983,11 @@ namespace server
         conoutf("rpgspawnmonster: '%s' (hp %d) at caster '%s'", mi->name, mi->state.health, caster->name);
     }
     COMMANDN(rpgspawnmonster, rpgspawnmonster_cmd, "iV");
+    #endif
     // TEST-ONLY godmode for targeting proofs (server console only). When on,
     // monsters cannot damage players. Does not affect monster-vs-monster or PvP.
     static bool rpg_testgod = false;
+    #ifdef CLIENT
     void rpgtestgod_cmd(tagval *args, int numargs)
     {
         rpg_testgod = numargs >= 1 ? args[0].getint() != 0 : !rpg_testgod;
@@ -1372,9 +2007,11 @@ namespace server
         }
     });
     COMMANDN(rpgtestgod, rpgtestgod_cmd, "iV");
+    #endif
     // TEST-ONLY LoS diagnostic (Oct 21): reports the old single-ray vs new
     // multi-ray LoS check against the nearest live monster. Proves the
     // terrain-bump fix: old ray (eye+12 -> feet+4) vs new (any of +4/+14/+24).
+    #ifdef CLIENT
     void rpgtestlos_cmd(tagval *args, int numargs)
     {
         if(!rpg::connected()) { conoutf("rpgtestlos: character database is not open"); return; }
@@ -1426,9 +2063,11 @@ namespace server
                 best->state.o.x, best->state.o.y, best->state.o.z);
     }
     COMMANDN(rpgtestlos, rpgtestlos_cmd, "V");
+    #endif
     // --- RPG: Shattered Shield inventory (milestone step 4, additive; see src/rpg) ---
     static void rpg_syncinv(clientinfo *cq); // defined with the other inventory ops below
     // TEST-ONLY debug commands (server console only, like rpgspawnmonster).
+    #ifdef CLIENT
     void rpggive_cmd(tagval *args, int numargs)
     {
         if(numargs < 2 || !rpg::connected()) { conoutf("usage: rpggive <name> <itemid> [count]"); return; }
@@ -1442,9 +2081,11 @@ namespace server
         else conoutf("rpggive: failed (unknown item or character)");
     }
     COMMANDN(rpggive, rpggive_cmd, "ssiV");
+    #endif
     // TEST-ONLY (fixed slots, Dec 1): print the server-side inventory
     // slots for a character, exactly as getinventory emits them (slot
     // order, occupied slots only). No gameplay effect.
+    #ifdef CLIENT
     void rpgtestinvdump_cmd(tagval *args, int numargs)
     {
         if(numargs < 1 || !rpg::connected()) { conoutf("usage: rpgtestinvdump <name>"); return; }
@@ -1464,6 +2105,8 @@ namespace server
         conoutf("%s", line);
     }
     COMMANDN(rpgtestinvdump, rpgtestinvdump_cmd, "sV");
+    #endif
+    #ifdef CLIENT
     void rpgforceloot_cmd(tagval *args, int numargs)
     {
         if(numargs < 1 || !rpg::connected()) { conoutf("usage: rpgforceloot <itemid> [dist_ahead]"); return; }
@@ -1488,15 +2131,19 @@ namespace server
         conoutf("rpgforceloot: drop #%d (%s) at '%s' (%.1f ahead)", idx, rpg::itemname(id), caster->name, dist);
     }
     COMMANDN(rpgforceloot, rpgforceloot_cmd, "sfV");
+    #endif
     // TEST-ONLY (fenced): force the next melee ability cast to crit, so the
     // crit multiplier is harness-observable without hundreds of casts at 5.5%.
     // Never game code: the server roll is the real path; this just pins it.
     static bool rpg_forcecrit = false;
+    #ifdef CLIENT
     void rpgforcecrit_cmd() { rpg_forcecrit = true; conoutf("rpgforcecrit: next melee cast will crit"); }
     COMMANDN(rpgforcecrit, rpgforcecrit_cmd, "");
+    #endif
     // Drives the REAL server dodamage() with a monster as the attacker, so the armor
     // hook is exercised through the genuine code path (only the monster's decision
     // to attack is scripted; the damage math, armor absorption and sync are real).
+    #ifdef CLIENT
     void rpgmonsterdmg_cmd(tagval *args, int numargs)
     {
         if(numargs < 2 || !rpg::connected()) { conoutf("usage: rpgmonsterdmg <name> <amount>"); return; }
@@ -1523,7 +2170,9 @@ namespace server
         conoutf("rpgmonsterdmg: '%s' %d -> %d hp (raw %d)", name, hpbefore, victim->state.health, amount);
     }
     COMMANDN(rpgmonsterdmg, rpgmonsterdmg_cmd, "siV");
+    #endif
     // TEST-ONLY: dump player + loot positions for the walk-over diagnostic.
+    #ifdef CLIENT
     void rpgwhere_cmd(tagval *args, int numargs)
     {
         loopv(clients)
@@ -1538,6 +2187,7 @@ namespace server
         if(game::player1) conoutf("rpgwhere: client player1 at (%.1f, %.1f, %.1f) yaw %.1f", game::player1->o.x, game::player1->o.y, game::player1->o.z, game::player1->yaw);
     }
     COMMANDN(rpgwhere, rpgwhere_cmd, "V");
+    #endif
 
     void resetitems()
     {
@@ -1561,6 +2211,8 @@ namespace server
     }
 #endif
     
+    static void rpg_levelup_broadcast(const rpg::events::event &ev, void *);
+
     void serverinit()
     {
         smapname[0] = '\0';
@@ -1568,8 +2220,33 @@ namespace server
         auth::init();
         // --- RPG: Shattered Shield persistence (milestone steps 1+2, additive; see src/rpg) ---
         rpg::init();
+        // Event bus (Godot item 5): init-time subscribers. clear()
+        // first so a server restart in-process never double-registers.
+        rpg::events::clear();
+        rpg::events::subscribe(rpg::events::EV_LEVEL_UP, rpg_levelup_broadcast);
         // --- RPG: content data layer (crafting build step 0): items + loot from data/rpg ---
         rpg::loadcontent();
+        // --- Battleground instances (Dec 7, 2026): startup map/mode ---
+        // A dedicated BG instance sets map/mode in its server.lua; load it
+        // now so the instance is on its battleground in its mode before the
+        // first client connects (finishConnect only rotates when no map is
+        // loaded, and the default would be rpg_01). Without a startup map
+        // this does nothing, so the RPG world server behaves exactly as
+        // before. If the mode is not a battleground mode, infer it from
+        // the map name so a BG map never starts in a non-BG mode.
+        if(startmap[0])
+        {
+            int mode = startmode;
+            if(!bg_isbgmode(mode))
+            {
+                if(!strcmp(startmap, "ctf_twinkeeps_b1")) mode = BG_MODE_CTF;
+                else if(!strcmp(startmap, "koth_riverbend_b1")) mode = BG_MODE_KOTH;
+                else if(!strcmp(startmap, "tff_craterbattlefield_b1")) mode = BG_MODE_TFF;
+                else if(!m_valid(mode)) mode = DEFAULT_MODE;
+            }
+            conoutf("startup map: %s mode %d", startmap, mode);
+            changemap(startmap, mode);
+        }
         // Quest load fix (Oct 26, 2026): quests are NOT loaded here. At init
         // the NPC table is still empty, so ss_quest_giver lookups always
         // failed and the old done guard then blocked every retry. Quests
@@ -2615,8 +3292,11 @@ namespace server
             putint(p, ci->ownernum);
             putint(p, ci->state.ai.type);
             putint(p, ci->state.ai.skill);
-            putint(p, ci->state.playerclass);
+            // Order is playermodel then playerclass, matching the
+            // client N_INITAI handler and aiman::reinitai. This was
+            // swapped, so welcome-snapshot AIs got model/class crossed.
             putint(p, ci->state.playermodel);
+            putint(p, ci->state.playerclass);
             sendstring(ci->name, p);
             sendstring(ci->team, p);
         }
@@ -2753,6 +3433,22 @@ namespace server
             }
             putint(p, -1);
             welcomeinitclient(p, ci ? ci->clientnum : -1);
+            // Pre-existing monsters: N_INFECT only ever fired at
+            // spawn/reinit, so a joining/reconnecting client never
+            // learned the monster type of mobs already in the world
+            // and rendered them as playable characters (Dec 15).
+            // Send it in the welcome snapshot, after N_INITAI.
+            loopv(clients)
+            {
+                clientinfo *oi = clients[i];
+                if(ci && oi->clientnum == ci->clientnum) continue;
+                if(oi->state.isInfected())
+                {
+                    putint(p, N_INFECT);
+                    putint(p, oi->clientnum);
+                    putint(p, oi->state.infectedType);
+                }
+            }
             loopv(clients)
             {
                 clientinfo *oi = clients[i];
@@ -2798,6 +3494,12 @@ namespace server
     {
         packetbuf p(MAXTRANS, ENET_PACKET_FLAG_RELIABLE);
         putinitclient(ci, p);
+        if(ci->state.isInfected())
+        {
+            putint(p, N_INFECT);
+            putint(p, ci->clientnum);
+            putint(p, ci->state.infectedType);
+        }
         sendpacket(-1, 1, p.finalize(), ci->clientnum);
     }
 
@@ -2808,12 +3510,19 @@ namespace server
         if(m_edit || !loadents(smapname, ments, &mcrc))
         {
             sendservmsg("Requesting entities from clients.");
+#ifdef STANDALONE
+            freeworldoctree(); // Octree load (Dec 3): no entities means no map - drop the previous map's tree so raycubelos never tests LOS against stale geometry. Dedicated server only: worldio_server.cpp is STANDALONE-only, and the client build has no octree loader (its world octree comes from the client's own map load).
+#endif
             return;
         }
         else
         {
             sendservmsgf("Loaded %i entities from map file.", ments.length());
         }
+#ifdef STANDALONE
+        loadworldoctree(smapname); // Octree load (Dec 3): (re)load the octree for server-side spell LOS; frees the old tree first. Dedicated server only (see above).
+#endif
+        rpg_env_loadmapwater(); // breath/fall (Dec 26): terrain water plane from the map cfg (server has no terrain layer)
         loopv(ments) if(canspawnitem(ments[i].type))
         {
             server_entity se = { NOTUSED, 0, false };
@@ -2823,6 +3532,24 @@ namespace server
             else sents[i].spawned = true;
         }
         notgotitems = false;
+    }
+    // Load check (Dec 23, 2026): silent to players, loud in server log.
+    // A permissions slip on the VPS (items.cfg unreadable, packages not
+    // traversable) silently disabled quest dialogue and all targeted
+    // casting while vendors/Nova kept working. After every RPG map load,
+    // verify the three loads that failure mode hid and banner any miss
+    // as CON_ERROR so it stands out in the journal. No player notice.
+    void rpg_loadcheck()
+    {
+        if(!rpg::mapactive(smapname)) return;
+        int fails = 0;
+        if(!rpg::contentfromdata()) { conoutf(CON_ERROR, "rpg: LOAD CHECK FAILED [%s]: items content not from data/rpg/items.cfg (missing/unreadable/rejected - check permissions for the server user)", smapname); fails++; }
+        if(rpg::questdefcount() <= 0) { conoutf(CON_ERROR, "rpg: LOAD CHECK FAILED [%s]: no quest definitions loaded - quest dialogue disabled (see quests log above)", smapname); fails++; }
+#ifdef STANDALONE
+        if(!::haveworldoctree()) { conoutf(CON_ERROR, "rpg: LOAD CHECK FAILED [%s]: map octree not loaded - spell line-of-sight fails closed, targeted/ground casts will refuse (check packages/ permissions)", smapname); fails++; }
+#endif
+        if(fails) conoutf(CON_ERROR, "rpg: LOAD CHECK FAILED [%s]: %d check(s) failed - see errors above; players are NOT notified", smapname, fails);
+        else conoutf("rpg: load check ok [%s]: items from data, %d quests, octree loaded", smapname, rpg::questdefcount());
     }
     void changemap(const char *s, int mode)
     {
@@ -2847,6 +3574,16 @@ namespace server
             // there, and disconnected players' entries are forfeited
             // either way (banking applies only to connected players).
             bg_pending.clear();
+            // Step E: a map change away from a battleground drops any
+            // unreported match result (same forfeiture as pending
+            // Embers above). The normal path reports first (Lua polls
+            // during the scoreboard); this only covers a manual move.
+            bg_match_results.shrink(0);
+            bg_match_winner = 0;
+            bg_match_score1 = 0;
+            bg_match_score2 = 0;
+            bg_match_ended_at = 0;
+            bg_match_results_ready = false;
         }
         // --- RPG: Shattered Shield persistence (milestone steps 1+2, additive; see src/rpg) ---
         // Server stability (Nov 28): leaving a battleground for the RPG
@@ -2860,7 +3597,11 @@ namespace server
         loopv(clients)
         {
             clientinfo *ci = clients[i];
-            if(!bg_return && ci->connectionState == CONNECTION_STATE_CONNECTED && ci->state.ai.type == ai::AI_TYPE_NONE)
+            // Battleground instances (Step D): an instance never writes
+            // world position data. Its match-start changemap stays on the
+            // BG map, so bg_return is false there and this save would
+            // otherwise persist BG positions as the character's world spot.
+            if(!bg_return && !bg_isinstance() && ci->connectionState == CONNECTION_STATE_CONNECTED && ci->state.ai.type == ai::AI_TYPE_NONE)
                 rpg::savepos(ci->name, smapname, ci->state.o.x, ci->state.o.y, ci->state.o.z, 0.0f /* yaw: not on gamestate; reserved for later */);
         }
         stopdemo();
@@ -2893,7 +3634,7 @@ namespace server
         // Load per-map NPCs so server talk range checks use the same
         // coordinates as the client's data file. Falls back to the
         // hardcoded table when npcs_<map>.cfg is missing.
-        if(s && s[0]) rpg::loadnpcs(s);
+        if(s && s[0]) { rpg::loadnpcs(s); rpg_patrolreset(); }
         // --- RPG: quest load fix (Oct 26, 2026) ---
         // Load quests AFTER NPCs, so ss_quest_giver ids resolve against the
         // full NPC table. loadquests() is a no-op once loaded and retries
@@ -2949,6 +3690,7 @@ namespace server
             }
         }
         loaditems();
+        rpg_loadcheck();
         scores.shrink(0);
         shouldcheckteamkills = false;
         teamkills.shrink(0);
@@ -3001,7 +3743,7 @@ namespace server
     {
         if(!maprotations.inrange(curmaprotation))
         {
-            changemap("", 1);
+            changemap(smapname[0] ? smapname : DEFAULT_MAP, gamemode);
             return;
         }
         if(next) 
@@ -3122,6 +3864,27 @@ namespace server
     // bg_grantwin); leaving or disconnecting forfeits them, because
     // banking applies only to connected players at that point.
     // bg_pending is declared with the battleground state above (changemap clears it).
+    // Step E (Dec 8): record one player's match Embers into the
+    // pending master result (instance) instead of banking locally.
+    // Accumulates across kill earnings (bg_pending_bank) and the win
+    // bonus (bg_grantwin); the team/won flags come from the latest call.
+    static void bg_result_add(const char *name, int team, int embers, bool won)
+    {
+        loopv(bg_match_results)
+        {
+            if(!strcmp(bg_match_results[i].name, name))
+            {
+                bg_match_results[i].embers += embers;
+                bg_match_results[i].team = team;
+                if(won) bg_match_results[i].won = true;
+                return;
+            }
+        }
+        bg_result_player rp;
+        copystring(rp.name, name); rp.team = team; rp.embers = embers; rp.won = won;
+        bg_match_results.add(rp);
+    }
+
     static void bg_pending_bank()
     {
         loopv(clients)
@@ -3130,6 +3893,15 @@ namespace server
             if(!ci || ci->state.ai.type != ai::AI_TYPE_NONE || !ci->name[0]) continue;
             std::map<std::string, int>::iterator it = bg_pending.find(ci->name);
             if(it == bg_pending.end() || it->second <= 0) continue;
+            if(bg_isinstance())
+            {
+                // Step E: do NOT bank into this instance's rpg.db (a
+                // stale copy). Record the kill earnings for the master
+                // result; the world banks them into its own rpg.db.
+                bg_result_add(ci->name, ctfteamflag(ci->team), it->second, false);
+                conoutf("rpg: battleground pending record: +%d Embers to '%s' (for master result)", it->second, ci->name);
+                continue;
+            }
             int newtotal = rpg::addembers(ci->name, it->second);
             if(newtotal >= 0)
             {
@@ -3137,6 +3909,7 @@ namespace server
                 defformatstring(bankmsg)("+%d Embers banked.", it->second);
                 rpg_qmsg(ci, bankmsg);
                 conoutf("rpg: battleground pending bank: +%d Embers to '%s' (total %d)", it->second, ci->name, newtotal);
+                { defformatstring(ad)("embers=%d total=%d", it->second, newtotal); rpg::gm_audit("bg_embers_banked", ci->name, ad); }
             }
             else conoutf("rpg: WARNING battleground pending bank FAILED for '%s' (+%d Embers) - addembers returned %d (character row missing?)", ci->name, it->second, newtotal);
         }
@@ -3164,12 +3937,25 @@ namespace server
             if(!ci || ci->state.ai.type != ai::AI_TYPE_NONE) continue; // bots bank nothing
             if(ctfteamflag(ci->team) != winnerteam) continue; // winning team only
             if(!ci->name[0]) continue;
+            if(bg_isinstance())
+            {
+                // Step E: do NOT bank into this instance's rpg.db (a
+                // stale copy) and do NOT record the Call to Arms win
+                // here (it writes quest progress to the local DB, which
+                // is lost). Record the +100 win bonus for the master
+                // result; the world banks it and applies the win.
+                bg_result_add(ci->name, winnerteam, 100, true);
+                conoutf("rpg: battleground win record: +100 Embers to '%s' (team %d, for master result)", ci->name, winnerteam);
+                { defformatstring(ad)("embers=100 team=%d", winnerteam); rpg::gm_audit("bg_win_recorded", ci->name, ad); }
+                continue;
+            }
             int newtotal = rpg::addembers(ci->name, 100);
             if(newtotal >= 0)
             {
                 sendf(ci->clientnum, 1, "ri2", N_RPG_EMBERS, newtotal);
                 rpg_qmsg(ci, "+100 Embers (battleground victory bonus).");
                 conoutf("rpg: battleground win: +100 Embers to '%s' (total %d, team %d)", ci->name, newtotal, winnerteam);
+                { defformatstring(ad)("embers=100 total=%d team=%d", newtotal, winnerteam); rpg::gm_audit("bg_win_granted", ci->name, ad); }
             }
             else conoutf("rpg: WARNING battleground win grant FAILED for '%s' (+100 Embers, team %d) - addembers returned %d (character row missing?)", ci->name, winnerteam, newtotal);
             // Call to Arms: quest wins record ONLY for humans on the winning
@@ -3254,6 +4040,20 @@ namespace server
                 }
                 if(rpg::connected()) bg_pending_bank();
                 if(rpg::connected()) bg_grantwin(winner);
+                if(bg_isinstance())
+                {
+                    // Step E: the match result is ready for the master.
+                    // Winner/scores are set here (single funnel); the
+                    // per-player Embers were recorded by bg_pending_bank
+                    // / bg_grantwin above. The instance Lua reports it
+                    // and the world banks the Embers.
+                    bg_match_winner = winner;
+                    bg_match_score1 = s1;
+                    bg_match_score2 = s2;
+                    bg_match_ended_at = int(time(NULL));
+                    bg_match_results_ready = true;
+                    conoutf("[bgresults] match result ready: winner %d, %d-%d, %d players", winner, s1, s2, bg_match_results.length());
+                }
             }
 
             if(intermissionstats)
@@ -3290,6 +4090,7 @@ namespace server
     void startintermission() { gamelimit = min(gamelimit, gamemillis); checkintermission(true); }
 
     static void rpg_behaviordamage(clientinfo *monster, clientinfo *player); // RPG mob behaviour (Oct 20), defined with the ambient spawner below
+    static bool rpg_mobevading(clientinfo *monster); // Phase 1 evade immunity, defined with the ambient spawner below
 
     // --- RPG: WoW-style attack table (v0.1.146) ---
     // One place gathers attacker/defender combat stats and rolls the table
@@ -3425,8 +4226,60 @@ namespace server
         return true;
     }
 
-    void dodamage(clientinfo *target, clientinfo *actor, int damage, int gun, const vec &hitpush, bool special)
+    // --- RPG: no PvP outside battlegrounds (Dec 13, Ed) ---
+    // The RPG world is a shared MMO map now (players visible), and
+    // the standing rule is players cannot kill players outside
+    // battlegrounds. True when a player-side actor (human or BG bot,
+    // i.e. not a monster) would hurt another player-side target on
+    // an RPG map that is not in a battleground mode. Same BG
+    // definition as the ability targeting gates (bg_pvp in
+    // rpg_findtarget / rpg_cast / projectiles): RPG map + CTF/KOTH/
+    // TFF mode. Self-damage, monster damage either way, and FPS
+    // maps are untouched.
+    static bool rpg_worldnopvp(clientinfo *target, clientinfo *actor)
     {
+        return target && actor && target != actor &&
+               target->state.ai.type != ai::AI_TYPE_MONSTER &&
+               actor->state.ai.type != ai::AI_TYPE_MONSTER &&
+               rpg::mapactive(smapname) && !(m_ctf || m_koth || m_tff);
+    }
+
+    // Evade feedback (Dec 22, GM ticket #7 "spells are bugged against
+    // imps"): evade immunity used to drop player damage silently, so a
+    // caster kiting a mob past its leash saw spells do nothing with no
+    // explanation. Tell the attacker, throttled per attacker/target
+    // pair so AoE zones and DoT ticks cannot spam the chat.
+    static void rpg_evadefeedback(clientinfo *actor, clientinfo *target)
+    {
+        struct evadenote { int actorcn; int targetcn; int last; };
+        static evadenote notes[64];
+        static int nextnote = 0;
+        loopi(64) if(notes[i].last > 0 && notes[i].actorcn == actor->clientnum && notes[i].targetcn == target->clientnum)
+        {
+            if(totalmillis - notes[i].last < 3000) return;
+            notes[i].last = totalmillis;
+            defformatstring(msg)("\f2%s \f7is evading and takes no damage.", target->name);
+            sendf(actor->clientnum, 1, "ris", N_SERVMSG, msg);
+            return;
+        }
+        notes[nextnote].actorcn = actor->clientnum;
+        notes[nextnote].targetcn = target->clientnum;
+        notes[nextnote].last = totalmillis;
+        nextnote = (nextnote + 1) % 64;
+        defformatstring(msg)("\f2%s \f7is evading and takes no damage.", target->name);
+        sendf(actor->clientnum, 1, "ris", N_SERVMSG, msg);
+    }
+
+    bool dodamage(clientinfo *target, clientinfo *actor, int damage, int gun, const vec &hitpush, bool special, int envdamage)
+    {
+        // No PvP outside battlegrounds (Dec 13, Ed): drop the hit
+        // entirely - no damage, no N_DAMAGE, no hitpush, no combat
+        // stamp. Every damage source funnels through here (ability
+        // casts, projectiles, DoT ticks, AoE, stock guns, explosives,
+        // flame burn ticks), so this one gate covers them all; the
+        // ability targeting gates already refuse player targets in
+        // the world, this is the backstop for everything else.
+        if(damage > 0 && rpg_worldnopvp(target, actor)) return false;
         // --- RPG: Shattered Shield ambient spawns (additive) ---
         // No friendly fire between monsters on RPG maps. Ambient monsters crowd
         // the player and their bites land on each other; the stock "infight if
@@ -3438,7 +4291,7 @@ namespace server
         if(damage > 0 && rpg::connected() && target && actor && target != actor &&
            target->state.ai.type == ai::AI_TYPE_MONSTER && actor->state.ai.type == ai::AI_TYPE_MONSTER &&
            rpg::mapactive(smapname))
-            return;
+            return false;
         // --- RPG: Shattered Shield starter tuning (Oct 21, user-approved) ---
         // The imp is the weakest ambient mob and the q1 hunt target: its
         // bite is halved on RPG maps so a level-1 character can win starter
@@ -3510,7 +4363,7 @@ namespace server
                         ::monster::getMonsterType(actor->state.getMonsterType()).classInfo.name,
                         rpg::atkoutcomename(outcome), target->name);
                 fflush(stdout);
-                return;
+                return false;
             }
             if(outcome != rpg::ATK_HIT)
                 conoutf("rpg: mob '%s' %s '%s' (%d -> %d)",
@@ -3566,6 +4419,24 @@ namespace server
         {
             damage = 0; // test godmode: monsters cannot hurt players
         }
+        // --- RPG: Phase 1 evade immunity (Dec 16) ---
+        // A mob past its leash from home is evading by definition (the
+        // owning client entered EVADE at the same line): player damage
+        // does not land and does not re-engage or delay the reset.
+        // Foe-side evades (mob still inside its leash) cannot be told
+        // from a chase server-side, so those hits still land but the
+        // client ignores them for targeting (documented limit).
+        if(damage > 0 && target && actor && target != actor && rpg::connected() && rpg::mapactive(smapname)
+           && target->state.ai.type == ai::AI_TYPE_MONSTER && actor->state.ai.type == ai::AI_TYPE_NONE
+           && rpg_mobevading(target))
+        {
+            // Immune, no N_DAMAGE, no combat stamp - but never silent:
+            // the attacker is told why nothing landed (ticket #7).
+            conoutf("rpg: evade immunity: '%s' damage to '%s' dropped (past leash)", actor->name, target->name);
+            fflush(stdout);
+            rpg_evadefeedback(actor, target);
+            return false;
+        }
         // --- RPG: Shattered Shield mob behaviour + regen bookkeeping (Oct 20) ---
         // Any real damage between a player and a monster stamps the
         // player's combat clock (drives out-of-combat regen) and the
@@ -3593,7 +4464,12 @@ namespace server
         // The RPG blocks above already null-check actor, so this only
         // changes the shared death/damage path.
         if(!actor) actor = target;
-        ts.dodamage(damage);
+        // Environmental damage (drowning/fall, Dec 26) is a percent of
+        // max health and ignores armor - including the stock armour
+        // pool gamestate::dodamage absorbs into (Scout proof: warrior
+        // armour halved a 32 fall to 16 and 13 drowning ticks to 7).
+        if(envdamage) ts.health = min(ts.health - damage, ts.maxhealth);
+        else ts.dodamage(damage);
         if (damage>0 && target!=actor && !isteam(target->team, actor->team)) actor->state.damage += damage;
         // Diagnostic (v0.1.65): bracket the N_DAMAGE broadcast — prime suspect for the .64b crash (stale bot slot in the all-clients send).
         conoutf("rpg: dodamage: pre-ndamage, target '%s' (cn %d), actor cn %d", target->name, target->clientnum, actor->clientnum);
@@ -3630,9 +4506,11 @@ namespace server
                 rpg::unpinmonster(target->clientnum); // test pin ends with the monster
                 bool rpg_leveled = false;
                 int rpg_newlevel = rpg::awardxp(actor->name, rpg::XP_PER_MONSTER_KILL, &rpg_leveled);
+                rpg::events::emit(rpg::events::EV_MONSTER_KILLED, actor->name, target->name, target->clientnum);
                 if(rpg_leveled)
                 {
-                    sendservmsgf("\f2%s \f7reached RPG level \f2%d!", actor->name, rpg_newlevel);
+                    if(!rpg::events::emit(rpg::events::EV_LEVEL_UP, actor->name, NULL, rpg_newlevel))
+                        sendservmsgf("\f2%s \f7reached RPG level \f2%d!", actor->name, rpg_newlevel);
                     // --- RPG: Shattered Shield stats (milestone step 5, additive) ---
                     // Max health follows the formula on RPG maps. Current HP is
                     // kept (no silent full heal); the client learns the new cap via
@@ -3883,7 +4761,7 @@ namespace server
                 actor->state.effectiveness += fragvalue*friends/float(max(enemies, 1));
             }
             if(diag_bgdeath) { conoutf("rpg: death-path: pre-ndied"); fflush(stdout); }
-            sendfnear(target->state.o, RPG_FAR_RADIUS, 1, -1, "ri6", N_DIED, target->clientnum, actor->clientnum, actor->state.frags, gun, special);
+            sendfnear(target->state.o, RPG_FAR_RADIUS, 1, -1, "ri6", N_DIED, target->clientnum, actor->clientnum, actor->state.frags, envdamage ? -2-envdamage : gun, special); // env deaths carry suicide type so client prints drowned/fell, not WEAP_FIST cut
             if(diag_bgdeath) { conoutf("rpg: death-path: ndied sent"); fflush(stdout); }
             target->position.setsize(0);
             bool didrespawn = false;
@@ -3899,7 +4777,7 @@ namespace server
             if(!didrespawn)
             {
                 ts.state = CS_DEAD;
-                ts.deadflush = ts.lastdeath + DEATHMILLIS;
+                ts.deadflush = ts.lastdeath + (m_koth ? 5000 : DEATHMILLIS); // Ed Dec 25: KOTH 5s respawn at team base
             }
             if(actor!=target && isteam(actor->team, target->team)) 
             {
@@ -3919,6 +4797,7 @@ namespace server
             
             // Weapon effects are networked the next time updateEffects is called
         }
+        return damage > 0;
     }
 
     // --- RPG: Shattered Shield ability layer (milestone step 3, additive; see src/rpg) ---
@@ -4003,6 +4882,63 @@ namespace server
         return best;
     }
 
+    // Out-of-range toast (Dec 23, Ed): ALL spells/abilities, ALL
+    // classes. A cast that fails only because its target is beyond
+    // the ability's range must say so on the HUD ("Out of Range"
+    // toast), not only in the System tab. Covers every delivery that
+    // has a cast range: instant + projectile (Warrior/Ranger/Magi/
+    // basic, via rpg_cast), ground AoE (Magi/Ranger, via
+    // rpg_castground's point check), and cone (Warrior Sweeping Blow,
+    // via rpg_castcone). Self burst (Arcane Nova, range 0, centred on
+    // the caster) has no cast range to be outside of.
+    // True when: the advisory selection is a live valid target
+    // (monster, or BG enemy player) beyond range; or, with no
+    // selection, a live valid target the cast would have picked
+    // (melee front cone / spell line-of-sight, mirroring
+    // rpg_findtarget) sits beyond range but within twice range, so
+    // casting at a mob just past max range toasts while casting in
+    // town with mobs across the map does not. Dead/invalid/LOS
+    // failures keep their existing messages.
+    static bool rpg_targetoutofrange(clientinfo *cq, const rpg::abilitydef &ab, int yaw, int advisory)
+    {
+        if(ab.range <= 0 || rpg_testforcerange_srv) return false;
+        bool bg_pvp = rpg::mapactive(smapname) && (m_ctf || m_koth || m_tff);
+        if(advisory >= 0)
+        {
+            clientinfo *t = NULL;
+            loopv(clients) if(clients[i]->clientnum == advisory) { t = clients[i]; break; }
+            if(!t || t == cq) return false;
+            if(t->state.ai.type == ai::AI_TYPE_MONSTER) { /* monster: always a candidate */ }
+            else if(!(bg_pvp && t->state.ai.type != ai::AI_TYPE_MONSTER && !isteam(t->team, cq->team))) return false;
+            if(t->state.state != CS_ALIVE || t->state.health <= 0) return false;
+            vec delta(t->state.o);
+            delta.sub(cq->state.o);
+            return delta.magnitude() > ab.range;
+        }
+        vec fwd(-sinf(yaw*RAD), cosf(yaw*RAD), 0);
+        loopv(clients)
+        {
+            clientinfo *t = clients[i];
+            if(!t || t == cq) continue;
+            if(t->state.ai.type == ai::AI_TYPE_MONSTER) { /* monster: always a candidate */ }
+            else if(!(bg_pvp && !isteam(t->team, cq->team))) continue;
+            if(t->state.state != CS_ALIVE || t->state.health <= 0) continue;
+            vec delta(t->state.o);
+            delta.sub(cq->state.o);
+            float dist = delta.magnitude();
+            if(dist <= ab.range || dist > ab.range * 2.0f) continue;
+            if(ab.melee)
+            {
+                vec dir(delta);
+                dir.normalize();
+                if(fwd.dot(dir) < 0.5f) continue; // outside the front cone the cast would pick from
+            }
+            else if(!rpg_hasspelllos(cq, t)) continue;
+            return true;
+        }
+        return false;
+    }
+
     // --- RPG: Shattered Shield quest chain v1 (additive; see src/rpg) ---
     // Quest dialogue + state machine, server-authoritative. Dialogue lines go
     // --- RPG: quest engine v2 + dialogue (server-authoritative) ---
@@ -4014,17 +4950,43 @@ namespace server
     // (range re-checked on respond), death/disconnect, or explicit close.
     // Quest state persists in rpg.db (write-through); turn-in re-validates
     // the objective server-side (no double turn-in).
+    // Social action toast (Dec 16, Ed): friend/clan/party/mute/block
+    // results were System-tab only, invisible while the social window
+    // is open. Same HUD notice as the purchase pop-up: yellow success
+    // (\f2), red failure. rpg_qtoast keeps the System line too.
+    static void rpg_toast(clientinfo *cq, bool ok, const char *msg)
+    {
+        if(!cq || !msg || !msg[0]) return;
+        if(ok) { defformatstring(m)("\f2%s", msg); sendf(cq->clientnum, 1, "ris", N_RPG_NOTICE, m); }
+        else sendf(cq->clientnum, 1, "ris", N_RPG_NOTICE, msg);
+    }
+    static void rpg_qtoast(clientinfo *cq, bool ok, const char *msg)
+    {
+        rpg_qmsg(cq, msg);
+        rpg_toast(cq, ok, msg);
+    }
     static void rpg_qmsg(clientinfo *cq, const char *line)
     {
-        if(!cq || !line || !line[0]) return;
-        sendf(cq->clientnum, 1, "ris", N_RPG_QMSG, line);
+        // Chat Phase B: system lines ride the typed packet (sender -1);
+        // the client routes them to the System tab exactly as QMSG did.
+        rpg_sendchat(cq, CHAT_MSG_SYSTEM, -1, "", line);
+    }
+
+    // Event bus proof subscriber (Godot item 5): the level-up
+    // broadcast is a handler on EV_LEVEL_UP, registered in
+    // serverinit. Emit sites fall back to the direct broadcast when
+    // no handler ran, so behavior is identical either way.
+    static void rpg_levelup_broadcast(const rpg::events::event &ev, void *)
+    {
+        sendservmsgf("\f2%s \f7reached RPG level \f2%d!", ev.actor, ev.a);
     }
 
     // Shared level-up handling (broadcast + hpmax sync on RPG maps).
     static void rpg_levelupfx(clientinfo *cq, int newlevel)
     {
         if(!cq || newlevel <= 0) return;
-        sendservmsgf("\f2%s \f7reached RPG level \f2%d!", cq->name, newlevel);
+        if(!rpg::events::emit(rpg::events::EV_LEVEL_UP, cq->name, NULL, newlevel))
+            sendservmsgf("\f2%s \f7reached RPG level \f2%d!", cq->name, newlevel);
         if(rpg::mapactive(smapname))
         {
             int maxhp = rpg::stat_maxhp(newlevel, rpg::buffbonus(cq->name, rpg::ATTR_VITALITY) + rpg::gearbonus(cq->name, rpg::ATTR_VITALITY)) + rpg::maxhpbonusvalue(cq->name); // Phase 2: Vitality buff
@@ -4097,7 +5059,11 @@ namespace server
             int st = rpg::queststate(cq->name, qd->qid);
             int have = 0, need = 0;
             rpg::questprogress(cq->name, qd->qid, have, need);
-            sendf(cq->clientnum, 1, "ri5", N_RPG_QUEST, qd->qid, st, have, need);
+            // Pool (Dec 11, protocol 279): server-derived
+            // available/active/completed so client markers/board
+            // never evaluate dialogue conditions themselves.
+            sendf(cq->clientnum, 1, "ri6", N_RPG_QUEST, qd->qid, st, have, need,
+                  rpg::questpoolof(cq->name, qd->qid));
             // MAXSTRLEN, not 160: rpg_questobjtext formats via formatstring(),
             // which assumes a MAXSTRLEN buffer and unconditionally writes the
             // terminator at [MAXSTRLEN-1] (tools.h vformatstring). A 160-byte
@@ -4108,6 +5074,25 @@ namespace server
             rpg_questobjtext(cq->name, qd->qid, objtext, sizeof(objtext));
             sendf(cq->clientnum, 1, "riis", N_RPG_QTEXT, qd->qid, objtext);
         }
+    }
+
+    // Abandon quest (Dec 11): journal Abandon button. Server
+    // validates (active quests only; completed refuse), resets
+    // progress via rpg::questabandon (repeatable cooldown + fetch
+    // roll preserved, so no re-roll farming), reports, re-syncs.
+    static void rpg_questabandon(clientinfo *cq, int qid)
+    {
+        if(!rpg::connected() || !cq) return;
+        if(cq->state.ai.type != ai::AI_TYPE_NONE) return;
+        if(!rpg::mapactive(smapname)) return;
+        const rpg::questdef *qd = rpg::questdefbyid(qid);
+        if(qd && rpg::questabandon(cq->name, qid))
+        {
+            defformatstring(msg)("Quest abandoned: %s", qd->name);
+            rpg_qmsg(cq, msg);
+        }
+        else rpg_qmsg(cq, "That quest cannot be abandoned.");
+        rpg_syncquest(cq);
     }
 
     // Bundle (Oct 28): HUD buff display sync. Clear marker first, then one
@@ -4132,15 +5117,14 @@ namespace server
     }
 
     // --- Battlegrounds (v0.1.40): queue + match flow, server side ---
-    // Queue flow (Ed, Oct 30): Abbott dialogue -> 45s on-screen queue
-    // countdown -> (bots fill in the last ~10s: BOTS SLICE, stub below)
-    // -> changemap to the mode's map -> 10s start countdown (game
-    // paused) -> match (10-min timer or 3 captures) -> 30s scoreboard
-    // intermission -> changemap back to rpg_01 (the client spawns in
-    // front of Abbott by prev-map inference, no new message).
-    // Server-wide changemap moves EVERYONE (fake-it MVP: single player
-    // + bots later); multi-player separation is a later online-play
-    // problem, not this slice.
+    // Queue flow: Abbott dialogue -> queue forms (45s countdown, or
+    // 10s once full) and reserves a pool instance immediately; the
+    // instance loads the mode/map during the countdown -> members are
+    // redirected at queue end -> 10s start countdown on the instance
+    // -> match -> 30s scoreboard -> redirect back to the world.
+    // Concurrent queues (different modes, or overflow past full) each
+    // reserve their own instance; no idle instance = the queue waits
+    // and retries instead of dissolving (load balancing, Dec 13).
     // Queue/match state is declared near the top of this file (before
     // checkpausegame/changemap, which reference it).
 
@@ -4277,8 +5261,8 @@ namespace server
                 // Class weapon in hand (onconnect's starter kit derives
                 // from the bot's model, not its archetype, so it would
                 // leave every bot on the puglin stick): Ranger gets the
-                // wooden bow, Magi the wooden staff, Warrior keeps the
-                // stick. A refused equip is logged (it used to fail
+                // wooden bow, Magi the wooden staff, Warrior the sword
+                // (starter kit). A refused equip is logged (it used to fail
                 // silently, which is how the wrong weapons went unnoticed).
                 if(!strcmp(botarch, "Ranger") && rpg::additem(name, "wooden_bow", 1))
                 {
@@ -4389,6 +5373,23 @@ namespace server
         // last-human match-end path.
         loopv(clients) if(clients[i] && clients[i] != cq && clients[i]->connectionState == CONNECTION_STATE_CONNECTED && clients[i]->state.ai.type == ai::AI_TYPE_NONE && clients[i]->state.state != CS_SPECTATOR) humansleft++;
         bg_pending.erase(cq->name);
+        if(bg_isinstance())
+        {
+            // Battleground instances (Step D): the world server is still
+            // running, so a leaver goes home instead of to the menu.
+            // Pending Embers are forfeited, as before.
+            if(humansleft == 0)
+            {
+                conoutf("bg: '%s' left the battleground (last human, match ends; pending Embers forfeited)", cq->name);
+                bg_redirect_to_world();
+                bg_reset_match();
+                return;
+            }
+            if(bg_world_ip[0] && bg_world_port > 0) sendf(cq->clientnum, 1, "risii", N_BG_REDIRECT, bg_world_ip, bg_world_port, 0);
+            else sendf(cq->clientnum, 1, "ri", N_BG_LEFT);
+            conoutf("bg: '%s' left the battleground (pending Embers forfeited)", cq->name);
+            return;
+        }
         if(humansleft == 0)
         {
             conoutf("bg: '%s' left the battleground (last human, match ends; pending Embers forfeited)", cq->name);
@@ -4445,9 +5446,9 @@ namespace server
     };
     static const bg_pointdef bg_koth_points[] =
     {
-        { "Center",   2048, 2048, 2208,  96, 5000, 0 },
-        { "Wolf Pit", 1632, 1408, 2080, 128, 5000, 0 },
-        { "Raven Pit", 2464, 2688, 2080, 128, 5000, 0 },
+        { "Island",   1024, 1024, 1168,  96, 10000, 0 },
+        { "Farm",      400, 1650, 1160, 128, 10000, 0 },
+        { "Quarry",   1650,  400, 1177, 128, 10000, 0 },
         // Bridges are future points 4/5 (Ed, Nov 6): INACTIVE until
         // usage justifies them. Add entries here to activate.
     };
@@ -4703,6 +5704,60 @@ namespace server
         bg_points_sync();
     }
 
+    // Load balancing (Dec 13, 2026): queue helpers. One queue per
+    // forming group: same-mode joiners share the oldest forming queue
+    // with room; a full queue closes early and overflow forms a new
+    // queue; a different mode always forms its own queue. Each queue
+    // reserves a pool instance on formation (bg_tick drives the Lua
+    // reservation channel) so the instance loads the mode/map during
+    // the countdown.
+    static int bg_queue_capacity() { return bg_bot_teamsize*2; }
+    static bg_queue *bg_find_queue(int clientnum)
+    {
+        loopv(bg_queues) loopvj(bg_queues[i]->members)
+            if(bg_queues[i]->members[j] == clientnum) return bg_queues[i];
+        return NULL;
+    }
+    static void bg_queue_send_overlay(bg_queue *q, clientinfo *ci)
+    {
+        int secs = q->waiting ? 15 : (q->until - totalmillis + 999) / 1000;
+        if(secs < 1) secs = 1;
+        sendf(ci->clientnum, 1, "ri3", N_BG_QUEUE, q->mode, secs);
+    }
+    // Dissolve a queue without a match: hand its reserved instance
+    // back to the pool (Lua POSTs status=idle; the instance disarms).
+    static void bg_queue_dissolve(bg_queue *q, bool notify)
+    {
+        if(q->reserve_id > 0) bg_release_pending.add(q->reserve_id);
+        if(bg_reserve_for == q) bg_reserve_for = NULL; // in-flight answer releases itself in bg_tick
+        loopv(q->members)
+        {
+            clientinfo *ci = getinfo(q->members[i]);
+            if(!ci || ci->connectionState != CONNECTION_STATE_CONNECTED) continue;
+            sendf(ci->clientnum, 1, "ri3", N_BG_QUEUE, 0, 0);
+            if(notify) sendf(ci->clientnum, 1, "ris", N_SERVMSG, "No battleground instance is available right now. Please try again in a moment.");
+        }
+        bg_queues.removeobj(q);
+        delete q;
+    }
+    // Redirect every member to the queue's reserved instance and drop
+    // the queue. Names are checked at redirect time so a reused
+    // clientnum cannot redirect the wrong player (the member list was
+    // pruned to live clients in bg_tick; a name is required).
+    static void bg_queue_redirect(bg_queue *q)
+    {
+        loopv(q->members)
+        {
+            clientinfo *ci = getinfo(q->members[i]);
+            if(!ci || !ci->name[0] || ci->connectionState != CONNECTION_STATE_CONNECTED) continue;
+            sendf(ci->clientnum, 1, "risii", N_BG_REDIRECT, q->reserve_ip.c_str(), q->reserve_port, q->reserve_id);
+            conoutf("bg: redirecting '%s' to instance %d (%s:%d)", ci->name, q->reserve_id, q->reserve_ip.c_str(), q->reserve_port);
+        }
+        if(bg_reserve_for == q) bg_reserve_for = NULL;
+        bg_queues.removeobj(q);
+        delete q;
+    }
+
     static bool bg_queue_join(clientinfo *cq, const char *modestr)
     {
         if(!cq) return false;
@@ -4722,74 +5777,347 @@ namespace server
             sendf(cq->clientnum, 1, "ris", N_SERVMSG, "A battleground is already in progress. Talk to Lady Abbott when it ends.");
             return false;
         }
-        if(bg_queue_active && bg_queue_mode != mode)
+        bg_queue *q = bg_find_queue(cq->clientnum);
+        if(q) { bg_queue_send_overlay(q, cq); return true; } // already queued (any mode)
+        // Oldest forming queue for this mode with room wins; a waiting
+        // queue (countdown over) takes no new members, and a full
+        // queue overflows into a new one on another instance.
+        loopv(bg_queues)
+            if(bg_queues[i]->mode == mode && !bg_queues[i]->waiting &&
+               bg_queues[i]->members.length() < bg_queue_capacity()) { q = bg_queues[i]; break; }
+        if(!q)
         {
-            sendf(cq->clientnum, 1, "ris", N_SERVMSG, "A queue is already forming for another battleground.");
-            return false;
+            q = new bg_queue(mode, totalmillis + 45000);
+            bg_queues.add(q);
+            conoutf("bg: queue formed for mode %d (reserving an instance)", mode);
         }
-        if(!bg_queue_active)
+        q->members.add(cq->clientnum);
+        if(q->members.length() >= bg_queue_capacity() && q->until > totalmillis + 10000)
         {
-            bg_queue_active = true;
-            bg_queue_mode = mode;
-            bg_queue_until = totalmillis + 45000;
-            bg_botfilled = false;
-            bg_queue_members.shrink(0);
+            // Full: no reason to wait out the gather countdown. Close
+            // in 10s (reservation + travel headroom); the next joiner
+            // of this mode forms a new queue on another instance.
+            q->until = totalmillis + 10000;
+            loopv(q->members)
+            {
+                clientinfo *ci = getinfo(q->members[i]);
+                if(ci && ci->connectionState == CONNECTION_STATE_CONNECTED) bg_queue_send_overlay(q, ci);
+            }
+            conoutf("bg: queue for mode %d is full (%d), closing in 10s", mode, q->members.length());
         }
-        loopv(bg_queue_members) if(bg_queue_members[i] == cq->clientnum) return true; // already queued
-        bg_queue_members.add(cq->clientnum);
-        int secs = (bg_queue_until - totalmillis + 999) / 1000;
-        if(secs < 0) secs = 0;
-        sendf(cq->clientnum, 1, "ri3", N_BG_QUEUE, mode, secs);
+        bg_queue_send_overlay(q, cq);
         sendf(cq->clientnum, 1, "ris", N_SERVMSG, "You joined the battleground queue.");
         return true;
     }
+
+    // Test-only hook (Step D, Dec 8): join a named client to the BG queue
+    // from Lua. The live test cannot drive Lady Abbott's dialogue from a
+    // scripted client (rpgrespond requires a hardware event, and addmsg
+    // is not scriptable), so the test-only bgtest module calls this.
+    // Returns 1 if the client was queued, 0 if not found / refused.
+    // NOT a gameplay path: production clients can only join via Abbott.
+    // Server build only (EXPORT does not exist on the client build).
+#ifndef CLIENT
+    EXPORT(int bg_test_queue_join(const char *name, const char *modestr))
+    {
+        loopv(clients)
+        {
+            clientinfo *ci = clients[i];
+            if(ci && ci->connectionState == CONNECTION_STATE_CONNECTED && ci->state.ai.type == ai::AI_TYPE_NONE && !strcmp(ci->name, name))
+                return bg_queue_join(ci, modestr) ? 1 : 0;
+        }
+        return 0;
+    }
+
+    // Test-only hook (Step D, Dec 8): leave the BG match for a named
+    // client from Lua. Lets the live test prove the instance -> world
+    // return redirect (N_BG_REDIRECT) without waiting out a full
+    // 10-minute match. Returns 1 if the client was found and left,
+    // 0 if not found / not in a match. NOT a gameplay path:
+    // production clients leave via the in-game leave button.
+    // Server build only (EXPORT does not exist on the client build).
+    EXPORT(int bg_test_leave(const char *name))
+    {
+        loopv(clients)
+        {
+            clientinfo *ci = clients[i];
+            if(ci && ci->connectionState == CONNECTION_STATE_CONNECTED && ci->state.ai.type == ai::AI_TYPE_NONE && !strcmp(ci->name, name))
+            {
+                if(!bg_match_active) return 0;
+                bg_leave(ci);
+                return 1;
+            }
+        }
+        return 0;
+    }
+#endif
+
+#ifndef CLIENT
+    // Step E (Dec 8): match results for the master. The instance Lua
+    // polls bg_results_json() after a match ends; when it is non-empty
+    // it POSTs the result to the master and calls bg_results_clear().
+    // The world Lua polls the master for pending results and banks
+    // each player's Embers with bg_bank_embers(). Server build only.
+    static std::string bg_results_jsonbuf;
+    static void bg_json_escape(std::string &out, const char *s)
+    {
+        for(const char *p = s; *p; p++)
+        {
+            if(*p == '"' || *p == '\\') { out += '\\'; out += *p; }
+            else if((unsigned char)*p < 0x20) { defformatstring(esc)("\\u%04x", (unsigned char)*p); out += esc; }
+            else out += *p;
+        }
+    }
+
+    EXPORT(const char *bg_results_json())
+    {
+        if(!bg_match_results_ready) return "";
+        const char *bgtype = gamemode == BG_MODE_CTF ? "ctf"
+                           : gamemode == BG_MODE_KOTH ? "koth"
+                           : gamemode == BG_MODE_TFF ? "tff" : "";
+        bg_results_jsonbuf.clear();
+        defformatstring(head)("{\"winner\":%d,\"score1\":%d,\"score2\":%d,\"ended_at\":%d,\"map\":\"%s\",\"bg_type\":\"%s\",\"players\":[",
+            bg_match_winner, bg_match_score1, bg_match_score2, bg_match_ended_at, smapname, bgtype);
+        bg_results_jsonbuf += head;
+        loopv(bg_match_results)
+        {
+            bg_result_player &rp = bg_match_results[i];
+            if(i) bg_results_jsonbuf += ',';
+            std::string escname;
+            bg_json_escape(escname, rp.name);
+            defformatstring(pj)("{\"name\":\"%s\",\"team\":%d,\"embers\":%d,\"won\":%s}",
+                escname.c_str(), rp.team, rp.embers, rp.won ? "true" : "false");
+            bg_results_jsonbuf += pj;
+        }
+        bg_results_jsonbuf += "]}";
+        return bg_results_jsonbuf.c_str();
+    }
+
+    EXPORT(void bg_results_clear())
+    {
+        bg_match_results.shrink(0);
+        bg_match_winner = 0;
+        bg_match_score1 = 0;
+        bg_match_score2 = 0;
+        bg_match_ended_at = 0;
+        bg_match_results_ready = false;
+    }
+
+    // Step E (Dec 8): world-side Embers banking for a match result.
+    // Banks `amount` Embers into the WORLD's authoritative rpg.db
+    // (rpg::addembers) and, when the player is currently connected,
+    // sends the new total (N_RPG_EMBERS) plus a System-tab line.
+    // Returns the new total, or -1 when the character row is missing.
+    // Only the world may call this: an instance must report to the
+    // master instead of banking locally.
+    EXPORT(int bg_bank_embers(const char *name, int amount))
+    {
+        if(!name || !name[0] || amount < 0) return -1;
+        if(bg_isinstance()) return -1;
+        int newtotal = rpg::addembers(name, amount);
+        if(newtotal < 0) return -1;
+        loopv(clients)
+        {
+            clientinfo *ci = clients[i];
+            if(ci && ci->state.ai.type == ai::AI_TYPE_NONE && !strcmp(ci->name, name))
+            {
+                sendf(ci->clientnum, 1, "ri2", N_RPG_EMBERS, newtotal);
+                defformatstring(bankmsg)("+%d Embers banked.", amount);
+                rpg_qmsg(ci, bankmsg);
+                break;
+            }
+        }
+        conoutf("rpg: battleground result bank: +%d Embers to '%s' (total %d)", amount, name, newtotal);
+        return newtotal;
+    }
+#endif
 
     // Leave the queue (N_BG_CANCEL, v0.1.41). Removes the member and
     // acks with N_BG_QUEUE 0,0 so the client clears its overlay; the
     // ack is sent even if the client was not in the list, so a
     // client/server disagreement still clears. If the queue empties,
-    // dissolve immediately (same two lines as bg_tick's empty path)
-    // so bots never linger. If the queue is already gone (cancel raced
-    // the changemap tick), ignore: the client is in the match, and
+    // dissolve immediately and release its reserved instance. If the
+    // queue is already gone (cancel raced the redirect), ignore: the
+    // client is in the match, and
     // leaving a match is separate work. Queue join changes no RPG
     // state (no teleport, no flag), so cancel needs no
     // position/inventory restore.
     static void bg_queue_cancel(clientinfo *cq)
     {
-        if(!cq || !bg_queue_active) return;
-        loopvrev(bg_queue_members) if(bg_queue_members[i] == cq->clientnum) bg_queue_members.remove(i);
+        if(!cq) return;
+        bg_queue *q = bg_find_queue(cq->clientnum);
+        if(!q) return;
+        loopvrev(q->members) if(q->members[i] == cq->clientnum) q->members.remove(i);
         sendf(cq->clientnum, 1, "ri3", N_BG_QUEUE, 0, 0);
-        if(bg_queue_members.empty())
-        {
-            bg_queue_active = false;
-            bg_deletebots();
-        }
+        if(q->members.empty()) bg_queue_dissolve(q, false);
     }
 
     static void bg_tick()
     {
-        if(bg_queue_active)
+        // Load balancing (Dec 13, 2026): drive every queue. Prune dead
+        // members, dissolve empty queues (releasing their instance),
+        // close queues at countdown end, redirect queues that hold a
+        // reservation, and keep retrying reservations for the rest.
+        loopvrev(bg_queues)
         {
-            loopvrev(bg_queue_members) if(!bg_clientlive(bg_queue_members[i])) bg_queue_members.remove(i);
-            if(bg_queue_members.empty())
+            bg_queue *q = bg_queues[i];
+            for(int j = q->members.length()-1; j >= 0; j--) if(!bg_clientlive(q->members[j])) q->members.remove(j);
+            if(q->members.empty()) { bg_queue_dissolve(q, false); continue; }
+            if(!q->waiting && totalmillis >= q->until)
             {
-                bg_queue_active = false;
-                bg_deletebots(); // queue dissolved: no match, so no bots (fill runs after the BG map loads now, so this is normally a no-op)
+                q->waiting = true;
+                q->wait_until = totalmillis + 300000; // wait up to 5 min for an instance to free up
+                q->overlay_refresh = 0;
+                conoutf("bg: queue for mode %d closed with %d member(s)%s", q->mode,
+                        q->members.length(), q->reserve_id > 0 ? ", instance reserved" : ", waiting for an instance");
+            }
+            if(q->waiting && q->reserve_id > 0) { bg_queue_redirect(q); continue; }
+            if(q->waiting && totalmillis >= q->wait_until)
+            {
+                conoutf("bg: queue for mode %d dissolved, no instance freed up in 5 minutes", q->mode);
+                bg_queue_dissolve(q, true);
+                continue;
+            }
+            if(q->waiting && totalmillis >= q->overlay_refresh)
+            {
+                q->overlay_refresh = totalmillis + 10000;
+                loopvj(q->members)
+                {
+                    clientinfo *ci = getinfo(q->members[j]);
+                    if(!ci || ci->connectionState != CONNECTION_STATE_CONNECTED) continue;
+                    bg_queue_send_overlay(q, ci);
+                    if(!q->wait_notified)
+                        sendf(ci->clientnum, 1, "ris", N_SERVMSG, "All battleground instances are busy. Waiting for one to free up...");
+                }
+                q->wait_notified = true;
+            }
+        }
+        // Reservation channel: one request in flight. Answer first,
+        // then raise the next queue that needs an instance (waiting
+        // queues before forming ones, oldest first within each).
+        if(bg_reserve_state)
+        {
+            if(bg_reserve_go)
+            {
+                if(bg_reserve_for && bg_queues.find(bg_reserve_for) >= 0 && bg_reserve_for->reserve_id == 0)
+                {
+                    bg_reserve_for->reserve_id = bg_reserve_id;
+                    bg_reserve_for->reserve_ip = bg_reserve_ip;
+                    bg_reserve_for->reserve_port = bg_reserve_port;
+                    conoutf("bg: queue mode %d reserved instance %d (%s:%d)", bg_reserve_for->mode,
+                            bg_reserve_id, (const char *)bg_reserve_ip, bg_reserve_port);
+                    if(bg_reserve_for->waiting) bg_queue_redirect(bg_reserve_for);
+                }
+                else if(bg_reserve_id > 0) bg_release_pending.add(bg_reserve_id); // queue dissolved meanwhile
+                bg_reserve_for = NULL;
+                bg_reserve_state = 0;
+                bg_reserve_go = 0;
+            }
+            else if(bg_reserve_failed || totalmillis >= bg_reserve_until)
+            {
+                if(bg_reserve_for && bg_queues.find(bg_reserve_for) >= 0)
+                    bg_reserve_for->reserve_retry = totalmillis + 10000; // an instance may free up; keep trying
+                bg_reserve_for = NULL;
+                bg_reserve_state = 0;
+                bg_reserve_failed = 0;
+            }
+        }
+        if(!bg_reserve_state)
+        {
+            bg_queue *next = NULL;
+            loopv(bg_queues)
+            {
+                bg_queue *q = bg_queues[i];
+                if(q->reserve_id > 0 || totalmillis < q->reserve_retry) continue;
+                if(!next || (q->waiting && !next->waiting)) next = q;
+            }
+            if(next)
+            {
+                bg_reserve_for = next;
+                bg_reserve_state = next->mode;
+                bg_reserve_until = totalmillis + 15000;
+            }
+        }
+        // Release channel: hand dissolved queues' instances back, one
+        // at a time; Lua clears bg_release_id after the POST. A 15s
+        // silence drops the release (the instance's arm expiry is the
+        // backstop that returns it to idle).
+        if(bg_release_id)
+        {
+            if(totalmillis >= bg_release_until) bg_release_id = 0;
+        }
+        else if(!bg_release_pending.empty())
+        {
+            bg_release_id = bg_release_pending[0];
+            bg_release_pending.remove(0);
+            bg_release_until = totalmillis + 15000;
+        }
+        // Battleground instances (Step D): instance match start. The
+        // instance arms when its Lua module sees the master list it as
+        // queueing. Once armed, the match starts when the redirected
+        // players arrive: the first human connect starts a 15s grace
+        // window (late joiners trickle in), then the match starts with
+        // whoever is here and bots fill the rest. The changemap reuses
+        // the whole existing load-completion path (bot fill, 10s
+        // countdown, N_BG_START); the only new piece is setting
+        // bg_match_starting before it. No humans within 240s of arming
+        // = an expired assignment (the reservation is made when the
+        // queue forms, so the arm must outlive the 45s countdown plus
+        // redirect travel; a dissolved queue releases explicitly).
+        if(bg_isinstance() && bg_redirect_armed)
+        {
+            if(!bg_redirect_arm_time) { bg_redirect_arm_time = totalmillis; bg_assign_loaded = false; }
+            int humans = 0;
+            loopv(clients) if(clients[i] && clients[i]->connectionState == CONNECTION_STATE_CONNECTED && clients[i]->state.ai.type == ai::AI_TYPE_NONE && clients[i]->state.state != CS_SPECTATOR) humans++;
+            // Load balancing: preload the assigned mode/map while the
+            // queue countdown runs, so a retyped pool instance is on
+            // the right battleground before anyone is redirected.
+            // Only with nobody connected: arriving players must not be
+            // bounced through a reload (the match-start changemap
+            // below loads the assigned map for them anyway).
+            if(!bg_assign_loaded && humans <= 0 && bg_isbgmode(bg_assign_mode) && bg_assign_map[0] &&
+               (bg_assign_mode != gamemode || strcmp(bg_assign_map, smapname)))
+            {
+                bg_assign_loaded = true;
+                conoutf("bg: loading assigned battleground %s mode %d", (const char *)bg_assign_map, bg_assign_mode);
+                changemap(bg_assign_map, bg_assign_mode);
+            }
+            if(humans <= 0)
+            {
+                if(totalmillis >= bg_redirect_arm_time + 240000)
+                {
+                    bg_redirect_armed = 0;
+                    bg_redirect_arm_time = 0;
+                    bg_assign_mode = 0;
+                    DELETEA(bg_assign_map); bg_assign_map = newstring("");
+                    conoutf("bg: redirect assignment expired, no players arrived");
+                }
             }
             else
             {
-                if(totalmillis >= bg_queue_until)
+                if(!bg_redirect_first_seen) bg_redirect_first_seen = totalmillis;
+                if(totalmillis >= bg_redirect_first_seen + 15000)
                 {
-                    bg_queue_active = false;
+                    bg_redirect_armed = 0;
+                    bg_redirect_arm_time = 0;
+                    bg_redirect_first_seen = 0;
                     bg_match_starting = true;
-                    bg_botfilled = false; // fresh fill guard for this match; the fill now runs after the BG map loads, not in the queue
-                    // Queue mode picks the map: CTF Twin Keeps, KOTH
-                    // Riverbend, TFF Crater Battlefield.
-                    if(bg_queue_mode == BG_MODE_KOTH) changemap("koth_riverbend_b1", BG_MODE_KOTH);
-                    else if(bg_queue_mode == BG_MODE_TFF) changemap("tff_craterbattlefield_b1", BG_MODE_TFF);
-                    else changemap("ctf_twinkeeps_b1", BG_MODE_CTF);
+                    bg_botfilled = false; // fresh fill for this match (runs at load completion)
+                    conoutf("bg: starting match on instance (%d players arrived)", humans);
+                    if(bg_isbgmode(bg_assign_mode) && bg_assign_map[0]) changemap(bg_assign_map, bg_assign_mode);
+                    else changemap(smapname, gamemode);
+                    bg_assign_mode = 0;
+                    DELETEA(bg_assign_map); bg_assign_map = newstring("");
                 }
             }
+        }
+        else if(bg_isinstance())
+        {
+            // Disarmed from outside (queue dissolved -> Lua released
+            // the instance): forget the arm clock so the next
+            // assignment starts a fresh expiry window.
+            bg_redirect_arm_time = 0;
+            bg_redirect_first_seen = 0;
         }
         if(bg_start_active && totalmillis >= bg_start_until)
         {
@@ -4838,7 +6166,13 @@ namespace server
     // Send one dialogue node to the client (filters responses by condition).
     static void rpg_senddialog(clientinfo *cq, const rpg::dlggraph *g, int nodeidx, int npcid)
     {
-        if(!cq || !g || nodeidx < 0 || nodeidx >= g->nnodes) return;
+        // Dec 15 board crash: this function segfaulted on the second
+        // board talk with two players online. Every count/string it
+        // walks is now bounds-checked before use, and a talker whose
+        // character has not finished loading (empty name) is refused
+        // instead of running condition/DB lookups for nobody.
+        if(!cq || !g || !cq->name[0]) return;
+        if(g->nnodes < 0 || g->nnodes > 48 || nodeidx < 0 || nodeidx >= g->nnodes) return;
         rpg_talksinit();
         rpg_talksession *t = rpg_findtalk(cq->clientnum);
         if(!t)
@@ -4848,27 +6182,40 @@ namespace server
             t->clientnum = cq->clientnum;
         }
         const rpg::dlgnode &nd = g->nodes[nodeidx];
+        if(nd.nsay < 0 || nd.nsay > 6 || nd.nresp < 0 || nd.nresp > 4)
+        {
+            diaglog("rpg: dlgdiag: senddialog REFUSED bad counts graph '%s' node %d nsay %d nresp %d",
+                    g->name, nodeidx, nd.nsay, nd.nresp);
+            t->clientnum = -1;
+            return;
+        }
         t->npcid = npcid;
         t->nodeidx = nodeidx;
         t->nsentresp = 0;
-        // DIAGNOSTIC ONLY (v0.1.128, Maren crash): log the node being sent.
-        diaglog("rpg: dlgdiag: senddialog graph '%s' node %d '%s' npcid %d", g->name, nodeidx, nd.id, npcid);
+        // Bounded copies: never trust a fixed array to be terminated.
+        char graphname[64], nodeid[64];
+        copystring(graphname, g->name, sizeof(graphname));
+        copystring(nodeid, nd.id, sizeof(nodeid));
+        diaglog("rpg: dlgdiag: senddialog graph '%s' node %d '%s' npcid %d player '%s'",
+                graphname, nodeidx, nodeid, npcid, cq->name);
         // join say lines with $var substitution
         char text[1024]; text[0] = '\0';
         loopi(nd.nsay)
         {
-            char sub[512];
-            rpg::questtextsubst(cq->name, nd.quest, nd.say[i], sub, sizeof(sub));
-            if(i > 0) concatstring(text, "\n");
-            concatstring(text, sub);
+            char say[256], sub[512];
+            copystring(say, nd.say[i], sizeof(say));
+            rpg::questtextsubst(cq->name, nd.quest, say, sub, sizeof(sub));
+            if(i > 0) concatstring(text, "\n", sizeof(text));
+            concatstring(text, sub, sizeof(text));
         }
-        diaglog("rpg: dlgdiag: senddialog node '%s' text '%s'", nd.id, text);
+        diaglog("rpg: dlgdiag: senddialog node '%s' text '%s'", nodeid, text);
         // response buttons: only those whose conditions all hold
         char r0[160] = "", r1[160] = "", r2[160] = "", r3[160] = "";
         char *rs[4] = { r0, r1, r2, r3 };
         loopi(nd.nresp)
         {
             const rpg::dlgresponse &r = nd.resp[i];
+            if(r.ncond < 0 || r.ncond > 2) continue;
             bool ok = true;
             loopj(r.ncond) if(!rpg::dlgcondmet(cq->name, r.cond[j])) { ok = false; break; }
             if(!ok) continue;
@@ -4878,8 +6225,10 @@ namespace server
             t->nsentresp++;
         }
         const rpg::npcdef *npc = rpg::npcat(npcid);
+        char npcname[64]; npcname[0] = '\0';
+        if(npc) copystring(npcname, npc->name, sizeof(npcname));
         sendf(cq->clientnum, 1, "riississss", N_RPG_DIALOG, nodeidx,
-              npc ? npc->name : "", text, t->nsentresp, r0, r1, r2, r3);
+              npcname, text, t->nsentresp, r0, r1, r2, r3);
     }
 
     // Execute one dialogue action server-side. xp_granted accumulates givexp
@@ -4912,6 +6261,7 @@ namespace server
                 defformatstring(done)("Quest complete: %s", qd->name);
                 if(xp_granted > 0) formatstring(done)("Quest complete: %s (+%d XP)", qd->name, xp_granted);
                 rpg_qmsg(cq, done);
+                rpg::events::emit(rpg::events::EV_QUEST_COMPLETED, name, qd->name, a.qid, xp_granted);
                 return true;
             }
             case rpg::ACT_GIVEITEM:
@@ -5006,7 +6356,7 @@ namespace server
     // alive and in range, and response conditions are re-checked.
     void rpg_respond(clientinfo *cq, int idx)
     {
-        if(!rpg::connected() || !cq) return;
+        if(!rpg::connected() || !cq || !cq->name[0]) return;
         if(cq->state.ai.type != ai::AI_TYPE_NONE) return;
         if(!rpg::mapactive(smapname)) return;
         rpg_talksession *t = rpg_findtalk(cq->clientnum);
@@ -5015,7 +6365,10 @@ namespace server
         const rpg::npcdef *nd = rpg::npcat(t->npcid);
         // v0.1.25: horizontal distance, same 16u range as rpg_talk, so a
         // dialogue started in range cannot close on the first response.
-        if(!nd || vec(cq->state.o.x, cq->state.o.y, 0.0f).dist(vec(nd->x, nd->y, 0.0f)) > 16.0f)
+        // Patrol NPCs (Dec 16) range-check against their live position.
+        float npx = 0, npy = 0, npz = 0, npyaw = 0; bool npmoving = false;
+        if(nd) rpg::npcpos(t->npcid, npx, npy, npz, npyaw, npmoving);
+        if(!nd || vec(cq->state.o.x, cq->state.o.y, 0.0f).dist(vec(npx, npy, 0.0f)) > 16.0f)
         {
             rpg_qmsg(cq, "Too far away to talk.");
             rpg_closetalk(cq);
@@ -5026,9 +6379,11 @@ namespace server
         if(idx < 0) { rpg_closetalk(cq); return; } // v0.1.8: client X button
         if(idx >= t->nsentresp) return; // forged index
         const rpg::dlgnode &node = g->nodes[t->nodeidx];
+        if(node.nresp < 0 || node.nresp > 4) { rpg_closetalk(cq); return; }
         int respidx = t->sentresp[idx];
         if(respidx < 0 || respidx >= node.nresp) return;
         const rpg::dlgresponse &r = node.resp[respidx];
+        if(r.ncond < 0 || r.ncond > 2 || r.nact < 0 || r.nact > 6) { rpg_closetalk(cq); return; }
         // DIAGNOSTIC ONLY (v0.1.128, Maren crash): bracket the whole response
         // path so the last line before a crash names the step that died.
         diaglog("rpg: dlgdiag: respond player '%s' npc '%s' node '%s' resp %d '%s' nact %d goto '%s' close %d",
@@ -5111,7 +6466,9 @@ namespace server
             {
                 const rpg::npcdef *cand = rpg::npcat(i);
                 if(!cand) continue;
-                float d = vec(cq->state.o.x, cq->state.o.y, 0.0f).dist(vec(cand->x, cand->y, 0.0f));
+                float cx = 0, cy = 0, cz = 0, cyaw = 0; bool cmoving = false;
+                rpg::npcpos(i, cx, cy, cz, cyaw, cmoving); // patrol live pos (Dec 16)
+                float d = vec(cq->state.o.x, cq->state.o.y, 0.0f).dist(vec(cx, cy, 0.0f));
                 if(d <= best) { best = d; npcidx = i; }
             }
             if(npcidx < 0) { rpg_qmsg(cq, "No one nearby to talk to."); return; }
@@ -5123,8 +6480,10 @@ namespace server
         if(!nd || !nd->dialogue[0]) { rpg_qmsg(cq, "They have nothing to say."); return; }
         // v0.1.27 (item 1): trace the resolved NPC so the console shows
         // exactly which entry talk reached and how it routes.
-        conoutf("rpg: talk: npc %d id '%s' dialogue '%s' type '%s' at %.0f %.0f", npcidx, nd->id, nd->dialogue, nd->type, nd->x, nd->y);
-        if(vec(cq->state.o.x, cq->state.o.y, 0.0f).dist(vec(nd->x, nd->y, 0.0f)) > 16.0f)
+        float npx = 0, npy = 0, npz = 0, npyaw = 0; bool npmoving = false;
+        rpg::npcpos(npcidx, npx, npy, npz, npyaw, npmoving); // patrol live pos (Dec 16)
+        conoutf("rpg: talk: npc %d id '%s' dialogue '%s' type '%s' at %.0f %.0f", npcidx, nd->id, nd->dialogue, nd->type, npx, npy);
+        if(vec(cq->state.o.x, cq->state.o.y, 0.0f).dist(vec(npx, npy, 0.0f)) > 16.0f)
         {
             rpg_qmsg(cq, "Too far away to talk.");
             return;
@@ -5184,6 +6543,139 @@ namespace server
         rpg_senddialog(cq, g, entry, npcidx);
     }
 
+
+    // --- NPC patrol (Dec 16, Ed): town knight walks the town/castle
+    // roads, stops to talk for quests, resumes when the chat closes.
+    // Server-authoritative: state per NPC index, position replicated
+    // ~5x/sec via N_RPG_NPCPOS (protocol 285). Waypoints/speed/pause
+    // are data (ss_npc_patrol* in npcs_<map>.cfg). While any talk
+    // session with the NPC is open he stands still and faces the
+    // talker; the session closing (response close, X, walk-away,
+    // disconnect) is what resumes the loop - no extra signal needed.
+    struct rpg_patrolstate
+    {
+        bool init;
+        float x, y, z, yaw;
+        int target;      // patrol point index being walked to
+        int pauseuntil;  // totalmillis when the waypoint pause ends
+        bool moving;
+        // Navmesh (Dec 17): Detour sub-waypoints to the current patrol
+        // point; empty = walk the authored point directly (fallback).
+        float navpoints[64][3]; int navcount = 0, navidx = 0, navtarget = -1;
+    };
+    static rpg_patrolstate rpg_patrols[rpg::MAXNPCS];
+    static int rpg_patrol_lasttick = 0;
+    static int rpg_patrol_lastsend = 0;
+    static void rpg_patrolreset()
+    {
+        loopi(rpg::MAXNPCS) rpg_patrols[i].init = false;
+        rpg_patrol_lasttick = 0;
+        rpg_patrol_lastsend = 0;
+    }
+    static void rpg_patroltick()
+    {
+        if(!rpg::mapactive(smapname) || rpg::bgmap(smapname)) return;
+        int now = totalmillis;
+        float dt = rpg_patrol_lasttick ? (now - rpg_patrol_lasttick) / 1000.0f : 0.0f;
+        rpg_patrol_lasttick = now;
+        if(dt < 0) dt = 0; else if(dt > 0.25f) dt = 0.25f; // hitch clamp
+        bool sendnow = now - rpg_patrol_lastsend >= 200;
+        if(sendnow) rpg_patrol_lastsend = now;
+        loopi(rpg::npccount())
+        {
+            const rpg::npcdef *nd = rpg::npcat(i);
+            if(!nd || nd->npatrol < 2) continue;
+            rpg_patrolstate &ps = rpg_patrols[i];
+            if(!ps.init)
+            {
+                ps.init = true;
+                ps.x = nd->patrol[0][0]; ps.y = nd->patrol[0][1]; ps.z = nd->patrol[0][2];
+                ps.yaw = nd->yaw; ps.target = 1 % nd->npatrol;
+                ps.pauseuntil = now + 2000; ps.moving = false; ps.navcount = 0; ps.navidx = 0; ps.navtarget = -1;
+                conoutf("rpg: patrol: '%s' starts loop of %d points at %.0f %.0f", nd->id, nd->npatrol, ps.x, ps.y);
+            }
+            // Talk hold: any open session with this NPC stops him and
+            // turns him to the talker (nearest session wins).
+            clientinfo *talker = NULL;
+            rpg_talksinit();
+            loopj(MAXTALKSESSIONS)
+            {
+                if(rpg_talks[j].clientnum < 0 || rpg_talks[j].npcid != i) continue;
+                loopvk(clients) if(clients[k]->clientnum == rpg_talks[j].clientnum) { talker = clients[k]; break; }
+                if(talker) break;
+            }
+            if(talker)
+            {
+                ps.moving = false;
+                // NPC live yaw is render-space for mdlyaw 90 models
+                // (render yaw = entity yaw - mdlyaw), so the heading
+                // toward the talker needs the -90 correction or he
+                // faces sideways (Edmund, Dec 18 2026).
+                ps.yaw = -atan2(talker->state.o.x - ps.x, talker->state.o.y - ps.y) / RAD - 90.0f;
+                ps.pauseuntil = now + 1000; // brief stand after chat closes
+            }
+            else if(now < ps.pauseuntil)
+            {
+                ps.moving = false;
+            }
+            else if(dt > 0)
+            {
+                // Navmesh route to this patrol point (recomputed when the
+                // target changes; authored points are feet z). Fallback:
+                // direct walk, exactly as before.
+                if(ps.navtarget != ps.target)
+                {
+                    ps.navtarget = ps.target; ps.navcount = 0; ps.navidx = 0;
+                    if(rpg::navload(smapname))
+                        ps.navcount = rpg::navpath(ps.x, ps.y, ps.z,
+                            nd->patrol[ps.target][0], nd->patrol[ps.target][1], nd->patrol[ps.target][2],
+                            ps.navpoints, 64, false);
+                    while(ps.navidx < ps.navcount &&
+                          sqrtf((ps.x-ps.navpoints[ps.navidx][0])*(ps.x-ps.navpoints[ps.navidx][0]) +
+                                (ps.y-ps.navpoints[ps.navidx][1])*(ps.y-ps.navpoints[ps.navidx][1])) < 6.0f)
+                        ps.navidx++;
+                }
+                bool navfinal = ps.navidx >= ps.navcount - 1;
+                float tx = ps.navidx < ps.navcount ? ps.navpoints[ps.navidx][0] : nd->patrol[ps.target][0];
+                float ty = ps.navidx < ps.navcount ? ps.navpoints[ps.navidx][1] : nd->patrol[ps.target][1];
+                float tz = ps.navidx < ps.navcount ? ps.navpoints[ps.navidx][2] : nd->patrol[ps.target][2];
+                float dx = tx - ps.x, dy = ty - ps.y, dz = tz - ps.z;
+                float dist = sqrtf(dx*dx + dy*dy);
+                float speed = nd->patrolspeed > 0 ? nd->patrolspeed : 32.0f;
+                float step = speed * dt;
+                if(dist <= max(step, 1.0f) && !navfinal)
+                {
+                    ps.x = tx; ps.y = ty; ps.z = tz; ps.navidx++; ps.moving = true;
+                }
+                else if(dist <= max(step, 1.0f))
+                {
+                    ps.x = tx; ps.y = ty; ps.z = tz; ps.moving = false; ps.navtarget = -1;
+                    // Per-point pause (Dec 17): dense navmesh points carry
+                    // pause 0 so he walks through them; main stops carry
+                    // the stand time. <0 = the ss_npc_patrolpause default.
+                    float ppause = nd->patrolpauses[ps.target];
+                    if(ppause < 0) ppause = nd->patrolpause > 0 ? nd->patrolpause : 0.0f;
+                    ps.target = (ps.target + 1) % nd->npatrol;
+                    ps.pauseuntil = now + int(ppause * 1000.0f);
+                }
+                else
+                {
+                    ps.x += dx / dist * step;
+                    ps.y += dy / dist * step;
+                    ps.z += dz * (step / dist);
+                    // Render-space live yaw, mdlyaw 90: -90 (see talk hold).
+                    ps.yaw = -atan2(dx, dy) / RAD - 90.0f;
+                    ps.moving = true;
+                }
+            }
+            rpg::npcsetlive(i, ps.x, ps.y, ps.z, ps.yaw, ps.moving, true);
+            if(sendnow)
+                sendf(-1, 1, "ri7", N_RPG_NPCPOS, i,
+                      int(ps.x * DMF), int(ps.y * DMF), int(ps.z * DMF),
+                      int(ps.yaw * DMF), ps.moving ? 1 : 0);
+        }
+    }
+
     // --- RPG: Party + safety v1 (Oct 19, additive) ---
     // Server-managed parties for RPG play. Parties are session state (not
     // persisted); mute/block lists persist in rpg.db via rpg::ismuted etc.
@@ -5227,6 +6719,31 @@ namespace server
         }
         return NULL;
     }
+    // Dec 15 name resolver (friend/clan): typed names match real
+    // characters case-insensitively, online first then the DB, and
+    // callers store/use the canonical spelling. Ed typed Mario's
+    // name with different case: friend-add created a dead "never"
+    // row and clan invite found nobody, while Who-tab (exact name)
+    // worked.
+    static clientinfo *rpg_findclient_ci(const char *name)
+    {
+        if(!name || !name[0]) return NULL;
+        loopv(clients)
+        {
+            clientinfo *t = clients[i];
+            if(t->state.ai.type != ai::AI_TYPE_NONE) continue;
+            if(!strcasecmp(t->name, name)) return t;
+        }
+        return NULL;
+    }
+    static bool rpg_resolvename(const char *typed, char *out, int outlen)
+    {
+        if(out && outlen > 0) out[0] = '\0';
+        if(!typed || !typed[0]) return false;
+        clientinfo *t = rpg_findclient_ci(typed);
+        if(t) { copystring(out, t->name, outlen); return out[0] != '\0'; }
+        return rpg::resolvecharname(typed, out, outlen);
+    }
     static void rpg_party_say(rpg_party *p, const char *line, clientinfo *except = NULL)
     {
         if(!p || !line) return;
@@ -5235,6 +6752,67 @@ namespace server
             clientinfo *m = rpg_findclient(p->members[i]);
             if(m && m != except) rpg_qmsg(m, line);
         }
+    }
+    // Party frames sync (Dec 16, Ed): push the roster the left-side
+    // HUD frames draw. One payload per recipient: header line, then
+    // a line per member with live hp/mana. A pending invitee with no
+    // party gets the invite header so the client can prompt.
+    static void rpg_party_sync(clientinfo *cq)
+    {
+        if(!cq) return;
+        rpg_party *p = rpg_findparty(cq->name);
+        if(!p)
+        {
+            loopv(rpg_parties)
+            {
+                rpg_party &ip = rpg_parties[i];
+                if(rpg_pslot_find(ip.invites, ip.ninvites, cq->name) >= 0)
+                {
+                    defformatstring(payload)("invite\x1f%s", ip.leader);
+                    sendf(cq->clientnum, 1, "ris", N_RPG_PARTY, payload);
+                    return;
+                }
+            }
+            sendf(cq->clientnum, 1, "ris", N_RPG_PARTY, "");
+            return;
+        }
+        string payload;
+        formatstring(payload)("party\x1f%d\x1f%s", p->id, p->leader);
+        loopi(p->nmembers)
+        {
+            clientinfo *m = rpg_findclient(p->members[i]);
+            int hp = 0, maxhp = 0, mana = 0, maxmana = 0, level = 1, xp = 0;
+            if(m) { hp = max(m->state.health, 0); maxhp = max(m->state.maxhealth, 0); }
+            rpg::getmana(p->members[i], mana, maxmana);
+            rpg::getstats(p->members[i], level, xp);
+            string modeldir; modeldir[0] = '\0';
+            rpg::charmodel(p->members[i], modeldir, sizeof(modeldir));
+            defformatstring(line)("\n%s\x1f%d\x1f%d\x1f%d\x1f%d\x1f%d\x1f%d\x1f%s\x1f%d",
+                p->members[i], !strcmp(p->members[i], p->leader) ? 1 : 0,
+                hp, maxhp, mana, maxmana, level, modeldir, m ? 1 : 0);
+            concatstring(payload, line, sizeof(payload));
+        }
+        sendf(cq->clientnum, 1, "ris", N_RPG_PARTY, payload);
+    }
+    static void rpg_party_syncall(rpg_party *p)
+    {
+        if(!p) return;
+        // copy names first: a sync cannot mutate the party, but keep
+        // the loop honest if that ever changes
+        string names[RPG_PARTY_MAX]; int n = p->nmembers;
+        loopi(n) copystring(names[i], p->members[i]);
+        loopi(n) { clientinfo *m = rpg_findclient(names[i]); if(m) rpg_party_sync(m); }
+    }
+    // Solo party with nobody invited is dead weight (declined invite):
+    // drop it and clear the leader's frames.
+    static void rpg_party_prune(rpg_party *p)
+    {
+        if(!p || p->nmembers > 1 || p->ninvites > 0) return;
+        string leader; copystring(leader, p->leader);
+        int pid = p->id;
+        loopv(rpg_parties) if(rpg_parties[i].id == pid) { rpg_parties.remove(i); break; }
+        clientinfo *l = rpg_findclient(leader);
+        if(l) rpg_party_sync(l);
     }
     static void rpg_party_roster(clientinfo *cq)
     {
@@ -5256,8 +6834,11 @@ namespace server
         if(!p) return;
         defformatstring(msg)("Party #%d disbanded (%s).", p->id, reason ? reason : "leader left");
         rpg_party_say(p, msg);
+        string names[RPG_PARTY_MAX]; int n = p->nmembers;
+        loopi(n) copystring(names[i], p->members[i]);
         int pid = p->id;
         loopv(rpg_parties) if(rpg_parties[i].id == pid) { rpg_parties.remove(i); break; }
+        loopi(n) { clientinfo *m = rpg_findclient(names[i]); if(m) rpg_party_sync(m); }
     }
     // Chat command dispatcher. Returns true when the line was a command.
     static bool rpg_chatcmd(clientinfo *cq, const char *text)
@@ -5268,11 +6849,21 @@ namespace server
         const char *sp = strchr(text, ' ');
         if(sp) { copystring(cmd, text, min(int(sp - text) + 1, (int)sizeof(cmd))); copystring(args, sp + 1); }
         else { copystring(cmd, text); args[0] = '\0'; }
+        // Dec 11 chat overhaul: trim leading spaces once. CubeScript concat
+        // in the social window sent "/friendremove  Name" (two spaces) and
+        // args arrived as " Name": exact-match DELETEs missed and friend
+        // adds stored a poisoned leading-space row. MaNGOS normalizes the
+        // target name server-side (normalizePlayerName); we trim here so
+        // every command benefits, whatever client sent it.
+        { const char *a = args; while(*a == ' ') a++; if(a != args) memmove(args, a, strlen(a) + 1); }
+        // Dec 15: trailing spaces too (typed names in the social
+        // window); name commands below resolve case-insensitively.
+        { int n = strlen(args); while(n > 0 && (args[n-1] == ' ' || args[n-1] == '\t')) args[--n] = '\0'; }
         // ---- /phelp ----
         if(!strcmp(cmd, "/phelp"))
         {
             rpg_qmsg(cq, "Chat: /w <name> <msg> (whisper) /r <msg> (reply) /g <msg> (clan) /world|/clan|/system <msg>");
-            rpg_qmsg(cq, "Party: /pinvite <name> /paccept /pdecline /pleave /proster");
+            rpg_qmsg(cq, "Party: /pinvite <name> /paccept /pdecline /pleave /pkick <name> /proster");
             rpg_qmsg(cq, "Safety: /mute <name> (toggle) /block <name> (toggle) /report <name> [reason]");
             rpg_qmsg(cq, "Clan: /clancreate <name> <tag> /claninvite <name> /clanaccept /clandecline");
             rpg_qmsg(cq, "Clan: /clanleave /clankick <name> /clanpromote|/clandemote <name> /clandisband /clanroster");
@@ -5289,9 +6880,11 @@ namespace server
         if(!strcmp(cmd, "/w") || !strcmp(cmd, "/whisper") || !strcmp(cmd, "/t") || !strcmp(cmd, "/tell"))
         {
             const char *sp2 = strchr(args, ' ');
-            if(!sp2 || !sp2[1]) { rpg_qmsg(cq, "Usage: /w <name> <message>"); return true; }
+            if(!sp2) { rpg_qmsg(cq, "Usage: /w <name> <message>"); return true; }
+            const char *msg = sp2 + 1; while(*msg == ' ') msg++;
+            if(!msg[0]) { rpg_qmsg(cq, "Usage: /w <name> <message>"); return true; }
             string target; copystring(target, args, min(int(sp2 - args) + 1, (int)sizeof(target)));
-            rpg_whisper(cq, target, sp2 + 1);
+            rpg_whisper(cq, target, msg);
             return true;
         }
         // ---- /g (clan fallback, WoW chat Phase 3) ----
@@ -5306,13 +6899,19 @@ namespace server
         // ---- /pinvite ----
         if(!strcmp(cmd, "/pinvite"))
         {
-            if(!args[0]) { rpg_qmsg(cq, "Usage: /pinvite <name>"); return true; }
-            clientinfo *t = rpg_findclient(args);
-            if(!t) { defformatstring(m)("No player named '%s' is online.", args); rpg_qmsg(cq, m); return true; }
-            if(t == cq) { rpg_qmsg(cq, "You can't invite yourself."); return true; }
-            if(rpg::isblocked(t->name, cq->name)) { rpg_qmsg(cq, "That player is not accepting your invites."); return true; }
-            if(rpg_findparty(t->name)) { rpg_qmsg(cq, "They are already in a party."); return true; }
+            if(!args[0]) { rpg_qtoast(cq, false, "Usage: /pinvite <name>"); return true; }
+            clientinfo *t = rpg_findclient_ci(args);
+            if(!t) { defformatstring(m)("No player named '%s' is online.", args); rpg_qtoast(cq, false, m); return true; }
+            if(t == cq) { rpg_qtoast(cq, false, "You can't invite yourself."); return true; }
+            if(rpg::isblocked(t->name, cq->name)) { rpg_qtoast(cq, false, "That player is not accepting your invites."); return true; }
+            // MaNGOS HandleGroupInviteOpcode order: target already in
+            // a group OR already holding an invite is rejected first,
+            // then leader permission, then full.
+            if(rpg_findparty(t->name)) { rpg_qtoast(cq, false, "They are already in a party."); return true; }
+            loopv(rpg_parties) if(rpg_pslot_find(rpg_parties[i].invites, rpg_parties[i].ninvites, t->name) >= 0)
+                { rpg_qtoast(cq, false, "They already have a party invite pending."); return true; }
             rpg_party *p = rpg_findparty(cq->name);
+            if(p && strcmp(p->leader, cq->name)) { rpg_qtoast(cq, false, "You are not the party leader."); return true; }
             if(!p)
             {
                 rpg_party np; np.id = rpg_nextpartyid++;
@@ -5320,35 +6919,39 @@ namespace server
                 np.nmembers = 0; np.ninvites = 0;
                 rpg_pslot_add(np.members, np.nmembers, cq->name);
                 rpg_parties.add(np); p = &rpg_parties.last();
-                defformatstring(m)("Party #%d formed. You are the leader.", p->id); rpg_qmsg(cq, m);
+                defformatstring(m)("Party #%d formed. You are the leader.", p->id); rpg_qtoast(cq, true, m);
             }
-            if(p->nmembers >= RPG_PARTY_MAX) { rpg_qmsg(cq, "Party is full (5)."); return true; }
-            if(rpg_pslot_find(p->invites, p->ninvites, t->name) >= 0) { rpg_qmsg(cq, "Invite already pending."); return true; }
+            if(p->nmembers >= RPG_PARTY_MAX) { rpg_qtoast(cq, false, "Party is full (5)."); return true; }
+            if(rpg_pslot_find(p->invites, p->ninvites, t->name) >= 0) { rpg_qtoast(cq, false, "Invite already pending."); return true; }
             rpg_pslot_add(p->invites, p->ninvites, t->name);
-            defformatstring(m)("Party invite sent to %s.", t->name); rpg_qmsg(cq, m);
+            defformatstring(m)("Party invite sent to %s.", t->name); rpg_qtoast(cq, true, m);
             defformatstring(im)("%s invites you to Party #%d. (/paccept or /pdecline)", cq->name, p->id);
-            rpg_qmsg(t, im);
+            rpg_qtoast(t, true, im);
+            rpg_party_syncall(p);
+            rpg_party_sync(t);
             return true;
         }
         // ---- /paccept ----
         if(!strcmp(cmd, "/paccept"))
         {
-            if(rpg_findparty(cq->name)) { rpg_qmsg(cq, "You are already in a party."); return true; }
+            if(rpg_findparty(cq->name)) { rpg_qtoast(cq, false, "You are already in a party."); return true; }
             loopv(rpg_parties)
             {
                 rpg_party &p = rpg_parties[i];
                 if(rpg_pslot_find(p.invites, p.ninvites, cq->name) >= 0)
                 {
                     rpg_pslot_del(p.invites, p.ninvites, cq->name);
-                    if(p.nmembers >= RPG_PARTY_MAX) { rpg_qmsg(cq, "That party is full."); return true; }
+                    if(p.nmembers >= RPG_PARTY_MAX) { rpg_qtoast(cq, false, "That party is full."); return true; }
                     rpg_pslot_add(p.members, p.nmembers, cq->name);
                     defformatstring(m)("%s joined Party #%d.", cq->name, p.id);
                     rpg_party_say(&p, m);
+                    { defformatstring(tm)("You joined Party #%d.", p.id); rpg_toast(cq, true, tm); }
+                    rpg_party_syncall(&p);
                     rpg_party_roster(cq);
                     return true;
                 }
             }
-            rpg_qmsg(cq, "No pending party invite.");
+            rpg_qtoast(cq, false, "No pending party invite.");
             return true;
         }
         // ---- /pdecline ----
@@ -5362,95 +6965,181 @@ namespace server
                     rpg_pslot_del(p.invites, p.ninvites, cq->name);
                     defformatstring(m)("%s declined your party invite.", cq->name);
                     clientinfo *l = rpg_findclient(p.leader);
-                    if(l) rpg_qmsg(l, m);
-                    rpg_qmsg(cq, "Invite declined.");
+                    if(l) rpg_qtoast(l, false, m);
+                    rpg_qtoast(cq, true, "Invite declined.");
+                    rpg_party_sync(cq);
+                    rpg_party_prune(&p);
                     return true;
                 }
             }
-            rpg_qmsg(cq, "No pending party invite.");
+            rpg_qtoast(cq, false, "No pending party invite.");
             return true;
         }
         // ---- /pleave ----
         if(!strcmp(cmd, "/pleave"))
         {
             rpg_party *p = rpg_findparty(cq->name);
-            if(!p) { rpg_qmsg(cq, "You are not in a party."); return true; }
-            if(!strcmp(p->leader, cq->name)) { rpg_party_disband(p, "leader left"); return true; }
+            if(!p) { rpg_qtoast(cq, false, "You are not in a party."); return true; }
+            bool wasleader = !strcmp(p->leader, cq->name);
+            if(wasleader && p->nmembers <= 1) { rpg_toast(cq, true, "Party disbanded."); rpg_party_disband(p, "leader left"); return true; }
             defformatstring(m)("%s left the party.", cq->name);
             // remove member, then announce (p may be reallocated; find again)
             int pid = p->id;
             rpg_pslot_del(p->members, p->nmembers, cq->name);
             rpg_party *p2 = NULL;
             loopv(rpg_parties) if(rpg_parties[i].id == pid) { p2 = &rpg_parties[i]; break; }
-            if(p2) rpg_party_say(p2, m);
-            rpg_qmsg(cq, "You left the party.");
+            if(p2)
+            {
+                rpg_party_say(p2, m);
+                if(wasleader && p2->nmembers > 0)
+                {
+                    copystring(p2->leader, p2->members[0]);
+                    defformatstring(lm)("%s is now party leader.", p2->leader);
+                    rpg_party_say(p2, lm);
+                }
+                if(p2->nmembers <= 1 && p2->ninvites <= 0) rpg_party_prune(p2);
+                else rpg_party_syncall(p2);
+            }
+            rpg_party_sync(cq);
+            rpg_qtoast(cq, true, "You left the party.");
+            return true;
+        }
+        // ---- /pkick (Dec 16, Ed: menu invite flips to kick in party) ----
+        if(!strcmp(cmd, "/pkick"))
+        {
+            rpg_party *p = rpg_findparty(cq->name);
+            if(!p) { rpg_qtoast(cq, false, "You are not in a party."); return true; }
+            if(strcmp(p->leader, cq->name)) { rpg_qtoast(cq, false, "Only the party leader can kick."); return true; }
+            if(!args[0]) { rpg_qtoast(cq, false, "Usage: /pkick <name>"); return true; }
+            int slot = -1;
+            loopi(p->nmembers) if(!strcasecmp(p->members[i], args)) { slot = i; break; }
+            if(slot < 0) { defformatstring(m)("%s is not in your party.", args); rpg_qtoast(cq, false, m); return true; }
+            string kicked; copystring(kicked, p->members[slot]);
+            if(!strcmp(kicked, cq->name)) { rpg_qtoast(cq, false, "You can't kick yourself. (/pleave)"); return true; }
+            int pid = p->id;
+            rpg_pslot_del(p->members, p->nmembers, kicked);
+            defformatstring(m)("%s was removed from the party.", kicked);
+            rpg_party *p2 = NULL;
+            loopv(rpg_parties) if(rpg_parties[i].id == pid) { p2 = &rpg_parties[i]; break; }
+            if(p2)
+            {
+                rpg_party_say(p2, m);
+                if(p2->nmembers <= 1 && p2->ninvites <= 0) rpg_party_prune(p2);
+                else rpg_party_syncall(p2);
+            }
+            clientinfo *t = rpg_findclient(kicked);
+            if(t) { rpg_qtoast(t, false, "You were removed from the party."); rpg_party_sync(t); }
+            { defformatstring(tm)("Removed %s from the party.", kicked); rpg_qtoast(cq, true, tm); }
             return true;
         }
         // ---- /proster ----
         if(!strcmp(cmd, "/proster") || !strcmp(cmd, "/party"))
         {
+            rpg_party_sync(cq);
             rpg_party_roster(cq);
             return true;
         }
         // ---- /clancreate ----
         if(!strcmp(cmd, "/clancreate"))
         {
-            // /clancreate <name> <tag>
+            // /clancreate <name> <tag>. The TAG is the last word and the
+            // name is everything before it, so multi-word names work:
+            // "/clancreate Broken Shield Broke" = name "Broken Shield",
+            // tag "Broke". (The old first-space split made the tag
+            // "Shield Broke" and rejected it as over 5 chars.) Runs of
+            // spaces collapse; every outcome also pushes a result into
+            // the clan window (rpg_clanresult), not just System chat.
+            // Fee: 1 gold = COPPER_PER_GOLD copper (100c = 1s, 100s =
+            // 1g), checked up front and deducted ONLY after the clan
+            // row exists, so a rejected create never charges.
             string cname, ctag;
-            const char *sp2 = strchr(args, ' ');
-            if(!sp2) { rpg_qmsg(cq, "Usage: /clancreate <name> <tag>  (tag 2-5 chars)"); return true; }
-            copystring(cname, args, min(int(sp2 - args) + 1, (int)sizeof(cname)));
-            copystring(ctag, sp2 + 1);
-            if(rpg::clan_of(cq->name) != 0) { rpg_qmsg(cq, "You are already in a clan."); return true; }
-            if(strlen(cname) < 3 || strlen(cname) > 32) { rpg_qmsg(cq, "Clan name must be 3-32 chars."); return true; }
-            if(strlen(ctag) < 2 || strlen(ctag) > 5) { rpg_qmsg(cq, "Clan tag must be 2-5 chars."); return true; }
+            {
+                string flat; int fi = 0; bool pendingspace = false;
+                for(const char *s = args; *s && fi < (int)sizeof(flat) - 1; s++)
+                {
+                    if(*s == ' ') { if(fi) pendingspace = true; continue; }
+                    if(pendingspace && fi < (int)sizeof(flat) - 1) flat[fi++] = ' ';
+                    pendingspace = false;
+                    if(fi < (int)sizeof(flat) - 1) flat[fi++] = *s;
+                }
+                flat[fi] = '\0';
+                const char *sp2 = strrchr(flat, ' ');
+                if(!sp2) { rpg_clanresult(cq, false, "Usage: /clancreate <name> <tag>  (name 3-32 chars, tag 2-5 chars, cost 1 gold)"); return true; }
+                copystring(cname, flat, min(int(sp2 - flat) + 1, (int)sizeof(cname)));
+                copystring(ctag, sp2 + 1);
+            }
+            if(rpg::clan_of(cq->name) != 0) { rpg_clanresult(cq, false, "You are already in a clan."); return true; }
+            if(strlen(cname) < 3 || strlen(cname) > 32) { rpg_clanresult(cq, false, "Clan name must be 3-32 characters (spaces allowed)."); return true; }
+            if(strlen(ctag) < 2 || strlen(ctag) > 5) { rpg_clanresult(cq, false, "Clan tag must be 2-5 characters."); return true; }
+            int copper = rpg::getcopper(cq->name);
+            if(copper < rpg::COPPER_PER_GOLD)
+            {
+                int have = copper < 0 ? 0 : copper;
+                defformatstring(m)("Creating a clan costs 1 gold. You have %dg %ds %dc.",
+                    have / rpg::COPPER_PER_GOLD,
+                    (have % rpg::COPPER_PER_GOLD) / rpg::COPPER_PER_SILVER,
+                    have % rpg::COPPER_PER_SILVER);
+                rpg_clanresult(cq, false, m);
+                return true;
+            }
             int id = rpg::clan_create(cname, ctag, cq->name);
-            if(id < 0) { rpg_qmsg(cq, "That clan name is taken."); return true; }
+            if(id < 0) { rpg_clanresult(cq, false, "That clan name is taken."); return true; }
+            if(!rpg::spendcopper(cq->name, rpg::COPPER_PER_GOLD))
+            {
+                // Cannot happen after the check above on this thread;
+                // if it ever does, undo the clan rather than keep a
+                // free one or charge for a failed create.
+                rpg::clan_disband(id);
+                rpg_clanresult(cq, false, "Creating a clan costs 1 gold. You do not have enough gold.");
+                return true;
+            }
+            sendf(cq->clientnum, 1, "ri2", N_RPG_GOLD, rpg::getcopper(cq->name));
             rpg::clan_log(id, cq->name, "created the clan", ""); // .148 log
-            defformatstring(m)("Clan %s [%s] founded. You are the Leader.", cname, ctag);
-            rpg_qmsg(cq, m);
+            defformatstring(m)("Clan %s [%s] founded for 1 gold. You are the Leader.", cname, ctag);
+            rpg_clanresult(cq, true, m);
             conoutf("rpg: clan #%d '%s' [%s] created by %s", id, cname, ctag, cq->name);
             rpg_syncclan(cq);
+            rpg_social_sync(cq, SOC_ROSTER, "");
             return true;
         }
         // ---- /claninvite ----
         if(!strcmp(cmd, "/claninvite"))
         {
-            if(!args[0]) { rpg_qmsg(cq, "Usage: /claninvite <name>"); return true; }
+            if(!args[0]) { rpg_qtoast(cq, false, "Usage: /claninvite <name>"); return true; }
             int id = rpg::clan_of(cq->name);
-            if(id <= 0) { rpg_qmsg(cq, "You are not in a clan."); return true; }
+            if(id <= 0) { rpg_qtoast(cq, false, "You are not in a clan."); return true; }
             // .148: invite is a privilege now, not a fixed Leader/Officer rule.
-            if(!rpg::clan_haspriv(cq->name, rpg::CLAN_PRIV_INVITE)) { rpg_qmsg(cq, "Your rank cannot invite."); return true; }
-            clientinfo *t = rpg_findclient(args);
-            if(!t) { defformatstring(m)("No player named '%s' is online.", args); rpg_qmsg(cq, m); return true; }
-            if(rpg::clan_of(t->name) != 0) { rpg_qmsg(cq, "They are already in a clan."); return true; }
-            loopv(rpg_claninvites) if(rpg_claninvites[i].clan_id == id && !strcmp(rpg_claninvites[i].target, t->name)) { rpg_qmsg(cq, "Invite already pending."); return true; }
+            if(!rpg::clan_haspriv(cq->name, rpg::CLAN_PRIV_INVITE)) { rpg_qtoast(cq, false, "Your rank cannot invite."); return true; }
+            clientinfo *t = rpg_findclient_ci(args);
+            if(!t) { defformatstring(m)("No player named '%s' is online.", args); rpg_qtoast(cq, false, m); return true; }
+            if(rpg::clan_of(t->name) != 0) { rpg_qtoast(cq, false, "They are already in a clan."); return true; }
+            loopv(rpg_claninvites) if(rpg_claninvites[i].clan_id == id && !strcmp(rpg_claninvites[i].target, t->name)) { rpg_qtoast(cq, false, "Invite already pending."); return true; }
             rpg_claninvite inv; inv.clan_id = id; copystring(inv.target, t->name); copystring(inv.inviter, cq->name);
             rpg_claninvites.add(inv);
             string cname, ctag; rpg::clan_info(id, cname, ctag, NULL);
-            defformatstring(m)("Clan invite sent to %s.", t->name); rpg_qmsg(cq, m);
+            defformatstring(m)("Clan invite sent to %s.", t->name); rpg_qtoast(cq, true, m);
             defformatstring(im)("%s invites you to clan %s [%s]. (/clanaccept or /clandecline)", cq->name, cname, ctag);
-            rpg_qmsg(t, im);
+            rpg_qtoast(t, true, im);
             return true;
         }
         // ---- /clanaccept ----
         if(!strcmp(cmd, "/clanaccept"))
         {
-            if(rpg::clan_of(cq->name) != 0) { rpg_qmsg(cq, "You are already in a clan."); return true; }
+            if(rpg::clan_of(cq->name) != 0) { rpg_qtoast(cq, false, "You are already in a clan."); return true; }
             loopv(rpg_claninvites) if(!strcmp(rpg_claninvites[i].target, cq->name))
             {
                 int id = rpg_claninvites[i].clan_id;
                 rpg_claninvites.remove(i);
-                if(!rpg::clan_addmember(id, cq->name, rpg::CLAN_RANK_MEMBER)) { rpg_qmsg(cq, "Could not join (already in a clan?)."); return true; }
+                if(!rpg::clan_addmember(id, cq->name, rpg::CLAN_RANK_MEMBER)) { rpg_qtoast(cq, false, "Could not join (already in a clan?)."); return true; }
                 string cname, ctag; rpg::clan_info(id, cname, ctag, NULL);
                 rpg::clan_log(id, cq->name, "joined", ""); // .148 log
                 defformatstring(m)("%s joined the clan.", cq->name);
                 rpg_clan_broadcast(id, m);
-                defformatstring(w)("Welcome to %s [%s]!", cname, ctag); rpg_qmsg(cq, w);
+                defformatstring(w)("Welcome to %s [%s]!", cname, ctag); rpg_qtoast(cq, true, w);
                 rpg_syncclan(cq);
                 return true;
             }
-            rpg_qmsg(cq, "No pending clan invite.");
+            rpg_qtoast(cq, false, "No pending clan invite.");
             return true;
         }
         // ---- /clandecline ----
@@ -5460,90 +7149,92 @@ namespace server
             {
                 clientinfo *inv = rpg_findclient(rpg_claninvites[i].inviter);
                 rpg_claninvites.remove(i);
-                if(inv) { defformatstring(m)("%s declined your clan invite.", cq->name); rpg_qmsg(inv, m); }
-                rpg_qmsg(cq, "Invite declined.");
+                if(inv) { defformatstring(m)("%s declined your clan invite.", cq->name); rpg_qtoast(inv, false, m); }
+                rpg_qtoast(cq, true, "Invite declined.");
                 return true;
             }
-            rpg_qmsg(cq, "No pending clan invite.");
+            rpg_qtoast(cq, false, "No pending clan invite.");
             return true;
         }
         // ---- /clanleave ----
         if(!strcmp(cmd, "/clanleave"))
         {
             int id = rpg::clan_of(cq->name);
-            if(id <= 0) { rpg_qmsg(cq, "You are not in a clan."); return true; }
+            if(id <= 0) { rpg_qtoast(cq, false, "You are not in a clan."); return true; }
             int rk = rpg::clan_rank(cq->name);
-            if(rk == rpg::CLAN_RANK_LEADER) { rpg_qmsg(cq, "Leaders cannot leave — /clandisband or promote someone first."); return true; }
+            if(rk == rpg::CLAN_RANK_LEADER) { rpg_qtoast(cq, false, "Leaders cannot leave — /clandisband or promote someone first."); return true; }
             rpg::clan_removemember(cq->name);
             rpg::clan_log(id, cq->name, "left", ""); // .148 log
             defformatstring(m)("%s left the clan.", cq->name);
             rpg_clan_broadcast(id, m);
-            rpg_qmsg(cq, "You left the clan.");
+            rpg_qtoast(cq, true, "You left the clan.");
             rpg_syncclan(cq);
             return true;
         }
         // ---- /clankick ----
         if(!strcmp(cmd, "/clankick"))
         {
-            if(!args[0]) { rpg_qmsg(cq, "Usage: /clankick <name>"); return true; }
+            if(!args[0]) { rpg_qtoast(cq, false, "Usage: /clankick <name>"); return true; }
             int id = rpg::clan_of(cq->name);
-            if(id <= 0) { rpg_qmsg(cq, "You are not in a clan."); return true; }
+            if(id <= 0) { rpg_qtoast(cq, false, "You are not in a clan."); return true; }
             int rk = rpg::clan_rank(cq->name);
             // .148: kick is a privilege + a rank-hierarchy rule (kicker must
             // outrank the target), not a fixed Leader/Officer check.
-            if(!rpg::clan_haspriv(cq->name, rpg::CLAN_PRIV_KICK)) { rpg_qmsg(cq, "Your rank cannot kick."); return true; }
-            if(rpg::clan_of(args) != id) { rpg_qmsg(cq, "They are not in your clan."); return true; }
+            if(!rpg::clan_haspriv(cq->name, rpg::CLAN_PRIV_KICK)) { rpg_qtoast(cq, false, "Your rank cannot kick."); return true; }
+            if(rpg::clan_of(args) != id) { rpg_qtoast(cq, false, "They are not in your clan."); return true; }
             int trk = rpg::clan_rank(args);
-            if(trk == rpg::CLAN_RANK_LEADER) { rpg_qmsg(cq, "You cannot kick the Leader."); return true; }
-            if(rk >= trk) { rpg_qmsg(cq, "You can only kick members below your rank."); return true; }
+            if(trk == rpg::CLAN_RANK_LEADER) { rpg_qtoast(cq, false, "You cannot kick the Leader."); return true; }
+            if(rk >= trk) { rpg_qtoast(cq, false, "You can only kick members below your rank."); return true; }
             rpg::clan_removemember(args);
             rpg::clan_log(id, cq->name, "kicked", args); // .148 log
             defformatstring(m)("%s was kicked from the clan.", args);
             rpg_clan_broadcast(id, m);
             clientinfo *t = rpg_findclient(args);
-            if(t) { rpg_qmsg(t, "You were kicked from the clan."); rpg_syncclan(t); }
+            rpg_toast(cq, true, m);
+            if(t) { rpg_qtoast(t, false, "You were kicked from the clan."); rpg_syncclan(t); }
             return true;
         }
         // ---- /clanpromote /clandemote ----
         if(!strcmp(cmd, "/clanpromote") || !strcmp(cmd, "/clandemote"))
         {
-            if(!args[0]) { rpg_qmsg(cq, "Usage: /clanpromote|/clandemote <name>"); return true; }
+            if(!args[0]) { rpg_qtoast(cq, false, "Usage: /clanpromote|/clandemote <name>"); return true; }
             int id = rpg::clan_of(cq->name);
-            if(id <= 0) { rpg_qmsg(cq, "You are not in a clan."); return true; }
+            if(id <= 0) { rpg_qtoast(cq, false, "You are not in a clan."); return true; }
             // .148: promote/demote is a privilege + hierarchy, not leader-
             // only. The promoter must outrank the target, and the new rank
             // must stay below the promoter (at most 1 rank below them) and
             // never reach Leader (rank 0).
             int rk = rpg::clan_rank(cq->name);
-            if(!rpg::clan_haspriv(cq->name, rpg::CLAN_PRIV_PROMOTE)) { rpg_qmsg(cq, "Your rank cannot change ranks."); return true; }
-            if(rpg::clan_of(args) != id) { rpg_qmsg(cq, "They are not in your clan."); return true; }
-            if(!strcmp(args, cq->name)) { rpg_qmsg(cq, "You cannot change your own rank."); return true; }
+            if(!rpg::clan_haspriv(cq->name, rpg::CLAN_PRIV_PROMOTE)) { rpg_qtoast(cq, false, "Your rank cannot change ranks."); return true; }
+            if(rpg::clan_of(args) != id) { rpg_qtoast(cq, false, "They are not in your clan."); return true; }
+            if(!strcmp(args, cq->name)) { rpg_qtoast(cq, false, "You cannot change your own rank."); return true; }
             int trk = rpg::clan_rank(args);
-            if(trk <= rk) { rpg_qmsg(cq, "You can only change members below your rank."); return true; }
+            if(trk <= rk) { rpg_qtoast(cq, false, "You can only change members below your rank."); return true; }
             int nrk = !strcmp(cmd, "/clanpromote") ? trk - 1 : trk + 1;
-            if(nrk < 1 || nrk <= rk || nrk >= rpg::clan_rankcount(id)) { rpg_qmsg(cq, "Nothing to do (already at that rank, or cannot promote that high)."); return true; }
+            if(nrk < 1 || nrk <= rk || nrk >= rpg::clan_rankcount(id)) { rpg_qtoast(cq, false, "Nothing to do (already at that rank, or cannot promote that high)."); return true; }
             rpg::clan_setrank(args, nrk);
             rpg::clan_log(id, cq->name, !strcmp(cmd, "/clanpromote") ? "promoted" : "demoted", args); // .148 log
             char rn[32];
             if(!rpg::clan_rankname(id, nrk, rn, sizeof(rn))) copystring(rn, "Member", sizeof(rn));
             defformatstring(m)("%s is now %s.", args, rn);
             rpg_clan_broadcast(id, m);
+            rpg_toast(cq, true, m);
             clientinfo *t = rpg_findclient(args);
-            if(t) rpg_syncclan(t);
+            if(t) { rpg_toast(t, true, m); rpg_syncclan(t); }
             return true;
         }
         // ---- /clandisband ----
         if(!strcmp(cmd, "/clandisband"))
         {
             int id = rpg::clan_of(cq->name);
-            if(id <= 0) { rpg_qmsg(cq, "You are not in a clan."); return true; }
-            if(rpg::clan_rank(cq->name) != rpg::CLAN_RANK_LEADER) { rpg_qmsg(cq, "Only the Leader can disband."); return true; }
-            if(strcmp(args, "confirm")) { rpg_qmsg(cq, "Disband the clan? Type /clandisband confirm."); return true; }
+            if(id <= 0) { rpg_qtoast(cq, false, "You are not in a clan."); return true; }
+            if(rpg::clan_rank(cq->name) != rpg::CLAN_RANK_LEADER) { rpg_qtoast(cq, false, "Only the Leader can disband."); return true; }
+            if(strcmp(args, "confirm")) { rpg_qtoast(cq, false, "Disband the clan? Type /clandisband confirm."); return true; }
             string cname; rpg::clan_info(id, cname, NULL, NULL);
             rpg::clan_log(id, cq->name, "disbanded the clan", ""); // .148 log (before the wipe)
             // notify online members first, then wipe
             char names[32][64]; int n = rpg::clan_memberlist(id, names, NULL, 32);
-            loopi(n) { clientinfo *m = rpg_findclient(names[i]); if(m) { rpg_qmsg(m, "The clan has been disbanded."); rpg_syncclan(m); } }
+            loopi(n) { clientinfo *m = rpg_findclient(names[i]); if(m) { rpg_qtoast(m, false, "The clan has been disbanded."); rpg_syncclan(m); } }
             // drop pending invites
             loopvrev(rpg_claninvites) if(rpg_claninvites[i].clan_id == id) rpg_claninvites.remove(i);
             rpg::clan_disband(id);
@@ -5559,18 +7250,26 @@ namespace server
         // ---- social window v1 (.148): friends ----
         if(!strcmp(cmd, "/friendadd"))
         {
-            if(!args[0]) { rpg_qmsg(cq, "Usage: /friendadd <name>"); return true; }
-            if(!strcmp(args, cq->name)) { rpg_qmsg(cq, "You can't add yourself as a friend."); return true; }
-            if(rpg::friend_is(cq->name, args)) { rpg_qmsg(cq, "They are already on your friends list."); return true; }
-            if(!rpg::friend_add(cq->name, args)) { rpg_qmsg(cq, "Could not add them."); return true; }
-            defformatstring(m)("%s added to your friends list.", args); rpg_qmsg(cq, m);
+            if(!args[0]) { rpg_qtoast(cq, false, "Usage: /friendadd <name>"); return true; }
+            // Dec 15: resolve to the real character (any case) or
+            // reject; never store a mistyped dead entry again.
+            string canon;
+            if(!rpg_resolvename(args, canon, sizeof(canon))) { defformatstring(m)("No character named '%s'.", args); rpg_qtoast(cq, false, m); return true; }
+            if(!strcmp(canon, cq->name)) { rpg_qtoast(cq, false, "You can't add yourself as a friend."); return true; }
+            if(rpg::friend_is(cq->name, canon)) { rpg_qtoast(cq, false, "They are already on your friends list."); return true; }
+            if(!rpg::friend_add(cq->name, canon)) { rpg_qtoast(cq, false, "Could not add them."); return true; }
+            defformatstring(m)("%s added to your friends list.", canon); rpg_qtoast(cq, true, m);
             return true;
         }
         if(!strcmp(cmd, "/friendremove"))
         {
-            if(!args[0]) { rpg_qmsg(cq, "Usage: /friendremove <name>"); return true; }
-            if(!rpg::friend_remove(cq->name, args)) { rpg_qmsg(cq, "They are not on your friends list."); return true; }
-            defformatstring(m)("%s removed from your friends list.", args); rpg_qmsg(cq, m);
+            if(!args[0]) { rpg_qtoast(cq, false, "Usage: /friendremove <name>"); return true; }
+            string canon;
+            bool resolved = rpg_resolvename(args, canon, sizeof(canon));
+            // Fall back to the raw typed name so pre-fix dead rows
+            // can still be removed exactly as stored.
+            if(!rpg::friend_remove(cq->name, resolved ? canon : args)) { rpg_qtoast(cq, false, "They are not on your friends list."); return true; }
+            defformatstring(m)("%s removed from your friends list.", resolved ? canon : args); rpg_qtoast(cq, true, m);
             return true;
         }
         if(!strcmp(cmd, "/friends"))
@@ -5615,36 +7314,36 @@ namespace server
         {
             bool officer = !strcmp(cmd, "/clanonote");
             const char *sp2 = strchr(args, ' ');
-            if(!sp2 || !sp2[1]) { rpg_qmsg(cq, officer ? "Usage: /clanonote <name> <text>" : "Usage: /clannote <name> <text>"); return true; }
+            if(!sp2 || !sp2[1]) { rpg_qtoast(cq, false, officer ? "Usage: /clanonote <name> <text>" : "Usage: /clannote <name> <text>"); return true; }
             string target; copystring(target, args, min(int(sp2 - args) + 1, (int)sizeof(target)));
             int id = rpg::clan_of(cq->name);
-            if(id <= 0) { rpg_qmsg(cq, "You are not in a clan."); return true; }
+            if(id <= 0) { rpg_qtoast(cq, false, "You are not in a clan."); return true; }
             int priv = officer ? rpg::CLAN_PRIV_ONOTE : rpg::CLAN_PRIV_NOTE;
-            if(!rpg::clan_haspriv(cq->name, priv)) { rpg_qmsg(cq, officer ? "Your rank cannot edit officer notes." : "Your rank cannot edit notes."); return true; }
-            if(rpg::clan_of(target) != id) { rpg_qmsg(cq, "They are not in your clan."); return true; }
-            if(!rpg::clan_setnote(target, sp2 + 1, officer)) { rpg_qmsg(cq, "Could not set that note."); return true; }
-            defformatstring(m)("%s note for %s set.", officer ? "Officer" : "Public", target); rpg_qmsg(cq, m);
+            if(!rpg::clan_haspriv(cq->name, priv)) { rpg_qtoast(cq, false, officer ? "Your rank cannot edit officer notes." : "Your rank cannot edit notes."); return true; }
+            if(rpg::clan_of(target) != id) { rpg_qtoast(cq, false, "They are not in your clan."); return true; }
+            if(!rpg::clan_setnote(target, sp2 + 1, officer)) { rpg_qtoast(cq, false, "Could not set that note."); return true; }
+            defformatstring(m)("%s note for %s set.", officer ? "Officer" : "Public", target); rpg_qtoast(cq, true, m);
             return true;
         }
         // ---- social window v1 (.148): MOTD + clan information ----
         if(!strcmp(cmd, "/clanmotd"))
         {
             int id = rpg::clan_of(cq->name);
-            if(id <= 0) { rpg_qmsg(cq, "You are not in a clan."); return true; }
-            if(!rpg::clan_haspriv(cq->name, rpg::CLAN_PRIV_MOTD)) { rpg_qmsg(cq, "Your rank cannot set the message of the day."); return true; }
-            if(!args[0]) { rpg_qmsg(cq, "Usage: /clanmotd <text>"); return true; }
-            if(!rpg::clan_setmotd(id, args)) { rpg_qmsg(cq, "Could not set the message of the day."); return true; }
-            rpg_qmsg(cq, "Message of the day set.");
+            if(id <= 0) { rpg_qtoast(cq, false, "You are not in a clan."); return true; }
+            if(!rpg::clan_haspriv(cq->name, rpg::CLAN_PRIV_MOTD)) { rpg_qtoast(cq, false, "Your rank cannot set the message of the day."); return true; }
+            if(!args[0]) { rpg_qtoast(cq, false, "Usage: /clanmotd <text>"); return true; }
+            if(!rpg::clan_setmotd(id, args)) { rpg_qtoast(cq, false, "Could not set the message of the day."); return true; }
+            rpg_qtoast(cq, true, "Message of the day set.");
             return true;
         }
         if(!strcmp(cmd, "/claninfo"))
         {
             int id = rpg::clan_of(cq->name);
-            if(id <= 0) { rpg_qmsg(cq, "You are not in a clan."); return true; }
-            if(!rpg::clan_haspriv(cq->name, rpg::CLAN_PRIV_INFO)) { rpg_qmsg(cq, "Your rank cannot modify clan information."); return true; }
-            if(!args[0]) { rpg_qmsg(cq, "Usage: /claninfo <text>"); return true; }
-            if(!rpg::clan_setinfo(id, args)) { rpg_qmsg(cq, "Could not set the clan information."); return true; }
-            rpg_qmsg(cq, "Clan information set.");
+            if(id <= 0) { rpg_qtoast(cq, false, "You are not in a clan."); return true; }
+            if(!rpg::clan_haspriv(cq->name, rpg::CLAN_PRIV_INFO)) { rpg_qtoast(cq, false, "Your rank cannot modify clan information."); return true; }
+            if(!args[0]) { rpg_qtoast(cq, false, "Usage: /claninfo <text>"); return true; }
+            if(!rpg::clan_setinfo(id, args)) { rpg_qtoast(cq, false, "Could not set the clan information."); return true; }
+            rpg_qtoast(cq, true, "Clan information set.");
             return true;
         }
         // ---- social window v1 (.148): action log ----
@@ -5675,41 +7374,41 @@ namespace server
         if(!strcmp(cmd, "/clanrankadd"))
         {
             int id = rpg::clan_of(cq->name);
-            if(id <= 0) { rpg_qmsg(cq, "You are not in a clan."); return true; }
-            if(!rpg::clan_haspriv(cq->name, rpg::CLAN_PRIV_CONTROL)) { rpg_qmsg(cq, "Your rank cannot edit ranks."); return true; }
-            if(!rpg::clan_rankadd(id, args[0] ? args : NULL)) { rpg_qmsg(cq, "Could not add a rank (max 8, or bad name)."); return true; }
+            if(id <= 0) { rpg_qtoast(cq, false, "You are not in a clan."); return true; }
+            if(!rpg::clan_haspriv(cq->name, rpg::CLAN_PRIV_CONTROL)) { rpg_qtoast(cq, false, "Your rank cannot edit ranks."); return true; }
+            if(!rpg::clan_rankadd(id, args[0] ? args : NULL)) { rpg_qtoast(cq, false, "Could not add a rank (max 8, or bad name)."); return true; }
             char rn[32];
             rpg::clan_rankname(id, rpg::clan_rankcount(id) - 1, rn, sizeof(rn));
             rpg::clan_log(id, cq->name, "added rank", rn);
-            defformatstring(m)("Rank '%s' added.", rn); rpg_qmsg(cq, m);
+            defformatstring(m)("Rank '%s' added.", rn); rpg_qtoast(cq, true, m);
             return true;
         }
         if(!strcmp(cmd, "/clanrankdel"))
         {
             int id = rpg::clan_of(cq->name);
-            if(id <= 0) { rpg_qmsg(cq, "You are not in a clan."); return true; }
-            if(!rpg::clan_haspriv(cq->name, rpg::CLAN_PRIV_CONTROL)) { rpg_qmsg(cq, "Your rank cannot edit ranks."); return true; }
+            if(id <= 0) { rpg_qtoast(cq, false, "You are not in a clan."); return true; }
+            if(!rpg::clan_haspriv(cq->name, rpg::CLAN_PRIV_CONTROL)) { rpg_qtoast(cq, false, "Your rank cannot edit ranks."); return true; }
             char rn[32];
             int n = rpg::clan_rankcount(id);
-            if(n <= 2) { rpg_qmsg(cq, "The lowest rank cannot be removed."); return true; }
-            if(!rpg::clan_rankname(id, n - 1, rn, sizeof(rn))) { rpg_qmsg(cq, "Could not read the lowest rank."); return true; }
-            if(!rpg::clan_rankdel(id)) { rpg_qmsg(cq, "Could not remove that rank (members still hold it — demote them first)."); return true; }
+            if(n <= 2) { rpg_qtoast(cq, false, "The lowest rank cannot be removed."); return true; }
+            if(!rpg::clan_rankname(id, n - 1, rn, sizeof(rn))) { rpg_qtoast(cq, false, "Could not read the lowest rank."); return true; }
+            if(!rpg::clan_rankdel(id)) { rpg_qtoast(cq, false, "Could not remove that rank (members still hold it — demote them first)."); return true; }
             rpg::clan_log(id, cq->name, "removed rank", rn);
-            defformatstring(m)("Rank '%s' removed.", rn); rpg_qmsg(cq, m);
+            defformatstring(m)("Rank '%s' removed.", rn); rpg_qtoast(cq, true, m);
             return true;
         }
         if(!strcmp(cmd, "/clanrankname"))
         {
             const char *sp2 = strchr(args, ' ');
-            if(!sp2 || !sp2[1]) { rpg_qmsg(cq, "Usage: /clanrankname <rank#> <new name>"); return true; }
+            if(!sp2 || !sp2[1]) { rpg_qtoast(cq, false, "Usage: /clanrankname <rank#> <new name>"); return true; }
             int id = rpg::clan_of(cq->name);
-            if(id <= 0) { rpg_qmsg(cq, "You are not in a clan."); return true; }
-            if(!rpg::clan_haspriv(cq->name, rpg::CLAN_PRIV_CONTROL)) { rpg_qmsg(cq, "Your rank cannot edit ranks."); return true; }
+            if(id <= 0) { rpg_qtoast(cq, false, "You are not in a clan."); return true; }
+            if(!rpg::clan_haspriv(cq->name, rpg::CLAN_PRIV_CONTROL)) { rpg_qtoast(cq, false, "Your rank cannot edit ranks."); return true; }
             int rk = atoi(args);
-            if(rk < 0 || rk >= rpg::clan_rankcount(id)) { rpg_qmsg(cq, "No such rank."); return true; }
-            if(!rpg::clan_setrankname(id, rk, sp2 + 1)) { rpg_qmsg(cq, "Could not rename that rank (2-16 chars)."); return true; }
+            if(rk < 0 || rk >= rpg::clan_rankcount(id)) { rpg_qtoast(cq, false, "No such rank."); return true; }
+            if(!rpg::clan_setrankname(id, rk, sp2 + 1)) { rpg_qtoast(cq, false, "Could not rename that rank (2-16 chars)."); return true; }
             rpg::clan_log(id, cq->name, "renamed rank", sp2 + 1);
-            defformatstring(m)("Rank %d is now '%s'.", rk, sp2 + 1); rpg_qmsg(cq, m);
+            defformatstring(m)("Rank %d is now '%s'.", rk, sp2 + 1); rpg_qtoast(cq, true, m);
             return true;
         }
         if(!strcmp(cmd, "/clanrankpriv"))
@@ -5717,17 +7416,17 @@ namespace server
             // /clanrankpriv <rank#> <priv> <0|1> — priv is a name or a bit.
             string a1, a2, a3;
             const char *sp2 = strchr(args, ' ');
-            if(!sp2) { rpg_qmsg(cq, "Usage: /clanrankpriv <rank#> <priv> <0|1>  (invite kick promote motd note onote info control chat)"); return true; }
+            if(!sp2) { rpg_qtoast(cq, false, "Usage: /clanrankpriv <rank#> <priv> <0|1>  (invite kick promote motd note onote info control chat)"); return true; }
             copystring(a1, args, min(int(sp2 - args) + 1, (int)sizeof(a1)));
             const char *sp3 = strchr(sp2 + 1, ' ');
-            if(!sp3 || !sp3[1]) { rpg_qmsg(cq, "Usage: /clanrankpriv <rank#> <priv> <0|1>"); return true; }
+            if(!sp3 || !sp3[1]) { rpg_qtoast(cq, false, "Usage: /clanrankpriv <rank#> <priv> <0|1>"); return true; }
             copystring(a2, sp2 + 1, min(int(sp3 - (sp2 + 1)) + 1, (int)sizeof(a2)));
             copystring(a3, sp3 + 1);
             int id = rpg::clan_of(cq->name);
-            if(id <= 0) { rpg_qmsg(cq, "You are not in a clan."); return true; }
-            if(!rpg::clan_haspriv(cq->name, rpg::CLAN_PRIV_CONTROL)) { rpg_qmsg(cq, "Your rank cannot edit ranks."); return true; }
+            if(id <= 0) { rpg_qtoast(cq, false, "You are not in a clan."); return true; }
+            if(!rpg::clan_haspriv(cq->name, rpg::CLAN_PRIV_CONTROL)) { rpg_qtoast(cq, false, "Your rank cannot edit ranks."); return true; }
             int rk = atoi(a1);
-            if(rk <= 0 || rk >= rpg::clan_rankcount(id)) { rpg_qmsg(cq, "No such rank (the Leader's privileges are always all on)."); return true; }
+            if(rk <= 0 || rk >= rpg::clan_rankcount(id)) { rpg_qtoast(cq, false, "No such rank (the Leader's privileges are always all on)."); return true; }
             int bit = 0;
             if(!strcmp(a2, "invite")) bit = rpg::CLAN_PRIV_INVITE;
             else if(!strcmp(a2, "kick")) bit = rpg::CLAN_PRIV_KICK;
@@ -5739,38 +7438,38 @@ namespace server
             else if(!strcmp(a2, "control")) bit = rpg::CLAN_PRIV_CONTROL;
             else if(!strcmp(a2, "chat")) bit = rpg::CLAN_PRIV_CHAT;
             else bit = atoi(a2);
-            if(bit <= 0) { rpg_qmsg(cq, "Unknown privilege (invite kick promote motd note onote info control chat)."); return true; }
-            if(!rpg::clan_setrankpriv(id, rk, bit, atoi(a3) != 0)) { rpg_qmsg(cq, "Could not set that privilege."); return true; }
-            defformatstring(m)("Rank %d: %s %s.", rk, a2, atoi(a3) ? "on" : "off"); rpg_qmsg(cq, m);
+            if(bit <= 0) { rpg_qtoast(cq, false, "Unknown privilege (invite kick promote motd note onote info control chat)."); return true; }
+            if(!rpg::clan_setrankpriv(id, rk, bit, atoi(a3) != 0)) { rpg_qtoast(cq, false, "Could not set that privilege."); return true; }
+            defformatstring(m)("Rank %d: %s %s.", rk, a2, atoi(a3) ? "on" : "off"); rpg_qtoast(cq, true, m);
             return true;
         }
         // ---- /mute ----
         if(!strcmp(cmd, "/mute"))
         {
-            if(!args[0]) { rpg_qmsg(cq, "Usage: /mute <name> (toggles)"); return true; }
-            if(!strcmp(args, cq->name)) { rpg_qmsg(cq, "You can't mute yourself."); return true; }
+            if(!args[0]) { rpg_qtoast(cq, false, "Usage: /mute <name> (toggles)"); return true; }
+            if(!strcmp(args, cq->name)) { rpg_qtoast(cq, false, "You can't mute yourself."); return true; }
             bool now = rpg::togglemute(cq->name, args);
             defformatstring(m)("%s %s.", args, now ? "muted — their World/Clan lines will no longer reach you" : "unmuted");
-            rpg_qmsg(cq, m);
+            rpg_qtoast(cq, true, m);
             return true;
         }
         // ---- /block ----
         if(!strcmp(cmd, "/block"))
         {
-            if(!args[0]) { rpg_qmsg(cq, "Usage: /block <name> (toggles; block = mute + no party invites)"); return true; }
-            if(!strcmp(args, cq->name)) { rpg_qmsg(cq, "You can't block yourself."); return true; }
+            if(!args[0]) { rpg_qtoast(cq, false, "Usage: /block <name> (toggles; block = mute + no party invites)"); return true; }
+            if(!strcmp(args, cq->name)) { rpg_qtoast(cq, false, "You can't block yourself."); return true; }
             bool now = rpg::toggleblock(cq->name, args);
             // block implies mute: enabling a block ensures the mute is on too;
             // removing a block leaves the mute list untouched.
             if(now && !rpg::ismuted(cq->name, args)) rpg::togglemute(cq->name, args);
             defformatstring(m)("%s %s.", args, now ? "blocked — muted and cannot party-invite you" : "unblocked");
-            rpg_qmsg(cq, m);
+            rpg_qtoast(cq, true, m);
             return true;
         }
         // ---- /report ----
         if(!strcmp(cmd, "/report"))
         {
-            if(!args[0]) { rpg_qmsg(cq, "Usage: /report <name> [reason]"); return true; }
+            if(!args[0]) { rpg_qtoast(cq, false, "Usage: /report <name> [reason]"); return true; }
             string target, reason;
             const char *rsp = strchr(args, ' ');
             if(rsp) { copystring(target, args, min(int(rsp - args) + 1, (int)sizeof(target))); copystring(reason, rsp + 1); }
@@ -5779,7 +7478,7 @@ namespace server
             if(reason[0]) conoutf("rpg: REPORT by %s against %s: %s", cq->name, target, reason);
             else conoutf("rpg: REPORT by %s against %s (no reason given)", cq->name, target);
             defformatstring(m)("Report against %s logged. Thank you.", target);
-            rpg_qmsg(cq, m);
+            rpg_qtoast(cq, true, m);
             return true;
         }
         defformatstring(m)("Unknown command '%s'. (/phelp for the list)", cmd);
@@ -5880,6 +7579,16 @@ namespace server
     // anchors is flat), so 25u below the anchor can only be a fall, with
     // margin on both sides. Rescue throttled per point so a bad anchor
     // cannot spam the log.
+    // CONVENTION (Dec 11, forest giants): the anchor z is an EYE-level
+    // value (ground + eyeheight - 2; placement adds the +2 back), but
+    // the server's state.o.z is a FEET value - N_POS is sent as
+    // o.z - eyeheight (client.cpp sendposition) and stored raw here.
+    // Comparing feet against the eye anchor made every giant (eyeheight
+    // 50) read as 48u fallen while standing correctly on the ground
+    // (feet 2128, anchor 2176), so the net teleported all four home
+    // every 5s forever. Small mobs never tripped it only because their
+    // eyeheight (13-14) is under the 25u drop. The check below converts
+    // the anchor to expected feet first.
     #define RPG_ZSAFETY_DROP 25.0f
     #define RPG_ZSAFETY_RETRY_MS 5000
     struct rpg_ambientrec { int clientnum; int generation; int nextrespawn; int lastfight; int foecn; int fullhp; bool engaged; int lastzsafety; };
@@ -6045,11 +7754,13 @@ namespace server
             if(!mi || mi->state.state != CS_ALIVE) continue;
             const rpg::spawndef *sp = rpg::spawnpoint(i);
             if(!sp) continue;
-            if(mi->state.o.z < sp->z - RPG_ZSAFETY_DROP && totalmillis - rec.lastzsafety > RPG_ZSAFETY_RETRY_MS)
+            float eyeheight = monster::getMonsterType(mi->state.getMonsterType()).modelInfo.eyeheight;
+            float expectedfeet = sp->z - eyeheight + 2.0f; // anchor is eye-level; state.o.z is feet (see above)
+            if(mi->state.o.z < expectedfeet - RPG_ZSAFETY_DROP && totalmillis - rec.lastzsafety > RPG_ZSAFETY_RETRY_MS)
             {
                 rec.lastzsafety = totalmillis;
-                diaglog("rpg: z safety net: '%s' (spawn %d %s) fell to z %.0f, anchor %.0f - back home",
-                        mi->name, i, sp->area, mi->state.o.z, sp->z);
+                diaglog("rpg: z safety net: '%s' (spawn %d %s) fell to z %.0f, expected feet %.0f (anchor %.0f) - back home",
+                        mi->name, i, sp->area, mi->state.o.z, expectedfeet, sp->z);
                 mi->state.o = vec(sp->x, sp->y, sp->z + 2.0f);
                 rpg_sendmobhome(mi, vec(sp->x, sp->y, sp->z));
             }
@@ -6057,9 +7768,9 @@ namespace server
     }
 
 
-    // --- RPG: Shattered Shield mob behaviour (Oct 20 design rules) ---
+    // --- RPG: Shattered Shield mob behaviour (Phase 1, Dec 16) ---
     // Server side of the behaviour rules. The client AI owns movement
-    // (passive / retaliate / leash walk-home, in MonsterAi::rpgthink);
+    // and threat (react/aggro/chase/flee/evade, in MonsterAi::rpgthink);
     // the server owns the RESET: once an engaged mob is back inside its
     // roam radius with the fight over — or hopelessly dragged out — the
     // fight is wiped: full health restored through the same reinit +
@@ -6111,32 +7822,64 @@ namespace server
         }
     }
 
+    // Phase 1: is this mob evading, as far as the server can tell?
+    // Engaged + past its per-type leash from home. The owning client
+    // uses the same table/line to enter EVADE, so the two agree.
+    static bool rpg_mobevading(clientinfo *monster)
+    {
+        if(!monster) return false;
+        const rpg::MobBehavior &beh = rpg::mobbehavior(monster->state.getMonsterType());
+        loopv(rpg_ambients) if(rpg_ambients[i].clientnum == monster->clientnum && monster->botgeneration == rpg_ambients[i].generation)
+        {
+            if(!rpg_ambients[i].engaged) return false;
+            const rpg::spawndef *sp = rpg::spawnpoint(i);
+            if(!sp) return false;
+            float dhome = vec(monster->state.o.x - sp->x, monster->state.o.y - sp->y, 0).magnitude();
+            return dhome > beh.leash;
+        }
+        if(monster->clientnum == rpg::championcn() && monster->botgeneration == rpg::championgen())
+        {
+            if(!rpg_champengaged) return false;
+            float dhome = vec(monster->state.o.x - rpg_champhome.x, monster->state.o.y - rpg_champhome.y, 0).magnitude();
+            return dhome > beh.leash;
+        }
+        return false;
+    }
+
     // One tracked mob's leash/reset evaluation; clears *engaged on a reset.
     static void rpg_behaveval(clientinfo *mi, const vec &home, int fullhp, int foecn, int lastfight, bool &engaged, const char *label)
     {
         if(!mi || mi->state.ai.type != ai::AI_TYPE_MONSTER || mi->state.state != CS_ALIVE || mi->ownernum < 0) { engaged = false; return; }
         clientinfo *foe = rpg_findambientcn(foecn);
         bool foegone = !foe || foe->state.ai.type != ai::AI_TYPE_NONE || foe->state.state != CS_ALIVE;
-        // Horizontal distances only: home z is a feet level, state.o an
-        // eye-height origin - a 3D distance would carry a constant bias.
+        // Horizontal distances only: home z is an eye-level anchor while
+        // state.o.z is feet (N_POS convention) - a 3D distance would
+        // carry a constant eyeheight bias.
         float dhome = vec(mi->state.o.x - home.x, mi->state.o.y - home.y, 0).magnitude();
         float foedist = foegone ? 1e9f : vec(foe->state.o.x - home.x, foe->state.o.y - home.y, 0).magnitude();
-        const float backstop = rpg::MOB_LEASH_RANGE + 15.0f; // the client leash (60) acts first; this is the authority net
-        if(!foegone && (dhome > backstop || foedist > backstop))
+        // Phase 1: mirror the client evade lines from the same per-type
+        // table (ambient leash 120 + foe extra 60; giant perimeter 60 +
+        // 0 — Phase 0 wrongly gave the giant the ambient backstop). The
+        // client enters EVADE first; this is the authority net (+15).
+        const rpg::MobBehavior &beh = rpg::mobbehavior(mi->state.getMonsterType());
+        const float backstop = beh.leash + 15.0f;
+        const float foebackstop = beh.leash + beh.foeextra + 15.0f;
+        if(!foegone && (dhome > backstop || foedist > foebackstop))
         {
             rpg_behavreset(mi, home);
             rpg_behavfixhp(mi, fullhp);
             engaged = false;
             conoutf("rpgbehav: %s '%s' leash reset (backstop): mob %.0f / foe %.0f from home", label, mi->name, dhome, foedist);
         }
-        else if(dhome <= rpg::MOB_ROAM_RADIUS && (foegone || (vec(foe->state.o.x - mi->state.o.x, foe->state.o.y - mi->state.o.y, 0).magnitude() > rpg::MOB_AGGRO_RANGE && totalmillis - lastfight > 5000)))
+        else if(dhome <= max(beh.roam, rpg::MOB_ROAM_RADIUS) && totalmillis - lastfight > 5000)
         {
-            // The mob broke off and walked home, its foe is gone, or the
-            // foe has genuinely disengaged (out of aggro range of the mob
-            // and no combat for 5s): the fight is over — wipe it back to
-            // a fresh, full-health mob. A foe still standing in range
-            // keeps the fight (and the mob's damage) alive no matter how
-            // long the bite cadence gaps.
+            // Evade/reset completion (Phase 1): the mob is home and no
+            // damage has been exchanged for 5s, so the fight is over —
+            // wipe it back to a fresh, full-health mob. The old foe-
+            // distance condition is dropped: a player camping the spawn
+            // must not block the reset forever, and a live fight keeps
+            // stamping lastfight with every landed hit either way, so
+            // an actively-biting mob at home never resets under a foe.
             rpg_behavreset(mi, home);
             rpg_behavfixhp(mi, fullhp);
             engaged = false;
@@ -6365,8 +8108,19 @@ namespace server
                 vec projpos = pr.pos;
                 conoutf("rpg: proj tick: pre-dodamage, proj %d, target '%s', castercn %d", projid, t->name, projcastercn);
                 fflush(stdout);
-                dodamage(t, caster, projdamage, WEAP_FIST, push, false);
+                bool projapplied = dodamage(t, caster, projdamage, WEAP_FIST, push, false);
                 conoutf("rpg: proj tick: dodamage returned, target '%s' hp %d", t->name, t->state.health);
+                if(!projapplied)
+                {
+                    // Evading (or another gate dropped it): fizzle like a
+                    // miss, no hit claim, no floating number, no DoT.
+                    conoutf("rpg: projectile %s evaded by '%s' (fizzle, no damage)", ab.name, t->name);
+                    fflush(stdout);
+                    sendfnear(projpos, RPG_NEAR_RADIUS, 1, -1, "ri2", N_RPG_PROJFIZZLE, projid);
+                    if(i < rpg_projectiles.length() && rpg_projectiles[i].id == projid) rpg_projectiles.remove(i);
+                    else for(int j = 0; j < rpg_projectiles.length(); j++) if(rpg_projectiles[j].id == projid) { rpg_projectiles.remove(j); break; }
+                    continue;
+                }
                 fflush(stdout);
                 conoutf("rpg: proj tick: pre-projhit, proj %d", projid);
                 fflush(stdout);
@@ -6542,7 +8296,9 @@ namespace server
             if(idx >= rpg_dots.length() || rpg_dots[idx].targetcn != targetcn || rpg_dots[idx].ability != ability ||
                rpg_dots[idx].targetgeneration != targetgeneration || rpg_dots[idx].castergeneration != castergeneration) continue;
             const rpg::abilitydef &ab = rpg::ability(ability);
-            conoutf("rpg: %s ticks '%s' for %d (%d -> %d hp, %d ticks left)",
+            if(t->state.health == hpbefore)
+                conoutf("rpg: %s tick evaded by '%s' (no damage, %d ticks left)", ab.name, t->name, ticksleft);
+            else conoutf("rpg: %s ticks '%s' for %d (%d -> %d hp, %d ticks left)",
                     ab.name, t->name, tickdmg, hpbefore, t->state.health, ticksleft);
             fflush(stdout); // Diagnostic (v0.1.66): flush so the next log proves the tick result printed.
             if(ticksleft <= 0) rpg_dots.remove(idx);
@@ -6719,7 +8475,13 @@ namespace server
         vec push(target->state.o); push.sub(center); push.z = 0;
         if(push.squaredlen() > 0.01f) push.normalize();
         int hpbefore = target->state.health;
-        dodamage(target, caster, outdmg, WEAP_FIST, push, false);
+        if(!dodamage(target, caster, outdmg, WEAP_FIST, push, false))
+        {
+            // Evading: no floating number, no DoT, not counted as a hit.
+            conoutf("rpg: %s evaded by '%s' (no damage)", ab.name, target->name);
+            fflush(stdout);
+            return false;
+        }
         if(caster && caster->state.ai.type == ai::AI_TYPE_NONE)
             sendf(caster->clientnum, 1, "ri5", N_RPG_FLOATDMG, outdmg, int(target->state.o.x*DMF), int(target->state.o.y*DMF), int((target->state.o.z+20)*DMF));
         rpg_applydot(caster, target, ability, level); // Flamestrike burn (no-op for non-DoT abilities)
@@ -6801,10 +8563,20 @@ namespace server
         int damage = rpg_aoedamage(cq, ab, level);
         vec center(cq->state.o);
         int aoeid = rpg_aoenextid++;
-        sendfnear(center, RPG_NEAR_RADIUS, 1, -1, "ri8", N_RPG_AOE, aoeid, cq->clientnum, ability, int(center.x*DMF), int(center.y*DMF), int(center.z*DMF), 0);
+        // Self burst (Dec 9, round 25): the effect position the client plays
+        // at is the caster's FEET, not the eye. The eye origin put
+        // torso-height nodes 32-40u above the ground and the low camera read
+        // them as sky orbs (see sky-orb probe report). Damage still resolves
+        // from `center` (the eye); only the broadcast position moves to the
+        // feet. Ground-targeted AoEs are untouched (rpg_castground).
+        // gamestate has no eyeheight field (see line ~4163), so the feet are
+        // o.z minus the physent default eyeheight 14 (probe-measured:
+        // player o.z 2076, feet 2062).
+        vec fxpos(cq->state.o.x, cq->state.o.y, cq->state.o.z - 14.0f);
+        sendfnear(center, RPG_FAR_RADIUS, 1, -1, "ri8", N_RPG_AOE, aoeid, cq->clientnum, ability, int(fxpos.x*DMF), int(fxpos.y*DMF), int(fxpos.z*DMF), 0);
         int hits = rpg_aoeresolve(cq, ability, center, damage, level);
-        sendfnear(center, RPG_NEAR_RADIUS, 1, -1, "ri2", N_RPG_AOELAND, aoeid);
-        sendfnear(center, RPG_NEAR_RADIUS, 1, -1, "ri2", N_RPG_AOEEND, aoeid);
+        sendfnear(center, RPG_FAR_RADIUS, 1, -1, "ri2", N_RPG_AOELAND, aoeid);
+        sendfnear(center, RPG_FAR_RADIUS, 1, -1, "ri2", N_RPG_AOEEND, aoeid);
         int mana = 0, maxmana = 0;
         rpg::getmana(cq->name, mana, maxmana);
         sendf(msgcn, 1, "ri3", N_RPG_MANA, mana, maxmana);
@@ -6825,12 +8597,10 @@ namespace server
     // (WoW-correct: a missed special still costs resources). No
     // N_RPG_AOE broadcast: a melee swing has no ground disc — the
     // attack animation is the visual, same as Power Strike.
-    static void rpg_castcone(clientinfo *cq, int ability, int yaw, int msgcn)
+    static void rpg_castcone(clientinfo *cq, int ability, int yaw, int advisory, int msgcn)
     {
         const rpg::abilitydef &ab = rpg::ability(ability);
         int level = 1;
-        if(!rpg_castgate(cq, ability, msgcn, level)) return;
-        int damage = rpg_aoedamage(cq, ab, level);
         vec center(cq->state.o);
         vec fwd(-sinf(yaw*RAD), cosf(yaw*RAD), 0); // engine yaw->facing convention, cf. rpg_findtarget
         bool bg_pvp = rpg::mapactive(smapname) && (m_ctf || m_koth || m_tff);
@@ -6861,6 +8631,25 @@ namespace server
                 ncand++;
             }
         }
+        // Out of Range toast (Dec 23, Ed, all classes): nothing in
+        // the cone but the selected/aimed target is beyond the cone's
+        // range -> toast and refuse BEFORE the gate, so no mana or
+        // cooldown is spent. A cone with nothing anywhere near still
+        // runs the gate and spends, as before. Alive/loaded are
+        // checked here only to keep the toast off dead/unloaded
+        // casters; the gate below re-checks and messages those.
+        if(ncand == 0 && cq->state.ai.type == ai::AI_TYPE_NONE && cq->state.state == CS_ALIVE)
+        {
+            int lvl = 1, xp = 0;
+            if(rpg::getstats(cq->name, lvl, xp) && rpg_targetoutofrange(cq, ab, yaw, advisory))
+            {
+                sendf(msgcn, 1, "ris", N_RPG_NOTICE, "Out of Range");
+                sendf(msgcn, 1, "ris", N_SERVMSG, "\f2Out of Range.");
+                return;
+            }
+        }
+        if(!rpg_castgate(cq, ability, msgcn, level)) return;
+        int damage = rpg_aoedamage(cq, ab, level);
         // Nearest first (selection sort; candidate count is small).
         loopi(ncand)
         {
@@ -6911,15 +8700,44 @@ namespace server
             sendf(msgcn, 1, "ris", N_SERVMSG, "\f2Invalid target point.");
             return;
         }
-        // Clamp horizontally to the spell's range from the caster.
+        // Range check (Dec 23, Ed): a point beyond the spell's cast
+        // range refuses with the HUD toast "Out of Range" instead of
+        // silently clamping to max range and casting there. 2u of
+        // slack absorbs client/server position lag on a ring placed
+        // exactly at max range; points inside the slack still clamp.
+        // Refusal is before the cast gate, so no mana/cooldown spent.
         vec clamped(pos);
         vec delta(clamped); delta.sub(cq->state.o); delta.z = 0;
         float dist = delta.magnitude();
+        if(dist > ab.range + 2.0f)
+        {
+            if(cq->state.ai.type == ai::AI_TYPE_NONE)
+                sendf(msgcn, 1, "ris", N_RPG_NOTICE, "Out of Range");
+            sendf(msgcn, 1, "ris", N_SERVMSG, "\f2Out of Range.");
+            return;
+        }
+        // Clamp horizontally to the spell's range from the caster.
         if(dist > ab.range && dist > 0.01f)
         {
             delta.mul(ab.range / dist);
             clamped.x = cq->state.o.x + delta.x;
             clamped.y = cq->state.o.y + delta.y;
+        }
+        // Snap the point down to the terrain (Dec 8, Flamestrike sky fix):
+        // the point may come from a target's feetpos() while the target
+        // is airborne (falling, jumping, or on a bad anchor — the
+        // east-field imp anchor was 65u high, so Flamestrike spawned 53u
+        // in the sky). A downward raycubepos from just above the point
+        // finds the ground the spell actually lands on; on a miss the
+        // point is left alone. Snapping before the LOS check means the
+        // check tests the real landing point. This covers every ground
+        // AoE (Arcane Nova, Flamestrike, Blizzard, Volley) since they
+        // all pass through here.
+        {
+            vec from(clamped.x, clamped.y, clamped.z + 12.0f);
+            vec hit;
+            float d = raycubepos(from, vec(0, 0, -1), hit, 0, RAY_CLIPMAT|RAY_SKIPFIRST);
+            if(d >= 0) clamped.z = hit.z;
         }
         // Line-of-sight from the caster's eye to the point (raycubelos).
         // Test to the point raised +4: a ray to the ground itself clips
@@ -6957,7 +8775,7 @@ namespace server
                 const rpg::aoedef *old = rpg::abilityaoe(rpg_aoes[i].ability);
                 if(old && old->durationms > 0)
                 {
-                    sendfnear(rpg_aoes[i].pos, RPG_NEAR_RADIUS, 1, -1, "ri2", N_RPG_AOEEND, rpg_aoes[i].id);
+                    sendfnear(rpg_aoes[i].pos, RPG_FAR_RADIUS, 1, -1, "ri2", N_RPG_AOEEND, rpg_aoes[i].id);
                     rpg_aoes.remove(i);
                 }
             }
@@ -6976,7 +8794,7 @@ namespace server
         e.nexttick = ae->durationms > 0 ? totalmillis + ae->tickms : 0;
         e.landed = ae->delayms == 0;
         rpg_aoes.add(e);
-        sendfnear(clamped, RPG_NEAR_RADIUS, 1, -1, "ri8", N_RPG_AOE, e.id, cq->clientnum, ability, int(clamped.x*DMF), int(clamped.y*DMF), int(clamped.z*DMF), ae->delayms);
+        sendfnear(clamped, RPG_FAR_RADIUS, 1, -1, "ri8", N_RPG_AOE, e.id, cq->clientnum, ability, int(clamped.x*DMF), int(clamped.y*DMF), int(clamped.z*DMF), ae->delayms);
         int mana = 0, maxmana = 0;
         rpg::getmana(cq->name, mana, maxmana);
         sendf(msgcn, 1, "ri3", N_RPG_MANA, mana, maxmana);
@@ -7008,7 +8826,7 @@ namespace server
             bool castergone = !caster || caster->connectionState != CONNECTION_STATE_CONNECTED || caster->state.state != CS_ALIVE || caster->state.health <= 0;
             if(castergone)
             {
-                sendfnear(pos, RPG_NEAR_RADIUS, 1, -1, "ri2", N_RPG_AOEEND, id);
+                sendfnear(pos, RPG_FAR_RADIUS, 1, -1, "ri2", N_RPG_AOEEND, id);
                 rpg_aoes.remove(idx);
                 continue;
             }
@@ -7017,12 +8835,12 @@ namespace server
             if(!rpg_aoes[idx].landed && totalmillis >= rpg_aoes[idx].landat)
             {
                 int hits = rpg_aoeresolve(caster, ability, pos, damage, level);
-                sendfnear(pos, RPG_NEAR_RADIUS, 1, -1, "ri2", N_RPG_AOELAND, id);
+                sendfnear(pos, RPG_FAR_RADIUS, 1, -1, "ri2", N_RPG_AOELAND, id);
                 conoutf("rpg: AoE %d (%s) lands, %d targets hit", id, rpg::ability(ability).name, hits);
                 fflush(stdout);
                 if(ae->durationms == 0)
                 {
-                    sendfnear(pos, RPG_NEAR_RADIUS, 1, -1, "ri2", N_RPG_AOEEND, id);
+                    sendfnear(pos, RPG_FAR_RADIUS, 1, -1, "ri2", N_RPG_AOEEND, id);
                     rpg_aoes.remove(idx);
                 }
                 else rpg_aoes[idx].landed = true;
@@ -7032,7 +8850,7 @@ namespace server
             {
                 if(totalmillis >= rpg_aoes[idx].endat)
                 {
-                    sendfnear(pos, RPG_NEAR_RADIUS, 1, -1, "ri2", N_RPG_AOEEND, id);
+                    sendfnear(pos, RPG_FAR_RADIUS, 1, -1, "ri2", N_RPG_AOEEND, id);
                     rpg_aoes.remove(idx);
                     continue;
                 }
@@ -7053,7 +8871,7 @@ namespace server
     {
         loopvrev(rpg_aoes)
         {
-            sendfnear(rpg_aoes[i].pos, RPG_NEAR_RADIUS, 1, -1, "ri2", N_RPG_AOEEND, rpg_aoes[i].id);
+            sendfnear(rpg_aoes[i].pos, RPG_FAR_RADIUS, 1, -1, "ri2", N_RPG_AOEEND, rpg_aoes[i].id);
             rpg_aoes.remove(i);
         }
     }
@@ -7096,7 +8914,7 @@ namespace server
         // Branch before the target find, like the self burst.
         if(ab.delivery == rpg::DELIVERY_CONE)
         {
-            rpg_castcone(cq, ability, yaw, msgcn);
+            rpg_castcone(cq, ability, yaw, advisory, msgcn);
             return;
         }
         if(cq->state.state != CS_ALIVE)
@@ -7113,6 +8931,13 @@ namespace server
         clientinfo *target = rpg_findtarget(cq, ab, yaw, advisory);
         if(!target)
         {
+            // Dec 23 (Ed): selected target beyond cast range gets the
+            // HUD toast, exact text "Out of Range" (red failure notice,
+            // same N_RPG_NOTICE pop-up as purchases/social). Human
+            // casters only: a BG bot's owner must not get bot toasts.
+            // The System-tab line stays for the log.
+            if(cq->state.ai.type == ai::AI_TYPE_NONE && rpg_targetoutofrange(cq, ab, yaw, advisory))
+                sendf(msgcn, 1, "ris", N_RPG_NOTICE, "Out of Range");
             defformatstring(msg)("\f2%s: \f7no target in range.", ab.name);
             sendf(msgcn, 1, "ris", N_SERVMSG, msg);
             return;
@@ -7292,7 +9117,18 @@ namespace server
             sendf(msgcn, 1, "ri3", N_RPG_CD, ability, ab.cooldownms);
             return;
         }
-        dodamage(target, cq, castdmg, WEAP_FIST, push, false); // real plumbing: kills feed the XP hook
+        if(!dodamage(target, cq, castdmg, WEAP_FIST, push, false)) // real plumbing: kills feed the XP hook
+        {
+            // Evading: dodamage already told the caster why. No DoT, no
+            // slow, no hit claim, no floating number. Mana/cooldown stay
+            // spent, same as a miss.
+            conoutf("rpg: '%s' casts %s on '%s': evaded", cq->name, ab.name, target->name);
+            fflush(stdout);
+            rpg::getmana(cq->name, mana, maxmana);
+            sendf(msgcn, 1, "ri3", N_RPG_MANA, mana, maxmana);
+            sendf(msgcn, 1, "ri3", N_RPG_CD, ability, ab.cooldownms);
+            return;
+        }
         rpg_applydot(cq, target, ability, level); // Rend bleed (no-op for non-DoT abilities)
         // Warrior trio (Nov 29): slow on hit — Concussive Blow leaves
         // the target dizzy and walking slow. Only on a landed hit
@@ -7428,17 +9264,61 @@ namespace server
     }
 
     // Outfit appearance (Nov 10, Warrior equip test): resolve a model dir to
-    // its playermodel index by scanning the game_fps.cfg playermodeldir
-    // aliases, mirroring the client's rpg_modelidx. Returns -1 when the dir
-    // is not registered.
+    // its playermodel index. The mapping lives in data/game_fps.cfg
+    // (playermodeldir<N> = "<dir>") — the same file the client reads via
+    // CubeScript aliases, so the indices match the client's by
+    // construction. The server has no console alias system (see
+    // command_server.h), so it parses the file directly instead of
+    // getalias(). New archetypes only need a playermodeldir entry in
+    // game_fps.cfg. Returns -1 when the dir is not registered.
     static int rpg_modelidx(const char *model)
     {
         if(!model || !model[0]) return -1;
-        loopi(16)
+        // Playermodel dirs, loaded once from data/game_fps.cfg and cached.
+        // A missing or unreadable file leaves the table empty, so lookups
+        // return -1 (the callers already handle that by keeping the
+        // current playermodel).
+        static char dirs[32][64];
+        static bool loaded = false;
+        if(!loaded)
         {
-            defformatstring(alias)("playermodeldir%d", i);
-            const char *dir = getalias(alias);
-            if(dir && dir[0] && !strcmp(dir, model)) return i;
+            loaded = true;
+            loopi(32) dirs[i][0] = '\0';
+            stream *f = openfile("data/game_fps.cfg", "r");
+            if(f)
+            {
+                char line[512];
+                while(f->getline(line, sizeof(line)))
+                {
+                    const char *p = line;
+                    while(*p == ' ' || *p == '\t') p++;
+                    if(strncmp(p, "playermodeldir", 14) || !isdigit(p[14])) continue;
+                    const char *d = p + 14;
+                    while(isdigit(*d)) d++;
+                    if(*d != ' ' && *d != '\t' && *d != '=') continue;
+                    int idx = atoi(p + 14);
+                    if(idx < 0 || idx >= 32) continue;
+                    const char *eq = strchr(p, '=');
+                    if(!eq) continue;
+                    const char *q1 = strchr(eq, '"');
+                    if(!q1) continue;
+                    const char *q2 = strchr(q1 + 1, '"');
+                    if(!q2 || q2 == q1 + 1) continue;
+                    size_t n = (size_t)(q2 - q1 - 1);
+                    if(n >= sizeof(dirs[0])) n = sizeof(dirs[0]) - 1;
+                    memcpy(dirs[idx], q1 + 1, n);
+                    dirs[idx][n] = '\0';
+                }
+                delete f;
+            }
+            else conoutf("rpg: could not open data/game_fps.cfg, playermodel lookup disabled");
+        }
+        // Match the client's rpg_modelidx: stop at the first unregistered
+        // index, so a gap in the file cannot resolve a later entry.
+        loopi(32)
+        {
+            if(!dirs[i][0]) break;
+            if(!strcmp(dirs[i], model)) return i;
         }
         return -1;
     }
@@ -7591,6 +9471,7 @@ namespace server
         defformatstring(msg)("\f2%s \f7dropped.", rpg::itemname(id));
         sendf(cq->clientnum, 1, "ris", N_SERVMSG, msg);
         conoutf("rpg: '%s' drops %s (drop #%d)", cq->name, rpg::itemname(id), idx);
+        { defformatstring(ad)("item=%s count=1", itemid); rpg::gm_audit("item_dropped", cq->name, ad); }
         rpg_sendvwep(cq);
         rpg_syncinv(cq);
     }
@@ -7643,8 +9524,9 @@ namespace server
                 sendf(cq->clientnum, 1, "ris", N_SERVMSG, "\f2Purchase failed.");
                 return;
             }
-            defformatstring(msg)("\f2%s \f7bought for %d Embers.", rpg::itemname(id), d.emberprice);
-            sendf(cq->clientnum, 1, "ris", N_SERVMSG, msg);
+            defformatstring(msg)("\f2Bought %s for %d Embers.", rpg::itemname(id), d.emberprice);
+            rpg_qmsg(cq, msg); // System chat line, item + cost
+            sendf(cq->clientnum, 1, "ris", N_RPG_NOTICE, msg); // on-screen pop-up while the shop is open
             conoutf("rpg: '%s' buys %s for %d Embers", cq->name, rpg::itemname(id), d.emberprice);
             rpg_syncinv(cq);
             return;
@@ -7681,8 +9563,9 @@ namespace server
             sendf(cq->clientnum, 1, "ris", N_SERVMSG, "\f2Purchase failed.");
             return;
         }
-        defformatstring(msg)("\f2%s \f7bought for %d copper.", rpg::itemname(id), price);
-        sendf(cq->clientnum, 1, "ris", N_SERVMSG, msg);
+        defformatstring(msg)("\f2Bought %s for %d copper.", rpg::itemname(id), price);
+        rpg_qmsg(cq, msg); // System chat line, item + cost
+        sendf(cq->clientnum, 1, "ris", N_RPG_NOTICE, msg); // on-screen pop-up while the shop is open
         conoutf("rpg: '%s' buys %s for %dc", cq->name, rpg::itemname(id), price);
         rpg_syncinv(cq);
     }
@@ -8011,6 +9894,7 @@ namespace server
         else { defformatstring(tmp)("%s sold for %d copper.", rpg::itemname(id), total); copystring(msg, tmp); }
         rpg_qmsg(cq, msg);
         conoutf("rpg: '%s' sells %s x%d for %dc", cq->name, rpg::itemname(id), beforecount, total);
+        { defformatstring(ad)("item=%s count=%d copper=%d", itemid, beforecount, total); rpg::gm_audit("item_sold", cq->name, ad); }
         rpg_sendvwep(cq);
         rpg_syncinv(cq);
     }
@@ -8223,31 +10107,297 @@ namespace server
         }
     }
 
+
+    // --- RPG: environmental damage - breath/drowning + fall damage
+    // (Dec 26, Ed-approved WoW adaptation; tuning in rpg/envdamage.h) ---
+    // Server-authoritative: the server owns breath, drowning ticks and
+    // fall damage, and applies them through dodamage() with the victim
+    // as actor (self-damage: no PvP gate, no armor/PvP-gear mitigation,
+    // death/respawn/frags take the normal suicide path). Humans only;
+    // bots/monsters are exempt (BG bots do not drown or take fall
+    // damage - documented limit).
+    //
+    // Water knowledge server-side: the standalone server compiles the
+    // octree (lookupmaterial) but NOT the terrain layer or physics, so
+    // octree MAT_WATER volumes are queried directly, while the terrain
+    // water plane (Riverbend) is parsed from the map cfg's terrainwater
+    // line on map load. Terrain height is not available server-side, so
+    // terrain-water depth is surface-minus-feet, which is exactly what
+    // breath (head under?) and the fall cushion (feet depth when the
+    // fall is arrested) need. A terrainwater line in an exec'd cfg is
+    // not followed (Riverbend declares it in its own cfg).
+    static bool env_tw_active = false;
+    static float env_tw_level = 0, env_tw_ox = 0, env_tw_oy = 0, env_tw_sx = 0, env_tw_sy = 0;
+    static const float ENV_EYEHEIGHT = 14.0f; // capsule eyeheight (ents.h default); server has no per-model table
+
+    static void rpg_env_loadmapwater()
+    {
+        env_tw_active = false;
+        if(!smapname[0]) return;
+        string cfgpath;
+        formatstring(cfgpath)("packages/base/%s.cfg", smapname);
+        char *cfg = loadfile(cfgpath, NULL);
+        if(!cfg)
+        {
+            formatstring(cfgpath)("packages/%s.cfg", smapname);
+            cfg = loadfile(cfgpath, NULL);
+        }
+        if(!cfg) return;
+        // Scan line starts for: terrainwater level [ox oy sx sy ...]
+        // (terrainwaterdeep is the movement rule, not the plane.)
+        for(char *line = cfg; *line; )
+        {
+            char *eol = strchr(line, '\n');
+            if(eol) *eol = '\0';
+            char *p = line;
+            while(*p == ' ' || *p == '\t' || *p == '\r') p++;
+            if(!strncmp(p, "terrainwater", 12) && (p[12] == ' ' || p[12] == '\t'))
+            {
+                float level = 0, ox = 0, oy = 0, sx = 0, sy = 0;
+                int n = sscanf(p + 12, "%f %f %f %f %f", &level, &ox, &oy, &sx, &sy);
+                if(n >= 1)
+                {
+                    env_tw_level = level;
+                    if(n >= 5 && sx > 0 && sy > 0)
+                    {
+                        env_tw_ox = ox; env_tw_oy = oy; env_tw_sx = sx; env_tw_sy = sy;
+                    }
+                    else
+                    {
+                        // No bounds in cfg: client defaults to terrain
+                        // bounds, which the server cannot know; treat
+                        // the plane as unbounded (documented limit).
+                        env_tw_ox = env_tw_oy = -1e9f;
+                        env_tw_sx = env_tw_sy = 2e9f;
+                    }
+                    env_tw_active = true;
+                }
+            }
+            if(!eol) break;
+            line = eol + 1;
+        }
+        delete[] cfg;
+        if(env_tw_active)
+            conoutf("rpg: env: terrain water [%s] level %.1f bounds (%.0f,%.0f) %.0fx%.0f",
+                    smapname, env_tw_level, env_tw_ox, env_tw_oy, env_tw_sx, env_tw_sy);
+    }
+
+    // Water state at a feet position (server N_POS convention):
+    // returns true if the feet are in water, fills depth (surface
+    // above feet, >0) and headsub (head point underwater - the
+    // breath rule). Octree water and terrain water are combined.
+    static bool rpg_env_water(const vec &feet, float &depth, bool &headsub)
+    {
+        depth = 0;
+        headsub = false;
+        bool inwater = false;
+        if(env_tw_active &&
+           feet.x >= env_tw_ox && feet.x <= env_tw_ox + env_tw_sx &&
+           feet.y >= env_tw_oy && feet.y <= env_tw_oy + env_tw_sy)
+        {
+            if(feet.z < env_tw_level)
+            {
+                inwater = true;
+                depth = max(depth, env_tw_level - feet.z);
+            }
+            if(feet.z + ENV_EYEHEIGHT < env_tw_level) headsub = true;
+        }
+        // Octree water volume (world maps with material water). Safe
+        // with no octree loaded: worldsize 0 makes lookupmaterial
+        // return MAT_AIR.
+        vec head(feet.x, feet.y, feet.z + ENV_EYEHEIGHT);
+        if((lookupmaterial(head) & MATF_VOLUME) == MAT_WATER) headsub = true;
+        vec probe(feet.x, feet.y, feet.z + 1.0f);
+        if((lookupmaterial(probe) & MATF_VOLUME) == MAT_WATER)
+        {
+            inwater = true;
+            // Depth: scan up to the surface, capped past the deep
+            // threshold (exact depth beyond it changes nothing).
+            float d = 1.0f;
+            while(d < rpg::env::FALL_WATER_DEEP_U + 8.0f)
+            {
+                probe.z = feet.z + d + 2.0f;
+                if((lookupmaterial(probe) & MATF_VOLUME) != MAT_WATER) break;
+                d += 2.0f;
+            }
+            depth = max(depth, d);
+        }
+        return inwater;
+    }
+
+    static void rpg_env_sendbreath(clientinfo *ci, bool submerged)
+    {
+        sendf(ci->clientnum, 1, "ri4", N_RPG_BREATH,
+              ci->breathms, rpg::env::BREATH_MAX_MS, submerged ? 1 : 0);
+        ci->envbreathsent = ci->breathms;
+        ci->envsubsent = submerged;
+    }
+
+    // Breath/drowning tick (100ms cadence from serverupdate). Breath
+    // drains only with the head underwater, refills 3x at the surface;
+    // at zero, drowning ticks 10% max HP/sec through dodamage().
+    static void rpg_env_tick()
+    {
+        static int env_lasttick = 0;
+        if(totalmillis - env_lasttick < 100) return;
+        env_lasttick = totalmillis;
+        if(!rpg::mapactive(smapname)) return;
+        loopv(clients)
+        {
+            clientinfo *ci = clients[i];
+            if(ci->state.ai.type != ai::AI_TYPE_NONE) continue;
+            if(ci->connectionState != CONNECTION_STATE_CONNECTED) continue;
+            if(ci->state.state != CS_ALIVE || ci->state.health <= 0)
+            {
+                // Dead/spectator: breath resets for respawn, HUD hides.
+                ci->breathms = rpg::env::BREATH_MAX_MS;
+                ci->envdrownacc = 0;
+                ci->envfalling = false;
+                ci->envlasttick = totalmillis;
+                if(ci->envbreathsent != ci->breathms || ci->envsubsent)
+                    rpg_env_sendbreath(ci, false);
+                continue;
+            }
+            int dt = ci->envlasttick ? totalmillis - ci->envlasttick : 0;
+            ci->envlasttick = totalmillis;
+            if(dt < 0) dt = 0;
+            if(dt > 500) dt = 500; // server hitch: do not drain a lump
+            float depth = 0;
+            bool headsub = false;
+            rpg_env_water(ci->state.o, depth, headsub);
+            ci->breathms = rpg::env::breathstep(ci->breathms, headsub, dt);
+            if(headsub && ci->breathms <= 0)
+            {
+                ci->envdrownacc += dt;
+                while(ci->envdrownacc >= rpg::env::DROWN_TICK_MS &&
+                      ci->state.state == CS_ALIVE && ci->state.health > 0)
+                {
+                    ci->envdrownacc -= rpg::env::DROWN_TICK_MS;
+                    int dmg = rpg::env::drowndamage(ci->state.maxhealth);
+                    rpg::notecombat(ci->name, totalmillis); // no regen while drowning
+                    conoutf("rpg: env: '%s' drowning tick %d (hp %d/%d)",
+                            ci->name, dmg, ci->state.health, ci->state.maxhealth);
+                    fflush(stdout);
+                    dodamage(ci, ci, dmg, WEAP_FIST, vec(0, 0, 0), false, game::SUICIDE_TYPE_DROWN);
+                }
+            }
+            else ci->envdrownacc = 0;
+            // Sync the meter while it moves; quiet at full/surface.
+            if(ci->envbreathsent < 0 || headsub != ci->envsubsent ||
+               ((ci->breathms < rpg::env::BREATH_MAX_MS || ci->envbreathsent != ci->breathms) &&
+                (abs(ci->breathms - ci->envbreathsent) >= 200 ||
+                 ci->breathms <= 0 || ci->breathms >= rpg::env::BREATH_MAX_MS)))
+                rpg_env_sendbreath(ci, headsub);
+        }
+    }
+
+    // Fall tracking from the 30Hz N_POS stream (feet pos + physstate).
+    // Peak feet z is tracked while the client reports PHYS_FALL;
+    // landing is the first grounded physstate after that. Deep water
+    // (>= FALL_WATER_DEEP_U at the feet) arrests the fall with no
+    // damage; shallow water cushions by depth (envdamage.h). A
+    // position discontinuity (teleport/respawn/map change) resets
+    // the peak, so falling after a teleport counts from the exit.
+    static void rpg_env_postrack(clientinfo *cp, const vec &pos, int physstate)
+    {
+        if(!cp || cp->state.ai.type != ai::AI_TYPE_NONE) return;
+        if(!rpg::mapactive(smapname)) return;
+        if(cp->state.state != CS_ALIVE || cp->state.health <= 0)
+        {
+            cp->envfalling = false;
+            cp->envhavepos = false;
+            return;
+        }
+        if(cp->envhavepos)
+        {
+            int dt = totalmillis - cp->envlastposms;
+            float maxdist = 30.0f + (dt > 0 ? dt*1.0f : 0.0f); // 1000u/s + slack
+            if(pos.dist(cp->envlastpos) > maxdist) cp->envfalling = false;
+        }
+        cp->envlastpos = pos;
+        cp->envlastposms = totalmillis;
+        cp->envhavepos = true;
+        if(physstate == PHYS_FLOAT) { cp->envfalling = false; return; }
+        float depth = 0;
+        bool headsub = false;
+        bool inwater = rpg_env_water(pos, depth, headsub);
+        if(physstate == PHYS_FALL)
+        {
+            if(inwater && depth >= rpg::env::FALL_WATER_DEEP_U)
+            {
+                cp->envfalling = false; // deep water save
+                return;
+            }
+            if(!cp->envfalling)
+            {
+                cp->envfalling = true;
+                cp->envfallpeak = pos.z;
+            }
+            else if(pos.z > cp->envfallpeak) cp->envfallpeak = pos.z;
+            return;
+        }
+        // Grounded (slide/slope/floor/step/bounce): landing.
+        if(cp->envfalling)
+        {
+            cp->envfalling = false;
+            float fall = cp->envfallpeak - pos.z;
+            int dmg = rpg::env::falldamage(cp->state.maxhealth, fall,
+                                           inwater ? depth : 0.0f);
+            if(dmg > 0)
+            {
+                rpg::notecombat(cp->name, totalmillis); // no regen off a fall
+                conoutf("rpg: env: '%s' fall %.0fu (water depth %.0f) damage %d (hp %d/%d)",
+                        cp->name, fall, inwater ? depth : 0.0f, dmg,
+                        cp->state.health, cp->state.maxhealth);
+                fflush(stdout);
+                dodamage(cp, cp, dmg, WEAP_FIST, vec(0, 0, 0), false, game::SUICIDE_TYPE_ENVFALL);
+            }
+        }
+    }
+
     void serverupdate()
     {
-        // DIAGNOSTIC (v0.1.67): same as ai.cpp - bracket the server frame
-        // start/end, throttled to 1/sec. If the next log ends with
+        // DIAGNOSTIC (v0.1.67, throttled Dec 26): same as ai.cpp -
+        // bracket the server frame start/end. If the log ends with
         // "server update start" and no "server update done", the crash is
         // inside serverupdate (regen/projectiletick/dottick/bg_tick/loot/
         // mana/ambient/behavior/autosave); if both fire, it is after the
-        // server frame (client frame or message processing).
-        // (v0.1.136): diaglog() writes to stdout + diaglog.txt, NOT the
-        // in-game console — the conoutf version flooded the console once a
-        // second and hid GPS output. Crash bracketing is unchanged.
-        static int diag_srv_last = 0;
-        bool diag_srv_log = totalmillis - diag_srv_last >= 1000;
+        // server frame (client frame or message processing). The bracket
+        // used to fire 1/sec; diaglog() is printf+fflush+fopen/fclose per
+        // line, so x7 dedicated servers that was constant journal/file
+        // churn (plausible lag contributor). Now the bracket is a 60s
+        // heartbeat and a slow frame (>=50ms, at most 1/sec) logs its
+        // duration instead, which is the lag evidence actually wanted.
+        static int diag_srv_last = 0, diag_srv_slow_last = 0;
+        bool diag_srv_log = totalmillis - diag_srv_last >= 60000;
+        enet_uint32 diag_srv_start = enet_time_get();
         if(diag_srv_log) { diag_srv_last = totalmillis; diaglog("rpg: server update start"); }
         // --- RPG: Shattered Shield persistence (milestone steps 1+2, additive; see src/rpg) ---
         // --- RPG: Shattered Shield ability layer (milestone step 3, additive; see src/rpg) ---
         rpg::regen(totalmillis); // session mana regen; cheap, runs every tick
+        {   // Godot 20/21/22/26: fixed 20Hz systems tick (triggers/groups/deferred frees)
+            rpg::systems::occupant occ[64]; int nocc = 0;
+            loopv(clients) { clientinfo *cq = clients[i];
+                if(cq->state.ai.type != ai::AI_TYPE_NONE || cq->state.state != CS_ALIVE || nocc >= 64) continue;
+                occ[nocc].id = cq->clientnum; occ[nocc].name = cq->name;
+                occ[nocc].x = cq->state.o.x; occ[nocc].y = cq->state.o.y; occ[nocc].z = cq->state.o.z; nocc++; }
+            rpg::systems::tick(totalmillis, occ, nocc);
+        }
         // --- RPG: projectile spells (Oct 21, additive) ---
         rpg_projectiletick(); // moves bolts, applies hits/fizzles; no-op when empty
         // --- RPG: damage-over-time (v0.1.8, additive) ---
         rpg_dottick(); // ticks poison/bleed; no-op when empty
         // --- RPG: Magi AoE (Nov 29, additive) ---
         rpg_aoetick(); // lands delayed bursts, ticks lingering zones; no-op when empty
+        rpg_env_tick(); // breath/drowning (Dec 26); fall damage tracks in the N_POS handler
         // --- Battlegrounds (v0.1.40): queue + start-countdown tick ---
         bg_tick();
+        rpg_patroltick(); // NPC patrol (Dec 16): town knight loop, talk-hold
+#ifdef STANDALONE
+        rpg_gm_tick(); // GM bridge: dedicated server only. Client embeds a local
+                       // server; ticking there retries 127.0.0.1 on the player's
+                       // PC and spams the System tab (Dec 12).
+#endif
         // --- RPG: Shattered Shield inventory (milestone step 4, additive; see src/rpg) ---
         // Loot: server-validated walk-over pickup + expiry, RPG maps only.
         if(rpg::connected() && rpg::mapactive(smapname))
@@ -8341,6 +10491,16 @@ namespace server
                 }
             }
         }
+        // Party frames: hp/mana refresh on the same 1s cadence.
+        if(rpg::connected() && !rpg_parties.empty())
+        {
+            static int rpg_lastpartypush = 0;
+            if(totalmillis - rpg_lastpartypush >= 1000)
+            {
+                rpg_lastpartypush = totalmillis;
+                loopv(rpg_parties) rpg_party_syncall(&rpg_parties[i]);
+            }
+        }
         // --- RPG: Shattered Shield ambient monster spawns (world map) ---
         rpg_ambienttick();
         rpg_behaviortick(); // RPG mob behaviour: leash/reset evaluation (Oct 20)
@@ -8399,6 +10559,18 @@ namespace server
                     if(bg_isbgmode(gamemode) && rpg::mapactive(smapname))
                     {
                         bg_match_active = true;
+                        // Step E: a new match starts clean. Any result
+                        // from the previous match was reported to the
+                        // master by Lua during the scoreboard (and
+                        // cleared there); if it was not reported (master
+                        // down), it is dropped here rather than leaking
+                        // its Embers into this match's result.
+                        bg_match_results.shrink(0);
+                        bg_match_winner = 0;
+                        bg_match_score1 = 0;
+                        bg_match_score2 = 0;
+                        bg_match_ended_at = 0;
+                        bg_match_results_ready = false;
                         // Bots fill in the battleground, not the RPG world
                         // (Ed, Nov 8): the old queue-end fill created bots
                         // on rpg_01 and carried them over via resetai(),
@@ -8456,7 +10628,7 @@ namespace server
         if(smode) smode->updateRaw();
 
         while(bannedips.length() && bannedips[0].expire-totalmillis <= 0) bannedips.remove(0);
-        loopv(connects) if(totalmillis-connects[i]->connectmillis>15000) disconnect_client(connects[i]->clientnum, DISC_TIMEOUT);
+        loopv(connects) if(totalmillis-connects[i]->connectmillis>(connects[i]->account[0] ? 30*60000 : 60000)) disconnect_client(connects[i]->clientnum, DISC_TIMEOUT); // WoW-style menu timeout (Ed, Dec 12): 60s anonymous pre-login, 30 min after account login at menus/character select
 
 
         if(nextexceeded && gamemillis > nextexceeded && (!m_timed || gamemillis < gamelimit))
@@ -8486,7 +10658,19 @@ namespace server
                 if(bg_match_active)
                 {
                     bg_match_active = false;
-                    changemap("rpg_01", 16);
+                    if(bg_isinstance())
+                    {
+                        // Battleground instances (Step D): the match ends
+                        // here, but the players go home. Redirect them back
+                        // to the world server instead of changemapping this
+                        // instance onto rpg_01. Embers were already banked
+                        // by checkintermission before the scoreboard. The
+                        // instance stays on its BG map, idle, ready for
+                        // the next assignment.
+                        bg_redirect_to_world();
+                        bg_reset_match();
+                    }
+                    else changemap("rpg_01", 16);
                 }
                 else checkvotes(true);
             }
@@ -8528,6 +10712,15 @@ namespace server
         }
 
         if(diag_srv_log) { diaglog("rpg: server update done"); }
+        else
+        {
+            enet_uint32 diag_srv_ms = enet_time_get() - diag_srv_start;
+            if(diag_srv_ms >= 50 && totalmillis - diag_srv_slow_last >= 1000)
+            {
+                diag_srv_slow_last = totalmillis;
+                diaglog("rpg: server update slow %ums", (uint)diag_srv_ms);
+            }
+        }
         shouldstep = clients.length() > 0;
     }
 
@@ -8680,6 +10873,7 @@ namespace server
     void clientdisconnect(int n)
     {
         clientinfo *ci = getinfo(n);
+        if(ci && (ci->account[0] || ci->name[0])) conoutf("rpg: disconnect detail client %d account '%s' name '%s' state %d", n, ci->account, ci->name, ci->connectionState);
         if(ci->connectionState == CONNECTION_STATE_CONNECTED)
         {
             #ifdef SERVER
@@ -8700,6 +10894,24 @@ namespace server
                 loopi(MAXTALKSESSIONS) if(rpg_talks[i].clientnum == n) rpg_talks[i].clientnum = -1;
             }
             savescore(ci);
+            // Party frames: a disconnect leaves the party (leader
+            // promotes the next member); pending invites drop.
+            if(ci->name[0])
+            {
+                loopvrev(rpg_parties)
+                {
+                    rpg_party &p = rpg_parties[i];
+                    rpg_pslot_del(p.invites, p.ninvites, ci->name);
+                    if(rpg_pslot_del(p.members, p.nmembers, ci->name))
+                    {
+                        if(p.nmembers <= 0) { rpg_parties.remove(i); continue; }
+                        if(!strcmp(p.leader, ci->name)) copystring(p.leader, p.members[0]);
+                        if(p.nmembers <= 1 && p.ninvites <= 0) rpg_party_prune(&p);
+                        else rpg_party_syncall(&p);
+                    }
+                    else if(p.nmembers <= 1 && p.ninvites <= 0) rpg_party_prune(&p);
+                }
+            }
             sendf(-1, 1, "ri2", N_CDIS, n);
             clients.removeobj(ci);
             aiman::removeai(ci);
@@ -8735,7 +10947,7 @@ namespace server
             // bursts end (broadcast AOEEND so clients drop the visuals).
             loopvrev(rpg_aoes) if(rpg_aoes[i].castercn == n)
             {
-                sendfnear(rpg_aoes[i].pos, RPG_NEAR_RADIUS, 1, -1, "ri2", N_RPG_AOEEND, rpg_aoes[i].id);
+                sendfnear(rpg_aoes[i].pos, RPG_FAR_RADIUS, 1, -1, "ri2", N_RPG_AOEEND, rpg_aoes[i].id);
                 rpg_aoes.remove(i);
                 sweptaoes++;
             }
@@ -8752,7 +10964,21 @@ namespace server
                 // count; a still-connecting client must not block the
                 // bot-row cleanup when the last real human leaves.
                 loopv(clients) if(clients[i] && clients[i]->connectionState == CONNECTION_STATE_CONNECTED && clients[i]->state.ai.type == ai::AI_TYPE_NONE && clients[i]->state.state != CS_SPECTATOR) { humansleft = true; break; }
-                if(!humansleft) bg_deletebots();
+                if(!humansleft)
+                {
+                    // Blocker 2 (Dec 8): a crash/close disconnect is not
+                    // a clean bg_leave, so the last-human match-end never
+                    // ran: the bots were deleted here but bg_match_active
+                    // stayed true and, with no clients left, shouldstep
+                    // went false and gamemillis froze, so checkintermission
+                    // could never fire and the match never ended (rounds
+                    // 1-2 stuck in_progress for 80+ min). End the match
+                    // the same way bg_leave does for the last human.
+                    // bg_reset_match clears bg_match_active, points and
+                    // pending Embers, and deletes the bots itself.
+                    if(bg_match_active && bg_isinstance()) bg_reset_match();
+                    else bg_deletebots();
+                }
             }
             if(!numclients(-1, false, true)) noclients(); // bans clear when server empties
             if(ci->local) checkpausegame();
@@ -8869,10 +11095,11 @@ namespace server
         if(smode) smode->entergame(ci);
 
         // --- RPG: Shattered Shield persistence (milestone steps 1+2, additive; see src/rpg) ---
-        // No-login (v0.1.162): the load is bound to the client id
-        // (ci->clientid, set by the N_RPG_HELLO exchange and gated
-        // at N_CONNECT). Bots never reach finishConnect.
-        rpg::onconnect(ci->name, ci->clientid);
+        // Account login (protocol 280): the load is bound to the
+        // account owner "acct:<username>" (gated at N_CONNECT).
+        // Bots never reach finishConnect.
+        { defformatstring(owner)("acct:%s", ci->account); rpg::onconnect(ci->name, owner); }
+        rpg_friendonline_push(ci); // Chat Phase B: friends see the login live
         // RPG character connect (Nov 15, Note 116/117 Warrior model):
         // the server is the authority on appearance. On a FRESH launch the
         // client is not connected yet when rpg_enterworld calls switchname,
@@ -8918,6 +11145,10 @@ namespace server
             if(other == ci) continue;
             const char *path = rpg::equippedvwep(other->name);
             sendf(ci->clientnum, 1, "riis", N_RPG_VWEP, other->clientnum, path ? path : "");
+            // Nameplates (Dec 13): the newcomer learns everyone
+            // else's clan name (their own went out via rpg_syncclan
+            // in rpg_syncinv above).
+            if(other->clanname[0]) sendf(ci->clientnum, 1, "riis", N_RPG_NAMEPLATE, other->clientnum, other->clanname);
             static const int aslots[6] = { rpg::SLOT_HEAD, rpg::SLOT_TORSO, rpg::SLOT_LEGS, rpg::SLOT_FEET, rpg::SLOT_CAPE, rpg::SLOT_SHOULDER };
             loopj(6)
             {
@@ -9048,15 +11279,17 @@ namespace server
         printf("\n");
     }
 
-    // No-login character registration (v0.1.162, Dec 3, Ed: remove the
-    // sign-in system). Server-side handlers shared by the pre-N_CONNECT
-    // branch (character select, before the player enters the world)
-    // and the connected branch (in-game Switch Character re-listing).
-    // The NAME is the unique key (characters.name PRIMARY KEY); the
-    // client id scopes "my characters" (3 max). One character online
-    // per name: a second session may not enter with a name that is
-    // already online (bots excluded — their pool names are not player
-    // names; the select screen never lists bot rows).
+    // Account login + character registration (protocol 280,
+    // Dec 12): online-only. Server-side handlers shared by the
+    // pre-N_CONNECT branch (login + character select, before the
+    // player enters the world) and the connected branch (in-game
+    // Switch Character re-listing, logout). The NAME is the
+    // unique key (characters.name PRIMARY KEY); the account
+    // scopes "my characters" (owner "acct:<username>", 3 max).
+    // One character online per name: a second session may not
+    // enter with a name that is already online (bots excluded —
+    // their pool names are not player names; the select screen
+    // never lists bot rows).
     static bool rpg_name_online(const char *name, int except_cn)
     {
         if(!name || !name[0]) return false;
@@ -9069,16 +11302,139 @@ namespace server
         }
         return false;
     }
+    // Character owner string for this connection's account.
+    // Returns false when not logged in.
+    static bool rpg_account_owner(clientinfo *ci, char *buf, int max)
+    {
+        if(!ci || !ci->account[0]) { if(buf && max > 0) buf[0] = '\0'; return false; }
+        snprintf(buf, max, "acct:%.24s", ci->account);
+        return true;
+    }
+    static bool rpg_valid_clientid(const char *text)
+    {
+        if(!text || !text[0] || strlen(text) > 40) return false;
+        for(const char *c = text; *c; c++)
+        {
+            char ch = *c;
+            if(!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '-' || ch == '_')) return false;
+        }
+        return true;
+    }
+    // Login rate limit (protocol 280): 10 attempts/minute per
+    // connection, 30/minute per IP. Simple fixed windows; a
+    // refused attempt still counts, so hammering stays refused.
+    static bool rpg_login_ratelimited(clientinfo *ci)
+    {
+        if(totalmillis - ci->loginwindow > 60000) { ci->loginwindow = totalmillis; ci->loginattempts = 0; }
+        ci->loginattempts++;
+        bool limited = ci->loginattempts > 10;
+        uint ip = getclientip(ci->clientnum);
+        if(ip)
+        {
+            static std::map<uint, std::pair<int, int> > byip; // ip -> (window start, attempts)
+            std::pair<int, int> &e = byip[ip];
+            if(totalmillis - e.first > 60000) { e.first = totalmillis; e.second = 0; }
+            e.second++;
+            if(e.second > 30) limited = true;
+            if(byip.size() > 4096) byip.clear(); // bound memory; windows restart
+        }
+        return limited;
+    }
+    // N_RPG_LOGIN handler (protocol 280). Modes: 0 login, 1
+    // create, 2 token login, 3 reset, 4 logout (token revoke).
+    // Never logs secret/token/reset code.
+    static void rpg_handle_login(clientinfo *ci, int mode, const char *username, const char *secret, const char *extra, const char *clientid)
+    {
+        if(!ci) return;
+        ci->connectmillis = totalmillis; // menu activity refreshes the 60s pre-N_CONNECT window
+        if(rpg_valid_clientid(clientid)) copystring(ci->clientid, clientid);
+        if(mode == 4) // logout: revoke the token, ack with LOGINOK + empty token
+        {
+            if(!ci->account[0]) { sendf(ci->clientnum, 1, "ris", N_RPG_LOGINFAIL, "notloggedin"); return; }
+            string user; copystring(user, ci->account);
+            rpg::account_logout(user);
+            ci->account[0] = '\0';
+            conoutf("rpg: account '%s' logged out (token revoked)", user);
+            sendf(ci->clientnum, 1, "risss", N_RPG_LOGINOK, user, "", "");
+            return;
+        }
+        if(ci->connectionState == CONNECTION_STATE_CONNECTED || ci->account[0])
+        {
+            sendf(ci->clientnum, 1, "ris", N_RPG_LOGINFAIL, "alreadyconnected");
+            return;
+        }
+        if(rpg_login_ratelimited(ci))
+        {
+            conoutf("rpg: account login rate limited (client %d)", ci->clientnum);
+            sendf(ci->clientnum, 1, "ris", N_RPG_LOGINFAIL, "ratelimited");
+            return;
+        }
+        if(!rpg::connected())
+        {
+            sendf(ci->clientnum, 1, "ris", N_RPG_LOGINFAIL, "servererror");
+            return;
+        }
+        char outuser[32], outtoken[128], outreset[32], reason[32];
+        int ok = rpg::account_login(mode, username, secret, extra,
+                                     outuser, sizeof(outuser), outtoken, sizeof(outtoken),
+                                     outreset, sizeof(outreset), reason, sizeof(reason));
+        if(!ok)
+        {
+            conoutf("rpg: account login refused (mode %d, %s)", mode, reason);
+            sendf(ci->clientnum, 1, "ris", N_RPG_LOGINFAIL, reason);
+            return;
+        }
+        copystring(ci->account, outuser);
+        ci->loginattempts = 0; // a success clears the connection window
+        // Drop fix (Dec 12): one live session per account. A reconnect
+        // (auto-reconnect after a UDP stall, or a second launch) used to
+        // leave the ghost session in the world holding the character;
+        // it then timed out seconds later and saved over the new
+        // session. The newest login supersedes older ones immediately.
+        {
+            int stale[16]; int nstale = 0;
+            loopv(clients) { clientinfo *o = clients[i]; if(o && o != ci && o->account[0] && !strcmp(o->account, ci->account) && nstale < 16) stale[nstale++] = o->clientnum; }
+            loopv(connects) { clientinfo *o = connects[i]; if(o && o != ci && o->account[0] && !strcmp(o->account, ci->account) && nstale < 16) stale[nstale++] = o->clientnum; }
+            loopi(nstale)
+            {
+                conoutf("rpg: account '%s' duplicate session client %d superseded by client %d", ci->account, stale[i], ci->clientnum);
+                disconnect_client(stale[i], DISC_KICK);
+            }
+        }
+        // Pre-account characters owned by this install's client id
+        // move into the account (cap 3, never anyone else's rows).
+        if(ci->clientid[0])
+        {
+            defformatstring(owner)("acct:%s", ci->account);
+            rpg::account_transfer_clientid(ci->clientid, owner);
+        }
+        conoutf("rpg: account '%s' logged in (mode %d)", ci->account, mode);
+        sendf(ci->clientnum, 1, "risss", N_RPG_LOGINOK, outuser, outtoken, outreset);
+    }
     // One list payload entry per row: "name|level|arch|model", entries
     // \x1f-separated (same precedent as N_RPG_RECIPES).
     static void rpg_handle_charlist(clientinfo *ci, const char *clientid, const char *localnames)
     {
         if(!ci) return;
+        ci->connectmillis = totalmillis;
+        char owner[64];
+        if(!rpg_account_owner(ci, owner, sizeof(owner)))
+        {
+            // Online-only (protocol 280): no character list until logged in.
+            sendf(ci->clientnum, 1, "ris", N_RPG_LOGINFAIL, "notloggedin");
+            sendf(ci->clientnum, 1, "ris", N_RPG_CHARLISTRES, "");
+            return;
+        }
+        if(rpg_valid_clientid(clientid)) copystring(ci->clientid, clientid);
+        // Transfer again here: the client id may have arrived (via
+        // HELLO/CHARLIST) after the login that first tried.
+        if(ci->clientid[0]) rpg::account_transfer_clientid(ci->clientid, owner);
+        clientid = owner; // import/claim/list all scope to the account
         char names[3][64]; int levels[3]; char archs[3][32]; char models[3][64];
         loopi(3) { names[i][0] = '\0'; levels[i] = 0; archs[i][0] = '\0'; models[i][0] = '\0'; }
-        // Split localnames (\x1f-separated) for the legacy claim.
+        // Split localnames (\x1f-separated) for legacy claim/import.
         const char *ln[3]; int nln = 0;
-        char localbuf[256];
+        char localbuf[1024];
         if(localnames && localnames[0])
         {
             copystring(localbuf, localnames, sizeof(localbuf));
@@ -9092,23 +11448,56 @@ namespace server
                 s = sep+1;
             }
         }
+        // Behind-scenes local import (Dec 12): detailed entries
+        // name|level|xp|copper|embers|arch|model|hotbar register
+        // local-only characters; name-only legacy entries claim.
+        if(rpg::connected()) loopi(nln)
+        {
+            char entry[512]; copystring(entry, ln[i], sizeof(entry));
+            char *f[7]; char *cur = entry; bool detailed = true;
+            loopj(7) { f[j] = strchr(cur, '|'); if(!f[j]) { detailed = false; break; } *f[j] = '\0'; cur = f[j]+1; }
+            if(detailed)
+            {
+                // Validate model/hotbar character sets before storing.
+                bool valid = strlen(entry) <= 32 && strlen(f[5]+1) < 64 && strlen(cur) < 128;
+                for(const char *m = f[5]+1; valid && *m; m++) if(!((*m>='a'&&*m<='z')||(*m>='A'&&*m<='Z')||(*m>='0'&&*m<='9')||*m=='_'||*m=='-'||*m=='/')) valid = false;
+                for(const char *h = cur; valid && *h; h++) if(!((*h>='0'&&*h<='9')||*h==','||*h=='-')) valid = false;
+                if(valid) rpg::charimport_owner(entry, atoi(f[0]+1), atoi(f[1]+1), atoi(f[2]+1), atoi(f[3]+1), f[4]+1, f[5]+1, cur, clientid);
+                ln[i] = entry; // claimed/imported already; harmless re-claim below uses plain name
+                // ln points into entry which dies each iteration, so
+                // copy name back into localbuf segment is unnecessary:
+                // charlist_owner claim is idempotent and import done.
+                // Prevent dangling pointer use by clearing slot.
+                ln[i] = "";
+            }
+        }
         int n = 0;
         if(rpg::connected()) n = rpg::charlist_owner(clientid, ln, nln, names, levels, archs, models, 3);
-        string payload; payload[0] = '\0';
+        char payload[2048]; payload[0] = '\0';
         loopi(n)
         {
             if(i) concatstring(payload, "\x1f");
             defformatstring(entry)("%s|%d|%s|%s", names[i], levels[i], archs[i], models[i]);
             concatstring(payload, entry);
         }
+        conoutf("rpg: charlist -> %d character(s)", n);
         sendf(ci->clientnum, 1, "ris", N_RPG_CHARLISTRES, payload);
     }
     static void rpg_handle_charcreate(clientinfo *ci, const char *name, const char *arch, const char *model, const char *clientid)
     {
         if(!ci) return;
+        ci->connectmillis = totalmillis;
+        char owner[64];
+        if(!rpg_account_owner(ci, owner, sizeof(owner)))
+        {
+            sendf(ci->clientnum, 1, "ris", N_RPG_LOGINFAIL, "notloggedin");
+            sendf(ci->clientnum, 1, "riis", N_RPG_CHARCREATERES, 0, "not logged in");
+            return;
+        }
+        (void)clientid; // ownership is the account, never the supplied id
         int reason = 1;
         int ok = 0;
-        if(rpg::connected()) ok = rpg::charcreate_owner(name, arch, model, clientid, reason) ? 1 : 0;
+        if(rpg::connected()) ok = rpg::charcreate_owner(name, arch, model, owner, reason) ? 1 : 0;
         const char *rtext = "";
         if(!ok) rtext = reason == 2 ? "slots full" : "not available";
         sendf(ci->clientnum, 1, "riis", N_RPG_CHARCREATERES, ok, rtext);
@@ -9118,8 +11507,17 @@ namespace server
     static void rpg_handle_chardelete(clientinfo *ci, const char *name, const char *clientid)
     {
         if(!ci) return;
+        ci->connectmillis = totalmillis;
+        char owner[64];
+        if(!rpg_account_owner(ci, owner, sizeof(owner)))
+        {
+            sendf(ci->clientnum, 1, "ris", N_RPG_LOGINFAIL, "notloggedin");
+            sendf(ci->clientnum, 1, "ri2", N_RPG_CHARDELETERES, 0);
+            return;
+        }
+        (void)clientid;
         int ok = 0;
-        if(rpg::connected()) ok = rpg::chardelete_owner(name, clientid) ? 1 : 0;
+        if(rpg::connected()) ok = rpg::chardelete_owner(name, owner) ? 1 : 0;
         sendf(ci->clientnum, 1, "ri2", N_RPG_CHARDELETERES, ok);
     }
 
@@ -9159,20 +11557,30 @@ namespace server
                             disconnect_client(sender, disc);
                             return;
                         }
-                        // No-login (v0.1.162): no login is required
-                        // before N_CONNECT. The named character must
-                        // load under this client id (owned, claimable,
-                        // or new), and must not already be online under
+                        // Account login (protocol 280): entering
+                        // requires a logged-in account. The named
+                        // character must load under the account
+                        // owner (owned, claimable legacy, or new),
+                        // and must not already be online under
                         // another session. Bots never send N_CONNECT.
-                        // When the RPG database is not open there is no
-                        // ownership to enforce, so the legacy path stays
-                        // open.
-                        if(rpg::connected() && !rpg::char_canenter(ci->clientid, ci->name))
                         {
-                            sendservmsgf(sender, "That character belongs to another player.");
-                            conoutf("rpg: client %d refused N_CONNECT: '%s' belongs to another player", sender, ci->name);
-                            disconnect_client(sender, DISC_KICK);
-                            return;
+                            char owner[64];
+                            if(!rpg_account_owner(ci, owner, sizeof(owner)))
+                            {
+                                sendf(sender, 1, "ris", N_RPG_LOGINFAIL, "notloggedin");
+                                sendservmsgf(sender, "Log in to your account first.");
+                                conoutf("rpg: client %d refused N_CONNECT: not logged in", sender);
+                                disconnect_client(sender, DISC_KICK);
+                                return;
+                            }
+                            if(ci->clientid[0]) rpg::account_transfer_clientid(ci->clientid, owner);
+                            if(rpg::connected() && !rpg::char_canenter(owner, ci->name))
+                            {
+                                sendservmsgf(sender, "That character belongs to another player.");
+                                conoutf("rpg: client %d refused N_CONNECT: '%s' belongs to another player", sender, ci->name);
+                                disconnect_client(sender, DISC_KICK);
+                                return;
+                            }
                         }
                         if(rpg_name_online(ci->name, sender))
                         {
@@ -9187,36 +11595,44 @@ namespace server
                     }
                     break;
 
-                    case N_RPG_HELLO: // No-login (v0.1.162): register this install's client id, before N_CONNECT
+                    case N_RPG_HELLO: // register this install's client id, before N_CONNECT (no character list until logged in)
                     {
                         if(chan != 1) return;
                         getstring(text, p);
                         // Opaque install id (32 hex chars, or the tmp-
-                        // session form): accept alphanumerics + '-'/'_'
-                        // only, max 40 chars; anything else is ignored
-                        // (the client stays unidentified and its loads
-                        // take the legacy path).
-                        bool valid = text[0] != '\0' && strlen(text) <= 40;
-                        for(const char *c = text; valid && *c; c++)
-                        {
-                            char ch = *c;
-                            valid = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '-' || ch == '_';
-                        }
-                        if(valid) copystring(ci->clientid, text);
+                        // session form): alphanumerics + '-'/'_' only,
+                        // max 40 chars; anything else is ignored. It
+                        // only names pre-account rows for transfer
+                        // into the account on login.
+                        if(rpg_valid_clientid(text)) copystring(ci->clientid, text);
+                        ci->connectmillis = totalmillis; // menu activity refreshes the 60s pre-N_CONNECT window
                     }
                     break;
 
-                    case N_RPG_CHARLIST: // No-login (v0.1.162): my characters, before N_CONNECT
+                    case N_RPG_LOGIN: // account login/create/token/reset/logout (protocol 280), before N_CONNECT
+                    {
+                        if(chan != 1) return;
+                        int mode = getint(p);
+                        char user[64]; user[0] = '\0'; getstring(user, p);
+                        string secret; getstring(secret, p);
+                        string extra; getstring(extra, p);
+                        char cid[64]; cid[0] = '\0'; getstring(cid, p);
+                        rpg_handle_login(ci, mode, user, secret, extra, cid);
+                    }
+                    break;
+
+                    case N_RPG_CHARLIST: // my account's characters, before N_CONNECT (login required)
                     {
                         if(chan != 1) return;
                         char cid[64]; cid[0] = '\0';
                         getstring(cid, p);
                         string localnames; getstring(localnames, p);
+                        ci->connectmillis = totalmillis; // PLAY click refreshes the 45s pre-N_CONNECT window
                         rpg_handle_charlist(ci, cid, localnames);
                     }
                     break;
 
-                    case N_RPG_CHARCREATE: // No-login (v0.1.162): create + register a character, before N_CONNECT
+                    case N_RPG_CHARCREATE: // create + register a character, before N_CONNECT (login required)
                     {
                         if(chan != 1) return;
                         char cname[64]; cname[0] = '\0';
@@ -9233,7 +11649,7 @@ namespace server
                     }
                     break;
 
-                    case N_RPG_CHARDELETE: // No-login (v0.1.162): delete my character, before N_CONNECT
+                    case N_RPG_CHARDELETE: // delete my character, before N_CONNECT (login required)
                     {
                         if(chan != 1) return;
                         char cname[64]; cname[0] = '\0';
@@ -9246,12 +11662,10 @@ namespace server
                     }
                     break;
 
-                    // (N_RPG_SALTREQ / N_RPG_LOGIN / N_RPG_RECOVERYACK /
-                    // N_RPG_RESETREQ were the removed login exchange —
-                    // no cases: an old client is refused at N_SERVINFO
-                    // by the protocol version check, so they cannot
-                    // arrive. An unknown type falls through to the
-                    // default below, which ignores it.)
+                    // (N_RPG_SALTREQ / N_RPG_RECOVERYACK /
+                    // N_RPG_RESETREQ stay removed — no cases: an old
+                    // client is refused at N_SERVINFO by the
+                    // protocol version check, so they cannot arrive.)
                     case N_CLIENT_AUTH:
                         if(ci->connectionState != CONNECTION_STATE_SERVER_HELLO) return;
                         if(chan == 1)
@@ -9425,7 +11839,7 @@ namespace server
             case N_POS:
             {
                 int pcn = getuint(p);
-                p.get();
+                int physstate = p.get() & 7; // 3 bits phys state (rest: lifesequence/move/strafe); fall tracking reads it
                 uint flags = getuint(p);
                 clientinfo *cp = getinfo(pcn);
                 if(cp && pcn != sender && cp->ownernum != sender) cp = NULL;
@@ -9462,6 +11876,7 @@ namespace server
                     // Only the rpgspawnmonster debug command sets the pin. Real gameplay is untouched.
                     if(!rpg::ispinmonster(cp->clientnum)) cp->state.o = pos;
                     cp->gameclip = (flags&0x80)!=0;
+                    rpg_env_postrack(cp, pos, physstate); // fall damage (Dec 26): peak/landing from the position stream
 
                     if(!cp->maploaded && cp->state.ai.type == ai::AI_TYPE_NONE)
                     {
@@ -9564,6 +11979,10 @@ namespace server
                 int pc = getint(p),
                     pm = getint(p);
                 if(!ci || !cq || cq->state.state!=CS_DEAD || cq->state.lastspawn>=0 || (smode && !smode->canspawn(cq))) break;
+                // KOTH 5s respawn is server-authoritative (Ed, Dec 25):
+                // an early spawn request (modified client, raced click)
+                // waits out deadflush instead of flushing past death.
+                if(m_koth && cq->state.deadflush && gamemillis < cq->state.deadflush) break;
                 if(!ci->clientmap[0] && !ci->mapcrc)
                 {
                     ci->mapcrc = -1;
@@ -9651,20 +12070,60 @@ namespace server
                 if(cq) rpg_talk(cq, npcidx);
                 break;
             }
-            case N_RPG_WHISPER: // WoW chat Phase 3: whisper send (target, text)
+            case N_RPG_CHAT: // Chat Phase B: typed send (type, target, text)
+            {
+                int chattype = getint(p);
+                string target, text;
+                getstring(target, p);
+                getstring(text, p);
+                filtertext(text, text);
+                if(!cq || !text[0]) break;
+                if(!rpg_chatfloodgate(cq)) break;
+                switch(chattype)
+                {
+                    case CHAT_MSG_SAY:
+                        // Slash lines keep the command dispatcher (the
+                        // client parser owns /w /g /r; the rest land here).
+                        if(text[0] == '/' && rpg::mapactive(smapname)) rpg_chatcmd(cq, text);
+                        else rpg_worldsay(cq, text);
+                        break;
+                    case CHAT_MSG_GUILD:
+                        if(!rpg_clansay(cq, text)) rpg_qmsg(cq, "You are not in a clan. (/clancreate <name> <tag>)");
+                        break;
+                    case CHAT_MSG_PARTY:
+                        if(!rpg_partysaychat(cq, text)) rpg_qmsg(cq, "You are not in a party. (/pinvite <name> to start one)");
+                        break;
+                    case CHAT_MSG_WHISPER:
+                    case CHAT_MSG_WHISPER_INFORM:
+                        rpg_whisper(cq, target, text);
+                        break;
+                    default: // SYSTEM is read-only; unknown types refused
+                        rpg_qmsg(cq, "The System tab is read-only. Switch to World, Clan, Party or Whisper to chat.");
+                        break;
+                }
+                break;
+            }
+            case N_RPG_GM: // GM support ticket (kind, ticket, text)
+            {
+                int kind = getint(p), ticket = getint(p);
+                string text; getstring(text, p); filtertext(text, text);
+                if(cq && text[0] && rpg_chatfloodgate(cq)) rpg_gm_ticket(cq, kind, ticket, text);
+                break;
+            }
+            case N_RPG_WHISPER: // legacy whisper send (target, text); delivery is typed
             {
                 string target, text;
                 getstring(target, p);
                 getstring(text, p);
                 filtertext(text, text);
-                if(cq) rpg_whisper(cq, target, text);
+                if(cq && rpg_chatfloodgate(cq)) rpg_whisper(cq, target, text);
                 break;
             }
-            case N_RPG_CLANSAY: // WoW chat Phase 3: clan send (text)
+            case N_RPG_CLANSAY: // legacy clan send (text); delivery is typed
             {
                 getstring(text, p);
                 filtertext(text, text);
-                if(cq && !rpg_clansay(cq, text)) rpg_qmsg(cq, "You are not in a clan. (/clancreate <name> <tag>)");
+                if(cq && rpg_chatfloodgate(cq) && !rpg_clansay(cq, text)) rpg_qmsg(cq, "You are not in a clan. (/clancreate <name> <tag>)");
                 break;
             }
             case N_RPG_SOCREQ: // social window v1 (.148): data request (kind, arg)
@@ -9676,9 +12135,20 @@ namespace server
                 if(cq) rpg_social_sync(cq, kind, arg);
                 break;
             }
-            // No-login character registration (v0.1.162): same handlers
-            // as the pre-N_CONNECT branch — in-game Switch Character
-            // re-lists from here, after N_CONNECT.
+            // Account login (protocol 280): in-world only logout
+            // (mode 4) is accepted; the handler refuses the rest.
+            // Same character handlers as the pre-N_CONNECT branch —
+            // in-game Switch Character re-lists from here.
+            case N_RPG_LOGIN:
+            {
+                int mode = getint(p);
+                char user[64]; user[0] = '\0'; getstring(user, p);
+                string secret; getstring(secret, p);
+                string extra; getstring(extra, p);
+                char cid[64]; cid[0] = '\0'; getstring(cid, p);
+                if(cq) rpg_handle_login(cq, mode, user, secret, extra, cid);
+                break;
+            }
             case N_RPG_CHARLIST:
             {
                 char cid[64]; cid[0] = '\0';
@@ -9717,6 +12187,12 @@ namespace server
             {
                 int idx = getint(p);
                 if(cq) rpg_respond(cq, idx);
+                break;
+            }
+            case N_RPG_QABANDON: // abandon quest (Dec 11, protocol 279)
+            {
+                int qid = getint(p);
+                if(cq) rpg_questabandon(cq, qid);
                 break;
             }
             case N_BG_CANCEL: // battlegrounds v0.1.41: leave the queue
@@ -9870,24 +12346,14 @@ namespace server
                 filtertext(text, text);
                 // RPG: '/' chat commands (party + safety v1). Handled here and
                 // never broadcast. Non-RPG maps keep stock behavior below.
-                if(text[0] == '/' && rpg::mapactive(smapname))
-                {
-                    rpg_chatcmd(cq, text);
-                    break;
-                }
                 if(rpg::mapactive(smapname))
                 {
-                    // RPG: World-tab broadcast with per-recipient mute filtering.
-                    // Mirrors the stock worldstate fan-out (sender gets no echo;
-                    // they already saw the line via the local conoutf in say).
-                    loopv(clients)
-                    {
-                        clientinfo *t = clients[i];
-                        if(t == cq || t->state.ai.type != ai::AI_TYPE_NONE) continue;
-                        if(t->state.state == CS_SPECTATOR) continue;
-                        if(rpg::ismuted(t->name, cq->name)) continue; // muted: line never reaches them
-                        sendf(t->clientnum, 1, "riis", N_TEXT, cq->clientnum, text);
-                    }
+                    // Chat Phase B: server flood gate covers slash
+                    // commands and World lines alike; delivery is the
+                    // typed packet (sender copy included, no local echo).
+                    if(!rpg_chatfloodgate(cq)) break;
+                    if(text[0] == '/') { rpg_chatcmd(cq, text); break; }
+                    rpg_worldsay(cq, text);
                     break;
                 }
                 QUEUE_MSG;
@@ -9903,8 +12369,9 @@ namespace server
                 // members only (with [TAG]); non-members keep stock team behavior.
                 if(rpg::mapactive(smapname))
                 {
-                    // WoW chat Phase 3: the shared clan fan-out (sender
-                    // skipped — they already saw the local echo).
+                    // Chat Phase B: flood gate, then the shared clan
+                    // fan-out (typed, sender copy included).
+                    if(!rpg_chatfloodgate(cq)) break;
                     if(rpg_clansay(cq, text)) break;
                     // no clan: fall through to stock team chat
                 }
@@ -9926,15 +12393,23 @@ namespace server
                 getstring(text, p);
                 filtertext(text, text, NAMEALLOWSPACES, MAXNAMELEN);
                 if(!text[0]) copystring(text, "unnamed");
-                // No-login (v0.1.162): a switch may only load a
-                // character that belongs to this client id (owned,
-                // claimable, or new), and must not take a name that is
-                // already online under another session. The GUI never
-                // offers another player's character, so a refusal here
-                // means a hand-crafted packet or a claim race —
-                // disconnect, as at N_CONNECT. Check before the name
-                // is committed.
-                if(rpg::connected() && !rpg::char_canenter(cq->clientid, text))
+                // Account login (protocol 280): a switch may only
+                // load a character that belongs to this account
+                // (owned, claimable, or new), and must not take a
+                // name that is already online under another
+                // session. The GUI never offers another player's
+                // character, so a refusal here means a hand-crafted
+                // packet or a claim race — disconnect, as at
+                // N_CONNECT. Check before the name is committed.
+                char switchowner[64];
+                if(!rpg_account_owner(cq, switchowner, sizeof(switchowner)))
+                {
+                    sendf(sender, 1, "ris", N_RPG_LOGINFAIL, "notloggedin");
+                    conoutf("rpg: client %d refused switch to '%s' (not logged in)", sender, text);
+                    disconnect_client(sender, DISC_KICK);
+                    break;
+                }
+                if(rpg::connected() && !rpg::char_canenter(switchowner, text))
                 {
                     sendservmsgf(sender, "That character belongs to another player.");
                     conoutf("rpg: client %d refused switch to '%s' (another player's character)", sender, text);
@@ -9974,7 +12449,7 @@ namespace server
                 // keep rendering the old character's cape and armor.
                 // Idempotent: a same-name switch just reloads the same
                 // character and re-sends the same state.
-                rpg::onconnect(cq->name, cq->clientid);
+                rpg::onconnect(cq->name, switchowner);
                 // RPG character switch (Nov 15, Note 116 Warrior model):
                 // the server is the authority on appearance. Re-resolve
                 // the playermodel from the new character's stored model
@@ -10007,6 +12482,7 @@ namespace server
                 rpg_applyspawnhealth(cq);
                 if(rpg::mapactive(smapname)) sendf(cq->clientnum, 1, "ri2", N_RPG_HPMAX, cq->state.maxhealth);
                 rpg_syncinv(cq);
+                rpg_friendonline_push(cq); // Chat Phase B: switched character came online
                 break;
             }
 
@@ -10382,7 +12858,11 @@ namespace server
                 clientinfo *ti = getinfo(cattacker);
                 clientinfo *vi = getinfo(cvictim);
 
-                if(on && ti && vi && ti->state.state==CS_ALIVE && vi->state.state==CS_ALIVE && (ti==cq || ti->ownernum==cq->clientnum) && vi->state.burnmillis<(gamemillis-200))
+                // No PvP outside battlegrounds (Dec 13, Ed): a player
+                // cannot set another player on fire in the RPG world
+                // either - the burn damage is already dropped in
+                // dodamage(), this stops the flames themselves.
+                if(on && ti && vi && !rpg_worldnopvp(vi, ti) && ti->state.state==CS_ALIVE && vi->state.state==CS_ALIVE && (ti==cq || ti->ownernum==cq->clientnum) && vi->state.burnmillis<(gamemillis-200))
                 {
                     vi->state.onfire = true;
                     vi->state.lastburnpain = 0;

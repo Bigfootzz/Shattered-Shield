@@ -38,13 +38,24 @@ namespace rpg
         { "tomas", "Tomas", "npcs/male_peasant_static", 2220.0f, 1980.0f, 2116.0f, 115.0f, "tomas_main", "questgiver" },
         { "corvin", "Corvin", "npcs/male_peasant_static", 3062.0f, 2612.0f, 2116.0f, 270.0f, "corvin_main", "questgiver" },
         { "glimmer", "Glimmer", "npcs/imp_vendor", 3030.0f, 2590.0f, 2116.0f, 180.0f, "vendor_main", "vendor" },
-        { "blasque", "Blasque", "npcs/imp_vendor_gold_staff", 1800.0f, 2054.0f, 2144.0f, 83.0f, "vendor_pvp", "vendor" },
+        { "blasque", "Blasque", "npcs/goblin_blasque", 1800.0f, 2054.0f, 2144.0f, 83.0f, "vendor_pvp", "vendor" },
         { "board", "Call to Arms", "objects/notice_board", 1778.0f, 2052.0f, 2161.0f, 0.0f, "board_main", "questgiver" },
+        // Knight patrol (Dec 16): fallback row so quest 13's giver id
+        // resolves even if the NPC file is broken (same reason as the
+        // board row). No patrol points in fallback: he stands at the
+        // castle until the real file loads.
+        { "knight", "Sir Edmund", "npcs/warrior_npc", 1778.0f, 2040.0f, 2146.0f, 180.0f, "knight_main", "questgiver" },
+        // Castle guard (Dec 16): appended LAST so existing fallback indices
+        // do not shift. Ambient + dialogue graph (F-talk opens roland_main;
+        // rpg_talk gates on dialogue presence, not type, except vendor).
+        { "roland", "Ser Roland", "npcs/oga_knight", 1832.0f, 2088.0f, 2144.0f, 25.0f, "roland_main", "ambient" },
     };
     static const int FALLBACK_COUNT = sizeof(FALLBACK_NPCS)/sizeof(FALLBACK_NPCS[0]);
 
+    void npcclearlive(); // defined with the live-position block below
     static void use_fallback(const char *mapname)
     {
+        npcclearlive();
         nnpcs = 0;
         loopi(FALLBACK_COUNT)
         {
@@ -63,6 +74,91 @@ namespace rpg
         if(!id || !id[0]) return -1;
         loopi(nnpcs) if(!strcmp(npcs[i].id, id)) return i;
         return -1;
+    }
+    // ---- live patrol positions (Dec 16) ----
+    // Server writes immediate=true every tick; clients write the
+    // N_RPG_NPCPOS packets with immediate=false and npcpos lerps
+    // prev->target over the 200ms packet interval so motion is smooth
+    // at any frame rate. totalmillis is the engine clock (cube.h).
+    struct npclive { bool valid, moving; float px, py, pz, pyaw; float tx, ty, tz, tyaw; int t0; };
+    static npclive live[MAXNPCS];
+    void npcclearlive() { loopi(MAXNPCS) live[i].valid = false; }
+    void npcsetlive(int i, float x, float y, float z, float yaw, bool moving, bool immediate)
+    {
+        if(i < 0 || i >= nnpcs) return;
+        npclive &L = live[i];
+        if(immediate || !L.valid)
+        {
+            L.px = L.tx = x; L.py = L.ty = y; L.pz = L.tz = z; L.pyaw = L.tyaw = yaw;
+        }
+        else
+        {
+            float cx, cy, cz, cyaw; bool cm;
+            npcpos(i, cx, cy, cz, cyaw, cm);
+            L.px = cx; L.py = cy; L.pz = cz; L.pyaw = cyaw;
+            L.tx = x; L.ty = y; L.tz = z; L.tyaw = yaw;
+        }
+        L.moving = moving; L.valid = true; L.t0 = totalmillis;
+    }
+    bool npcpos(int i, float &x, float &y, float &z, float &yaw, bool &moving)
+    {
+        const npcdef *nd = npcat(i);
+        if(!nd) { x = y = z = yaw = 0; moving = false; return false; }
+        if(i < MAXNPCS && live[i].valid)
+        {
+            npclive &L = live[i];
+            float t = (totalmillis - L.t0) / 200.0f;
+            if(t < 0) t = 0; else if(t > 1) t = 1;
+            x = L.px + (L.tx - L.px) * t;
+            y = L.py + (L.ty - L.py) * t;
+            z = L.pz + (L.tz - L.pz) * t;
+            float dy = L.tyaw - L.pyaw;
+            while(dy > 180) dy -= 360;
+            while(dy < -180) dy += 360;
+            yaw = L.pyaw + dy * t;
+            moving = L.moving;
+            return true;
+        }
+        x = nd->x; y = nd->y; z = nd->z; yaw = nd->yaw; moving = false;
+        return true;
+    }
+    // ---- solid NPC bodies (Dec 17, Ed) ----
+    // NPCs are data entries, not physents, so the engine's plcollide
+    // never sees them and players walked straight through the models.
+    // The client calls this after moveplayer() each frame and applies
+    // the push to the local player only; remote players run the same
+    // code on their own clients, so no protocol/server change. Body
+    // radius 4.5 is ~the player radius (4.1): the 7u pick cylinder in
+    // client.cpp is click generosity, not the body. Height 60 covers
+    // the humanoid models (~62-65 tall; goblin/imp shorter but still
+    // solid to head height) without blocking a player on a roof or
+    // ledge above the NPC, or on a floor below one.
+    bool npccollidepush(float px, float py, float pfeet, float phead, float pradius, float &outx, float &outy)
+    {
+        static const float BODY_RADIUS = 4.5f;
+        static const float BODY_HEIGHT = 60.0f;
+        outx = px; outy = py;
+        bool pushed = false;
+        // Two passes: resolving one body can move the circle into a
+        // neighbour (patrolling Edmund passes right by static NPCs).
+        loopk(2) loopi(nnpcs)
+        {
+            const npcdef *nd = &npcs[i];
+            if(!strcmp(nd->id, "board")) continue; // wall-mounted board: not a body (see rpg.h)
+            float nx, ny, nz, nyaw; bool nmoving;
+            npcpos(i, nx, ny, nz, nyaw, nmoving); // patrol live pos (Dec 16)
+            if(phead <= nz || pfeet >= nz + BODY_HEIGHT) continue;
+            float dx = outx - nx, dy = outy - ny;
+            float mind = pradius + BODY_RADIUS;
+            float d2 = dx*dx + dy*dy;
+            if(d2 >= mind*mind) continue;
+            float d = sqrtf(d2);
+            if(d < 0.001f) { dx = 1.0f; dy = 0.0f; d = 1.0f; } // dead centre: push +x; radial push takes over next frame
+            outx = nx + dx/d*mind;
+            outy = ny + dy/d*mind;
+            pushed = true;
+        }
+        return pushed;
     }
     const char *npcs_loaded_map() { return loaded_map; }
     bool npcs_from_file() { return from_file; }
@@ -104,6 +200,8 @@ namespace rpg
         if(!strcmp(cmd, "ss_npc_model"))    { NEEDNPC(); if(argc != 1) NERR("ss_npc_model takes 1 arg"); copystring(npcs[NP.curnpc].model, argv[0], sizeof(npcs[NP.curnpc].model)); return true; }
         if(!strcmp(cmd, "ss_npc_dialogue")) { NEEDNPC(); if(argc != 1) NERR("ss_npc_dialogue takes 1 arg"); copystring(npcs[NP.curnpc].dialogue, argv[0], sizeof(npcs[NP.curnpc].dialogue)); return true; }
         if(!strcmp(cmd, "ss_npc_type"))     { NEEDNPC(); if(argc != 1) NERR("ss_npc_type takes 1 arg"); copystring(npcs[NP.curnpc].type, argv[0], sizeof(npcs[NP.curnpc].type)); return true; }
+        if(!strcmp(cmd, "ss_npc_weapon"))   { NEEDNPC(); if(argc != 1) NERR("ss_npc_weapon takes 1 arg"); copystring(npcs[NP.curnpc].weapon, argv[0], sizeof(npcs[NP.curnpc].weapon)); return true; }
+        if(!strcmp(cmd, "ss_npc_shield"))   { NEEDNPC(); if(argc != 1) NERR("ss_npc_shield takes 1 arg"); copystring(npcs[NP.curnpc].shield, argv[0], sizeof(npcs[NP.curnpc].shield)); return true; }
         if(!strcmp(cmd, "ss_npc_pos"))
         {
             NEEDNPC();
@@ -120,6 +218,23 @@ namespace rpg
             npcs[NP.curnpc].yaw = (float)atof(argv[0]);
             return true;
         }
+        if(!strcmp(cmd, "ss_npc_patrol"))
+        {
+            NEEDNPC();
+            // Optional 4th arg: pause seconds at this point (Dec 17 dense
+            // patrols pause only at main stops). Omitted = patrolpause.
+            if(argc != 3 && argc != 4) NERR("ss_npc_patrol takes 3 or 4 args (x y z [pause])");
+            npcdef &nd = npcs[NP.curnpc];
+            if(nd.npatrol >= npcdef::MAXPATROL) NERR("too many patrol points (max %d)", (int)npcdef::MAXPATROL);
+            nd.patrol[nd.npatrol][0] = (float)atof(argv[0]);
+            nd.patrol[nd.npatrol][1] = (float)atof(argv[1]);
+            nd.patrol[nd.npatrol][2] = (float)atof(argv[2]);
+            nd.patrolpauses[nd.npatrol] = argc == 4 ? (float)atof(argv[3]) : -1.0f;
+            nd.npatrol++;
+            return true;
+        }
+        if(!strcmp(cmd, "ss_npc_patrolspeed")) { NEEDNPC(); if(argc != 1) NERR("ss_npc_patrolspeed takes 1 arg"); npcs[NP.curnpc].patrolspeed = (float)atof(argv[0]); return true; }
+        if(!strcmp(cmd, "ss_npc_patrolpause")) { NEEDNPC(); if(argc != 1) NERR("ss_npc_patrolpause takes 1 arg"); npcs[NP.curnpc].patrolpause = (float)atof(argv[0]); return true; }
         NERR("unknown npc directive '%s'", cmd);
         #undef NERR
         #undef NEEDNPC
@@ -162,6 +277,7 @@ namespace rpg
             }
             return false;
         }
+        npcclearlive();
         nnpcs = 0;
         NP = nparse();
         std::string err;
@@ -212,10 +328,22 @@ namespace rpg
             fprintf(f, "ss_npc          \"%s\"\n", nd.id);
             fprintf(f, "ss_npc_name     \"%s\"\n", nd.name);
             fprintf(f, "ss_npc_model    \"%s\"\n", nd.model);
+            if(nd.weapon[0]) fprintf(f, "ss_npc_weapon   \"%s\"\n", nd.weapon);
+            if(nd.shield[0]) fprintf(f, "ss_npc_shield   \"%s\"\n", nd.shield);
             fprintf(f, "ss_npc_pos      %.1f %.1f %.1f\n", nd.x, nd.y, nd.z);
             fprintf(f, "ss_npc_yaw      %.1f\n", nd.yaw);
             fprintf(f, "ss_npc_type     %s\n", nd.type[0] ? nd.type : "ambient");
             fprintf(f, "ss_npc_dialogue \"%s\"\n", nd.dialogue);
+            loopj(nd.npatrol)
+            {
+                if(nd.patrolpauses[j] >= 0) fprintf(f, "ss_npc_patrol   %.1f %.1f %.1f %.1f\n", nd.patrol[j][0], nd.patrol[j][1], nd.patrol[j][2], nd.patrolpauses[j]);
+                else fprintf(f, "ss_npc_patrol   %.1f %.1f %.1f\n", nd.patrol[j][0], nd.patrol[j][1], nd.patrol[j][2]);
+            }
+            if(nd.npatrol >= 2)
+            {
+                if(nd.patrolspeed > 0) fprintf(f, "ss_npc_patrolspeed %.1f\n", nd.patrolspeed);
+                if(nd.patrolpause > 0) fprintf(f, "ss_npc_patrolpause %.1f\n", nd.patrolpause);
+            }
             fprintf(f, "\n");
         }
         fclose(f);

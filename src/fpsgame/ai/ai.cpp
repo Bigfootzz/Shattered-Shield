@@ -91,14 +91,14 @@ namespace ai
 
     void DummyAi::destroy(fpsent *d)
     {
-        create(d);
         d->ai.local = false;
+        d->ai.data = NULL;
     }
 
     void DummyAi::create(fpsent *d)
     {
-        d->ai.local = true;
-        d->ai.type = ai::AI_TYPE_BOT;
+        d->ai.local = false;
+        d->ai.type = ai::AI_TYPE_NONE;
         d->ai.data = NULL;
     }
 
@@ -110,6 +110,9 @@ namespace ai
 
     AiInterface * const getAiType(AiType type)
     {
+        // Wire values are validated in init(), but never index the
+        // table with an unchecked type (destructor/clearState paths).
+        if(type < AI_TYPE_NONE || type >= AI_TYPE_NUM) type = AI_TYPE_NONE;
         return aiTypes[type];
     }
 
@@ -125,11 +128,16 @@ namespace ai
 
     static void create(fpsent *d, AiType type)
     {
-        if(d->ai.type != type)
+        // Re-acquiring ownership of an ent whose type is already set
+        // (non-owner replication, below) must still allocate the local
+        // AI state; the old type-change-only check left it frozen.
+        if(d->ai.type != type && d->ai.local) destroy(d);
+        d->ai.type = type;
+        if(type == AI_TYPE_NONE) { d->ai.local = false; d->ai.data = NULL; return; }
+        if(!d->ai.local)
         {
-            destroy(d);
-            d->ai.type = type;
             getAiType(type)->create(d);
+            d->ai.type = type; // DummyAi::create stamps AI_TYPE_BOT
         }
     }
 
@@ -231,13 +239,26 @@ namespace ai
     {
         loadwaypoints();
 
+        if(aiType < AI_TYPE_NONE || aiType >= AI_TYPE_NUM) aiType = AI_TYPE_NONE;
         fpsent *o = newclient(ocn);
+        int prevownernum = d->ownernum;
 
         d->ownernum = ocn;
         d->plag = 0;
         d->ai.skill = max(1, sk);
-        d->playermodel = (pm < 0) ? chooserandomplayermodel(rand()) : pm;
-        d->playerclass = (pc < 0) ? rand()%NUMPCS : pc;
+        // Monsters render from infectedType, never a playable model:
+        // randomizing one here is what made imps look like player
+        // characters on non-owner clients (Dec 15 two-client test).
+        if(aiType == AI_TYPE_MONSTER)
+        {
+            d->playermodel = pm >= 0 ? pm : 0;
+            d->playerclass = pc >= 0 ? pc : 0;
+        }
+        else
+        {
+            d->playermodel = (pm < 0) ? chooserandomplayermodel(rand()) : pm;
+            d->playerclass = (pc < 0) ? rand()%NUMPCS : pc;
+        }
 
         if(!name[0])
         {
@@ -254,7 +275,7 @@ namespace ai
         }
         else
         {
-            if(d->ownernum != ocn)
+            if(prevownernum != ocn)
             {
                 if(aidebug) conoutf("%s reassigned to %s", colorname(d, name), o ? colorname(o) : "?");
                 resetthisguy = true;
@@ -269,26 +290,38 @@ namespace ai
         if(aidebug && *name) conoutf("server let us pick bot name: %s (before:%s)", colorname(d, d->name), colorname(d, name));
 
         if(resetthisguy) removeweapons(d);
+        // ai.type is replication state, not ownership state: EVERY
+        // client must know a mob is a monster (targeting, nameplates,
+        // model choice all key off it), not just the owner running
+        // its AI. Only the local AI allocation is owner-only.
         if(d->ownernum >= 0 && player1->clientnum == d->ownernum)
         {
             create(d, aiType);
         }
-        else if(d->ai.local) destroy(d);
+        else
+        {
+            if(d->ai.local) destroy(d);
+            d->ai.type = aiType;
+            d->ai.local = false;
+            d->ai.data = NULL;
+        }
     }
 
     void update()
     {
-        // DIAGNOSTIC (v0.1.67): .66 proved the crash is after a cast that
-        // kills a bot, in the unbracketed code after the cast returns.
-        // Bracket the server AI update (think loop) start/end, throttled
-        // to 1/sec so the log stays readable. If the next log ends with
-        // "ai update start" and no "ai update done", the crash is inside
-        // the AI think; if both fire, it is after the AI update.
-        // (v0.1.136): diaglog() writes to stdout + diaglog.txt, NOT the
-        // in-game console -- the conoutf version flooded the console once a
-        // second and hid GPS output. Crash bracketing is unchanged.
-        static int diag_ai_last = 0;
-        bool diag_ai_log = totalmillis - diag_ai_last >= 1000;
+        // DIAGNOSTIC (v0.1.67, throttled Dec 26): .66 proved the crash is
+        // after a cast that kills a bot, in the unbracketed code after the
+        // cast returns. Bracket the server AI update (think loop)
+        // start/end. If the log ends with "ai update start" and no
+        // "ai update done", the crash is inside the AI think; if both
+        // fire, it is after the AI update. The bracket used to fire
+        // 1/sec; diaglog() is printf+fflush+fopen/fclose per line, so
+        // across the dedicated servers that was constant journal/file
+        // churn. Now a 60s heartbeat bracket, plus a slow-frame line
+        // (>=50ms, at most 1/sec) with the duration. Same as server.cpp.
+        static int diag_ai_last = 0, diag_ai_slow_last = 0;
+        bool diag_ai_log = totalmillis - diag_ai_last >= 60000;
+        enet_uint32 diag_ai_start = enet_time_get();
         if(diag_ai_log) { diag_ai_last = totalmillis; diaglog("rpg: ai update start"); }
         if(intermission) { loopv(players) if(players[i]->ai.local) players[i]->stopmoving(); }
         else // fixed rate logic done out-of-sequence at 1 frame per second for each ai
@@ -315,6 +348,15 @@ namespace ai
             if(++iteration > count) iteration = 0;
         }
         if(diag_ai_log) { diaglog("rpg: ai update done"); }
+        else
+        {
+            enet_uint32 diag_ai_ms = enet_time_get() - diag_ai_start;
+            if(diag_ai_ms >= 50 && totalmillis - diag_ai_slow_last >= 1000)
+            {
+                diag_ai_slow_last = totalmillis;
+                diaglog("rpg: ai update slow %ums", (uint)diag_ai_ms);
+            }
+        }
     }
 
     bool badhealth(fpsent *d)

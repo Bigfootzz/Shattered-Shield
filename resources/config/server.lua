@@ -92,8 +92,11 @@ module "rr.masterclient" {
 -- GeoIp
 --------------------------------------------------------------------------------
 
--- This requires the maxmind geocitylite database to work
-module "rr.geoip" {
+-- GeoIp (DISABLED for the dedicated server: this requires the maxmind
+-- geocitylite database to work, and neither its C library nor the
+-- GeoLiteCity.dat database exists on the PC, so the module hard-fails at
+-- load if enabled. Option B validation confirmed.)
+disabled.module "rr.geoip" {
     path = "/usr/local/share/GeoIP/GeoLiteCity.dat"
 }
 

@@ -9,7 +9,7 @@ VAR(testtags, 0, 0, 1);
 #define BONEMASK_BONE 0x7FFF
 
 // Armor swap (Nov 10): which bit hides a body-part mesh by name.
-// 0 = not a hideable body part (arms, face, attachments, ...).
+// 0 = not a hideable body part (face, attachments, ...).
 // Hair = 16 (Nov 13): a helm hides the hair so it cannot poke out
 // of the helmet; the face and eyes stay visible (eye slit).
 static inline int hiddenmeshbit(const char *name)
@@ -19,8 +19,15 @@ static inline int hiddenmeshbit(const char *name)
     if(!strcmp(name, "Body_Torso")) return 2;
     if(!strcmp(name, "Body_Legs")) return 4;
     if(!strcmp(name, "Body_Feet")) return 8;
+    // Body_Arms = 64 (Dec 19, Ed .211): torso armor swaps the arms
+    // segment too, not layer over it. Torso attach carries Armor_Arms.
+    if(!strcmp(name, "Body_Arms")) return 64;
     if(!strcmp(name, "Hair")) return 16;
     if(!strcmp(name, "Hair_Long")) return 16; // Note 127 (.131): female long hair hides with a helm, same as Hair
+    // Quiver = 32 (Dec 17, race/class): the Human body carries its
+    // quiver as a built-in mesh; it shows only for Ranger class and
+    // is hidden for Warrior/Magi (renderplayer sets the bit).
+    if(!strcmp(name, "Quiver")) return 32;
     return 0;
 }
 
@@ -1043,20 +1050,42 @@ struct skelmodel : animmodel
         #define INTERPBONE(bone) \
             const animstate &s = as[partmask[bone]]; \
             const framedata &f = partframes[partmask[bone]]; \
+            const float bw = s.blendweight, cw = 1-bw; \
             dualquat d; \
-            (d = f.fr1[bone]).mul((1-s.cur.t)*s.interp); \
-            d.accumulate(f.fr2[bone], s.cur.t*s.interp); \
+            (d = f.fr1[bone]).mul((1-s.cur.t)*s.interp*cw); \
+            d.accumulate(f.fr2[bone], s.cur.t*s.interp*cw); \
             if(s.interp<1) \
             { \
-                d.accumulate(f.pfr1[bone], (1-s.prev.t)*(1-s.interp)); \
-                d.accumulate(f.pfr2[bone], s.prev.t*(1-s.interp)); \
+                d.accumulate(f.pfr1[bone], (1-s.prev.t)*(1-s.interp)*cw); \
+                d.accumulate(f.pfr2[bone], s.prev.t*(1-s.interp)*cw); \
+            } \
+            if(bw>0) \
+            { \
+                d.accumulate(f.bfr1[bone], (1-s.blend.t)*bw); \
+                d.accumulate(f.bfr2[bone], s.blend.t*bw); \
+            } \
+            if(s.addweight>0) \
+            { \
+                /* Item 18 additive: delta = ref^-1 * addpose, scaled by \
+                   weight, applied in bone-local space: d = d * delta. \
+                   ref is the additive clip's first frame. */ \
+                dualquat a; \
+                (a = f.afr1[bone]).mul(1-s.add.t); \
+                a.accumulate(f.afr2[bone], s.add.t); \
+                a.normalize(); \
+                dualquat delta; \
+                delta.mul(dualquat(f.aref[bone]).invert(), a); \
+                dualquat ident(quat(0, 0, 0, 1)), scaled; \
+                scaled.lerp(ident, delta, s.addweight); \
+                d.normalize(); \
+                d.mul(scaled); \
             }
 
         #define INTERPBONES(outbody, rotbody) \
             sc.nextversion(); \
             struct framedata \
             { \
-                const dualquat *fr1, *fr2, *pfr1, *pfr2; \
+                const dualquat *fr1, *fr2, *pfr1, *pfr2, *bfr1, *bfr2, *afr1, *afr2, *aref; \
             } partframes[MAXANIMPARTS]; \
             loopi(numanimparts) \
             { \
@@ -1066,6 +1095,17 @@ struct skelmodel : animmodel
                 { \
                     partframes[i].pfr1 = &framebones[as[i].prev.fr1*numbones]; \
                     partframes[i].pfr2 = &framebones[as[i].prev.fr2*numbones]; \
+                } \
+                if(as[i].blendweight>0) \
+                { \
+                    partframes[i].bfr1 = &framebones[as[i].blend.fr1*numbones]; \
+                    partframes[i].bfr2 = &framebones[as[i].blend.fr2*numbones]; \
+                } \
+                if(as[i].addweight>0) \
+                { \
+                    partframes[i].afr1 = &framebones[as[i].add.fr1*numbones]; \
+                    partframes[i].afr2 = &framebones[as[i].add.fr2*numbones]; \
+                    partframes[i].aref = &framebones[as[i].add.frame0*numbones]; \
                 } \
             } \
             loopv(pitchdeps) \
@@ -2072,19 +2112,27 @@ struct skelmodel : animmodel
     {
     }
 
-    // LINK_SKIN: same bone structure (same count, names and parents, in
-    // order) but a different skeleton object. The attach gets its own
-    // skeleton (own interp mapping, never disturbed by the parent) and a
-    // copy of the parent's animation frames, so it interpolates the same
-    // pose instead of sharing the skeleton pointer (LINK_REUSE).
-    static bool sameskeleton(skeleton *a, skeleton *b)
+    // LINK_SKIN: the attach skeleton is an exact joint prefix of the body
+    // skeleton (attach numbones > 0 and <= body numbones, first N bone
+    // names and parents equal, in order) but a different skeleton object.
+    // Skinned armor IQMs are exported without the body's trailing tag
+    // joints (e.g. elf armor 66 joints vs elf body 67, dwarf plate torso
+    // 160 vs dwarf body 161), so exact-count equality wrongly fell back to
+    // LINK_TAG and the armor rode a single tag instead of skinning. The
+    // attach gets its own skeleton (own interp mapping, never disturbed by
+    // the parent) and a copy of the parent's animation frames (see
+    // linkanimframes), so it interpolates the same pose instead of sharing
+    // the skeleton pointer (LINK_REUSE). A rigid 0-joint attach is not a
+    // prefix and stays LINK_TAG.
+    static bool sameskeleton(skeleton *body, skeleton *attach)
     {
-        if(!a || !b || a == b || a->numbones != b->numbones || !a->bones || !b->bones) return false;
-        loopi(a->numbones)
+        if(!body || !attach || body == attach || !body->bones || !attach->bones) return false;
+        if(attach->numbones <= 0 || attach->numbones > body->numbones) return false;
+        loopi(attach->numbones)
         {
-            if(!a->bones[i].name || !b->bones[i].name) return false;
-            if(strcmp(a->bones[i].name, b->bones[i].name)) return false;
-            if(a->bones[i].parent != b->bones[i].parent) return false;
+            if(!body->bones[i].name || !attach->bones[i].name) return false;
+            if(strcmp(body->bones[i].name, attach->bones[i].name)) return false;
+            if(body->bones[i].parent != attach->bones[i].parent) return false;
         }
         return true;
     }
@@ -2106,9 +2154,9 @@ struct skelmodel : animmodel
                 int pn = skel ? skel->numbones : -1, mn = mskel ? mskel->numbones : -1;
                 int firstbad = -1, pp = -1, mp = -1;
                 const char *pnm = "", *mnm = "";
-                if(skel && mskel && skel->bones && mskel->bones && pn == mn)
+                if(skel && mskel && skel->bones && mskel->bones && pn > 0 && mn > 0)
                 {
-                    loopi(pn)
+                    loopi(min(pn, mn))
                     {
                         if(!skel->bones[i].name || !mskel->bones[i].name || strcmp(skel->bones[i].name, mskel->bones[i].name) || skel->bones[i].parent != mskel->bones[i].parent)
                         {
@@ -2132,18 +2180,30 @@ struct skelmodel : animmodel
     {
         // Copy the parent model's animation frames into this model's own
         // skeleton, so it can interpolate the parent's pose with its own
-        // interp mapping. One-time: skipped once this skeleton has frames.
+        // interp mapping. Skipped once this skeleton holds at least as many
+        // frames as the parent (re-copied if the parent gains frames).
         skelmeshgroup *dstg = (skelmeshgroup *)parts[0]->meshes;
         skelmeshgroup *srcg = (skelmeshgroup *)parent->parts[0]->meshes;
         if(!dstg || !srcg) return;
         skeleton *dst = dstg->skel;
         skeleton *src = srcg->skel;
         if(!dst || !src || dst == src) return;
-        if(dst->numframes > 0 || !src->numframes || !src->framebones) return;
-        if(dst->numbones != src->numbones || !dst->bones || !src->bones) return;
+        if(!src->numframes || !src->framebones) return;
+        // Attach must be a joint prefix of the body (see sameskeleton);
+        // rigid 0-joint attaches never reach here (LINK_TAG).
+        if(!sameskeleton(src, dst)) return;
+        // One-time copy, re-done only if the body has since loaded more
+        // frames than the attach copy holds.
+        if(dst->framebones && dst->numframes >= src->numframes) return;
+        DELETEA(dst->framebones);
         dst->numframes = src->numframes;
-        dst->framebones = new dualquat[src->numframes * src->numbones];
-        memcpy(dst->framebones, src->framebones, src->numframes * src->numbones * sizeof(dualquat));
+        dst->framebones = new dualquat[src->numframes * dst->numbones];
+        // Strided copy: each body frame holds src->numbones dualquats;
+        // the attach frame keeps only its first dst->numbones of them.
+        loopi(src->numframes)
+            memcpy(&dst->framebones[i * dst->numbones],
+                   &src->framebones[i * src->numbones],
+                   dst->numbones * sizeof(dualquat));
     }
     
     bool skeletal() const { return true; }
@@ -2350,6 +2410,34 @@ template<class MDL> struct skelcommands : modelcommands<MDL, struct MDL::skelmes
         }
     }
     
+    // Godot item 17: <prefix>animfade "anim" ms  (ms < 0 = global fade)
+    static void setanimfade(char *anim, int *fadetime)
+    {
+        if(!MDL::loading || MDL::loading->parts.empty()) { conoutf("not loading an %s", MDL::formatname()); return; }
+        vector<int> anims;
+        findanims(anim, anims);
+        if(anims.empty()) conoutf("could not find animation %s", anim);
+        else
+        {
+            part *p = (part *)MDL::loading->parts.last();
+            loopv(anims) p->setanimfade(p->numanimparts-1, anims[i], *fadetime);
+        }
+    }
+
+    // Godot item 19: <prefix>animevent "anim" phase0to1 "name"
+    static void setanimevent(char *anim, float *phase, char *name)
+    {
+        if(!MDL::loading || MDL::loading->parts.empty()) { conoutf("not loading an %s", MDL::formatname()); return; }
+        vector<int> anims;
+        findanims(anim, anims);
+        if(anims.empty()) conoutf("could not find animation %s", anim);
+        else
+        {
+            part *p = (part *)MDL::loading->parts.last();
+            loopv(anims) p->setanimevent(p->numanimparts-1, anims[i], *phase, name);
+        }
+    }
+
     static void setanimpart(char *maskstr)
     {
         if(!MDL::loading || MDL::loading->parts.empty()) { conoutf("not loading an %s", MDL::formatname()); return; }
@@ -2395,6 +2483,8 @@ template<class MDL> struct skelcommands : modelcommands<MDL, struct MDL::skelmes
         if(MDL::animated())
         {
             this->modelcommand(setanim, "anim", "ssfiii");
+            this->modelcommand(setanimfade, "animfade", "si");
+            this->modelcommand(setanimevent, "animevent", "sfs");
             this->modelcommand(setanimpart, "animpart", "s");
             this->modelcommand(setadjust, "adjust", "sffffff");
         }

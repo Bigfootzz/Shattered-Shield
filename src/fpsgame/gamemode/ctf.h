@@ -423,10 +423,10 @@ struct ctfclientmode : clientmode, ai::bot::BotGameMode
                 ci->name, ci->clientnum, goal, flags[goal].team, team, score);
         if(m_hold) spawnflag(goal);
         sendf(-1, 1, "rii9", N_SCOREFLAG, ci->clientnum, relay, relay >= 0 ? ++flags[relay].version : -1, goal, ++flags[goal].version, flags[goal].spawnindex, team, score, ci->state.flags);
-        // Battlegrounds (v0.1.40): first to 3 captures wins on
+        // Battlegrounds (v0.1.40): first to 5 captures wins on
         // battleground maps (stock FLAGLIMIT 10 everywhere else).
         // Team 1 = Wolf, team 2 = Raven (TEAM_0 blue text, TEAM_1 red).
-        int winlimit = (m_ctf && rpg::mapactive(smapname)) ? 3 : FLAGLIMIT;
+        int winlimit = (m_ctf && rpg::mapactive(smapname)) ? 5 : FLAGLIMIT;
         if(score >= winlimit)
         {
             if(m_ctf && rpg::mapactive(smapname))
@@ -1133,6 +1133,14 @@ struct ctfclientmode : clientmode, ai::bot::BotGameMode
             ai::bot::switchState(d, b, ai::bot::AI_S_PURSUE, ai::bot::AI_T_AFFINITY, takenflags[flag]);
             return true;
         }
+        if(((d->clientnum>>1) & 1) && b.type == ai::bot::AI_S_PURSUE && b.targtype == ai::bot::AI_T_PLAYER)
+        { // Fortress: role defender recall - own flag is home, stop chasing one enemy and return to guard it
+            loopv(flags) if(flags[i].team == ctfteamflag(d->team))
+            {
+                ai::bot::switchState(d, b, ai::bot::AI_S_DEFEND, ai::bot::AI_T_AFFINITY, i);
+                return true;
+            }
+        }
         return false;
     }
 
@@ -1157,7 +1165,7 @@ struct ctfclientmode : clientmode, ai::bot::BotGameMode
                 }
                 if(home)
                 {
-                    bool guard = false;
+                    bool guard = ((d->clientnum>>1) & 1) != 0; // Fortress: role defenders always guard; stock logic only offered defend when nobody was defending, so defenders never entered AI_S_DEFEND
                     if((f.owner && f.team != ctfteamflag(f.owner->team)) || f.droptime || targets.empty()) guard = true;
                     else if(d->hasammo(ai::bot::getBotState(d)->weappref))
                     { // see if we can relieve someone who only has a piece of crap
@@ -1171,29 +1179,29 @@ struct ctfclientmode : clientmode, ai::bot::BotGameMode
                             }
                         }
                     }
-                    if(guard)
-                    { // defend the flag
+                    if(guard && ((d->clientnum>>1) & 1))
+                    { // defend the flag (odd bots; even attack)
                         ai::bot::interest &n = interests.add();
                         n.state = ai::bot::AI_S_DEFEND;
                         n.node = ai::closestwaypoint(f.pos(), ai::SIGHTMIN, true);
                         n.target = j;
                         n.targtype = ai::bot::AI_T_AFFINITY;
-                        n.score = pos.squaredist(f.pos())/100.f;
+                        n.score = pos.squaredist(f.pos())/100.f + (((d->clientnum>>1) & 1) ? 0.f : 4000.f); // role split: odd bots defend-biased
                     }
                 }
                 else
                 {
-                    if(targets.empty())
-                    { // attack the flag
+                    if(!((d->clientnum>>1) & 1))
+                    { // attack the flag (even bots always; Fortress: role defenders never take attack/help interests)
                         ai::bot::interest &n = interests.add();
                         n.state = ai::bot::AI_S_PURSUE;
                         n.node = ai::closestwaypoint(f.pos(), ai::SIGHTMIN, true);
                         n.target = j;
                         n.targtype = ai::bot::AI_T_AFFINITY;
-                        n.score = pos.squaredist(f.pos());
+                        n.score = pos.squaredist(f.pos())/100.f + (((d->clientnum>>1) & 1) ? 4000.f : 0.f); // even bots attack-biased; same scale as defend (was squared, defend always won)
                     }
-                    else
-                    { // help by defending the attacker
+                    else if(!((d->clientnum>>1) & 1))
+                    { // help by defending the attacker (attackers only)
                         fpsent *t;
                         loopvk(targets) if((t = getclient(targets[k])))
                         {
@@ -1235,9 +1243,9 @@ struct ctfclientmode : clientmode, ai::bot::BotGameMode
                     if(targets.find(e->clientnum) < 0 && (ep.squaredist(f.pos()) <= (FLAGRADIUS*FLAGRADIUS*4) || f.owner == e))
                         targets.add(e->clientnum);
                 }
-                if(!targets.empty())
+                if(targets.length() > 3)
                 {
-                    ai::bot::tryWipe(d); // re-evaluate so as not to herd
+                    ai::bot::tryWipe(d); // re-evaluate so as not to herd (Fortress: 3 role defenders per team must not wipe each other)
                     return true;
                 }
                 else

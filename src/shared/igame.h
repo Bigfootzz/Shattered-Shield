@@ -50,7 +50,7 @@ namespace game
     extern bool ispaused();
     extern int scaletime(int t);
     extern bool allowmouselook();
-    extern bool freezecursor(); // true while a battleground queue is active; the engine must not re-grab the mouse then
+    extern bool freezecursor(); // true while the freed-OS-cursor HUD is active; the engine must not re-grab the mouse then
     extern void cursormove(int dx, int dy); // raw mouse deltas for game cursors (called even when mouse-look is gated off)
 
     extern const char *gameident();
@@ -82,7 +82,9 @@ namespace game
         SUICIDE_TYPE_FALL,
         SUICIDE_TYPE_MAT,
         SUICIDE_TYPE_LAVA,
-        SUICIDE_TYPE_GAME
+        SUICIDE_TYPE_GAME,
+        SUICIDE_TYPE_DROWN, // environmental drowning death (Dec 26)
+        SUICIDE_TYPE_ENVFALL // environmental fall-damage death (Dec 26)
     };
     extern void suicide(physent *d, int type = SUICIDE_TYPE_GENERIC);
     ///RR

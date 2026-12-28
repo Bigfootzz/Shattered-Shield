@@ -294,12 +294,43 @@ struct iqm : skelmodel, skelloader<iqm>
 
         bool loadiqmanims(const char *filename, const iqmheader &hdr, uchar *buf)
         {
+            // Corrupt-export guard (Dec 23, .218 Ranger spin): the Dec 21
+            // hair re-export of ranger_male/female char.iqm truncated the
+            // poses section to 4880 of 10736 bytes, so poses[56..121] were
+            // read out of the anims/frames bytes. Garbage masks made the
+            // per-frame channel walk misalign further every frame, so
+            // every clip in char.iqm (idle/walk/run/hold: grounded) spun
+            // violently while jump/attack (separate IQM files) were fine.
+            // Reject a poses section that cannot hold num_poses poses, or
+            // whose channel masks do not sum to num_framechannels (the
+            // exact invariant the frame walk below relies on), instead of
+            // decoding garbage poses and reading past the frame data.
+            if(hdr.num_poses && (hdr.ofs_poses + hdr.num_poses*sizeof(iqmpose) > hdr.filesize ||
+               (hdr.ofs_anims > hdr.ofs_poses && hdr.ofs_anims - hdr.ofs_poses < hdr.num_poses*sizeof(iqmpose))))
+            {
+                conoutf("IQM error: %s poses section truncated (%u poses, %u bytes)", filename, hdr.num_poses, hdr.ofs_anims > hdr.ofs_poses ? hdr.ofs_anims - hdr.ofs_poses : 0);
+                return false;
+            }
             lilswap((uint *)&buf[hdr.ofs_poses], hdr.num_poses*sizeof(iqmpose)/sizeof(uint));
             lilswap((uint *)&buf[hdr.ofs_anims], hdr.num_anims*sizeof(iqmanim)/sizeof(uint));
             lilswap((ushort *)&buf[hdr.ofs_frames], hdr.num_frames*hdr.num_framechannels);
 
             const char *str = hdr.ofs_text ? (char *)&buf[hdr.ofs_text] : "";
             iqmpose *poses = (iqmpose *)&buf[hdr.ofs_poses];
+            if(hdr.num_poses)
+            {
+                uint channels = 0;
+                loopi(hdr.num_poses)
+                {
+                    if(poses[i].mask & ~0x3FF) { conoutf("IQM error: %s pose %d mask %#x", filename, i, poses[i].mask); return false; }
+                    loopj(10) if(poses[i].mask & (1<<j)) channels++;
+                }
+                if(channels != hdr.num_framechannels)
+                {
+                    conoutf("IQM error: %s pose channels %u != framechannels %u", filename, channels, hdr.num_framechannels);
+                    return false;
+                }
+            }
             iqmanim *anims = (iqmanim *)&buf[hdr.ofs_anims];
             ushort *frames = (ushort *)&buf[hdr.ofs_frames];
             loopi(hdr.num_anims)

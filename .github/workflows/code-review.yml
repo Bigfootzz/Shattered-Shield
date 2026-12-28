@@ -1,0 +1,94 @@
+name: Code Review (free deterministic)
+
+# Non-blocking second eyes for PRs into dev-testing.
+# Semgrep CE + cppcheck on changed files only, plus a scope guard.
+# No hosted AI app, no code sent to a free model tier, no auto-fix/merge.
+# Findings are advisory: this job never fails the PR.
+
+on:
+  pull_request:
+    branches: [dev-testing]
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: code-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Changed files
+        run: |
+          git diff --name-only "${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }}" > changed.txt
+          echo "Changed:"; cat changed.txt
+          grep -E '^src/.*\.(cpp|cc|c|h|hpp)$' changed.txt > changed-src.txt || true
+          echo "Changed src:"; cat changed-src.txt
+
+      - name: Scope guard
+        run: python3 tools/code-review/scope_guard.py changed.txt || true
+
+      - name: Install cppcheck + Semgrep CE
+        if: hashFiles('changed-src.txt') != ''
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq cppcheck
+          pip install --quiet semgrep
+
+      - name: cppcheck (changed files, advisory)
+        if: hashFiles('changed-src.txt') != ''
+        run: |
+          if [ -s changed-src.txt ]; then
+            cppcheck --enable=warning,performance,portability --suppress=missingInclude \
+              --suppress=missingIncludeSystem --inline-suppr --quiet \
+              --template='{file}:{line}: {severity}: {message} [{id}]' \
+              $(cat changed-src.txt) 2> cppcheck.txt || true
+          else : > cppcheck.txt; fi
+          head -c 6000 cppcheck.txt || true
+
+      - name: Semgrep CE (changed files, advisory)
+        if: hashFiles('changed-src.txt') != ''
+        run: |
+          if [ -s changed-src.txt ]; then
+            semgrep scan --config tools/code-review/semgrep.yml \
+              --metrics=off --quiet --text $(cat changed-src.txt) > semgrep.txt 2>&1 || true
+          else : > semgrep.txt; fi
+          head -c 6000 semgrep.txt || true
+
+      - name: Summary comment
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "<!-- ss-code-review -->"
+            echo "## 🔍 Free deterministic review (advisory, non-blocking)"
+            echo
+            cat scope-summary.md 2>/dev/null || echo "Scope guard: no output."
+            echo
+            echo "### cppcheck (changed src files)"
+            if [ -s cppcheck.txt ]; then echo '```'; head -c 6000 cppcheck.txt; echo; echo '```';
+            else echo "✅ No cppcheck findings on changed src files."; fi
+            echo
+            echo "### Semgrep CE (project rules, changed src files)"
+            if [ -s semgrep.txt ]; then echo '```'; head -c 6000 semgrep.txt; echo; echo '```';
+            else echo "✅ No Semgrep findings on changed src files."; fi
+            echo
+            echo "_Jarvis still validates; Ed still gates publish/merge. This bot never approves, fixes, or merges._"
+          } > comment.md
+          # Update our previous comment if present, else create one.
+          ID=$(gh api "repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/comments" \
+            --jq '[.[] | select(.body | contains("<!-- ss-code-review -->"))][0].id // empty')
+          if [ -n "$ID" ]; then
+            gh api -X PATCH "repos/${{ github.repository }}/issues/comments/$ID" -F body=@comment.md >/dev/null
+          else
+            gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md
+          fi

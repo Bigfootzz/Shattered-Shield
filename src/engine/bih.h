@@ -1,11 +1,11 @@
 struct BIHNode
 {
     short split[2];
-    ushort child[2];
+    uint child[2]; // 30-bit child index; axis/isleaf in bits 30-31
 
-    int axis() const { return child[0]>>14; }
-    int childindex(int which) const { return child[which]&0x3FFF; }
-    bool isleaf(int which) const { return (child[1]&(1<<(14+which)))!=0; }
+    int axis() const { return child[0]>>30; }
+    int childindex(int which) const { return child[which]&0x3FFFFFFF; }
+    bool isleaf(int which) const { return (child[1]&(1u<<(30+which)))!=0; }
 };
 
 struct BIH
@@ -35,7 +35,7 @@ struct BIH
 
     static bool triintersect(tri &t, const vec &o, const vec &ray, float maxdist, float &dist, int mode, tri *noclip);
 
-    void build(vector<BIHNode> &buildnodes, ushort *indices, int numindices, const vec &vmin, const vec &vmax, int depth = 1);
+    void build(vector<BIHNode> &buildnodes, uint *indices, int numindices, const vec &vmin, const vec &vmax, int depth = 1);
 
     bool traverse(const vec &o, const vec &ray, float maxdist, float &dist, int mode);
     bool traverse(const vec &o, const vec &ray, const vec &invray, float maxdist, float &dist, int mode, BIHNode *curnode, float tmin, float tmax);

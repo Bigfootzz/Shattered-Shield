@@ -51,6 +51,8 @@ extern float raycube   (const vec &o, const vec &ray,     float radius = 0, int 
 extern float raycubepos(const vec &o, const vec &ray, vec &hit, float radius = 0, int mode = RAY_CLIPMAT, int size = 0);
 extern float rayfloor  (const vec &o, vec &floor, int mode = 0, float radius = 0);
 extern bool  raycubelos(const vec &o, const vec &dest, vec &hitpos);
+extern bool  loadworldoctree(const char *mname); // dedicated server: octree load (worldio_server.cpp)
+extern void  freeworldoctree();
 
 extern int thirdperson;
 extern float thirdpersondistance; // follow-cam distance (wheel zoom adjusts)
@@ -487,10 +489,15 @@ struct modelattach
     int anim, basetime;
     vec *pos;
     model *m;
+    // Per-attach uniform scale about the tag origin (Dec 18, Ed:
+    // per-race held-item size). 1 = model as authored; the grip
+    // stays at the tag origin, only the geometry grows/shrinks.
+    // Set by renderclient for held items; everything else keeps 1.
+    float scale;
 
-    modelattach() : tag(NULL), name(NULL), anim(-1), basetime(0), pos(NULL), m(NULL) {}
-    modelattach(const char *tag, const char *name, int anim = -1, int basetime = 0) : tag(tag), name(name), anim(anim), basetime(basetime), pos(NULL), m(NULL) {}
-    modelattach(const char *tag, vec *pos) : tag(tag), name(NULL), anim(-1), basetime(0), pos(pos), m(NULL) {}
+    modelattach() : tag(NULL), name(NULL), anim(-1), basetime(0), pos(NULL), m(NULL), scale(1) {}
+    modelattach(const char *tag, const char *name, int anim = -1, int basetime = 0) : tag(tag), name(name), anim(anim), basetime(basetime), pos(NULL), m(NULL), scale(1) {}
+    modelattach(const char *tag, vec *pos) : tag(tag), name(NULL), anim(-1), basetime(0), pos(pos), m(NULL), scale(1) {}
 };
 
 extern void startmodelbatches();
@@ -584,7 +591,7 @@ struct g3d_gui
         defvformatstring(str, icon, fmt);
         return text(str, color, icon);
     }
-    virtual int button(const char *text, int color, const char *icon = NULL, int minwidth = 0, bool framed = false, int fillcolor = 0) = 0;
+    virtual int button(const char *text, int color, const char *icon = NULL, int minwidth = 0, bool framed = false, int fillcolor = 0, bool clickable = true, const char *subtext = NULL, int subcolor = 0) = 0;
     int buttonf(const char *fmt, int color, const char *icon = NULL, ...) PRINTFARGS(2, 5)
     {
         defvformatstring(str, icon, fmt);
@@ -599,7 +606,7 @@ struct g3d_gui
     virtual void background(int color, int parentw = 0, int parenth = 0) = 0;
     // v0.1.36 (WoW-style tight windows): textured background stretched
     // over the current list's box; contributes no layout size.
-    virtual void backgroundtex(Texture *t) = 0;
+    virtual void backgroundtex(Texture *t, float top = 3.5f, float bot = 1.5f, float side = 0.0f) = 0;
 
     virtual void pushlist() {}
     virtual void poplist() {}
@@ -628,6 +635,12 @@ struct g3d_gui
     virtual bool shouldtab() { return false; }
     virtual void tab(const char *name = NULL, int color = 0) = 0;
     virtual int image(Texture *t, float scale, bool overlaid = false, int colour = 0xFFFFFF) = 0;
+    // Image in an exact box (w FONTW x h FONTH): layout is the box,
+    // art fits inside preserving aspect, centered. image() lays out
+    // a square from height alone, which drifted every later widget
+    // in a row when the solved rect was not square (character
+    // portrait, tutorial photo; Ed Dec 16). Default falls back.
+    virtual int imagebox(Texture *t, float w, float h, int colour = 0xFFFFFF) { return image(t, h/2, false, colour); }
     // PROTOTYPE (drag-and-drop step 7, Dec 1): drag-aware image.
     // Default falls back to the plain image so any other g3d_gui
     // implementer keeps working unchanged; the real gui class in
@@ -661,6 +674,13 @@ struct g3d_gui
     virtual void column(int col) = 0;
     virtual char *keyfield(const char *name, int color, int length, int height = 0, const char *initval = NULL, int initmode = EDITORFOCUSED) = 0;
     virtual char *field(const char *name, int color, int length, int height = 0, const char *initval = NULL, int initmode = EDITORFOCUSED) = 0;
+    // Account/menu rework: display-width fields, masked password field
+    // (dots drawn, real value preserved), panel button (frame inside
+    // its layout box, fractional minwidth). Defaults keep other
+    // implementers working; the real gui overrides all three.
+    virtual char *fieldw(const char *name, int color, int length, float displayw, const char *initval = NULL, int initmode = EDITORFOCUSED) { return field(name, color, length, 0, initval, initmode); }
+    virtual char *passwordfield(const char *name, int color, int length, float displayw, const char *initval = NULL, int initmode = EDITORFOCUSED) { return field(name, color, length, 0, initval, initmode); }
+    virtual int buttonpanel(const char *text, int color, float minwidth, int fillcolor = 0, bool clickable = true, const char *subtext = NULL, int subcolor = 0, bool centerlabel = true) { return button(text, color, NULL, int(minwidth), true, fillcolor, clickable, subtext, subcolor); }
     virtual void textbox(const char *text, int width, int height, int color = 0xFFFFFF) = 0;
     virtual bool mergehits(bool on) = 0;
     virtual bool nopressed(bool on) = 0;
@@ -689,4 +709,5 @@ extern void g3d_addgui(g3d_callback *cb, vec &origin, int flags = 0);
 extern bool g3d_movecursor(int dx, int dy);
 extern void g3d_cursorpos(float &x, float &y);
 extern void g3d_resetcursor();
+extern void g3d_setcursor(float x, float y);
 extern void g3d_limitscale(float scale);

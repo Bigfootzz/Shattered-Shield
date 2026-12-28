@@ -7,6 +7,7 @@
 
 #include "textedit.h"
 #include "translate.h" //RR -> translatable guis
+#include "ui_frame.h"  // Phase 1 Lua retained-mode UI framework (Ed, Dec 4): the test panel registers here
 
 // Shared HUD scale factor (Video tab slider), defined in fpsgame/fps.cpp
 // inside namespace game: the same factor the HUD pass uses, so menus and
@@ -504,8 +505,12 @@ struct gui : g3d_gui
     {
         autotab();
         float oldscale = gtextscale;
+        // Bound is in unscaled FONTW (the solver's fitWidth): measure
+        // it BEFORE applying the text scale, or FONTW already includes
+        // the scale and the bound shrinks by it, double-shrinking
+        // every fitted line and drifting its row (Ed Dec 16).
+        int maxwpx = int(maxw * (curfont->scale/2));
         if(scale > 0) gtextscale = scale;
-        int maxwpx = int(maxw * FONTW);
         if(text && maxwpx > 0)
         {
             int w = text_width(text);
@@ -515,7 +520,14 @@ struct gui : g3d_gui
         gtextscale = oldscale;
         return ret;
     }
-    int button(const char *text, int color, const char *icon, int minwidth, bool framed, int fillcolor = 0) { autotab(); return button_(text, color, icon, true, false, minwidth, framed, fillcolor); }
+    int button(const char *text, int color, const char *icon, int minwidth, bool framed, int fillcolor = 0, bool clickable = true, const char *subtext = NULL, int subcolor = 0) { autotab(); return button_(text, color, icon, clickable, false, minwidth, framed, fillcolor, subtext, subcolor); }
+    // Panel button (account/menu rework): framed, but the frame sits
+    // INSIDE the layout box (legacy framed buttons draw it 1 FONTW
+    // left of the box, so a full-width button could never align both
+    // edges with its panel column) and minwidth is fractional so the
+    // frame can be an exact panel-column width. Text is padded by
+    // the same 1 FONTW inside the frame.
+    int buttonpanel(const char *text, int color, float minwidth, int fillcolor = 0, bool clickable = true, const char *subtext = NULL, int subcolor = 0, bool centerlabel = true) { autotab(); return button_(text, color, NULL, clickable, false, minwidth, true, fillcolor, subtext, subcolor, true, centerlabel); }
     int title (const char *text, int color, const char *icon, int minwidth) { autotab(); return button_(text, color, icon, false, true, minwidth); }
     ///RR
     void separator() { autotab(); line_(FONTH/3); }
@@ -627,6 +639,24 @@ struct gui : g3d_gui
         int size = (int)(scale*2*FONTH)-SHADOW;
         if(visible()) icon_(t, overlaid, curx, cury, size, ishit(size+SHADOW, size+SHADOW), colour);
         return layout(size+SHADOW, size+SHADOW);
+    }
+    // Exact-box image: layout is w FONTW x h FONTH, art fitted
+    // inside preserving aspect and centered (see iengine.h).
+    int imagebox(Texture *t, float w, float h, int colour)
+    {
+        autotab();
+        int bw = int(w*FONTW), bh = int(h*FONTH);
+        if(visible() && t && t->xs > 0 && t->ys > 0)
+        {
+            float s = min(float(bw)/t->xs, float(bh)/t->ys);
+            float xs = t->xs*s, ys = t->ys*s;
+            int x = curx + int((bw-xs)/2), y = cury + int((bh-ys)/2);
+            glBindTexture(GL_TEXTURE_2D, t->id);
+            vec color = colorfromhex(colour).lerp(light, 1.f);
+            glColor3fv(color.v);
+            rect_(x, y, xs, ys, 0);
+        }
+        return layout(bw, bh);
     }
     // (drag-and-drop step 7): drag-aware image. Draws and lays
     // out exactly like image(), but owns the Shift+drag state machine
@@ -875,15 +905,27 @@ struct gui : g3d_gui
     {
         return field_(name, color, length, height, initval, initmode, FIELDEDIT);
     }
+    // Display width decoupled from maxlength (displayw in FONTW at the
+    // current text scale; 0 = legacy maxlength-wide box), and the
+    // masked password variant (editor draws dots, value preserved).
+    char *fieldw(const char *name, int color, int length, float displayw, const char *initval, int initmode)
+    {
+        return field_(name, color, length, 0, initval, initmode, FIELDEDIT, false, displayw);
+    }
+    char *passwordfield(const char *name, int color, int length, float displayw, const char *initval, int initmode)
+    {
+        return field_(name, color, length, 0, initval, initmode, FIELDEDIT, true, displayw);
+    }
 
     char *keyfield(const char *name, int color, int length, int height, const char *initval, int initmode)
     {
         return field_(name, color, length, height, initval, initmode, FIELDKEY);
     }
 
-    char *field_(const char *name, int color, int length, int height, const char *initval, int initmode, int fieldtype = FIELDEDIT)
+    char *field_(const char *name, int color, int length, int height, const char *initval, int initmode, int fieldtype = FIELDEDIT, bool masked = false, float displayw = 0)
     {
         editor *e = useeditor(name, initmode, false, initval); // generate a new editor if necessary
+        e->masked = masked;
         if(layoutpass)
         {
             if(initval && e->mode==EDITORFOCUSED && (e!=currentfocus() || fieldmode == FIELDSHOW))
@@ -893,7 +935,7 @@ struct gui : g3d_gui
             e->linewrap = (length<0);
             e->maxx = (e->linewrap) ? -1 : length;
             e->maxy = (height<=0)?1:-1;
-            e->pixelwidth = abs(length)*FONTW;
+            e->pixelwidth = displayw > 0 ? int(displayw*FONTW) : abs(length)*FONTW;
             if(e->linewrap && e->maxy==1)
             {
                 int temp;
@@ -1047,44 +1089,42 @@ struct gui : g3d_gui
     // border v=[0.90,1.0]. Top plaque 3.5 FONTH (matches the header
     // guilist: 0.9 top margin + ~1.0 title + 1.6 bottom margin);
     // bottom border 1.5 FONTH.
-    void backgroundtex(Texture *t)
+    void backgroundtex(Texture *t, float top = 3.5f, float bot = 1.5f, float side = 0.0f)
     {
         if(layoutpass) return;
         if(!visible()) return;
         glBindTexture(GL_TEXTURE_2D, t->id);
         vec color = colorfromhex(0xFFFFFF).lerp(light, 1.f);
         glColor3fv(color.v);
-        const float v_top = 0.18f;
-        const float v_bot = 0.90f;
-        int top_h = min(ysize, int(3.5f * FONTH));
-        int bot_h = min(max(0, ysize - top_h), int(1.5f * FONTH));
+        // Lua panels pass side>0 for a true 9-slice: the steel art's
+        // frame/plaque borders keep a fixed FONTW/FONTH thickness and
+        // only the dark interior stretches, so content laid out to the
+        // safe area (side/top/bot) always lands inside the frame.
+        // CubeScript menus keep the legacy vertical 3-slice (side=0).
+        // Side slice must contain the whole plaque end cap (dark
+        // plaque starts at u~0.18 in window_steel.png): at 0.107 the
+        // cap lived in the stretching middle slice, so the plaque
+        // end -- and any X anchored to it -- moved with panel width
+        // and the X landed on the frame (Ed Dec 16).
+        const float u_side = side > 0 ? 0.20f : 0.0f;
+        const float v_top = side > 0 ? 0.205f : 0.18f;
+        const float v_bot = side > 0 ? 0.89f : 0.90f;
+        int side_w = side > 0 ? min(xsize/2, int(side * FONTW)) : 0;
+        int top_h = min(ysize, int(top * FONTH));
+        int bot_h = min(max(0, ysize - top_h), int(bot * FONTH));
         int mid_h = max(0, ysize - top_h - bot_h);
-        float x0 = curx, x1 = curx + xsize;
-        float y0 = cury;
-        float y1 = y0 + top_h;
-        float y2 = y1 + mid_h;
-        float y3 = y2 + bot_h;
+        float xs[4] = { float(curx), float(curx + side_w), float(curx + xsize - side_w), float(curx + xsize) };
+        float ys[4] = { float(cury), float(cury + top_h), float(cury + top_h + mid_h), float(cury + top_h + mid_h + bot_h) };
+        float us[4] = { 0.0f, u_side, 1.0f - u_side, 1.0f };
+        float vs[4] = { 0.0f, v_top, v_bot, 1.0f };
         glBegin(GL_QUADS);
-        // 1. Top title plaque (fixed height, never squashes)
-        glTexCoord2f(0.0f, 0.0f);  glVertex2f(x0, y0);
-        glTexCoord2f(1.0f, 0.0f);  glVertex2f(x1, y0);
-        glTexCoord2f(1.0f, v_top); glVertex2f(x1, y1);
-        glTexCoord2f(0.0f, v_top); glVertex2f(x0, y1);
-        // 2. Middle body (stretches to fit window height)
-        if(mid_h > 0)
+        for(int row = 0; row < 3; row++) for(int col = 0; col < 3; col++)
         {
-            glTexCoord2f(0.0f, v_top); glVertex2f(x0, y1);
-            glTexCoord2f(1.0f, v_top); glVertex2f(x1, y1);
-            glTexCoord2f(1.0f, v_bot); glVertex2f(x1, y2);
-            glTexCoord2f(0.0f, v_bot); glVertex2f(x0, y2);
-        }
-        // 3. Bottom border (fixed height)
-        if(bot_h > 0)
-        {
-            glTexCoord2f(0.0f, v_bot); glVertex2f(x0, y2);
-            glTexCoord2f(1.0f, v_bot); glVertex2f(x1, y2);
-            glTexCoord2f(1.0f, 1.0f);  glVertex2f(x1, y3);
-            glTexCoord2f(0.0f, 1.0f);  glVertex2f(x0, y3);
+            if(xs[col+1] <= xs[col] || ys[row+1] <= ys[row]) continue;
+            glTexCoord2f(us[col], vs[row]);     glVertex2f(xs[col], ys[row]);
+            glTexCoord2f(us[col+1], vs[row]);   glVertex2f(xs[col+1], ys[row]);
+            glTexCoord2f(us[col+1], vs[row+1]); glVertex2f(xs[col+1], ys[row+1]);
+            glTexCoord2f(us[col], vs[row+1]);   glVertex2f(xs[col], ys[row+1]);
         }
         glEnd();
     }
@@ -1261,7 +1301,7 @@ struct gui : g3d_gui
     }
 
     // RR -> Minimum width
-    int button_(const char *rawText, int color, const char *icon, bool clickable, bool center, int minwidth, bool framed = false, int fillcolor = 0)
+    int button_(const char *rawText, int color, const char *icon, bool clickable, bool center, float minwidth, bool framed = false, int fillcolor = 0, const char *subtext = NULL, int subcolor = 0, bool panel = false, bool centerlabel = true)
     {
         // RR: Try to find a translation
         const char *text = rawText[0] == 't' && rawText[1] == ':' ? getTranslation((rawText+2)) : rawText;
@@ -1279,7 +1319,7 @@ struct gui : g3d_gui
         // RR: Calculate minimum width
         if(minwidth)
         {
-            w = max(w, minwidth * text_width(" "));
+            w = max(w, int(minwidth * text_width(" ")));
         }
         ///RR
 
@@ -1291,11 +1331,21 @@ struct gui : g3d_gui
         // fps.cpp (rpg_fillrect). Padding is 1 FONTW each side; the layout
         // width includes it so frames never overlap neighbours.
         const int fpad = framed ? FONTW : 0;
+        // Dec 11 WoW polish: two-line row button. Height 1.8 FONTH
+        // (matches ui_frame solver), one framed box, subtext muted
+        // on the second line indented under the name.
+        const int bh = subtext ? int(FONTH * 1.8f) : FONTH;
+        if(subtext) w = max(w, text_width(subtext) + FONTW/2);
         if(visible())
         {
-            bool hit = ishit(w + 2*fpad, FONTH, curx - fpad, cury);
+            bool hit = ishit(w + 2*fpad, bh, panel ? curx : curx - fpad, cury);
             if(hit && clickable && !fillcolor) color = 0xFF0000;
-            int x = curx;
+            int x = panel ? curx + fpad : curx;
+            // Panel buttons center their label in the frame (Dec 12,
+            // Ed: menu buttons were not centered). w is the text box
+            // width (minwidth may exceed the label), so offset by
+            // half the slack; icon buttons keep left alignment.
+            if(panel && centerlabel && text && !icon) x += max(0, (w - text_width(text))/2);
             if(isvertical() && center) x += (xsize-w)/2;
 
             if(framed)
@@ -1311,7 +1361,7 @@ struct gui : g3d_gui
                 // texture (font atlas, mostly transparent) and render
                 // invisible — the first version of this frame drew nothing.
                 // Same wrap as background() elsewhere in this file.
-                int fx = x - fpad, fy = cury + 1, fw = w + 2*fpad, fh = FONTH - 2;
+                int fx = panel ? curx : x - fpad, fy = cury + 1, fw = w + 2*fpad, fh = bh - 2;
                 glDisable(GL_TEXTURE_2D);
                 notextureshader->set();
                 if(fillcolor)
@@ -1329,7 +1379,7 @@ struct gui : g3d_gui
                 else if(hit && clickable) glColor4f(0.14f, 0.14f, 0.19f, 0.95f);
                 else glColor4f(0.10f, 0.10f, 0.14f, 0.92f);
                 rect_(fx, fy, fw, fh);
-                glColor4f(0.38f, 0.40f, 0.45f, 0.95f);
+                glColor4f(0.20f, 0.22f, 0.27f, 0.95f); // Dec 11 playtest: steel border read as white lines on shop menus; darkened to panel steel
                 rect_(fx, fy, fw, 2);
                 rect_(fx, fy + fh - 2, fw, 2);
                 rect_(fx, fy, 2, fh);
@@ -1364,8 +1414,9 @@ struct gui : g3d_gui
             }
             if(icon && text) x += padding;
             if(text) text_(text, x, cury, color, center || (hit && clickable && actionon), hit && clickable);
+            if(subtext) text_(subtext, x + FONTW/2, cury + int(FONTH * 0.85f), subcolor ? subcolor : color, false, false);
         }
-        return layout(w + 2*fpad, FONTH);
+        return layout(w + 2*fpad, bh);
     }
 
     static Texture *skintex, *overlaytex, *slidertex;
@@ -1466,6 +1517,28 @@ struct gui : g3d_gui
     // so clicking a cell doesn't flash/shift the dark pressed ghost.
     static bool shouldnopressed;
 
+    // Phase 3: the Lua frame layer's HUD/modal guis are skinless. Their
+    // backgrounds are drawn by the frame layer (the panel texture), and
+    // the HUD gui is full-screen — an engine skin would frame the whole
+    // screen and its margins would break the exact full-screen fit.
+    // guimenuskindisabled() covers the CubeScript noskin menus; this is
+    // the frame layer's equivalent, by callback.
+    // Playtest cleanup (Dec 5): the PANEL gui belongs here too. Its
+    // background is also drawn by the frame layer (window_dark.png via
+    // backgroundtex in PanelCallback), but it was left out of this list,
+    // so in-game -- where no CubeScript noskin menu is open to cover it
+    // via guimenuskindisabled() -- adjustscale() treated the panel as
+    // skinned and its asymmetric skin margins shifted the drawn panel
+    // 5 px left and 8 px down of screen centre at 720p (origin
+    // 0.49626,0.881978 instead of 0.5), failing the UI standards gate's
+    // panel-centred rule. The main-menu Settings run was unaffected
+    // (the main menu is noskin, origin 0.5 exactly). With the panel in
+    // this list the origin is 0.5 and the panel centres exactly; the
+    // visible border is the panel texture's own, not the engine skin
+    // (the main-menu screenshots prove it -- same corners, no engine
+    // skin drawn there).
+    bool noskinframe() { return cb == ui_frame::hud_callback() || cb == ui_frame::modal_callback() || cb == ui_frame::panel_callback(); }
+
     void adjustscale()
     {
         // Skinless menus (guinoskin, e.g. all RPG windows) draw no engine
@@ -1474,7 +1547,7 @@ struct gui : g3d_gui
         // noskin menus, so w/h (and the origin derived from them) were
         // computed for a larger box than the one actually drawn, shifting
         // the window left/up. (Nov 13, Gemini-verified UI fix.)
-        bool noskin = guimenuskindisabled();
+        bool noskin = guimenuskindisabled() || noskinframe();
         int skinw = noskin ? 0 : (skinx[2]-skinx[1])*SKIN_SCALE + (skinx[10]-skinx[9])*SKIN_SCALE;
         int skinh = noskin ? 0 : (skiny[9]-skiny[7])*SKIN_SCALE;
         int skinhead = noskin ? 0 : (skiny[6]-skiny[3])*SKIN_SCALE;
@@ -1590,7 +1663,7 @@ struct gui : g3d_gui
                 light.mul(1.0f + max(intensity, 0.0f));
             }
 
-            if(!guimenuskindisabled())
+            if(!guimenuskindisabled() && !noskinframe())
             {
                 drawskin(curx-skinx[2]*SKIN_SCALE, cury-skiny[6]*SKIN_SCALE, xsize, ysize, 0, 9, gui2d ? 1 : 2, light, alpha);
                 if(!tcurrent) drawskin(curx-skinx[5]*SKIN_SCALE, cury-skiny[6]*SKIN_SCALE, xsize, 0, 9, 1, gui2d ? 1 : 2, light, alpha);
@@ -1753,6 +1826,8 @@ static vector<gui> guis2d, guis3d;
 
 VARP(guipushdist, 1, 4, 64);
 
+bool guitextediting() { return fieldmode != FIELDSHOW && currentfocus() != NULL; }
+
 bool menukey(int code, bool isdown, int cooked)
 {
     editor *e = currentfocus();
@@ -1854,6 +1929,7 @@ bool menukey(int code, bool isdown, int cooked)
         // sends the cancel and returns true here, so the MOUSE1 attack
         // bind never fires for a button click. Menus, console, and
         // field editing all run before this point and still win.
+        if(isdown && ui_frame::focus_key(code)) return true; // Godot 24
         if(code==-1 && isdown && game::bgqueuecancelclick()) return true;
 
         return false;
@@ -1885,6 +1961,14 @@ bool menukey(int code, bool isdown, int cooked)
         case -5:
             break;
         default:
+            // Keyboard capture while a text field is editing (Ed, Dec 11):
+            // SDL_KEYDOWN arrives with cooked==0 (characters come via
+            // SDL_TEXTINPUT/code -6 above), so returning false here let
+            // every letter/digit/function key fall through to execbind
+            // and fire shortcut binds while typing a clan/friend name.
+            // Capture all keyboard codes; mouse buttons (negative) keep
+            // their existing routing. Escape/Enter/Tab handled above.
+            if(code >= 0) return true;
             if(!cooked || (code<32)) return false;
             break;
     }
@@ -1897,6 +1981,60 @@ void g3d_cursorpos(float &x, float &y)
 {
     if(guis2d.length()) { x = cursorx; y = cursory; }
     else x = y = 0.5f;
+}
+
+// Phase 3 — frame-layer input accessors (declared in ui_frame.h).
+// g3d_gui_cursor: the cursor in the winning gui's coords (hitx/hity,
+// set in that gui's layout pass) plus the winning gui's callback, so
+// the frame layer knows which coordinate space the coords are in
+// (panel / modal / HUD). False when no gui won windowhit. The winning
+// gui's content size is the solver's rect for that gui's frame, so no
+// size is returned here. g3d_gui_buttons: the mousebuttons bitmask
+// (G3D_DOWN/G3D_UP/G3D_PRESSED). g3d_scroll_offset: a named
+// scrollstate's scroll (gui px), -1 when there is none.
+bool g3d_gui_cursor(float &hx, float &hy, void *&cb)
+{
+    if(!windowhit) return false;
+    hx = windowhit->hitx; hy = windowhit->hity;
+    cb = (void*)windowhit->cb;
+    return true;
+}
+
+// g3d_gui_hud_frame: the HUD gui's adjustscale result (origin +
+// scale) from guis2d, so the frame layer can convert the raw cursor
+// fractions to HUD space. The naive fraction mapping (cursor*screen)
+// is only exact when the HUD gui's fit is 1 — but its content is the
+// whole screen (h*basescale = 1.0) while maxscale is capped by the
+// gameplay HUD (0.833 at 720p), so the fit is 0.833 and the content
+// renders scaled-down and centered, not filling the screen. Using the
+// fraction mapping put the cursor ~160 gui px off in HUD space, so
+// the HUD frame never hit-tested (hover stayed UIScreen, its click
+// never fired). False when the HUD gui is not in guis2d.
+bool g3d_gui_hud_frame(float &ox, float &oy, float &sx, float &sy)
+{
+    loopv(guis2d)
+    {
+        gui &g = guis2d[i];
+        if(g.cb == ui_frame::hud_callback())
+        {
+            ox = g.origin.x; oy = g.origin.y; sx = g.scale.x; sy = g.scale.y;
+            return true;
+        }
+    }
+    return false;
+}
+
+int g3d_gui_buttons() { return mousebuttons; }
+
+int g3d_gui_dragstate() { return guidragstate; }
+
+int g3d_scroll_offset(const char *name)
+{
+    if(!name || !name[0]) return -1;
+    // getscrollstate() creates the entry (scroll 0) when there is none
+    // yet — a list that has never been laid out reads as offset 0.
+    scrollstate *st = getscrollstate(name);
+    return st ? st->scroll : -1;
 }
 
 void g3d_resetcursor()
@@ -1913,6 +2051,19 @@ bool g3d_movecursor(int dx, int dy)
     cursorx = max(0.0f, min(1.0f, cursorx+guisens*dx*(scr_h/(scr_w*CURSORSCALE))));
     cursory = max(0.0f, min(1.0f, cursory+guisens*dy/CURSORSCALE));
     return true;
+}
+
+// Phase 4 — freed-OS-cursor HUD: drive the virtual GUI cursor from
+// the ABSOLUTE pointer position (fractions of the window), so the HUD
+// gui's windowhit/hit-test see the real OS cursor while it is free.
+// Called from the SDL motion handler while game::freezecursor() holds
+// (BG queue overlay or a HUD frame with no panel open). Clamped like
+// g3d_movecursor; unlike it, this works with no gui claiming the
+// cursor, because the position is absolute, not a delta.
+void g3d_setcursor(float x, float y)
+{
+    cursorx = max(0.0f, min(1.0f, x));
+    cursory = max(0.0f, min(1.0f, y));
 }
 
 VARNP(guifollow, useguifollow, 0, 1, 1);
@@ -1976,6 +2127,10 @@ void g3d_render()
     if(!mainmenu) g3d_texturemenu();
     g3d_mainmenu();
     if(!mainmenu) game::g3d_gamemenus();
+    // Phase 1 Lua retained-mode UI framework (Ed, Dec 4): registers the
+    // open test panel (if any) through the same g3d_addgui path as menus.
+    // No-op when no panel is open; existing menus are untouched.
+    ui_frame::addgui();
 
     guis2d.sort(g3d_sort);
     guis3d.sort(g3d_sort);
@@ -2139,7 +2294,48 @@ void consolebox(int x1, int y1, int x2, int y2)
 // scripted click takes the identical menukey -> g3d_windowhit -> GUI hit
 // test route as a physical click.
 ICOMMAND(rpgtestguimove, "ii", (int *dx, int *dy), { g3d_movecursor(*dx, *dy); });
+// Phase 4 — freed-OS-cursor HUD harness: warp the OS pointer to
+// absolute window pixels (the same SDL_WarpMouseInWindow the window
+// system uses). The warp generates a real SDL_MOUSEMOTION event,
+// which the freed-cursor branch of the event loop turns into a
+// g3d_setcursor absolute sync — so the gate can move the real OS
+// cursor onto a HUD frame with no panel open and click it, exactly
+// as a player would. Console-only, like rpgtestguimove.
+ICOMMAND(rpgtestosmove, "ii", (int *x, int *y), { if(screen) SDL_WarpMouseInWindow(screen, *x, *y); });
 ICOMMAND(rpgtestclick, "i", (int *down), { keypress(-1, *down != 0, 0); });
+// Phase 3: the wheel harness. Wheel codes are -4 (up) / -5 (down);
+// keypress() takes the identical menukey -> scroll route as a physical
+// wheel notch. A value of 0 does nothing (the caller passes -1/+1
+// notches, or any count — each notch is one menukey wheel event).
+ICOMMAND(rpgtestwheel, "i", (int *notches), { int n = *notches; while(n > 0) { keypress(-5, true, 0); keypress(-5, false, 0); n--; } while(n < 0) { keypress(-4, true, 0); keypress(-4, false, 0); n++; } });
+// rpgtestguiscale: TEST-ONLY dump of each 2D gui's actual adjustscale
+// result (origin + scale) and the global maxscale. The clickplan needs
+// the ENGINE's scale, not an analytic one: adjustscale()'s fit is
+// capped by maxscale, which rendergl.cpp sets per frame from the
+// gameplay-HUD layout via g3d_limitscale((2*limitgui-conh)/conh)
+// (limitgui = the top of the hotbar strip), so the fit depends on
+// runtime state (conscale, mainmenu, HUD) that the gate cannot derive
+// statically. The panel's fit is ~0.87 at 720p, not the 0.939 the
+// static formula (maxscale=1) gives — that 8% error is ~29 screen px
+// at the panel bottom, enough to miss a 1-FONTH button. Run A writes
+// this file; the clickplan reads the measured origin/scale per gui.
+ICOMMAND(rpgtestguiscale, "s", (char *f),
+{
+    FILE *fp = fopen(f, "w");
+    if(!fp) return;
+    fprintf(fp, "maxscale=%.6f basescale=%.6f\n", gui::maxscale, gui::basescale);
+    loopv(guis2d)
+    {
+        gui &g = guis2d[i];
+        const char *who = "unknown";
+        if(g.cb == ui_frame::panel_callback()) who = "panel";
+        else if(g.cb == ui_frame::hud_callback()) who = "hud";
+        else if(g.cb == ui_frame::modal_callback()) who = "modal";
+        fprintf(fp, "%s origin=%.6f,%.6f scale=%.6f,%.6f\n", who, g.origin.x, g.origin.y, g.scale.x, g.scale.y);
+    }
+    fclose(fp);
+});
+
 ICOMMAND(rpgtestguistate, "s", (char *f),
 {
     FILE *fp = fopen(f, "w");

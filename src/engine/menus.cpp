@@ -1,6 +1,7 @@
 // menus.cpp: ingame menu system (also used for scores and serverlist)
 
 #include "engine.h"
+#include "lua_ui.h" // Phase 2 Lua retained-mode UI: drains deferred frame events in menuprocess()
 
 VARP(guitextcolorr, 0, 180, 255);
 VARP(guitextcolorg, 0, 110, 255);
@@ -756,6 +757,42 @@ void guikeyfield(char *var, int *maxlength, char *onchange)
     if(result) updateval(var, result, onchange);
 }
 
+// Field with display width (FONTW at current text scale) decoupled
+// from maxlength, so a compact panel column does not cap the value.
+void guifieldw(char *var, int *maxlength, float *width, char *onchange)
+{
+    if(!cgui) return;
+    const char *initval = getsval(var);
+    char *result = cgui->fieldw(var, GUI_BUTTON_COLOR, *maxlength ? *maxlength : 12, *width, initval);
+    if(result) updateval(var, result, onchange);
+}
+// Masked password field: display dots, real value preserved in var.
+void guipasswordfield(char *var, int *maxlength, float *width, char *onchange)
+{
+    if(!cgui) return;
+    const char *initval = getsval(var);
+    char *result = cgui->passwordfield(var, GUI_BUTTON_COLOR, *maxlength ? *maxlength : 12, *width, initval);
+    if(result) updateval(var, result, onchange);
+}
+// Panel button: framed inside its layout box, fractional minwidth
+// (see gui::buttonpanel). fillcolor 0 = dark secondary.
+void guibuttonpanel(char *name, char *action, float *minwidth, int *fillcolor, int *color)
+{
+    if(!cgui) return;
+    int ret = cgui->buttonpanel(name, *color ? *color : GUI_BUTTON_COLOR, *minwidth, *fillcolor);
+    if(ret&G3D_UP)
+    {
+        updatelater.add().schedule(action[0] ? action : name);
+        if(shouldclearmenu) clearlater = true;
+    }
+    else if(ret&G3D_ROLLOVER)
+    {
+        alias("guirollovername", name);
+        alias("guirolloveraction", action);
+        alias("guirolloveranyaction", action);
+    }
+}
+
 //use text<action> to do more...
 
 
@@ -919,6 +956,9 @@ COMMAND(guibitfield, "ssis");
 COMMAND(guicheckbox, "ssffs");
 COMMAND(guitab, "s");
 COMMAND(guifield, "sis");
+COMMAND(guifieldw, "sifs");
+COMMAND(guipasswordfield, "sifs");
+COMMAND(guibuttonpanel, "ssfii");
 COMMAND(guikeyfield, "sis");
 COMMAND(guieditor, "siii");
 COMMAND(guicolor, "i");
@@ -1066,6 +1106,7 @@ void menuprocess()
         // timer-driven code runs at depth 0 and is blocked.
         ScopedHardwareEvent hardware_event;
         loopv(updatelater) updatelater[i].run();
+        lua_ui::process_frame_events(); // Phase 2: deferred Lua widget callbacks, same scope
     }
     updatelater.shrink(0);
     if(wasmain > mainmenu || clearlater)
@@ -1077,7 +1118,7 @@ void menuprocess()
     processingmenu = false;
 }
 
-VAR(mainmenu, 1, 1, 0);
+VAR(mainmenu, 0, 1, 1); // Phase 3: was (1, 1, 0) - min 1, max 0, so setvar clamped every write back to 1 and "mainmenu 0" was a no-op (the retained panel hid the main menu behind it).
 
 void clearmainmenu()
 {
