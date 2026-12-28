@@ -2027,20 +2027,25 @@ void renderclient(dynent *d, const char *mdlname, modelattach *attachments, int 
     static bool testaddactive = false;
     if(testanimadd>=0 && d==player) { d->setanimadd(testanimadd|ANIM_LOOP, 0, testanimaddweight); testaddactive = true; }
     else if(testaddactive && d==player) { d->setanimadd(0, 0, 0); testaddactive = false; }
-    // Swim/sink placement (retuned Dec 28 for the bind-space clips):
+    // Swim/sink placement (corrected Dec 28 after Scout 752172e):
     // buoyancy holds the eye (o.z) at surface+2 and eyeheight is 15,
-    // so the model origin (feetpos) rides at surface-13. The old
-    // +5.5/+9 lifts were tuned to the broken clips whose body centre
-    // sat ~8u above the origin; the regenerated bind-space clips put
-    // the prone body at hips z~34.5 (Human) / ~25 (Dwarf) with head
-    // verts averaging z~44/42/29 (Human/Elf/Dwarf, skinned-vertex
-    // measure), and the upright tread head verts at z~60/58/41.
-    // The lifts below are therefore negative and per race: rendered
-    // head-vert mean lands ~+1..+1.5u above the surface prone (back
-    // p95 ~+4..+5, awash) and ~+3u treading (chin ~-2, shoulders
-    // submerged). Legacy warrior_male/female outfit dirs still use
-    // the old Slide swim/sink clips (head joint z~17), so they keep
-    // the old lifts; every selectable combo uses the new clips.
+    // so the model origin (feetpos) rides at surface-13. The 752172e
+    // negative lifts (-30 swim / -43.5 sink Human) buried the body
+    // completely: they were computed from raw IQM vertex z, but the
+    // engine renders playermodels at mdlscale 100 with scale/=4 in
+    // the IQM loader, so rendered vert height is raw z * 0.25
+    // (Human prone head-vert mean raw 46.1/43.9 M/F = 11.5/11.0
+    // rendered; -30 put the head ~31u under the surface, matching
+    // the Scout screenshots). Engine-method skinned-vertex measure
+    // (all frames, head-dominant verts, M/F averaged): prone head
+    // mean raw z Elf 42.1 / Human 45.0 / Dwarf 34.9, top ~48.6/49.8/
+    // 42.2; tread (sink clip) head mean raw 56.8/58.4/41.8, chin
+    // (head min) ~50.8/51.6/37.2. Lifts below put prone head mean
+    // ~+1.5u above the surface (top ~+3, back awash) and tread head
+    // mean ~+2.5u (chin ~+1..+1.5, shoulders submerged) for every
+    // race. Legacy warrior_male/female outfit dirs still use the old
+    // Slide swim/sink clips, so they keep the old +5.5/+9 lifts;
+    // every selectable combo uses the new clips.
     {
         const char *base = mdlname;
         for(const char *p = mdlname; *p; p++) if(*p == '/') base = p + 1;
@@ -2057,8 +2062,8 @@ void renderclient(dynent *d, const char *mdlname, modelattach *attachments, int 
             else if(len == 5 && !strncmp(tok, "dwarf", 5)) race = 2;
             tok += len + (tok[len] == '_' ? 1 : 0);
         }
-        static const float swimlift[3] = { -28.0f, -30.0f, -16.0f }; // elf/human/dwarf
-        static const float sinklift[3] = { -42.0f, -43.5f, -25.5f };
+        static const float swimlift[3] = { 4.0f, 3.25f, 5.75f }; // elf/human/dwarf
+        static const float sinklift[3] = { 1.3f, 0.9f, 5.0f };
         if(((anim>>ANIM_SECONDARY)&ANIM_INDEX)==ANIM_SWIM || (anim&ANIM_INDEX)==ANIM_SWIM)
             o.z += slideclip ? 5.5f : swimlift[race];
         if((anim&ANIM_INDEX)==ANIM_SINK)

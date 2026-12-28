@@ -5661,6 +5661,14 @@ namespace server
     static void bg_points_tick()
     {
         if(!bg_match_active || bg_npoints <= 0) return;
+        // Countdown freeze (Dec 28, Scout 752172e Riverbend): bots
+        // spawn on/near Farm and Quarry and accrued capture progress
+        // during the 10s start countdown (Farm 40 / Quarry 36 on the
+        // chips at "MATCH STARTS IN 6"), which then wiped when they
+        // moved off after start. No capture, earnings, or win checks
+        // run until the countdown ends; keep lastms fresh so the
+        // first live tick does not fast-forward a countdown-sized dt.
+        if(bg_start_active) { bg_points_lastms = totalmillis; return; }
         int n = 0;
         const bg_pointdef *defs = bg_pointdefs(gamemode, n);
         if(!defs || n != bg_npoints) return;
