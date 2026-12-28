@@ -407,11 +407,17 @@ namespace game
             float searchrange = rpg::validability(ability) ? rpg::ability(ability).range : 60.0f;
             fpsent *nearmob = NULL;
             float best = searchrange;
+            // Battlegrounds (Dec 27): the no-selection face pick must
+            // include enemy players/bots, not monsters only. Without
+            // it a Warrior casting melee with no selection kept the
+            // camera yaw and the server front-cone check missed
+            // enemies standing beside him.
+            bool bgface = (m_ctf || m_koth || m_tff);
             loopv(clients)
             {
                 fpsent *d = clients[i];
                 if(!d || d == player1 || d->state != CS_ALIVE) continue;
-                if(d->ai.type != ai::AI_TYPE_MONSTER) continue;
+                if(d->ai.type != ai::AI_TYPE_MONSTER && !(bgface && !isteam(d->team, player1->team))) continue;
                 float dist = d->o.dist(player1->o);
                 if(dist < best) { best = dist; nearmob = d; }
             }
@@ -3742,6 +3748,17 @@ namespace game
             }
         }
 
+        // Same-map restart (Dec 27, Ed .223 playtest): the battleground
+        // instance preloads the assigned map, the player loads it on
+        // redirect, runs around during the arrival grace, and then the
+        // match-start changemap reloads the identical map/mode from
+        // scratch (~60s on the game PC) before the countdown. That
+        // second full load is the "sudden restart" and most of the
+        // 1m5s load. When the incoming map/mode is already loaded,
+        // skip load_world entirely and just reset match state via
+        // startmap() (respawn + entity reset, the same tail
+        // load_world runs) and startgame() below.
+        bool samemap = name && name[0] && clientmap[0] && !strcmp(name, clientmap) && mode == gamemode && !editmode;
         gamemode = mode;
         nextmode = mode;
         if(editmode) toggleedit();
@@ -3754,7 +3771,7 @@ namespace game
         // Riverbend did before the mode ids existed.
         // Cleared after startgame() below; the m_demo early-return above
         // never arms it.
-        bgloading = (mode == 7 && name && !strcmp(name, "ctf_twinkeeps_b1")) || (name && !strcmp(name, "koth_riverbend_b1") && !editmode) || (name && !strcmp(name, "tff_craterbattlefield_b1") && !editmode);
+        bgloading = !samemap && ((mode == 7 && name && !strcmp(name, "ctf_twinkeeps_b1")) || (name && !strcmp(name, "koth_riverbend_b1") && !editmode) || (name && !strcmp(name, "tff_craterbattlefield_b1") && !editmode));
         // --- RPG: editor Phase 1 (Oct 24, 2026) ---
         // Load per-map NPCs BEFORE the preload loop below, so the loop
         // preloads the models for THIS map's NPC file, not the previous map's.
@@ -3776,7 +3793,7 @@ namespace game
         // clientmap, so the old home of this loop (keyed on getclientmap())
         // never fired on first entry — Maren/Tomas/Corvin then cold-decoded
         // on the first frame instead of behind the progress bar.
-        if(rpg::mapactive(name))
+        if(!samemap && rpg::mapactive(name))
         {
             diaglog("changemapserv: warming %d NPC models", rpg::npccount());
             for(int i = 0; i < rpg::npccount(); i++)
@@ -3792,11 +3809,20 @@ namespace game
             diaglog("changemapserv: NPC models warmed");
         }
         int t0 = SDL_GetTicks();
-        diaglog("changemapserv: calling load_world('%s')", name ? name : "");
-        if((m_edit && !name[0]) || !load_world(name))
+        if(samemap)
         {
-            emptymap(0, true, name);
-            senditemstoserver = false;
+            diaglog("changemapserv: same map/mode already loaded, skipping load_world");
+            conoutf("rpg: match restart on %s: map already loaded, no reload", name);
+            startmap(name);
+        }
+        else
+        {
+            diaglog("changemapserv: calling load_world('%s')", name ? name : "");
+            if((m_edit && !name[0]) || !load_world(name))
+            {
+                emptymap(0, true, name);
+                senditemstoserver = false;
+            }
         }
         diaglog("changemapserv: load_world returned, calling startgame()");
         startgame();

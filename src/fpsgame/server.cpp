@@ -4858,15 +4858,26 @@ namespace server
         {
             clientinfo *t = NULL;
             loopv(clients) if(clients[i]->clientnum == advisory) { t = clients[i]; break; }
-            if(!t || t == cq) return NULL;
-            if(t->state.ai.type == ai::AI_TYPE_MONSTER) { /* monster: always a candidate */ }
-            else if(!(bg_pvp && t->state.ai.type != ai::AI_TYPE_MONSTER && !isteam(t->team, cq->team))) return NULL; // monsters only, unless BG PvP vs an enemy player
-            if(t->state.state != CS_ALIVE || t->state.health <= 0) return NULL;
-            vec delta(t->state.o);
-            delta.sub(cq->state.o);
-            if(!rpg_testforcerange_srv && delta.magnitude() > ab.range) return NULL; // TEST-ONLY bypass
-            if(!ab.melee && !rpg_hasspelllos(cq, t)) return NULL; // no line of sight
-            return t;
+            // Stale/invalid selection (Dec 27, Ed .223 playtest: Magi
+            // targeted spells would not cast in battlegrounds while AoE
+            // worked): a selection carried in from the world (a friendly
+            // player right-clicked there), a dead target, or a gone
+            // clientnum must not silently block every targeted cast.
+            // Fall through to the nearest-target pick below, exactly as
+            // advisory < 0 does. A live valid enemy selection still
+            // wins, and a live valid enemy beyond range still fails
+            // here so the Out of Range toast path stays honest.
+            bool valid = t && t != cq && t->state.state == CS_ALIVE && t->state.health > 0 &&
+                (t->state.ai.type == ai::AI_TYPE_MONSTER ||
+                 (bg_pvp && t->state.ai.type != ai::AI_TYPE_MONSTER && !isteam(t->team, cq->team)));
+            if(valid)
+            {
+                vec delta(t->state.o);
+                delta.sub(cq->state.o);
+                if(!rpg_testforcerange_srv && delta.magnitude() > ab.range) return NULL; // TEST-ONLY bypass
+                if(!ab.melee && !rpg_hasspelllos(cq, t)) return NULL; // no line of sight
+                return t;
+            }
         }
         clientinfo *best = NULL;
         float bestdist = ab.range;
@@ -8975,6 +8986,23 @@ namespace server
         if(ab.delivery == rpg::DELIVERY_CONE)
         {
             rpg_castcone(cq, ability, yaw, advisory, msgcn);
+            return;
+        }
+        // Ground AoE sent as a targeted cast (Dec 27): BG bots cast
+        // their whole kit through N_RPG_CAST, so a Ranger bot's
+        // Crippling Shot / Volley (and any Magi ground spell in the
+        // rotation) used to fall through to the instant targeted path
+        // and land as a single-target hit with no zone, ring or
+        // telegraph. Route it to the real ground cast at the advisory
+        // target's feet (the same shortcut a player gets when casting
+        // a ground AoE with a target selected); rpg_castground
+        // re-validates range, line of sight, mana, cooldown and class.
+        if(ab.delivery == rpg::DELIVERY_AOE_GROUND)
+        {
+            vec pos(cq->state.o);
+            if(advisory >= 0) loopv(clients) if(clients[i]->clientnum == advisory) { pos = clients[i]->state.o; break; }
+            pos.z -= 14.0f; // feet; castground snaps down to terrain
+            rpg_castground(cq, ability, pos);
             return;
         }
         if(cq->state.state != CS_ALIVE)

@@ -423,7 +423,7 @@ namespace ai
             BotGameMode *gm = cmode ? cmode->getBotGameMode() : NULL;
             if(gm) gm->aifind(d, b, interests);
 
-            if(m_teammode) assist(d, b, interests);
+            if(m_teammode && !m_koth && !m_tff) assist(d, b, interests); // KOTH/TFF bots play the points (bg_point_objective), not a teammate herd
             return parseinterests(d, b, interests, override);
         }
         
@@ -550,12 +550,49 @@ namespace ai
             return false;
         }
         
+        // KOTH/TFF objective routing (Dec 27 bg-classes lane): these
+        // modes have no BotGameMode (cmode is null), so aifind never
+        // produced an interest and bots sat in WAIT at spawn for the
+        // whole match -- the enemy team never attacked and a lone
+        // player's targeted spells had nothing in range (only AoE
+        // appeared to cast). Route each bot to a capture point: a
+        // home point by roster slot, switching to the nearest point
+        // the team does not own once home is held. Point coords
+        // mirror server.cpp bg_koth_points / bg_tff_points; owners
+        // are server-synced in bg_points (1 wolf, 2 raven).
+        bool bg_point_objective(fpsent *d, aistate &b)
+        {
+            static const vec kothpts[] = { vec(1024, 1024, 1168), vec(400, 1650, 1160), vec(1650, 400, 1177) };
+            static const vec tffpts[] = { vec(2048, 2048, 2208), vec(1344, 1344, 2208), vec(2752, 1344, 2208), vec(2752, 2752, 2208), vec(1344, 2752, 2208) };
+            const vec *pts = m_koth ? kothpts : tffpts;
+            int n = m_koth ? 3 : 5;
+            int own = isteam(d->team, TEAM_0) ? 1 : 2;
+            int home = (d->clientnum/2) % n;
+            int pick = home;
+            if(bg_npoints >= n && bg_points[home].owner == own)
+            {
+                float best = 1e16f;
+                loopi(n) if(bg_points[i].owner != own)
+                {
+                    float dist = d->feetpos().squaredist(pts[i]);
+                    if(dist < best) { best = dist; pick = i; }
+                }
+            }
+            if(makeroute(d, b, pts[pick]))
+            {
+                getBotState(d)->switchstate(b, AI_S_INTEREST, AI_T_NODE, getBotState(d)->route[0]);
+                return true;
+            }
+            return false;
+        }
+
         int dowait(fpsent *d, aistate &b)
         {
             BotAiInfo *ai = getBotState(d);
             ai->clear(true); // ensure they're clean
             if(check(d, b) || find(d, b)) return 1;
             if(target(d, b, 4, false)) return 1;
+            if((m_koth || m_tff) && bg_point_objective(d, b)) return 1;
             if(!(m_ctf || m_koth || m_tff) && target(d, b, 4, true)) return 1; // Fortress: forced pursue of nearest enemy regardless of sight dragged flag defenders across the map
             if(randomnode(d, b, SIGHTMIN, 1e16f))
             {
@@ -1122,8 +1159,24 @@ namespace ai
             if(!e || e->state != CS_ALIVE || isteam(d->team, e->team)) return;
             string arch;
             const char *archname = "Magi";
-            if(rpg::chararchetype(d->name, arch, sizeof(arch)) && arch[0]) archname = arch;
-            int ids[4]; int n = rpg::classabilities(archname, ids, 4);
+            // Class derivation (Dec 27 bg-classes lane): chararchetype
+            // reads the LOCAL character DB, which has no bot rows on a
+            // player's install, so every bot defaulted to Magi and
+            // Warrior/Ranger bots tried Magi spells the server
+            // class-gated away -- two thirds of the enemy team never
+            // attacked. Fall back to the bot's playermodel dir (the
+            // server sets warrior_male_dwarf/ranger_male/wizard_male
+            // to match the archetype), same derivation as the local
+            // player's rpg_localclass.
+            if(rpg::classforname(d->name, arch, sizeof(arch)) && arch[0]) archname = arch;
+            else
+            {
+                defformatstring(an)("playermodeldir%d", d->playermodel);
+                const char *dir = getalias(an);
+                const char *cls = dir ? rpg_classfrommodel(dir) : NULL;
+                if(cls) archname = cls;
+            }
+            int ids[6]; int n = rpg::classabilities(archname, ids, 6);
             if(n <= 0) { ids[0] = 1; n = 1; } // fallback: Magi Spark Bolt
             float dist = e->o.dist(d->o);
             loopi(n)
@@ -1131,7 +1184,10 @@ namespace ai
                 int id = ids[(ai->bgcastidx + i) % n];
                 const rpg::abilitydef &ab = rpg::ability(id);
                 float margin = ab.melee ? 0 : 5; // ranged: old 115-for-120 margin
-                if(dist > ab.range - margin) continue;
+                // Self burst (Arcane Nova) has range 0 in the table; it
+                // is worth casting when an enemy is inside its radius.
+                if(ab.delivery == rpg::DELIVERY_AOE_SELF) { if(dist > 55) continue; }
+                else if(dist > ab.range - margin) continue;
                 ai->lastbgcast = lastmillis;
                 ai->bgcastidx = (ai->bgcastidx + i + 1) % n;
                 addmsg(N_RPG_CAST, "rci3", d, id, int(d->yaw), e->clientnum);
@@ -1161,7 +1217,11 @@ namespace ai
                 // server still re-validates every cast (live match only,
                 // class, mana, cooldown, range, line of sight, enemy team).
                 BotAiInfo *ai = getBotState(d);
-                if(m_ctf && rpg::mapactive(getclientmap())) bg_botcast(d);
+                // All battleground modes cast abilities (Dec 27, Ed:
+                // "other team not attacking"): this gate was CTF-only,
+                // so KOTH/TFF bots fell back to FPS gun shoot() and
+                // never cast their class kit at all.
+                if((m_ctf || m_koth || m_tff) && rpg::mapactive(getclientmap())) bg_botcast(d);
                 else if(allowmove) shoot(d, ai->target);
                 if(!intermission)
                 {
