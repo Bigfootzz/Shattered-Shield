@@ -511,7 +511,7 @@ extern void setbbfrommodel(dynent *d, const char *mdl);
 extern const char *mapmodelname(int i);
 extern model *loadmodel(const char *name, int i = -1, bool msg = false);
 extern void preloadmodel(const char *name);
-extern void preloadmodeldeferred(const char *name);
+extern void preloadmodeldeferred(const char *name, int prio = 0);
 extern void pumpdeferredpreloads(int budgetms);
 extern void flushpreloadedmodels(bool msg = true);
 

@@ -212,7 +212,11 @@ namespace monster
                 }
                 if(!needed) continue;
             }
-            preloadmodel(monstertypes[i].modelInfo.ffa);
+            // Dec 28 load: monster bodies stream in on RPG maps
+            // (priority 2) instead of blocking the loading screen;
+            // first sight before the slice loads synchronously.
+            if(rpgmap) preloadmodeldeferred(monstertypes[i].modelInfo.ffa, 2);
+            else preloadmodel(monstertypes[i].modelInfo.ffa);
         }
     }
 #endif

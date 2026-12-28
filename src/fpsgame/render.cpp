@@ -242,8 +242,14 @@ namespace game
             // the static quiver at tag_quiver; preload both so the
             // first Ranger met does not hitch. Human Ranger keeps
             // the built-in body quiver mesh, no attach to preload.
-            preloadmodel("playermodels/attachments/quiver/elf");
-            preloadmodel("playermodels/attachments/quiver/dwarf");
+            // Dec 28 load: only the player's own quiver blocks load;
+            // the other race's streams in (priority 1).
+            if(playerclass && !strcmp(playerclass, "Ranger") && playerrace && !strcmp(playerrace, "elf"))
+                preloadmodel("playermodels/attachments/quiver/elf");
+            else preloadmodeldeferred("playermodels/attachments/quiver/elf", 1);
+            if(playerclass && !strcmp(playerclass, "Ranger") && playerrace && !strcmp(playerrace, "dwarf"))
+                preloadmodel("playermodels/attachments/quiver/dwarf");
+            else preloadmodeldeferred("playermodels/attachments/quiver/dwarf", 1);
             // Race/class armor attaches (Dec 17, Ed approved wiring):
             // cross-combo armor paths come from rpg::equippedattach,
             // not item ss_item_attach lines, so the data-driven loop
@@ -263,26 +269,27 @@ namespace game
                     bool owncombo = playerclass && playerrace &&
                         !strcmp(rcraces[i], playerrace) && !strcmp(rcclasses[i], playerclass) &&
                         ((j != 0) != playermale);
-                    void (*queue)(const char *) = (deferothers && !owncombo) ? preloadmodeldeferred : preloadmodel;
+                    // Dec 28: own combo blocks load, other combos stream.
+                    bool deferrc = playerclass && !owncombo;
                     string rcpath;
                     // Human head armor is stat-only (equippedattach sends
                     // no head path for Humans): never preload its shell.
                     if(!human)
                     {
                         formatstring(rcpath)("playermodels/attachments/armor/raceclass/%s/%s/head/%s", rccombos[i], sex, variant);
-                        queue(rcpath);
+                        if(deferrc) preloadmodeldeferred(rcpath, 1); else preloadmodel(rcpath);
                     }
                     formatstring(rcpath)("playermodels/attachments/armor/raceclass/%s/%s/torso/%s", rccombos[i], sex, variant);
-                    queue(rcpath);
+                    if(deferrc) preloadmodeldeferred(rcpath, 1); else preloadmodel(rcpath);
                     if(!human)
                     {
                         formatstring(rcpath)("playermodels/attachments/armor/raceclass/%s/%s/legs/%s", rccombos[i], sex, variant);
-                        queue(rcpath);
+                        if(deferrc) preloadmodeldeferred(rcpath, 1); else preloadmodel(rcpath);
                     }
                     formatstring(rcpath)("playermodels/attachments/armor/raceclass/%s/%s/feet/%s_l", rccombos[i], sex, variant);
-                    queue(rcpath);
+                    if(deferrc) preloadmodeldeferred(rcpath, 1); else preloadmodel(rcpath);
                     formatstring(rcpath)("playermodels/attachments/armor/raceclass/%s/%s/feet/%s_r", rccombos[i], sex, variant);
-                    queue(rcpath);
+                    if(deferrc) preloadmodeldeferred(rcpath, 1); else preloadmodel(rcpath);
                 }
                 // Shoulders are stat-only (Dec 18): no shoulder attach
                 // ever renders, so do not preload the dwarf pauldrons.
@@ -320,20 +327,30 @@ namespace game
                     // when a sex-specific variant exists for the other sex.
                     bool sexspecific = def.attach && def.attach[0] && def.attach_male && def.attach_male[0];
                     bool own = ownclass && (!sexspecific || attachmale[j] == playermale);
-                    void (*queue)(const char *) = (deferothers && !own) ? preloadmodeldeferred : preloadmodel;
+                    // Dec 28 load: NO item armor tier blocks the loading
+                    // screen any more. Scout flush was 89-101 models /
+                    // 19-36s, most of it every own-class tier (8 tiers x
+                    // slots) the player is not wearing. Own class/sex
+                    // streams first (priority 3, equipped piece warms
+                    // in the first seconds; first frame before that
+                    // loads it synchronously as before), other
+                    // class/sex last (priority 0). Unknown class keeps
+                    // the old immediate behavior.
+                    int deferprio = own ? 3 : 0;
+                    bool deferitem = playerclass != NULL;
                     if(def.slot == rpg::SLOT_FEET)
                     {
                         defformatstring(bootl)("%s_l", apath);
                         defformatstring(bootr)("%s_r", apath);
                         diaglog("preloadplayermodel: loading armor attach '%s'", bootl);
-                        queue(bootl);
+                        if(deferitem) preloadmodeldeferred(bootl, deferprio); else preloadmodel(bootl);
                         diaglog("preloadplayermodel: loading armor attach '%s'", bootr);
-                        queue(bootr);
+                        if(deferitem) preloadmodeldeferred(bootr, deferprio); else preloadmodel(bootr);
                     }
                     else
                     {
                         diaglog("preloadplayermodel: loading armor attach '%s'", apath);
-                        queue(apath);
+                        if(deferitem) preloadmodeldeferred(apath, deferprio); else preloadmodel(apath);
                     }
                 }
                 // Weapon model (vwep, .132): the RPG item's hand weapon
@@ -353,14 +370,13 @@ namespace game
                         else if(!strcmp(playerclass, "Magi"))
                             vwepok = !strcmp(def.weaponcat, "staff") || !strcmp(def.weaponcat, "wand") || !strcmp(def.weaponcat, "orb");
                     }
-                    if(vwepok)
+                    // Dec 28: weapons stream too (own class priority 3).
+                    if(playerclass)
+                        preloadmodeldeferred(def.vwep, vwepok ? 3 : 0);
+                    else if(vwepok)
                     {
                         diaglog("preloadplayermodel: loading weapon '%s'", def.vwep);
                         preloadmodel(def.vwep);
-                    }
-                    else if(deferothers)
-                    {
-                        preloadmodeldeferred(def.vwep);
                     }
                 }
             }
@@ -384,22 +400,28 @@ namespace game
             // FPS solo maps keep the old behavior.
             if(i != playermodel && ((!multiplayer(false) && !rpgmap) || forceplayermodels || (!mdl->selectable && !allplayermodels))) continue;
             diaglog("preloadplayermodel: model i=%d ffa='%s' vwep='%s'", i, mdl->ffa ? mdl->ffa : "", mdl->vwep ? mdl->vwep : "");
+            // Dec 28 load: only the player's own body blocks the
+            // loading screen on RPG maps. Other selectable bodies
+            // (battleground bots, other players) stream in at
+            // priority 2 during the arrival grace/countdown; a body
+            // rendered before its slice loads synchronously as before.
+            bool deferbody = rpgmap && i != playermodel;
             if(m_teammode)
             {
                 diaglog("preloadplayermodel: model i=%d loading blueteam '%s'", i, mdl->blueteam ? mdl->blueteam : "");
-                preloadmodel(mdl->blueteam);
+                if(deferbody) preloadmodeldeferred(mdl->blueteam, 2); else preloadmodel(mdl->blueteam);
                 diaglog("preloadplayermodel: model i=%d loading redteam '%s'", i, mdl->redteam ? mdl->redteam : "");
-                preloadmodel(mdl->redteam);
+                if(deferbody) preloadmodeldeferred(mdl->redteam, 2); else preloadmodel(mdl->redteam);
             }
             else
             {
                 diaglog("preloadplayermodel: model i=%d loading ffa '%s'", i, mdl->ffa ? mdl->ffa : "");
-                preloadmodel(mdl->ffa);
+                if(deferbody) preloadmodeldeferred(mdl->ffa, 2); else preloadmodel(mdl->ffa);
             }
             if(mdl->vwep)
             {
                 diaglog("preloadplayermodel: model i=%d loading vwep '%s'", i, mdl->vwep);
-                preloadmodel(mdl->vwep);
+                if(deferbody) preloadmodeldeferred(mdl->vwep, 1); else preloadmodel(mdl->vwep);
             }
             if(mdl->quad && !rpgmap)
             {
@@ -409,7 +431,7 @@ namespace game
             loopj(3) if(mdl->armour[j])
             {
                 diaglog("preloadplayermodel: model i=%d loading armour[%d] '%s'", i, j, mdl->armour[j]);
-                preloadmodel(mdl->armour[j]);
+                if(deferbody) preloadmodeldeferred(mdl->armour[j], 1); else preloadmodel(mdl->armour[j]);
             }
             diaglog("preloadplayermodel: model i=%d done", i);
         }

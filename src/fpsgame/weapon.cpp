@@ -1396,7 +1396,11 @@ static void addentdynlights()
         // at load on RPG maps (samegame==false). FPS maps unchanged.
         bool rpgmap = rpg::mapactive(getincomingmapname());
         if(!rpgmap) loopi(sizeof(projmodels)/sizeof(projmodels[0])) preloadmodel(projmodels[i]);
-        loopi(sizeof(gibmodels)/sizeof(gibmodels[0])) preloadmodel(gibmodels[i]);
+        // Dec 28 load: gibs stream in on RPG maps (first death is
+        // never in the first seconds); FPS maps unchanged.
+        loopi(sizeof(gibmodels)/sizeof(gibmodels[0]))
+            if(rpgmap) preloadmodeldeferred(gibmodels[i], 1);
+            else preloadmodel(gibmodels[i]);
         if(!rpgmap)
         {
             loopi(sizeof(debrismodels)/sizeof(debrismodels[0])) preloadmodel(debrismodels[i]);

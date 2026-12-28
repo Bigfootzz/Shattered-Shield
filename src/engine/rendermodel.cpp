@@ -374,38 +374,201 @@ void preloadmodel(const char *name)
     preloadmodels.add(newstring(name));
 }
 
-// Deferred preload (Dec 27, Ed 65s load): models that are not needed to
-// spawn (other classes'/sexes' armor and weapons online) used to block
-// the loading screen for every player, every cold start. They now queue
-// here and load in small slices from the main loop after spawn, so the
-// player is in game while they warm. If one is rendered before its slice
-// runs, the normal synchronous loadmodel path still loads it on demand
-// (the old first-sight hitch, only for that one piece, only in the first
-// seconds) - correctness never depends on the queue having drained.
-vector<const char *> deferredpreloadmodels;
+// Deferred preload (Dec 27, Ed 65s load; streaming Dec 28): models not
+// needed to spawn queue here instead of blocking the loading screen.
+// Dec 28: Scout timings showed the old pump loaded one whole model
+// synchronously per slice (200-440ms, torso ~1030ms) - a frame hitch
+// per model after spawn. Now a background worker pre-decodes the
+// queued models' textures (CPU only, no GL, same scan as the flush
+// pre-decode below) while the main thread merges staged pixels and
+// loads models in priority order within a small per-frame budget.
+// If a model is rendered before its slice runs, the normal
+// synchronous loadmodel path still loads it on demand - correctness
+// never depends on the queue having drained. The worker is a daemon
+// for the process lifetime; it only ever touches its own job/result
+// queues (mutex-guarded) plus predecodetexture, so quit cannot race
+// GL or the texture cache. Staged pixels merged by the pump may be
+// freed by a later flush's endstagedtextures(); the affected model
+// then simply decodes normally when its slice runs.
+namespace { void scancfgtextures(const char *modelname, std::vector<std::string> &keys); }
 
-void preloadmodeldeferred(const char *name)
+struct deferreditem
+{
+    const char *name;
+    int prio;          // higher loads first (own kit > bodies/monsters > rest)
+    bool decodequeued; // handed to the worker
+    bool decoded;      // worker finished; staged pixels merged
+    int queuedat;
+};
+static vector<deferreditem> deferredpreloadmodels;
+
+void preloadmodeldeferred(const char *name, int prio)
 {
     if(!name || !name[0] || mdllookup.access(name)) return;
     loopv(preloadmodels) if(!strcmp(preloadmodels[i], name)) return;
-    loopv(deferredpreloadmodels) if(!strcmp(deferredpreloadmodels[i], name)) return;
-    deferredpreloadmodels.add(newstring(name));
+    loopv(deferredpreloadmodels) if(!strcmp(deferredpreloadmodels[i].name, name))
+    {
+        if(prio > deferredpreloadmodels[i].prio) deferredpreloadmodels[i].prio = prio;
+        return;
+    }
+    deferreditem &it = deferredpreloadmodels.add();
+    it.name = newstring(name);
+    it.prio = prio;
+    it.decodequeued = it.decoded = false;
+    it.queuedat = SDL_GetTicks();
+}
+
+namespace
+{
+    struct decodejobitem { std::string model; };
+    struct decoderesult { std::string key; ImageData *img; int compress; std::string model; bool modeldone; };
+    SDL_mutex *deferredlock = NULL;
+    SDL_cond *deferredcond = NULL;
+    std::vector<decodejobitem> deferredjobs;
+    std::vector<decoderesult> deferredresults;
+    bool deferredworkerstarted = false;
+
+    int deferredworker(void *)
+    {
+        for(;;)
+        {
+            std::string model;
+            SDL_LockMutex(deferredlock);
+            while(deferredjobs.empty()) SDL_CondWait(deferredcond, deferredlock);
+            model = deferredjobs[0].model;
+            deferredjobs.erase(deferredjobs.begin());
+            SDL_UnlockMutex(deferredlock);
+
+            std::vector<std::string> keys;
+            scancfgtextures(model.c_str(), keys);
+            // Dedupe within the model; cross-model duplicates decode
+            // twice at worst and the second staged copy is freed by
+            // addstagedtexture/endstagedtextures on the main thread.
+            std::vector<decoderesult> out;
+            for(size_t i = 0; i < keys.size(); i++)
+            {
+                bool dup = false;
+                for(size_t j = 0; j < i; j++) if(keys[j] == keys[i]) { dup = true; break; }
+                if(dup) continue;
+                ImageData *img = new ImageData;
+                int compress = 0;
+                if(predecodetexture(*img, keys[i].c_str(), &compress) && img->data)
+                {
+                    decoderesult r;
+                    r.key = keys[i]; r.img = img; r.compress = compress;
+                    r.modeldone = false;
+                    out.push_back(r);
+                }
+                else delete img;
+            }
+            decoderesult done;
+            done.img = NULL; done.compress = 0; done.model = model; done.modeldone = true;
+            out.push_back(done);
+
+            SDL_LockMutex(deferredlock);
+            deferredresults.insert(deferredresults.end(), out.begin(), out.end());
+            SDL_UnlockMutex(deferredlock);
+        }
+        return 0;
+    }
+
+    void startdeferredworker()
+    {
+        if(deferredworkerstarted) return;
+        deferredworkerstarted = true;
+        deferredlock = SDL_CreateMutex();
+        deferredcond = SDL_CreateCond();
+        if(deferredlock && deferredcond)
+            SDL_CreateThread(deferredworker, "deferred-decode", NULL);
+    }
 }
 
 void pumpdeferredpreloads(int budgetms)
 {
     if(deferredpreloadmodels.empty()) return;
+    startdeferredworker();
     int t0 = SDL_GetTicks();
+
+    // Merge worker results on the main thread (staged map is
+    // main-thread only by construction).
+    if(deferredlock)
+    {
+        std::vector<decoderesult> results;
+        SDL_LockMutex(deferredlock);
+        results.swap(deferredresults);
+        SDL_UnlockMutex(deferredlock);
+        for(size_t i = 0; i < results.size(); i++)
+        {
+            decoderesult &r = results[i];
+            if(r.modeldone)
+            {
+                loopv(deferredpreloadmodels)
+                    if(!strcmp(deferredpreloadmodels[i].name, r.model.c_str()))
+                        deferredpreloadmodels[i].decoded = true;
+            }
+            else addstagedtexture(r.key.c_str(), r.img, r.compress);
+        }
+    }
+
+    // Keep the worker fed with the highest-priority undecoded models.
+    if(deferredlock)
+    {
+        int inflight = 0;
+        loopv(deferredpreloadmodels)
+            if(deferredpreloadmodels[i].decodequeued && !deferredpreloadmodels[i].decoded) inflight++;
+        while(inflight < 8)
+        {
+            int best = -1;
+            loopv(deferredpreloadmodels)
+            {
+                deferreditem &it = deferredpreloadmodels[i];
+                if(it.decodequeued) continue;
+                if(best < 0 || it.prio > deferredpreloadmodels[best].prio) best = i;
+            }
+            if(best < 0) break;
+            deferredpreloadmodels[best].decodequeued = true;
+            decodejobitem job;
+            job.model = deferredpreloadmodels[best].name;
+            SDL_LockMutex(deferredlock);
+            deferredjobs.push_back(job);
+            SDL_CondSignal(deferredcond);
+            SDL_UnlockMutex(deferredlock);
+            inflight++;
+        }
+    }
+
+    // Load decoded models, highest priority first, within budget.
+    // Always load at least one decoded model so the queue drains even
+    // if a single model exceeds the budget. If nothing is decoded yet
+    // and the oldest item has waited >3s (worker unavailable), fall
+    // back to the old synchronous load so warming never stalls.
+    bool loadedany = false;
     while(!deferredpreloadmodels.empty())
     {
-        const char *name = deferredpreloadmodels[0];
-        deferredpreloadmodels.remove(0);
+        int best = -1;
+        loopv(deferredpreloadmodels)
+        {
+            deferreditem &it = deferredpreloadmodels[i];
+            if(!it.decoded && deferredlock) continue;
+            if(best < 0 || it.prio > deferredpreloadmodels[best].prio) best = i;
+        }
+        if(best < 0)
+        {
+            int oldest = -1;
+            loopv(deferredpreloadmodels)
+                if(oldest < 0 || deferredpreloadmodels[i].queuedat < deferredpreloadmodels[oldest].queuedat) oldest = i;
+            if(loadedany || oldest < 0 || t0 - deferredpreloadmodels[oldest].queuedat < 3000) break;
+            best = oldest;
+        }
+        deferreditem it = deferredpreloadmodels[best];
+        deferredpreloadmodels.remove(best);
         int pt0 = SDL_GetTicks();
-        model *m = loadmodel(name, -1, false);
+        model *m = loadmodel(it.name, -1, false);
         if(m) m->preloadmeshes();
         int took = SDL_GetTicks() - pt0;
-        if(took >= 50) printf("Init: [load] deferred model '%s' took %dms (%d left)\n", name, took, deferredpreloadmodels.length());
-        delete[] name;
+        if(took >= 50) printf("Init: [load] deferred model '%s' took %dms (%d left)\n", it.name, took, deferredpreloadmodels.length());
+        delete[] it.name;
+        loadedany = true;
         if(SDL_GetTicks() - t0 >= budgetms) break;
     }
     if(deferredpreloadmodels.empty())
