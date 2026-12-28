@@ -3018,6 +3018,7 @@ namespace rpg
         // battleground kills (BGKILL), battleground wins (BGWIN, count 1).
         if(!qs || (qs->objtype != QOBJ_KILL && qs->objtype != QOBJ_BGKILL && qs->objtype != QOBJ_BGWIN)) return;
         it->second.kills += n;
+        if(qs->objcount > 0 && it->second.kills > qs->objcount) it->second.kills = qs->objcount; // Dec 27: no 6/5, 9/8 overcount
         questsave(name, qid);
         events::emit(events::EV_QUEST_OBJECTIVE_UPDATED, name, qd->name,
                      qid, it->second.kills, float(qs->objcount));

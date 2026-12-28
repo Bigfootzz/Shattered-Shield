@@ -445,12 +445,11 @@ void setuptexcompress()
 {
     if(!hasTC || !usetexcompress) return;
 
-    GLenum hint = GL_DONT_CARE;
-    switch(texcompressquality)
-    {
-        case 1: hint = GL_NICEST; break;
-        case 0: hint = GL_FASTEST; break;
-    }
+    // Load-time (Dec 28, Ed 65s load): driver DXT compression of every
+    // 1024/2048 model texture dominates flush (~210ms/model floor in
+    // Scout timings). GL_DONT_CARE let the driver pick its slowest
+    // path; default GL_FASTEST unless nicest explicitly requested.
+    GLenum hint = texcompressquality == 1 ? GL_NICEST : GL_FASTEST;
     glHint(GL_TEXTURE_COMPRESSION_HINT_ARB, hint);
 }
 
@@ -481,7 +480,12 @@ int formatsize(GLenum format)
     }
 }
 
-VARFP(hwmipmap, 0, 0, 1, initwarning("texture filtering", INIT_LOAD));
+// Load-time (Dec 28): hwmipmap -1=never, 0=auto (GL_GENERATE_MIPMAP
+// whenever driver has it), 1=always. Old 0 meant CPU scaletexture per
+// mip level plus driver DXT compress of EVERY level. Persisted
+// configs carry 0, so 0 must mean auto or installs keep slow path.
+VARFP(hwmipmap, -1, 0, 1, initwarning("texture filtering", INIT_LOAD));
+static bool usehwmipmap() { return hasGM && hwmipmap >= 0; }
 VARFP(usenp2, 0, 0, 1, initwarning("texture quality", INIT_LOAD));
 
 void resizetexture(int w, int h, bool mipmap, bool canreduce, GLenum target, int compress, int &tw, int &th)
@@ -547,7 +551,7 @@ void uploadtexture(GLenum target, GLenum internal, int tw, int th, GLenum format
         if(target==GL_TEXTURE_1D) glTexImage1D(target, level, internal, tw, 0, format, type, src);
         else glTexImage2D(target, level, internal, tw, th, 0, format, type, src);
         if(row > 0) glPixelStorei(GL_UNPACK_ROW_LENGTH, row = 0);
-        if(!mipmap || (hasGM && hwmipmap) || max(tw, th) <= 1) break;
+        if(!mipmap || usehwmipmap() || max(tw, th) <= 1) break;
         int srcw = tw, srch = th;
         if(tw > 1) tw /= 2;
         if(th > 1) th /= 2;
@@ -623,7 +627,7 @@ void setuptexparameters(int tnum, void *pixels, int clamp, int filter, GLenum fo
                 (bilinear ? GL_LINEAR_MIPMAP_LINEAR : GL_NEAREST_MIPMAP_LINEAR) :
                 (bilinear ? GL_LINEAR_MIPMAP_NEAREST : GL_NEAREST_MIPMAP_NEAREST)) :
             (filter && bilinear ? GL_LINEAR : GL_NEAREST));
-    if(hasGM && filter > 1 && pixels && hwmipmap && !uncompressedformat(format))
+    if(usehwmipmap() && filter > 1 && pixels && !uncompressedformat(format))
         glTexParameteri(target, GL_GENERATE_MIPMAP_SGIS, GL_TRUE);
 }
 
@@ -1229,8 +1233,8 @@ static bool texturedata(ImageData &d, const char *tname, Slot::Tex *tex = NULL, 
     SDL_Surface *s = loadsurface(file);
     if(!s) { if(msg) conoutf(CON_ERROR, "could not load texture %s", file); return false; }
     int bpp = s->format->BitsPerPixel;
-    if(bpp%8 || !texformat(bpp/8)) { SDL_FreeSurface(s); conoutf(CON_ERROR, "texture must be 8, 16, 24, or 32 bpp: %s", file); return false; }
-    if(max(s->w, s->h) > (1<<12)) { SDL_FreeSurface(s); conoutf(CON_ERROR, "texture size exceeded %dx%d pixels: %s", 1<<12, 1<<12, file); return false; }
+    if(bpp%8 || !texformat(bpp/8)) { SDL_FreeSurface(s); if(msg) conoutf(CON_ERROR, "texture must be 8, 16, 24, or 32 bpp: %s", file); return false; }
+    if(max(s->w, s->h) > (1<<12)) { SDL_FreeSurface(s); if(msg) conoutf(CON_ERROR, "texture size exceeded %dx%d pixels: %s", 1<<12, 1<<12, file); return false; }
     d.wrap(s);
 
     while(cmds)
@@ -1319,24 +1323,268 @@ void loadalphamask(Texture *t)
 // needed by construction. Entries are consumed exactly once; anything
 // the scan missed (or failed to decode) falls through to the normal
 // decode path below, so behavior without staging is unchanged.
-struct stagedtex { ImageData *img; int compress; };
+// Software DXT1/DXT5 (BC1/BC3) compression for model textures
+// (Dec 28 load fix, Ed 65s load). Driver-side compression on upload
+// (glTexImage2D with a compressed internal format) measured ~150ms
+// per 1024 texture on Intel UHD 630 and dominated both the loading
+// screen flush and deferred streaming hitches; uncompressed upload
+// cut deferred cost 78% in Scout A/B but the full resident set is
+// ~1.9GB uncompressed, too much for low-end GPUs. So compression
+// moves to CPU code that runs on the preload/deferred worker
+// threads (and is still ~10x faster than the Intel driver path when
+// a texture loads synchronously on first sight), producing a full
+// mip chain the main thread uploads with glCompressedTexImage2D.
+// Endpoint selection is PCA over the 4x4 block with 1/16 inset,
+// the standard stb_dxt-style approach; quality matches what the
+// driver produced before (textures were already DXT-compressed).
+namespace
+{
+    inline ushort bc565(int r, int g, int b)
+    {
+        return (ushort)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+    }
+    inline void bcun565(ushort c, int &r, int &g, int &b)
+    {
+        r = ((c >> 11) & 31) * 255 / 31;
+        g = ((c >> 5) & 63) * 255 / 63;
+        b = (c & 31) * 255 / 31;
+    }
+
+    void bcblockcolor(const uchar *px, int pitch, int bpp, uchar *out)
+    {
+        // px: 4x4 block top-left, rows pitch bytes apart, bpp 3 or 4.
+        double mean[3] = {0, 0, 0};
+        loopi(16)
+        {
+            const uchar *p = px + (i >> 2) * pitch + (i & 3) * bpp;
+            mean[0] += p[0]; mean[1] += p[1]; mean[2] += p[2];
+        }
+        loopi(3) mean[i] /= 16.0;
+        double cov[6] = {0, 0, 0, 0, 0, 0}; // xx xy xz yy yz zz
+        loopi(16)
+        {
+            const uchar *p = px + (i >> 2) * pitch + (i & 3) * bpp;
+            double d[3] = {p[0] - mean[0], p[1] - mean[1], p[2] - mean[2]};
+            cov[0] += d[0]*d[0]; cov[1] += d[0]*d[1]; cov[2] += d[0]*d[2];
+            cov[3] += d[1]*d[1]; cov[4] += d[1]*d[2]; cov[5] += d[2]*d[2];
+        }
+        // Power iteration for the principal axis.
+        double axis[3] = {1, 1, 1};
+        loopi(8)
+        {
+            double n[3] = {
+                cov[0]*axis[0] + cov[1]*axis[1] + cov[2]*axis[2],
+                cov[1]*axis[0] + cov[3]*axis[1] + cov[4]*axis[2],
+                cov[2]*axis[0] + cov[4]*axis[1] + cov[5]*axis[2] };
+            double len = sqrt(n[0]*n[0] + n[1]*n[1] + n[2]*n[2]);
+            if(len < 1e-9) break;
+            axis[0] = n[0]/len; axis[1] = n[1]/len; axis[2] = n[2]/len;
+        }
+        double mn = 1e30, mx = -1e30;
+        loopi(16)
+        {
+            const uchar *p = px + (i >> 2) * pitch + (i & 3) * bpp;
+            double proj = (p[0]-mean[0])*axis[0] + (p[1]-mean[1])*axis[1] + (p[2]-mean[2])*axis[2];
+            if(proj < mn) mn = proj;
+            if(proj > mx) mx = proj;
+        }
+        // Inset endpoints by 1/16 of the range (quantization headroom).
+        double inset = (mx - mn) / 16.0;
+        mn += inset; mx -= inset;
+        int e0[3], e1[3];
+        loopi(3)
+        {
+            e0[i] = clamp(int(mean[i] + axis[i]*mx + 0.5), 0, 255);
+            e1[i] = clamp(int(mean[i] + axis[i]*mn + 0.5), 0, 255);
+        }
+        ushort c0 = bc565(e0[0], e0[1], e0[2]);
+        ushort c1 = bc565(e1[0], e1[1], e1[2]);
+        if(c0 < c1) { ushort t = c0; c0 = c1; c1 = t; }
+        if(c0 == c1) c1 = c0 > 0 ? c0 - 1 : 0;
+        int cols[4][3];
+        bcun565(c0, cols[0][0], cols[0][1], cols[0][2]);
+        bcun565(c1, cols[1][0], cols[1][1], cols[1][2]);
+        loopi(3)
+        {
+            cols[2][i] = (2*cols[0][i] + cols[1][i]) / 3;
+            cols[3][i] = (cols[0][i] + 2*cols[1][i]) / 3;
+        }
+        out[0] = c0 & 255; out[1] = c0 >> 8;
+        out[2] = c1 & 255; out[3] = c1 >> 8;
+        loopi(4)
+        {
+            int bits = 0;
+            loopj(4)
+            {
+                const uchar *p = px + i*pitch + j*bpp;
+                int best = 0, besterr = 0x7fffffff;
+                loopk(4)
+                {
+                    int dr = p[0]-cols[k][0], dg = p[1]-cols[k][1], db = p[2]-cols[k][2];
+                    int err = dr*dr + dg*dg + db*db;
+                    if(err < besterr) { besterr = err; best = k; }
+                }
+                bits |= best << (j*2);
+            }
+            out[4+i] = (uchar)bits;
+        }
+    }
+
+    void bcblockalpha(const uchar *px, int pitch, uchar *out)
+    {
+        int mn = 255, mx = 0;
+        loopi(16)
+        {
+            int a = px[(i >> 2)*pitch + (i & 3)*4 + 3];
+            if(a < mn) mn = a;
+            if(a > mx) mx = a;
+        }
+        // 8-value interpolation mode: a0 > a1.
+        out[0] = (uchar)mx;
+        out[1] = (uchar)mn;
+        int vals[8];
+        vals[0] = mx; vals[1] = mn;
+        loopi(6) vals[2+i] = ((6-i)*mx + (i+1)*mn) / 7;
+        unsigned long long bits = 0;
+        loopi(16)
+        {
+            int a = px[(i >> 2)*pitch + (i & 3)*4 + 3];
+            int best = 0, besterr = 0x7fffffff;
+            loopj(8)
+            {
+                int err = abs(a - vals[j]);
+                if(err < besterr) { besterr = err; best = j; }
+            }
+            bits |= (unsigned long long)best << (i*3);
+        }
+        loopi(6) out[2+i] = (uchar)(bits >> (i*8));
+    }
+
+    // Compress one mip level; src is w*h*bpp tightly packed.
+    void bccompresslevel(const uchar *src, int w, int h, int bpp, bool alpha, uchar *dst)
+    {
+        int bw = max(w/4, 1), bh = max(h/4, 1);
+        int blocksize = alpha ? 16 : 8;
+        loop(y, bh) loop(x, bw)
+        {
+            // Gather the 4x4 block with edge clamping for tiny levels.
+            uchar block[16*4];
+            loopj(4) loopi(4)
+            {
+                int sx = min(x*4+i, w-1), sy = min(y*4+j, h-1);
+                const uchar *p = src + (sy*w + sx)*bpp;
+                uchar *q = block + (j*4+i)*4;
+                q[0] = p[0]; q[1] = p[1]; q[2] = p[2];
+                q[3] = bpp == 4 ? p[3] : 255;
+            }
+            uchar *out = dst + (y*bw + x)*blocksize;
+            if(alpha) bcblockalpha(block, 16, out);
+            bcblockcolor(block, 16, 4, out + (alpha ? 8 : 0));
+        }
+    }
+}
+
+// Replace decoded pixels with a BC1/BC3 mip chain when the texture
+// is one the driver would have compressed anyway (size threshold,
+// power of two, RGB/RGBA). Returns false (pixels untouched) when
+// compression does not apply. Safe on worker threads: pure CPU.
+static bool compressimagedata(ImageData &d)
+{
+    if(d.compressed || !d.data || !hasS3TC || !usetexcompress) return false;
+    if(!texcompress || max(d.w, d.h) < texcompress) return false;
+    if(d.bpp != 3 && d.bpp != 4) return false;
+    if((d.w & (d.w-1)) || (d.h & (d.h-1))) return false;
+    bool alpha = false;
+    if(d.bpp == 4)
+    {
+        loopi(d.w*d.h) if(d.data[i*4+3] < 250) { alpha = true; break; }
+    }
+    int levels = 1;
+    for(int w = d.w, h = d.h; max(w, h) > 1; w = max(w/2, 1), h = max(h/2, 1)) levels++;
+    ImageData out;
+    out.setdata(NULL, d.w, d.h, alpha ? 16 : 8, levels, 4,
+                alpha ? GL_COMPRESSED_RGBA_S3TC_DXT5_EXT : GL_COMPRESSED_RGB_S3TC_DXT1_EXT);
+    // Level 0 from the decoded pixels (pitch may exceed w*bpp).
+    uchar *src = d.data;
+    int srcw = d.w, srch = d.h, srcpitch = d.pitch ? d.pitch : d.w*d.bpp;
+    uchar *owned = NULL;
+    uchar *dst = out.data;
+    loop(level, levels)
+    {
+        if(srcpitch == srcw*d.bpp)
+            bccompresslevel(src, srcw, srch, d.bpp, alpha, dst);
+        else
+        {
+            // Repack rows tightly for the block gather.
+            uchar *tight = new uchar[srcw*srch*d.bpp];
+            loop(y, srch) memcpy(tight + y*srcw*d.bpp, src + y*srcpitch, srcw*d.bpp);
+            bccompresslevel(tight, srcw, srch, d.bpp, alpha, dst);
+            delete[] tight;
+        }
+        dst += ((max(srcw, 1)+3)/4) * ((max(srch, 1)+3)/4) * (alpha ? 16 : 8);
+        if(max(srcw, srch) <= 1) break;
+        int nw = max(srcw/2, 1), nh = max(srch/2, 1);
+        uchar *next = new uchar[nw*nh*d.bpp];
+        loop(y, nh) loop(x, nw)
+        {
+            int x0 = min(x*2, srcw-1), x1 = min(x*2+1, srcw-1);
+            int y0 = min(y*2, srch-1), y1 = min(y*2+1, srch-1);
+            loopk(d.bpp)
+            {
+                int sum = src[y0*srcpitch + x0*d.bpp + k] + src[y0*srcpitch + x1*d.bpp + k] +
+                          src[y1*srcpitch + x0*d.bpp + k] + src[y1*srcpitch + x1*d.bpp + k];
+                next[(y*nw + x)*d.bpp + k] = (uchar)((sum + 2) / 4);
+            }
+        }
+        delete[] owned;
+        owned = next;
+        src = next; srcw = nw; srch = nh; srcpitch = nw*d.bpp;
+    }
+    delete[] owned;
+    d.cleanup();
+    d.w = out.w; d.h = out.h; d.bpp = out.bpp; d.levels = out.levels;
+    d.align = out.align; d.pitch = out.pitch; d.compressed = out.compressed;
+    d.data = out.data; d.owner = out.owner; d.freefunc = out.freefunc;
+    out.data = NULL; out.owner = NULL; out.freefunc = NULL;
+    return true;
+}
+
+struct stagedtex { ImageData *img; int compress; bool deferred; };
 static std::unordered_map<std::string, stagedtex> stagedtextures;
 
 bool predecodetexture(ImageData &d, const char *name, int *compress)
 {
-    // CPU decode only: msg=false skips the progress draw and all
-    // msg-gated console output, so workers never touch GL or the
-    // console. (Two unconditional conoutf error paths for invalid files
-    // remain inside texturedata; they only fire on corrupt textures.)
-    return texturedata(d, name, NULL, false, compress);
+    // MAIN THREAD ONLY: texturedata resolves through findfile/
+    // openzipfile, which keep shared static state (findfile returns
+    // a static string; zip archives share one FILE*/owner), so this
+    // was never worker-safe despite msg=false. Workers use
+    // resolvetexturefile() (main thread) + predecodetexturefile().
+    if(!texturedata(d, name, NULL, false, compress)) return false;
+    compressimagedata(d); // worker-side BC compression (Dec 28)
+    return true;
 }
 
-void addstagedtexture(const char *key, ImageData *img, int compress)
+static void addstagedtextureowned(const char *key, ImageData *img, int compress, bool deferred)
 {
     stagedtex &s = stagedtextures[key];
     if(s.img) delete s.img; // defensive: keys are deduped before merge
     s.img = img;
     s.compress = compress;
+    // Ownership only ever upgrades to deferred: a flush staging the
+    // same key must not let its endstagedtextures() free pixels a
+    // deferred model is still waiting to upload (that turned its
+    // pump slice back into a synchronous decode).
+    s.deferred = s.deferred || deferred;
+}
+
+void addstagedtexture(const char *key, ImageData *img, int compress)
+{
+    addstagedtextureowned(key, img, compress, false);
+}
+
+void addstagedtexturedeferred(const char *key, ImageData *img, int compress)
+{
+    addstagedtextureowned(key, img, compress, true);
 }
 
 ImageData *takestagedtexture(const char *key, int *compress)
@@ -1351,8 +1599,30 @@ ImageData *takestagedtexture(const char *key, int *compress)
 
 void endstagedtextures()
 {
-    for(auto &kv : stagedtextures) delete kv.second.img;
-    stagedtextures.clear();
+    // Flush/mapmodel staging only; deferred-owned pixels belong to
+    // models that have not loaded yet and must survive map loads.
+    for(auto it = stagedtextures.begin(); it != stagedtextures.end();)
+    {
+        if(it->second.deferred) ++it;
+        else
+        {
+            delete it->second.img;
+            it = stagedtextures.erase(it);
+        }
+    }
+}
+
+void enddeferredstagedtextures()
+{
+    for(auto it = stagedtextures.begin(); it != stagedtextures.end();)
+    {
+        if(!it->second.deferred) ++it;
+        else
+        {
+            delete it->second.img;
+            it = stagedtextures.erase(it);
+        }
+    }
 }
 
 Texture *textureload(const char *name, int clamp, bool mipit, bool msg)
@@ -1371,7 +1641,11 @@ Texture *textureload(const char *name, int clamp, bool mipit, bool msg)
         // unusable stage: fall through and decode normally below
     }
     ImageData s;
-    if(texturedata(s, tname, NULL, msg, &compress)) return newtexture(NULL, tname, s, clamp, mipit, false, false, compress);
+    if(texturedata(s, tname, NULL, msg, &compress))
+    {
+        compressimagedata(s); // software BC, not driver (Dec 28)
+        return newtexture(NULL, tname, s, clamp, mipit, false, false, compress);
+    }
     return notexture;
 }
 
@@ -2770,6 +3044,106 @@ bool loaddds(const char *filename, ImageData &image)
     size_t size = image.calcsize();
     if(f->read(image.data, size) != size) { delete f; image.cleanup(); return false; }
     delete f;
+    return true;
+}
+
+// Worker-safe texture pre-decode (Dec 28 streaming-exit fix).
+// resolvetexturefile runs on the MAIN thread: it mirrors texturedata's
+// DDS-sibling preference and findfile() search, copies the result out
+// of findfile's static string, and reports false for zip-only
+// textures (those load normally on the main thread; staging is only
+// an optimization). predecodetexturefile then runs on a worker with
+// nothing but that resolved path: no findfile/openzipfile statics, no
+// console, no GL. It reads hasS3TC/usetexcompress/texcompress via
+// compressimagedata; those only change on GL reset, which joins the
+// deferred workers first (cleanupmodels).
+bool resolvetexturefile(const char *key, char *out, int outlen)
+{
+    if(!key || !out || outlen <= 0) return false;
+    const char *file = key;
+    if(file[0] == '<')
+    {
+        file = strrchr(key, '>');
+        if(!file) return false;
+        file++;
+    }
+    string buf;
+    copystring(buf, file);
+    path(buf);
+    int len = (int)strlen(buf);
+    if(usedds && hasS3TC && len >= 4 && strcasecmp(buf + len - 4, ".dds"))
+    {
+        string dbuf;
+        copystring(dbuf, buf);
+        memcpy(dbuf + len - 4, ".dds", 4);
+        const char *found = findfile(dbuf, "rb");
+        if(fileexists(found, "r"))
+        {
+            copystring(out, found, outlen);
+            return true;
+        }
+    }
+    const char *found = findfile(buf, "rb");
+    if(!fileexists(found, "r")) return false;
+    copystring(out, found, outlen);
+    return true;
+}
+
+bool predecodetexturefile(ImageData &d, const char *filepath, int *compress)
+{
+    (void)compress; // scan keys carry no <compress> command; DDS sibling already resolved
+    int flen = (int)strlen(filepath);
+    if(flen >= 4 && !strcasecmp(filepath + flen - 4, ".dds"))
+    {
+        if(!hasS3TC) return false;
+        FILE *f = fopen(filepath, "rb");
+        if(!f) return false;
+        uchar magic[4];
+        DDSURFACEDESC2 desc;
+        bool ok = fread(magic, 1, 4, f) == 4 && !memcmp(magic, "DDS ", 4) &&
+                  fread(&desc, 1, sizeof(desc), f) == sizeof(desc);
+        if(ok)
+        {
+            lilswap((uint *)&desc, sizeof(desc)/sizeof(uint));
+            ok = desc.dwSize == sizeof(DDSURFACEDESC2) &&
+                 desc.ddpfPixelFormat.dwSize == sizeof(DDPIXELFORMAT) &&
+                 desc.dwWidth > 0 && desc.dwWidth <= (1<<12) &&
+                 desc.dwHeight > 0 && desc.dwHeight <= (1<<12);
+        }
+        GLenum format = GL_FALSE;
+        if(ok && (desc.ddpfPixelFormat.dwFlags & DDPF_FOURCC))
+        {
+            switch(desc.ddpfPixelFormat.dwFourCC)
+            {
+                case FOURCC_DXT1: format = desc.ddpfPixelFormat.dwFlags & DDPF_ALPHAPIXELS ? GL_COMPRESSED_RGBA_S3TC_DXT1_EXT : GL_COMPRESSED_RGB_S3TC_DXT1_EXT; break;
+                case FOURCC_DXT2:
+                case FOURCC_DXT3: format = GL_COMPRESSED_RGBA_S3TC_DXT3_EXT; break;
+                case FOURCC_DXT4:
+                case FOURCC_DXT5: format = GL_COMPRESSED_RGBA_S3TC_DXT5_EXT; break;
+            }
+        }
+        if(!ok || !format) { fclose(f); return false; }
+        int bpp = format == GL_COMPRESSED_RGB_S3TC_DXT1_EXT ||
+                  format == GL_COMPRESSED_RGBA_S3TC_DXT1_EXT ? 8 : 16;
+        int levels = desc.dwMipMapCount > 0 ? (int)desc.dwMipMapCount : 1;
+        if(levels > 13) levels = 13;
+        d.setdata(NULL, desc.dwWidth, desc.dwHeight, bpp, levels, 4, format);
+        size_t size = d.calcsize();
+        ok = fread(d.data, 1, size, f) == size;
+        fclose(f);
+        if(!ok) { d.cleanup(); return false; }
+        return true;
+    }
+    SDL_Surface *s = fixsurfaceformat(IMG_Load(filepath));
+    if(!s) return false;
+    int bpp = s->format->BitsPerPixel;
+    if(bpp%8 || !texformat(bpp/8) || max(s->w, s->h) > (1<<12))
+    {
+        SDL_FreeSurface(s);
+        return false;
+    }
+    d.wrap(s);
+    compressimagedata(d); // worker-side BC compression (Dec 28)
     return true;
 }
 

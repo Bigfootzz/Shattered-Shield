@@ -3244,15 +3244,18 @@ namespace server
             rpg_testspawn_cn = -1; rpg_testspawn_hp = 0;
             return;
         }
-        // Rotting Champion (quest 3): designed 400 HP. spawnstate() inside
+        // Rotting Champion (quest 3): designed 300 HP (Dec 27 leveling
+        // tune, was 400: a level 6 chain character dealt 258 damage in
+        // ~8s while taking 167 of 180 HP, losing the straight race).
+        // spawnstate() inside
         // sendspawn() resets HP to the zombie type base (180), and the
-        // character lookup below fails for a mob name, so the 400 set in
+        // character lookup below fails for a mob name, so the 300 set in
         // rpg_spawnchampion never survived (Nov 29 playtest: the champion
         // actually had 180). Re-apply it here, where the spawn pipeline
         // settles HP; setchampioncn runs before sendspawn so this sees it.
         if(ci->clientnum == rpg::championcn() && ci->botgeneration == rpg::championgen())
         {
-            ci->state.maxhealth = ci->state.health = 400;
+            ci->state.maxhealth = ci->state.health = 300;
             return;
         }
         int rpg_lvl = 1, rpg_xp = 0;
@@ -4305,8 +4308,18 @@ namespace server
             const ::monster::MonsterType &mt = ::monster::getMonsterType(actor->state.getMonsterType());
             if(mt.classInfo.name && !strcmp(mt.classInfo.name, "imp"))
             {
+                int newdmg = max(1, damage/3); // Dec 27: was /2, fights ended at 12-40hp pre-armor
+                if(newdmg != damage) conoutf("rpg: imp bite reduced (%d -> %d)", damage, newdmg);
+                damage = newdmg;
+            }
+            else if(actor->clientnum == rpg::championcn() && actor->botgeneration == rpg::championgen())
+            {
+                // Dec 27 leveling tune: champion bite halved (with HP
+                // 400 -> 300 above). Measured fix8: champion dealt
+                // ~21 DPS to the unarmored level 6 chain character,
+                // who dealt ~32 DPS and died at 258/400 dealt.
                 int newdmg = max(1, damage/2);
-                if(newdmg != damage) conoutf("rpg: imp bite halved (%d -> %d)", damage, newdmg);
+                if(newdmg != damage) conoutf("rpg: champion bite halved (%d -> %d)", damage, newdmg);
                 damage = newdmg;
             }
         }
@@ -4505,7 +4518,9 @@ namespace server
             {
                 rpg::unpinmonster(target->clientnum); // test pin ends with the monster
                 bool rpg_leveled = false;
-                int rpg_newlevel = rpg::awardxp(actor->name, rpg::XP_PER_MONSTER_KILL, &rpg_leveled);
+                int rpg_killxp = rpg::killxp(::monster::getMonsterLevel(target->state.getMonsterType()));
+                int rpg_newlevel = rpg::awardxp(actor->name, rpg_killxp, &rpg_leveled);
+                conoutf("rpg: kill xp %d for '%s' (monster level %d)", rpg_killxp, actor->name, ::monster::getMonsterLevel(target->state.getMonsterType()));
                 rpg::events::emit(rpg::events::EV_MONSTER_KILLED, actor->name, target->name, target->clientnum);
                 if(rpg_leveled)
                 {
@@ -4843,15 +4858,26 @@ namespace server
         {
             clientinfo *t = NULL;
             loopv(clients) if(clients[i]->clientnum == advisory) { t = clients[i]; break; }
-            if(!t || t == cq) return NULL;
-            if(t->state.ai.type == ai::AI_TYPE_MONSTER) { /* monster: always a candidate */ }
-            else if(!(bg_pvp && t->state.ai.type != ai::AI_TYPE_MONSTER && !isteam(t->team, cq->team))) return NULL; // monsters only, unless BG PvP vs an enemy player
-            if(t->state.state != CS_ALIVE || t->state.health <= 0) return NULL;
-            vec delta(t->state.o);
-            delta.sub(cq->state.o);
-            if(!rpg_testforcerange_srv && delta.magnitude() > ab.range) return NULL; // TEST-ONLY bypass
-            if(!ab.melee && !rpg_hasspelllos(cq, t)) return NULL; // no line of sight
-            return t;
+            // Stale/invalid selection (Dec 27, Ed .223 playtest: Magi
+            // targeted spells would not cast in battlegrounds while AoE
+            // worked): a selection carried in from the world (a friendly
+            // player right-clicked there), a dead target, or a gone
+            // clientnum must not silently block every targeted cast.
+            // Fall through to the nearest-target pick below, exactly as
+            // advisory < 0 does. A live valid enemy selection still
+            // wins, and a live valid enemy beyond range still fails
+            // here so the Out of Range toast path stays honest.
+            bool valid = t && t != cq && t->state.state == CS_ALIVE && t->state.health > 0 &&
+                (t->state.ai.type == ai::AI_TYPE_MONSTER ||
+                 (bg_pvp && t->state.ai.type != ai::AI_TYPE_MONSTER && !isteam(t->team, cq->team)));
+            if(valid)
+            {
+                vec delta(t->state.o);
+                delta.sub(cq->state.o);
+                if(!rpg_testforcerange_srv && delta.magnitude() > ab.range) return NULL; // TEST-ONLY bypass
+                if(!ab.melee && !rpg_hasspelllos(cq, t)) return NULL; // no line of sight
+                return t;
+            }
         }
         clientinfo *best = NULL;
         float bestdist = ab.range;
@@ -6368,9 +6394,9 @@ namespace server
         // Patrol NPCs (Dec 16) range-check against their live position.
         float npx = 0, npy = 0, npz = 0, npyaw = 0; bool npmoving = false;
         if(nd) rpg::npcpos(t->npcid, npx, npy, npz, npyaw, npmoving);
-        if(!nd || vec(cq->state.o.x, cq->state.o.y, 0.0f).dist(vec(npx, npy, 0.0f)) > 16.0f)
+        if(!nd || vec(cq->state.o.x, cq->state.o.y, 0.0f).dist(vec(npx, npy, 0.0f)) > 36.0f)
         {
-            rpg_qmsg(cq, "Too far away to talk.");
+            rpg_qtoast(cq, false, "Too far away to talk.");
             rpg_closetalk(cq);
             return;
         }
@@ -6408,9 +6434,12 @@ namespace server
             loopi(g->nnodes) if(!strcmp(g->nodes[i].id, r.gotonode)) { target = i; break; }
             if(target >= 0)
             {
-                // goto lands only when the target's when-clauses hold;
+                // goto lands when the target's when-clauses hold (a
+                // goto-only node with no when-clauses always lands -
+                // Dec 27: requiring nwhen>0 silently ate maren_offers
+                // and errand_thanks, eating the letter quest offer);
                 // otherwise fall back to entry selection.
-                bool ok = g->nodes[target].nwhen > 0;
+                bool ok = true;
                 if(ok) loopi(g->nodes[target].nwhen)
                     if(!rpg::dlgcondmet(cq->name, g->nodes[target].when[i])) { ok = false; break; }
                 diaglog("rpg: dlgdiag: goto '%s' target %d when-ok %d", r.gotonode, target, (int)ok);
@@ -6460,7 +6489,7 @@ namespace server
             // silently failed ("Too far away" only in the System tab, which
             // Ed read as "nothing happens"). Talking is about standing next
             // to someone, so height must not count.
-            float best = 16.0f;
+            float best = 36.0f;
             npcidx = -1;
             loopi(rpg::npccount())
             {
@@ -6471,7 +6500,24 @@ namespace server
                 float d = vec(cq->state.o.x, cq->state.o.y, 0.0f).dist(vec(cx, cy, 0.0f));
                 if(d <= best) { best = d; npcidx = i; }
             }
-            if(npcidx < 0) { rpg_qmsg(cq, "No one nearby to talk to."); return; }
+            if(npcidx < 0)
+            {
+                // Clear feedback (Dec 27): name the nearest NPC and how
+                // far away they are, as a HUD toast, not a silent fail.
+                float ndist = 1e18f; const char *nname = NULL;
+                loopi(rpg::npccount())
+                {
+                    const rpg::npcdef *cand = rpg::npcat(i);
+                    if(!cand) continue;
+                    float cx = 0, cy = 0, cz = 0, cyaw = 0; bool cmoving = false;
+                    rpg::npcpos(i, cx, cy, cz, cyaw, cmoving);
+                    float d = vec(cq->state.o.x, cq->state.o.y, 0.0f).dist(vec(cx, cy, 0.0f));
+                    if(d < ndist) { ndist = d; nname = cand->name; }
+                }
+                if(nname) { defformatstring(tm)("Too far to talk - %s is %d paces away. Move closer and press F.", nname, (int)ndist); rpg_qtoast(cq, false, tm); }
+                else rpg_qtoast(cq, false, "No one nearby to talk to.");
+                return;
+            }
         }
         const rpg::npcdef *nd = rpg::npcat(npcidx);
         // v0.1.26: never fail silently here. An empty dialogue used to
@@ -6483,10 +6529,32 @@ namespace server
         float npx = 0, npy = 0, npz = 0, npyaw = 0; bool npmoving = false;
         rpg::npcpos(npcidx, npx, npy, npz, npyaw, npmoving); // patrol live pos (Dec 16)
         conoutf("rpg: talk: npc %d id '%s' dialogue '%s' type '%s' at %.0f %.0f", npcidx, nd->id, nd->dialogue, nd->type, npx, npy);
-        if(vec(cq->state.o.x, cq->state.o.y, 0.0f).dist(vec(npx, npy, 0.0f)) > 16.0f)
+        if(vec(cq->state.o.x, cq->state.o.y, 0.0f).dist(vec(npx, npy, 0.0f)) > 36.0f)
         {
-            rpg_qmsg(cq, "Too far away to talk.");
-            return;
+            // Dec 27 leveling fix: the requested NPC is out of range
+            // (stale selection). If another NPC is inside talk range,
+            // talk to the nearest one instead of silently eating the
+            // press; only fail, with a clear toast, when nobody is near.
+            float best = 36.0f; int nearidx = -1;
+            loopi(rpg::npccount())
+            {
+                if(!rpg::npcat(i)) continue;
+                float cx = 0, cy = 0, cz = 0, cyaw = 0; bool cmoving = false;
+                rpg::npcpos(i, cx, cy, cz, cyaw, cmoving);
+                float d = vec(cq->state.o.x, cq->state.o.y, 0.0f).dist(vec(cx, cy, 0.0f));
+                if(d <= best) { best = d; nearidx = i; }
+            }
+            if(nearidx < 0)
+            {
+                defformatstring(tm)("Too far to talk - move closer to %s and press F.", nd->name);
+                rpg_qtoast(cq, false, tm);
+                return;
+            }
+            conoutf("rpg: talk: requested npc %d out of range, resolving nearest npc %d", npcidx, nearidx);
+            npcidx = nearidx;
+            nd = rpg::npcat(npcidx);
+            if(!nd || !nd->dialogue[0]) { rpg_qtoast(cq, false, "They have nothing to say."); return; }
+            rpg::npcpos(npcidx, npx, npy, npz, npyaw, npmoving);
         }
         // v0.1.23 VENDOR: Glimmer's dialogue marker opens the vendor GUI
         // instead of a quest dialogue graph. Client requests fresh inv sync
@@ -7537,12 +7605,15 @@ namespace server
         copystring(mi->name, "Rotting Champion", MAXNAMELEN+1);
         mi->state.state = CS_ALIVE;
         aiman::reinitai(mi);
-        // champion tuning: 400 HP (roughly 3x a normal zombie). Damage stays
-        // per-type (standard) — per-instance damage would need AI changes.
+        // champion tuning: 300 HP (Dec 27, was 400; roughly 1.7x a normal
+        // zombie) and its bite is halved in the damage path below, so the
+        // level 6 character the authored chain produces (180 HP, ~32 DPS
+        // measured) wins in ~9-10s ending near half health unarmored,
+        // with tunic/potion as margin instead of a requirement.
         // NOTE: spawnstate() inside sendspawn() resets HP to the zombie type
-        // base (180); rpg_applyspawnhealth() re-applies the 400 below, once
+        // base (180); rpg_applyspawnhealth() re-applies the 300 below, once
         // the champion is registered (setchampioncn, before sendspawn).
-        mi->state.maxhealth = mi->state.health = 400;
+        mi->state.maxhealth = mi->state.health = 300;
         const rpg::npcdef *nd = rpg::npcat(0);
         // Nov 29 (playtest): Maren's z is GROUND level, but a mob's origin
         // sits at ground + eyeheight. Spawning at nd->z buried the champion
@@ -7562,7 +7633,7 @@ namespace server
         rpg_champfullhp = mi->state.maxhealth;
         rpg_champengaged = false; rpg_champfoe = -1; rpg_champlfight = 0;
         rpg_qmsg(cq, "The Rotting Champion has risen near the village!");
-        conoutf("rpg: quest champion spawned for '%s' (hp 400)", cq->name);
+        conoutf("rpg: quest champion spawned for '%s' (hp 300)", cq->name);
     }
 
     // --- RPG: Shattered Shield ambient monster spawns (world map rpg_01) ---
@@ -8579,8 +8650,8 @@ namespace server
         sendfnear(center, RPG_FAR_RADIUS, 1, -1, "ri2", N_RPG_AOEEND, aoeid);
         int mana = 0, maxmana = 0;
         rpg::getmana(cq->name, mana, maxmana);
-        sendf(msgcn, 1, "ri3", N_RPG_MANA, mana, maxmana);
-        sendf(msgcn, 1, "ri3", N_RPG_CD, ability, ab.cooldownms);
+        if(cq->state.ai.type == ai::AI_TYPE_NONE) sendf(msgcn, 1, "ri3", N_RPG_MANA, mana, maxmana);
+        if(cq->state.ai.type == ai::AI_TYPE_NONE) sendf(msgcn, 1, "ri3", N_RPG_CD, ability, ab.cooldownms);
         conoutf("rpg: '%s' casts %s (self burst, %d targets hit)", cq->name, ab.name, hits);
         fflush(stdout);
     }
@@ -8667,8 +8738,8 @@ namespace server
         }
         int mana = 0, maxmana = 0;
         rpg::getmana(cq->name, mana, maxmana);
-        sendf(msgcn, 1, "ri3", N_RPG_MANA, mana, maxmana);
-        sendf(msgcn, 1, "ri3", N_RPG_CD, ability, ab.cooldownms);
+        if(cq->state.ai.type == ai::AI_TYPE_NONE) sendf(msgcn, 1, "ri3", N_RPG_MANA, mana, maxmana);
+        if(cq->state.ai.type == ai::AI_TYPE_NONE) sendf(msgcn, 1, "ri3", N_RPG_CD, ability, ab.cooldownms);
         conoutf("rpg: '%s' casts %s (cone, %d targets hit)", cq->name, ab.name, hits);
         fflush(stdout);
     }
@@ -8797,8 +8868,8 @@ namespace server
         sendfnear(clamped, RPG_FAR_RADIUS, 1, -1, "ri8", N_RPG_AOE, e.id, cq->clientnum, ability, int(clamped.x*DMF), int(clamped.y*DMF), int(clamped.z*DMF), ae->delayms);
         int mana = 0, maxmana = 0;
         rpg::getmana(cq->name, mana, maxmana);
-        sendf(msgcn, 1, "ri3", N_RPG_MANA, mana, maxmana);
-        sendf(msgcn, 1, "ri3", N_RPG_CD, ability, ab.cooldownms);
+        if(cq->state.ai.type == ai::AI_TYPE_NONE) sendf(msgcn, 1, "ri3", N_RPG_MANA, mana, maxmana);
+        if(cq->state.ai.type == ai::AI_TYPE_NONE) sendf(msgcn, 1, "ri3", N_RPG_CD, ability, ab.cooldownms);
         conoutf("rpg: '%s' casts %s at (%.0f,%.0f,%.0f)", cq->name, ab.name, clamped.x, clamped.y, clamped.z);
         fflush(stdout);
     }
@@ -8915,6 +8986,23 @@ namespace server
         if(ab.delivery == rpg::DELIVERY_CONE)
         {
             rpg_castcone(cq, ability, yaw, advisory, msgcn);
+            return;
+        }
+        // Ground AoE sent as a targeted cast (Dec 27): BG bots cast
+        // their whole kit through N_RPG_CAST, so a Ranger bot's
+        // Crippling Shot / Volley (and any Magi ground spell in the
+        // rotation) used to fall through to the instant targeted path
+        // and land as a single-target hit with no zone, ring or
+        // telegraph. Route it to the real ground cast at the advisory
+        // target's feet (the same shortcut a player gets when casting
+        // a ground AoE with a target selected); rpg_castground
+        // re-validates range, line of sight, mana, cooldown and class.
+        if(ab.delivery == rpg::DELIVERY_AOE_GROUND)
+        {
+            vec pos(cq->state.o);
+            if(advisory >= 0) loopv(clients) if(clients[i]->clientnum == advisory) { pos = clients[i]->state.o; break; }
+            pos.z -= 14.0f; // feet; castground snaps down to terrain
+            rpg_castground(cq, ability, pos);
             return;
         }
         if(cq->state.state != CS_ALIVE)
@@ -9046,10 +9134,10 @@ namespace server
             conoutf("rpg: cast: proj pre-mana, msgcn %d", msgcn);
             fflush(stdout);
             rpg::getmana(cq->name, mana, maxmana);
-            sendf(msgcn, 1, "ri3", N_RPG_MANA, mana, maxmana);
+            if(cq->state.ai.type == ai::AI_TYPE_NONE) sendf(msgcn, 1, "ri3", N_RPG_MANA, mana, maxmana);
             conoutf("rpg: cast: proj pre-cd, msgcn %d", msgcn);
             fflush(stdout);
-            sendf(msgcn, 1, "ri3", N_RPG_CD, ability, ab.cooldownms);
+            if(cq->state.ai.type == ai::AI_TYPE_NONE) sendf(msgcn, 1, "ri3", N_RPG_CD, ability, ab.cooldownms);
             conoutf("rpg: cast: proj done, msgcn %d", msgcn);
             fflush(stdout);
             return;
@@ -9113,8 +9201,8 @@ namespace server
             else if(atkoutcome == rpg::ATK_DODGE) { defformatstring(msg)("\f2%s \f7is dodged by %s.", ab.name, target->name); sendf(msgcn, 1, "ris", N_SERVMSG, msg); }
             else { defformatstring(msg)("\f2%s \f7is parried by %s.", ab.name, target->name); sendf(msgcn, 1, "ris", N_SERVMSG, msg); }
             rpg::getmana(cq->name, mana, maxmana);
-            sendf(msgcn, 1, "ri3", N_RPG_MANA, mana, maxmana);
-            sendf(msgcn, 1, "ri3", N_RPG_CD, ability, ab.cooldownms);
+            if(cq->state.ai.type == ai::AI_TYPE_NONE) sendf(msgcn, 1, "ri3", N_RPG_MANA, mana, maxmana);
+            if(cq->state.ai.type == ai::AI_TYPE_NONE) sendf(msgcn, 1, "ri3", N_RPG_CD, ability, ab.cooldownms);
             return;
         }
         if(!dodamage(target, cq, castdmg, WEAP_FIST, push, false)) // real plumbing: kills feed the XP hook
@@ -9125,8 +9213,8 @@ namespace server
             conoutf("rpg: '%s' casts %s on '%s': evaded", cq->name, ab.name, target->name);
             fflush(stdout);
             rpg::getmana(cq->name, mana, maxmana);
-            sendf(msgcn, 1, "ri3", N_RPG_MANA, mana, maxmana);
-            sendf(msgcn, 1, "ri3", N_RPG_CD, ability, ab.cooldownms);
+            if(cq->state.ai.type == ai::AI_TYPE_NONE) sendf(msgcn, 1, "ri3", N_RPG_MANA, mana, maxmana);
+            if(cq->state.ai.type == ai::AI_TYPE_NONE) sendf(msgcn, 1, "ri3", N_RPG_CD, ability, ab.cooldownms);
             return;
         }
         rpg_applydot(cq, target, ability, level); // Rend bleed (no-op for non-DoT abilities)
@@ -9160,8 +9248,8 @@ namespace server
         fflush(stdout);
         // push fresh mana + cooldown to the caster for the RPG HUD
         rpg::getmana(cq->name, mana, maxmana);
-        sendf(msgcn, 1, "ri3", N_RPG_MANA, mana, maxmana);
-        sendf(msgcn, 1, "ri3", N_RPG_CD, ability, ab.cooldownms);
+        if(cq->state.ai.type == ai::AI_TYPE_NONE) sendf(msgcn, 1, "ri3", N_RPG_MANA, mana, maxmana);
+        if(cq->state.ai.type == ai::AI_TYPE_NONE) sendf(msgcn, 1, "ri3", N_RPG_CD, ability, ab.cooldownms);
         conoutf("rpg: cast: mana/cd sent, '%s' cast done", cq->name);
         fflush(stdout);
     }
@@ -9313,6 +9401,11 @@ namespace server
             }
             else conoutf("rpg: could not open data/game_fps.cfg, playermodel lookup disabled");
         }
+        // Dec 27: legacy stored model dirs from before the race/class
+        // combos (warrior_male) resolve to the Human combo instead of
+        // logging "not registered" and keeping the default Ranger.
+        if(!strcmp(model, "warrior_male")) { conoutf("rpg: legacy model warrior_male resolved to warrior_male_human"); model = "warrior_male_human"; }
+        else if(!strcmp(model, "warrior_female")) { conoutf("rpg: legacy model warrior_female resolved to warrior_female_human"); model = "warrior_female_human"; }
         // Match the client's rpg_modelidx: stop at the first unregistered
         // index, so a gap in the file cannot resolve a later entry.
         loopi(32)

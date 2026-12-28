@@ -319,6 +319,15 @@ float loadprogress = 0;
 // bar of 0 keeps the indeterminate sweep.
 static bool loadstaged = false;
 static float loadstagebase = 0, loadstagespan = 1, loadoverall = 0;
+// Load-time (Dec 27, Ed 65s load): renderprogress() is called per model,
+// per texture and per shader during a load, and every call redraws the
+// full loading screen and swaps buffers. With vsync on, each swap can
+// wait a frame, so hundreds of calls add seconds of pure waiting on top
+// of the actual loading. Throttle paints to ~20/s while staged loading
+// (the bar still moves smoothly; keepalive still runs every call), and
+// count calls/time so stdout.txt shows the cost loud in logs.
+static int loadprogresscalls = 0, loadprogresspainted = 0, loadprogressms = 0;
+static int loadprogresslastpaint = -1000;
 
 void loadprogressbegin()
 {
@@ -344,6 +353,9 @@ void loadprogressdone()
 {
     loadoverall = 1;
     renderprogress(1, "");
+    printf("Init: [load] progress paints %d/%d calls, %dms in renderprogress\n",
+           loadprogresspainted, loadprogresscalls, loadprogressms); fflush(stdout);
+    loadprogresscalls = loadprogresspainted = loadprogressms = 0;
     loadstaged = false;
     loadoverall = 0;
 }
@@ -351,6 +363,25 @@ void loadprogressdone()
 void renderprogress(float bar, const char *text, GLuint tex, bool background)   // also used during loading
 {
     if(!inbetweenframes || envmapping) return;
+    int rp_t0 = SDL_GetTicks();
+    if(loadstaged)
+    {
+        loadprogresscalls++;
+        // Keep the connection alive on every call, paint at most ~20/s.
+        // Stage boundaries and the final 100% paint always go through:
+        // loadprogressstage/done pass bar 0/1 with empty text, but so do
+        // indeterminate steps, so gate on time plus bar>=1 only; a stage
+        // paint delayed <=50ms is invisible next to the stage itself.
+        if(bar < 1 && rp_t0 - loadprogresslastpaint < 50)
+        {
+            uv_run(uv_default_loop(), UV_RUN_NOWAIT);
+            clientkeepalive();
+            loadprogressms += SDL_GetTicks() - rp_t0;
+            return;
+        }
+        loadprogresspainted++;
+        loadprogresslastpaint = rp_t0;
+    }
 
     uv_run(uv_default_loop(), UV_RUN_NOWAIT);
 
@@ -699,6 +730,7 @@ void renderprogress(float bar, const char *text, GLuint tex, bool background)   
     glMatrixMode(GL_MODELVIEW);
     glPopMatrix();
     swapbuffers(false);
+    if(loadstaged) loadprogressms += SDL_GetTicks() - rp_t0;
 }
 
 // TEST-ONLY: show the loading screen at a given overall percent for
@@ -1757,6 +1789,10 @@ int main(int argc, char **argv)
 
         uv_run(loop, UV_RUN_NOWAIT);
         if(lastmillis) game::updateworld();
+        // Deferred model preloads (Dec 27 load fix): warm other
+        // classes'/sexes' armor+weapons in 4ms slices after spawn
+        // instead of blocking the loading screen on them.
+        pumpdeferredpreloads(4);
 
         checksleep(lastmillis);
 

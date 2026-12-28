@@ -407,11 +407,17 @@ namespace game
             float searchrange = rpg::validability(ability) ? rpg::ability(ability).range : 60.0f;
             fpsent *nearmob = NULL;
             float best = searchrange;
+            // Battlegrounds (Dec 27): the no-selection face pick must
+            // include enemy players/bots, not monsters only. Without
+            // it a Warrior casting melee with no selection kept the
+            // camera yaw and the server front-cone check missed
+            // enemies standing beside him.
+            bool bgface = (m_ctf || m_koth || m_tff);
             loopv(clients)
             {
                 fpsent *d = clients[i];
                 if(!d || d == player1 || d->state != CS_ALIVE) continue;
-                if(d->ai.type != ai::AI_TYPE_MONSTER) continue;
+                if(d->ai.type != ai::AI_TYPE_MONSTER && !(bgface && !isteam(d->team, player1->team))) continue;
                 float dist = d->o.dist(player1->o);
                 if(dist < best) { best = dist; nearmob = d; }
             }
@@ -1087,7 +1093,7 @@ namespace game
                     float nx = 0, ny = 0, nz = 0, nyaw = 0; bool nmoving = false;
                     rpg::npcpos(pk.npci, nx, ny, nz, nyaw, nmoving);
                     vec delta(nx - player1->o.x, ny - player1->o.y, 0);
-                    if(delta.magnitude() <= 16.0f) addmsg(N_RPG_TALK, "ri", pk.npci);
+                    if(delta.magnitude() <= 36.0f) addmsg(N_RPG_TALK, "ri", pk.npci);
                 }
                 conoutf("rpg: selected '%s'", nd ? nd->name : "npc");
             }
@@ -1425,9 +1431,9 @@ namespace game
         if(!fp) return;
         int pmana = -1; int pmaxmana = -1;
         if(player1) rpg::getmana(player1->name, pmana, pmaxmana);
-        fprintf(fp, "player o=%.0f,%.0f,%.0f health=%d maxhealth=%d mana=%d maxmana=%d state=%d yaw=%.1f\n",
+        fprintf(fp, "player o=%.0f,%.0f,%.0f health=%d maxhealth=%d mana=%d maxmana=%d state=%d yaw=%.1f dlg=%d phys=%d inwater=%d swimdepth=%.1f vel=%.1f,%.1f,%.1f\n",
             player1 ? player1->o.x : -1, player1 ? player1->o.y : -1, player1 ? player1->o.z : -1,
-            player1 ? player1->health : -1, player1 ? player1->maxhealth : -1, pmana, pmaxmana, player1 ? (int)player1->state : -1, player1 ? player1->yaw : -999);
+            player1 ? player1->health : -1, player1 ? player1->maxhealth : -1, pmana, pmaxmana, player1 ? (int)player1->state : -1, player1 ? player1->yaw : -999, rpg_isdlgo() ? 1 : 0, player1 ? (int)player1->physstate : -1, player1 ? player1->inwater : -1, player1 ? player1->swimdepth : -1, player1 ? player1->vel.x : 0, player1 ? player1->vel.y : 0, player1 ? player1->vel.z : 0);
         loopv(clients)
         {
             fpsent *d = clients[i];
@@ -1480,13 +1486,32 @@ namespace game
         // F press left no trace at all. Log why, and log every send, so
         // the console shows whether F reached the server or died here.
         if(!rpg::mapactive(getclientmap()) || !player1 || player1->state != CS_ALIVE) { conoutf("rpg: talk: F ignored (not on an RPG map, or not alive)"); return; }
-        int ni = rpg::selectednpc();
+        // Dec 27 leveling fix: a stale selection must never eat the talk.
+        // The nearest NPC inside talk range (36u) wins; the cursor pick
+        // only breaks ties toward the NPC in front, and a selection that
+        // is out of range (or farther than another NPC in range) is
+        // ignored. With nobody in range we send -1 so the server replies
+        // with a clear toast naming the nearest NPC and its distance.
+        int ni = -1;
+        float bestd = 36.0f;
+        loopi(rpg::npccount())
+        {
+            float nx = 0, ny = 0, nz = 0, nyaw = 0; bool nmoving = false;
+            rpg::npcpos(i, nx, ny, nz, nyaw, nmoving);
+            float d = vec(nx - player1->o.x, ny - player1->o.y, 0).magnitude();
+            if(d <= bestd) { bestd = d; ni = i; }
+        }
         if(ni < 0)
         {
             int w = 0; int h = 0; rpg_screenwh(w, h);
             float cx = 0; float cy = 0; rpg::cursorget(cx, cy); rpg::cursorclamp(cx, cy, w, h); rpg::cursorget(cx, cy);
             rpgpickresult pk = rpg_pick(cx, cy, w, h);
-            if(pk.kind == 3 && pk.npci >= 0) ni = pk.npci;
+            if(pk.kind == 3 && pk.npci >= 0)
+            {
+                float nx = 0, ny = 0, nz = 0, nyaw = 0; bool nmoving = false;
+                rpg::npcpos(pk.npci, nx, ny, nz, nyaw, nmoving);
+                if(vec(nx - player1->o.x, ny - player1->o.y, 0).magnitude() <= 36.0f) ni = pk.npci;
+            }
         }
         // Click-to-select ring (Nov 13): F-talk puts the gold ring on the
         // NPC being talked to, so the marker matches the dialogue. Only
@@ -2198,7 +2223,7 @@ namespace game
                 float ax = anchor->x, ay = anchor->y, az = anchor->z, ayaw = anchor->yaw; bool amoving = false;
                 rpg::npcpos(anchoridx, ax, ay, az, ayaw, amoving); // patrol live pos (Dec 16)
                 float dx = player1->o.x - ax, dy = player1->o.y - ay;
-                if(dx*dx + dy*dy > 16.0f*16.0f)
+                if(dx*dx + dy*dy > 36.0f*36.0f)
                 {
                     if(closedlg) { addmsg(N_RPG_RESPOND, "ri", -1); rpg_dlg_open = false; rpg_dlg_npcidx = -1; cleargui(1); }
                     else if(closevendor) { executestr("rpg_atvendor = 0"); cleargui(0); } // 0 = whole stack, like the bare Close Shop button
@@ -3723,6 +3748,17 @@ namespace game
             }
         }
 
+        // Same-map restart (Dec 27, Ed .223 playtest): the battleground
+        // instance preloads the assigned map, the player loads it on
+        // redirect, runs around during the arrival grace, and then the
+        // match-start changemap reloads the identical map/mode from
+        // scratch (~60s on the game PC) before the countdown. That
+        // second full load is the "sudden restart" and most of the
+        // 1m5s load. When the incoming map/mode is already loaded,
+        // skip load_world entirely and just reset match state via
+        // startmap() (respawn + entity reset, the same tail
+        // load_world runs) and startgame() below.
+        bool samemap = name && name[0] && clientmap[0] && !strcmp(name, clientmap) && mode == gamemode && !editmode;
         gamemode = mode;
         nextmode = mode;
         if(editmode) toggleedit();
@@ -3735,7 +3771,7 @@ namespace game
         // Riverbend did before the mode ids existed.
         // Cleared after startgame() below; the m_demo early-return above
         // never arms it.
-        bgloading = (mode == 7 && name && !strcmp(name, "ctf_twinkeeps_b1")) || (name && !strcmp(name, "koth_riverbend_b1") && !editmode) || (name && !strcmp(name, "tff_craterbattlefield_b1") && !editmode);
+        bgloading = !samemap && ((mode == 7 && name && !strcmp(name, "ctf_twinkeeps_b1")) || (name && !strcmp(name, "koth_riverbend_b1") && !editmode) || (name && !strcmp(name, "tff_craterbattlefield_b1") && !editmode));
         // --- RPG: editor Phase 1 (Oct 24, 2026) ---
         // Load per-map NPCs BEFORE the preload loop below, so the loop
         // preloads the models for THIS map's NPC file, not the previous map's.
@@ -3757,7 +3793,7 @@ namespace game
         // clientmap, so the old home of this loop (keyed on getclientmap())
         // never fired on first entry — Maren/Tomas/Corvin then cold-decoded
         // on the first frame instead of behind the progress bar.
-        if(rpg::mapactive(name))
+        if(!samemap && rpg::mapactive(name))
         {
             diaglog("changemapserv: warming %d NPC models", rpg::npccount());
             for(int i = 0; i < rpg::npccount(); i++)
@@ -3773,11 +3809,20 @@ namespace game
             diaglog("changemapserv: NPC models warmed");
         }
         int t0 = SDL_GetTicks();
-        diaglog("changemapserv: calling load_world('%s')", name ? name : "");
-        if((m_edit && !name[0]) || !load_world(name))
+        if(samemap)
         {
-            emptymap(0, true, name);
-            senditemstoserver = false;
+            diaglog("changemapserv: same map/mode already loaded, skipping load_world");
+            conoutf("rpg: match restart on %s: map already loaded, no reload", name);
+            startmap(name);
+        }
+        else
+        {
+            diaglog("changemapserv: calling load_world('%s')", name ? name : "");
+            if((m_edit && !name[0]) || !load_world(name))
+            {
+                emptymap(0, true, name);
+                senditemstoserver = false;
+            }
         }
         diaglog("changemapserv: load_world returned, calling startgame()");
         startgame();
@@ -6787,7 +6832,7 @@ namespace game
     bgpointinfo bg_points[8] = {};
     const char *bg_point_name(int idx)
     {
-        static const char *kothnames[] = { "Center", "Wolf Pit", "Raven Pit" };
+        static const char *kothnames[] = { "Island", "Farm", "Quarry" }; // Riverbend, server order (bg_koth_points)
         static const char *tffnames[] = { "Citadel", "Southwest", "Southeast", "Northeast", "Northwest" };
         if(bg_point_mode == BG_MODE_KOTH && idx >= 0 && idx < 3) return kothnames[idx];
         if(bg_point_mode == BG_MODE_TFF && idx >= 0 && idx < 5) return tffnames[idx];

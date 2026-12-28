@@ -511,6 +511,17 @@ extern void setbbfrommodel(dynent *d, const char *mdl);
 extern const char *mapmodelname(int i);
 extern model *loadmodel(const char *name, int i = -1, bool msg = false);
 extern void preloadmodel(const char *name);
+extern void preloadmodeldeferred(const char *name, int prio = 0);
+extern void pumpdeferredpreloads(int budgetms);
+extern void stopdeferredpreloads(const char *reason);
+// Worker-safe texture pre-decode (texture.cpp): resolve the staged
+// key to a loose file on the main thread, decode that path on a
+// worker, stage deferred-owned pixels that survive flush staging.
+struct ImageData;
+extern bool resolvetexturefile(const char *key, char *out, int outlen);
+extern bool predecodetexturefile(ImageData &d, const char *filepath, int *compress);
+extern void addstagedtexturedeferred(const char *key, ImageData *img, int compress);
+extern void enddeferredstagedtextures();
 extern void flushpreloadedmodels(bool msg = true);
 
 // ragdoll

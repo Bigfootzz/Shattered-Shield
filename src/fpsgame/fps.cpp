@@ -4778,7 +4778,12 @@ namespace game
         // the screen instead of bleeding off both edges.
         if(wpx > X - 40) { settextscale(pxh/baseh * (X - 40)/wpx); wpx = text_widthf(rpg_noticestr); }
         int alpha = int(255*(1.0f - float(elapsed)/3000.0f));
-        draw_text(rpg_noticestr, int(X/2 - wpx/2), int(192 - pxh/2), 255, rpg_noticeok ? 220 : 0, 0, alpha, TEXT_SHADOW, -1, -1);
+        // Dec 28: in a battleground the mode banner + point chips +
+        // capture bar occupy y10..226 and the target frame moves to
+        // y250..298 (drawrpgtarget), so the notice centre drops to 340
+        // instead of sitting over the Farm chip plate at 192.
+        float ny = ((m_ctf || m_koth || m_tff) && !intermission) ? 340.0f : 192.0f;
+        draw_text(rpg_noticestr, int(X/2 - wpx/2), int(ny - pxh/2), 255, rpg_noticeok ? 220 : 0, 0, alpha, TEXT_SHADOW, -1, -1);
         settextscale(save);
         popfont();
     }
@@ -4827,7 +4832,7 @@ namespace game
             // as the server talk check) so it never promises F-talk that
             // will fail with a System-tab-only message.
             float hdist = player1 ? vec(player1->o.x, player1->o.y, 0.0f).dist(vec(nd->x, nd->y, 0.0f)) : 0.0f;
-            rpg_hudtextshadow(hdist <= 16.0f ? "Press F to talk" : "Move closer to talk", cx, 148, 26.0f);
+            rpg_hudtextshadow(hdist <= 36.0f ? "Press F to talk" : "Move closer to talk", cx, 148, 26.0f);
             return;
         }
         int cn = rpg::selectedtarget();
@@ -4839,7 +4844,12 @@ namespace game
             if(t && t->clientnum == cn) { d = t; break; }
         }
         if(!d || d->state == CS_DEAD) return;
-        float bw = 420.0f, bh = 20.0f, bx = cx - bw/2, by = 104.0f;
+        // Dec 28: in a battleground the banner band (y10..138, CTF
+        // y10..178) plus point chips/capture bar (to y226) own the top
+        // centre; the world target frame at name y76 / bar y104 drew
+        // over the banner timer. Drop it below the banner stack.
+        bool bgbanner = (m_ctf || m_koth || m_tff) && !intermission;
+        float bw = 420.0f, bh = 20.0f, bx = cx - bw/2, by = bgbanner ? 278.0f : 104.0f;
         float hpf = d->maxhealth > 0 ? clamp(float(d->health)/float(d->maxhealth), 0.0f, 1.0f) : 0;
         float fr = 0.85f, fg = 0.12f, fb = 0.10f; // hostile red
         if(d->ai.type != ai::AI_TYPE_MONSTER)
@@ -4850,12 +4860,12 @@ namespace game
         rpg_solidquad(bx - 2, by - 2, bw + 4, bh + 4, 0.0f, 0.0f, 0.0f, 0.75f);
         rpg_solidquad(bx, by, bw, bh, 0.10f, 0.08f, 0.08f, 0.85f);
         if(hpf > 0) rpg_solidquad(bx, by, bw*hpf, bh, fr, fg, fb, 1.0f);
-        rpg_hudtextshadow(d->name, cx, 76, 40.0f);
+        rpg_hudtextshadow(d->name, cx, bgbanner ? 250 : 76, 40.0f);
         // Player target: group icon beside the frame; click opens
         // Whisper / Group Invite (or Kick) / Clan Invite.
         if(d->ai.type == ai::AI_TYPE_NONE && d != player1)
         {
-            float isz = 144, ix = bx + bw + 24, iy = 24;
+            float isz = 144, ix = bx + bw + 24, iy = bgbanner ? 238 : 24;
             rpg_solidquad(ix - 2, iy - 2, isz + 4, isz + 4, 0.45f, 0.38f, 0.22f, 0.95f);
             rpg_solidquad(ix, iy, isz, isz, 0.05f, 0.05f, 0.08f, 0.92f);
             glBindTexture(GL_TEXTURE_2D, rpg_loadtex("packages/ui/rpg/hud/icon_radar_social.png")->id);
@@ -5808,7 +5818,7 @@ namespace game
         drawradar(compx, compy, comp);
         glColor4f(1, 1, 1, 1.0f);
 
-        float msize = s*0.06f, qsize = s*0.09f;
+        float msize = s*0.028f, qsize = s*0.042f; // Dec 27: markers were orange blobs at 6%/9% of the map
         float m[3*64];        // scratch: up to 64 markers per wired category
         settexture("data/hud/blip_grey.png", 3); // neutral blip, tinted per category
         // NPCs: gold
@@ -6138,29 +6148,46 @@ namespace game
             draw_textx("%d", barx+barw-wingw/2, bary+110, colorteam[1][0]*255.f, colorteam[1][1]*255.f, colorteam[1][2]*255.f, 255, TEXT_CENTER_UP, -1, -1, bg_team_score[1]);
         }
         settextscale(1.f); popfont();
-        // Point chips: one slot per live point, centred in its slot.
+        // Point chips: one slot per live point, centred in its slot, each
+        // on its own dark plate fully below the band (Dec 28: bare chip
+        // text under the band read clipped against the banner's bottom
+        // trim and washed out over sky/flag; the plate gives the glyphs
+        // a ground and a measured gap). Geometry (virtual units, band
+        // bottom = bary+barh): plate top bary+barh+12, plate height 56,
+        // chip text cell (0.55 scale, FONTH 72*0.55=40) bottom-anchored
+        // at plate bottom-8, so the cell sits 8 inside the plate top and
+        // bottom. Capture bar moves below the plate.
         if(bg_npoints > 0)
         {
+            float chipy = bary+barh+12, chiph = 56.0f;
+            loopi(bg_npoints)
+            {
+                float cx = barx + barw*(i+0.5f)/bg_npoints;
+                float chipw = min(barw/bg_npoints-32.0f, 400.0f);
+                rpg_solidquad(cx-chipw/2, chipy, chipw, chiph, 0.10f, 0.08f, 0.07f, 0.92f);
+                rpg_solidquad(cx-chipw/2, chipy, chipw, 3, 0.95f, 0.75f, 0.25f, 1.0f);
+                rpg_solidquad(cx-chipw/2, chipy+chiph-3, chipw, 3, 0.95f, 0.75f, 0.25f, 1.0f);
+            }
             pushfont(); setfont("default"); settextscale(0.55f);
             loopi(bg_npoints)
             {
                 const bgpointinfo &pt = bg_points[i];
                 float cx = barx + barw*(i+0.5f)/bg_npoints;
-                int r = 160, g = 160, b = 160;
+                int r = 220, g = 220, b = 220;
                 if(pt.owner == 1) { r = colorteam[0][0]*255.f; g = colorteam[0][1]*255.f; b = colorteam[0][2]*255.f; }
                 else if(pt.owner == 2) { r = colorteam[1][0]*255.f; g = colorteam[1][1]*255.f; b = colorteam[1][2]*255.f; }
                 string chiptxt;
                 if(pt.capteam >= 1 && pt.capteam <= 2 && pt.capteam != pt.owner) formatstring(chiptxt)("%s %d%%", bg_point_name(i), pt.capprog/10);
                 else copystring(chiptxt, bg_point_name(i));
-                draw_textx(chiptxt, cx, bary+barh+47, r, g, b, 255, TEXT_CENTER_UP); // bottom-anchored: cell top = bary+barh+8, under the band
+                draw_textx(chiptxt, cx, chipy+chiph-8, r, g, b, 255, TEXT_CENTER_UP);
             }
             settextscale(1.f); popfont();
-            // Capture progress bars (Dec 25): under each point chip while assaulted.
+            // Capture progress bars (Dec 25): under each point chip plate while assaulted.
             if(m_koth) loopi(bg_npoints)
             {
                 const bgpointinfo &pt = bg_points[i];
                 if(pt.capteam < 1 || pt.capteam > 2 || pt.capteam == pt.owner) continue;
-                float cx = barx + barw*(i+0.5f)/bg_npoints, bw2 = min(barw/bg_npoints-40.0f, 320.0f), by2 = bary+barh+54; // below the chip row (cell bottom bary+barh+47)
+                float cx = barx + barw*(i+0.5f)/bg_npoints, bw2 = min(barw/bg_npoints-40.0f, 320.0f), by2 = chipy+chiph+8;
                 rpg_solidquad(cx-bw2/2-2, by2-2, bw2+4, 16, 0.08f,0.08f,0.10f,0.80f);
                 int tc = pt.capteam==1 ? 0 : 1;
                 rpg_solidquad(cx-bw2/2, by2, bw2*clamp(pt.capprog/1000.0f,0.0f,1.0f), 12, colorteam[tc][0],colorteam[tc][1],colorteam[tc][2],0.95f);
@@ -6277,13 +6304,16 @@ namespace game
         // Battlegrounds (v0.1.40): mode banners live in the vacant scorebar
         // band on RPG maps when the mode is CTF (the FPS scorebar above is
         // suppressed there, so the two never double-draw).
-        if(m_ctf && rpg::mapactive(getclientmap())) drawctfbanners(d, w, h);
+        // Dec 28: no mode banner during intermission — the scoreboard is
+        // the end screen, and the banner band sat over the intermission
+        // stats console lines (top-left) in the Riverbend shots.
+        if(m_ctf && !intermission && rpg::mapactive(getclientmap())) drawctfbanners(d, w, h);
 
         // Battlegrounds (Nov 6): KOTH/TFF banners in the same band. Same
         // geometry as the CTF banner; the team numbers are the mode score
         // (KOTH hold time as m:ss, TFF points), and a chip row under the
         // band shows every point's owner colour plus live capture %.
-        if((m_koth || m_tff) && rpg::mapactive(getclientmap())) drawbgpointbanners(d, w, h);
+        if((m_koth || m_tff) && !intermission && rpg::mapactive(getclientmap())) drawbgpointbanners(d, w, h);
 
         // Battlegrounds (v0.1.40): queue + start countdowns. The queue
         // shows on the RPG map (top-center is free there: no banners

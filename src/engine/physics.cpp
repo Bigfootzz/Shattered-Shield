@@ -2388,12 +2388,36 @@ bool moveplayer(physent *pl, int moveres, bool local, int curtime)
     bool water = isliquid(material&MATF_VOLUME);
     bool floating = pl->type==ENT_PLAYER && (pl->state==CS_EDITING || pl->state==CS_SPECTATOR);
     float secs = curtime/1000.f;
+    // Surface swim (Dec 28): stock water had no buoyancy; players sank
+    // to the bed and walked there. Terrain water gives exact surface;
+    // chest-deep floats eye just above surface unless diving pitch-down.
+    // Depth from feet, not eye sample: bobbing eye above surface+3
+    // made terrainwater false and flipped swim state/pose per frame.
+    bool terrainwaterfeet = terrainwaterat(pl->o.x, pl->o.y, pl->o.z - pl->eyeheight);
+    float watersurface = terrainwaterfeet ? terrainwaterlevel() : -1e9f;
+    pl->swimdepth = terrainwaterfeet ? max(watersurface - (pl->o.z - pl->eyeheight), 0.0f) : 0.0f;
+    bool swimming = !floating && terrainwaterfeet && pl->swimdepth > 10.0f && !(pl->move > 0 && pl->pitch < -25.0f);
 
     // apply gravity
     if(!floating) modifygravity(pl, water, curtime);
     // apply any player generated changes in velocity
     modifyvelocity(pl, local, water, floating, curtime);
 
+    if(swimming)
+    {
+        float wantvz = clamp((watersurface + 2.0f - pl->o.z) * 2.5f, -25.0f, 40.0f);
+        pl->vel.z += (wantvz - pl->vel.z) * min(secs * 6.0f, 1.0f);
+        pl->falling.z = 0;
+        pl->physstate = PHYS_FALL;
+        if(pl->o.z < watersurface + 1.0f) pl->vel.z = max(pl->vel.z, 20.0f);
+        // Slope contact can cancel upward velocity and pin swimmer
+        // underwater; spring origin toward surface directly.
+        if(pl->o.z < watersurface + 2.0f) pl->o.z += min(watersurface + 2.0f - pl->o.z, secs * 30.0f);
+        if(!pl->jumping) pl->vel.z = min(pl->vel.z, 15.0f);
+        float hspeed = sqrtf(pl->vel.x*pl->vel.x + pl->vel.y*pl->vel.y);
+        if(hspeed > 25.0f) { pl->vel.x *= 25.0f/hspeed; pl->vel.y *= 25.0f/hspeed; }
+    }
+    if(pl->swimdepth > 2.0f && !pl->jumping) pl->vel.z = min(pl->vel.z, 15.0f); // no slope launch exiting water
     vec d(pl->vel);
     if(!floating && water) d.mul(0.5f);
     if(!floating && terrainwater)

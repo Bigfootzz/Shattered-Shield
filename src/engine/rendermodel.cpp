@@ -1,4 +1,5 @@
 #include "engine.h"
+#include <signal.h>
 #include <fstream>
 #include <string>
 #include <unordered_map>
@@ -374,6 +375,490 @@ void preloadmodel(const char *name)
     preloadmodels.add(newstring(name));
 }
 
+// Deferred preload (Dec 27, Ed 65s load; streaming Dec 28): models not
+// needed to spawn queue here instead of blocking the loading screen.
+// A small worker pool pre-decodes the queued models' textures (CPU
+// only, no GL) while the main thread merges staged pixels and loads
+// models in priority order within a small per-frame budget, splitting
+// loadmodel and preloadmeshes into separate frames. If a model is
+// rendered before its slice runs, the normal synchronous loadmodel
+// path still loads it on demand - correctness never depends on the
+// queue having drained.
+//
+// Thread-safety contract (Dec 28 exit-crash fix): workers only ever
+// touch their job/result queues (mutex-guarded) and
+// predecodetexturefile() on a filesystem path the MAIN thread resolved
+// beforehand. They never call findfile/openzipfile (both keep shared
+// static state: findfile returns a pointer to a static string, zip
+// archives share one FILE* and owner), never scan cfgs, never touch
+// GL, the texture cache, or the console. The pool is joined on every
+// exit path - clear_mdls() (quit() cleanup, before SDL_Quit),
+// cleanupmodels() (resetgl, restartable), and an atexit hook
+// (fatal()/exit() paths) - so no worker can race cleanup, SDL_Quit,
+// or static destruction. The old daemon worker did all three, which
+// is the streaming-exit crash: exit() ran static destructors for the
+// job/result vectors and the staged-texture map (whose ImageData
+// deleters call SDL_FreeSurface) while the worker could still be
+// decoding or pushing results.
+namespace { void scancfgtextures(const char *modelname, std::vector<std::string> &keys); }
+
+struct deferreditem
+{
+    const char *name;
+    int prio;          // higher loads first (own kit > bodies/monsters > rest)
+    bool decodequeued; // handed to a worker
+    bool decoded;      // worker finished; staged pixels merged
+    bool loaded;       // loadmodel done; preloadmeshes still pending
+    model *m;
+    int queuedat;
+    uint seq;          // distinguishes a re-queued name from a stale job
+};
+static vector<deferreditem> deferredpreloadmodels;
+static uint deferredseqcounter = 1;
+
+void preloadmodeldeferred(const char *name, int prio)
+{
+    if(!name || !name[0] || mdllookup.access(name)) return;
+    loopv(preloadmodels) if(!strcmp(preloadmodels[i], name)) return;
+    loopv(deferredpreloadmodels) if(!strcmp(deferredpreloadmodels[i].name, name))
+    {
+        if(prio > deferredpreloadmodels[i].prio) deferredpreloadmodels[i].prio = prio;
+        return;
+    }
+    deferreditem &it = deferredpreloadmodels.add();
+    it.name = newstring(name);
+    it.prio = prio;
+    it.decodequeued = it.decoded = it.loaded = false;
+    it.m = NULL;
+    it.queuedat = SDL_GetTicks();
+    it.seq = deferredseqcounter++;
+}
+
+namespace
+{
+    // Crash/exit breadcrumbs: last stage each thread was in, printed
+    // by the signal/SEH handler and flushed at worker stop, so a
+    // streaming crash or exit leaves evidence in stdout/stderr
+    // instead of no text at all (the Dec 28 exit had none: the
+    // shipped MinGW build has no SEH stack dumper and stdout diag
+    // lines were not flushed).
+    char deferredcrumb[256] = "deferred: idle";
+    char deferredworkercrumb[3][256] = { "deferred worker 0: idle", "deferred worker 1: idle", "deferred worker 2: idle" };
+
+    void setcrumb(char *dst, const char *fmt, ...)
+    {
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(dst, 256, fmt, ap);
+        va_end(ap);
+    }
+
+    void printcrumbs(const char *why, int code)
+    {
+        fprintf(stderr, "\n[crash] %s %d\n[crash] main: %s\n[crash] %s\n[crash] %s\n[crash] %s\n",
+                why, code, deferredcrumb,
+                deferredworkercrumb[0], deferredworkercrumb[1], deferredworkercrumb[2]);
+        fflush(stderr);
+        fflush(stdout);
+    }
+
+    void deferredsignalhandler(int sig)
+    {
+        printcrumbs("signal", sig);
+        signal(sig, SIG_DFL);
+        raise(sig);
+    }
+
+#ifdef WIN32
+    LPTOP_LEVEL_EXCEPTION_FILTER deferredprevfilter = NULL;
+    LONG WINAPI deferredsehfilter(EXCEPTION_POINTERS *ep)
+    {
+        printcrumbs("exception", ep && ep->ExceptionRecord ? (int)ep->ExceptionRecord->ExceptionCode : 0);
+        if(deferredprevfilter) return deferredprevfilter(ep);
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+#endif
+
+    void deferredatexit();
+    bool crashcrumbsinstalled = false;
+    void installcrashcrumbs()
+    {
+        if(crashcrumbsinstalled) return;
+        crashcrumbsinstalled = true;
+        atexit(deferredatexit);
+        signal(SIGSEGV, deferredsignalhandler);
+        signal(SIGABRT, deferredsignalhandler);
+        signal(SIGFPE, deferredsignalhandler);
+        signal(SIGILL, deferredsignalhandler);
+#ifdef WIN32
+        deferredprevfilter = SetUnhandledExceptionFilter(deferredsehfilter);
+#endif
+    }
+
+    struct decodejobitem
+    {
+        std::string model;
+        uint seq;
+        // (staged key, resolved filesystem path), resolved and
+        // deduped on the main thread before queueing.
+        std::vector<std::pair<std::string, std::string> > tex;
+    };
+    struct decoderesult
+    {
+        std::string key;    // staged key (empty on modeldone)
+        ImageData *img;     // NULL on decode failure or modeldone
+        int compress;
+        std::string model;
+        uint seq;
+        bool modeldone;
+    };
+    SDL_mutex *deferredlock = NULL;
+    SDL_cond *deferredcond = NULL;
+    std::vector<decodejobitem> deferredjobs;
+    std::vector<decoderesult> deferredresults;
+    SDL_Thread *deferredthreads[3] = { NULL, NULL, NULL };
+    SDL_threadID deferredthreadids[3] = { 0, 0, 0 };
+    int deferrednumworkers = 0;
+    bool deferredworkerstarted = false;
+    bool deferredworkerfailed = false;
+    bool deferredstopping = false;
+    // Keys already staged or in flight, so shared textures (hair,
+    // palette) decode once across the whole queue. Main thread only.
+    std::unordered_map<std::string, char> deferredstagedkeys;
+
+    int deferredworker(void *data)
+    {
+        int slot = (int)(intptr_t)data;
+        for(;;)
+        {
+            decodejobitem job;
+            SDL_LockMutex(deferredlock);
+            while(deferredjobs.empty() && !deferredstopping)
+                SDL_CondWait(deferredcond, deferredlock);
+            if(deferredstopping && deferredjobs.empty())
+            {
+                SDL_UnlockMutex(deferredlock);
+                setcrumb(deferredworkercrumb[slot], "deferred worker %d: stopped", slot);
+                return 0;
+            }
+            job = deferredjobs[0];
+            deferredjobs.erase(deferredjobs.begin());
+            SDL_UnlockMutex(deferredlock);
+
+            std::vector<decoderesult> out;
+            for(size_t i = 0; i < job.tex.size(); i++)
+            {
+                setcrumb(deferredworkercrumb[slot], "deferred worker %d: decoding %s for %s",
+                         slot, job.tex[i].second.c_str(), job.model.c_str());
+                ImageData *img = new ImageData;
+                int compress = 0;
+                decoderesult r;
+                r.key = job.tex[i].first;
+                r.model = job.model;
+                r.seq = job.seq;
+                r.modeldone = false;
+                if(predecodetexturefile(*img, job.tex[i].second.c_str(), &compress) && img->data)
+                {
+                    r.img = img;
+                    r.compress = compress;
+                }
+                else
+                {
+                    delete img;
+                    r.img = NULL; // failure: main thread unmarks the key
+                    r.compress = 0;
+                }
+                out.push_back(r);
+            }
+            decoderesult done;
+            done.img = NULL; done.compress = 0; done.model = job.model;
+            done.seq = job.seq; done.modeldone = true;
+            out.push_back(done);
+            setcrumb(deferredworkercrumb[slot], "deferred worker %d: idle (last %s)", slot, job.model.c_str());
+
+            SDL_LockMutex(deferredlock);
+            deferredresults.insert(deferredresults.end(), out.begin(), out.end());
+            SDL_UnlockMutex(deferredlock);
+        }
+    }
+
+    void deferredatexit()
+    {
+        stopdeferredpreloads("atexit");
+        enddeferredstagedtextures();
+        endstagedtextures();
+    }
+
+    void startdeferredworker()
+    {
+        if(deferredworkerstarted || deferredworkerfailed) return;
+        installcrashcrumbs();
+        deferredlock = SDL_CreateMutex();
+        deferredcond = SDL_CreateCond();
+        if(!deferredlock || !deferredcond)
+        {
+            printf("Init: [load] deferred worker unavailable (mutex/cond), synchronous fallback\n");
+            fflush(stdout);
+            deferredworkerfailed = true;
+            return;
+        }
+        int want = SDL_GetCPUCount() - 1;
+        if(want < 1) want = 1;
+        if(want > 3) want = 3;
+        deferredstopping = false;
+        deferrednumworkers = 0;
+        loopi(want)
+        {
+            deferredthreads[i] = SDL_CreateThread(deferredworker, "deferred-decode", (void *)(intptr_t)i);
+            if(deferredthreads[i])
+            {
+                deferredthreadids[i] = SDL_GetThreadID(deferredthreads[i]);
+                deferrednumworkers++;
+            }
+        }
+        if(!deferrednumworkers)
+        {
+            printf("Init: [load] deferred worker unavailable (thread create), synchronous fallback\n");
+            fflush(stdout);
+            deferredworkerfailed = true;
+            return;
+        }
+        deferredworkerstarted = true;
+        printf("Init: [load] deferred streaming: %d decode worker(s)\n", deferrednumworkers);
+        fflush(stdout);
+    }
+
+    int deferredprio(const deferreditem &it, int now)
+    {
+        // Aging so low-priority pieces cannot starve behind a stream
+        // of higher-priority bot joins.
+        int waited = now - it.queuedat;
+        return it.prio + (waited > 15000 ? 3 : waited > 10000 ? 2 : waited > 5000 ? 1 : 0);
+    }
+}
+
+void stopdeferredpreloads(const char *reason)
+{
+    if(!deferredworkerstarted) return;
+    // Never join ourselves (fatal() raised on a worker thread).
+    loopi(3) if(deferredthreadids[i] && SDL_ThreadID() == deferredthreadids[i])
+    {
+        printcrumbs("stopdeferredpreloads called on worker, not joining", 0);
+        return;
+    }
+    setcrumb(deferredcrumb, "deferred: stopping workers (%s), %d models queued",
+             reason ? reason : "?", deferredpreloadmodels.length());
+    printf("Init: [load] stopping deferred worker(s) (%s): %d models queued\n",
+           reason ? reason : "?", deferredpreloadmodels.length());
+    fflush(stdout);
+    SDL_LockMutex(deferredlock);
+    deferredstopping = true;
+    SDL_CondBroadcast(deferredcond);
+    SDL_UnlockMutex(deferredlock);
+    loopi(3) if(deferredthreads[i])
+    {
+        SDL_WaitThread(deferredthreads[i], NULL);
+        deferredthreads[i] = NULL;
+        deferredthreadids[i] = 0;
+    }
+    // Workers are gone; drop unmerged work and unmark its keys so a
+    // later restart re-decodes them instead of skipping to a
+    // synchronous load. Merged staged textures stay (deferred-owned,
+    // freed on drain/exit) and their keys stay marked.
+    loopi((int)deferredjobs.size())
+        for(size_t j = 0; j < deferredjobs[i].tex.size(); j++)
+            deferredstagedkeys.erase(deferredjobs[i].tex[j].first);
+    deferredjobs.clear();
+    loopi((int)deferredresults.size())
+    {
+        if(deferredresults[i].img) delete deferredresults[i].img;
+        if(!deferredresults[i].modeldone) deferredstagedkeys.erase(deferredresults[i].key);
+    }
+    deferredresults.clear();
+    SDL_DestroyCond(deferredcond);
+    SDL_DestroyMutex(deferredlock);
+    deferredcond = NULL;
+    deferredlock = NULL;
+    deferrednumworkers = 0;
+    deferredworkerstarted = false;
+    deferredstopping = false;
+    loopv(deferredpreloadmodels) deferredpreloadmodels[i].decodequeued = false;
+    setcrumb(deferredcrumb, "deferred: workers stopped (%s)", reason ? reason : "?");
+    printf("Init: [load] deferred worker(s) stopped (%s)\n", reason ? reason : "?");
+    fflush(stdout);
+}
+
+void pumpdeferredpreloads(int budgetms)
+{
+    if(deferredpreloadmodels.empty()) return;
+    startdeferredworker();
+    int t0 = SDL_GetTicks();
+    setcrumb(deferredcrumb, "deferred: pump, %d models queued", deferredpreloadmodels.length());
+
+    // Merge worker results on the main thread (staged map is
+    // main-thread only by construction). Deferred-owned staged
+    // pixels survive flush/mapmodel endstagedtextures() calls.
+    if(deferredlock)
+    {
+        std::vector<decoderesult> results;
+        SDL_LockMutex(deferredlock);
+        results.swap(deferredresults);
+        SDL_UnlockMutex(deferredlock);
+        for(size_t i = 0; i < results.size(); i++)
+        {
+            decoderesult &r = results[i];
+            if(r.modeldone)
+            {
+                loopv(deferredpreloadmodels)
+                    if(deferredpreloadmodels[i].seq == r.seq)
+                        deferredpreloadmodels[i].decoded = true;
+            }
+            else if(r.img) addstagedtexturedeferred(r.key.c_str(), r.img, r.compress);
+            else deferredstagedkeys.erase(r.key);
+        }
+    }
+
+    // Drop models a bot join / first sight already loaded on demand:
+    // re-running preloadmeshes on them in the pump is pure hitch.
+    for(int i = deferredpreloadmodels.length() - 1; i >= 0; i--)
+    {
+        deferreditem &it = deferredpreloadmodels[i];
+        if(!it.loaded && mdllookup.access(it.name))
+        {
+            delete[] it.name;
+            deferredpreloadmodels.remove(i);
+        }
+    }
+    if(deferredpreloadmodels.empty())
+    {
+        enddeferredstagedtextures();
+        deferredstagedkeys.clear();
+        printf("Init: [load] deferred preloads drained\n");
+        fflush(stdout);
+        return;
+    }
+
+    // Keep the workers fed with the highest-priority undecoded
+    // models. Only ~2 jobs per worker are queued so a high-priority
+    // bot join is never stuck behind a long low-priority backlog
+    // (priority inversion) and staged pixels stay bounded. Cfg scan
+    // and path resolution happen here, on the main thread.
+    if(deferredlock && !deferredworkerfailed)
+    {
+        int inflight = 0, fed = 0;
+        loopv(deferredpreloadmodels)
+            if(deferredpreloadmodels[i].decodequeued && !deferredpreloadmodels[i].decoded) inflight++;
+        while(inflight < deferrednumworkers * 2 && fed < 2)
+        {
+            int best = -1;
+            loopv(deferredpreloadmodels)
+            {
+                deferreditem &it = deferredpreloadmodels[i];
+                if(it.decodequeued || it.loaded) continue;
+                if(best < 0 || deferredprio(it, t0) > deferredprio(deferredpreloadmodels[best], t0)) best = i;
+            }
+            if(best < 0) break;
+            deferreditem &it = deferredpreloadmodels[best];
+            it.decodequeued = true;
+            decodejobitem job;
+            job.model = it.name;
+            job.seq = it.seq;
+            std::vector<std::string> keys;
+            scancfgtextures(it.name, keys);
+            for(size_t k = 0; k < keys.size(); k++)
+            {
+                if(deferredstagedkeys.find(keys[k]) != deferredstagedkeys.end()) continue;
+                char resolved[MAXSTRLEN];
+                if(!resolvetexturefile(keys[k].c_str(), resolved, sizeof(resolved))) continue;
+                deferredstagedkeys[keys[k]] = 1;
+                job.tex.push_back(std::make_pair(keys[k], std::string(resolved)));
+            }
+            SDL_LockMutex(deferredlock);
+            deferredjobs.push_back(job);
+            SDL_CondSignal(deferredcond);
+            SDL_UnlockMutex(deferredlock);
+            inflight++;
+            fed++;
+        }
+    }
+
+    // Work slice: one phase (loadmodel OR preloadmeshes) of one
+    // model at a time, highest priority first, until the budget is
+    // spent. At least one phase always runs so the queue drains.
+    // Models still decoding are skipped, never loaded synchronously
+    // just for waiting a long time - that was a guaranteed >=50ms
+    // hitch; first-sight rendering remains the correctness path.
+    // Only a dead worker pool falls back to synchronous loading.
+    bool didwork = false;
+    while(!deferredpreloadmodels.empty())
+    {
+        if(didwork && SDL_GetTicks() - t0 >= budgetms) break;
+        int best = -1;
+        loopv(deferredpreloadmodels)
+        {
+            deferreditem &it = deferredpreloadmodels[i];
+            if(!it.loaded && !it.decoded && !deferredworkerfailed) continue;
+            if(best < 0 || deferredprio(it, t0) > deferredprio(deferredpreloadmodels[best], t0) ||
+               (deferredprio(it, t0) == deferredprio(deferredpreloadmodels[best], t0) &&
+                it.loaded && !deferredpreloadmodels[best].loaded))
+                best = i;
+        }
+        if(best < 0) break;
+        deferreditem &it = deferredpreloadmodels[best];
+        int pt0 = SDL_GetTicks();
+        if(!it.loaded)
+        {
+            setcrumb(deferredcrumb, "deferred: loadmodel %s (%d queued)", it.name, deferredpreloadmodels.length());
+            uint seq = it.seq;
+            model *m = loadmodel(it.name, -1, false);
+            // loadmodel execs the model cfg, which can queue more
+            // deferred models and realloc the queue; re-find by seq.
+            best = -1;
+            loopv(deferredpreloadmodels) if(deferredpreloadmodels[i].seq == seq) { best = i; break; }
+            if(best < 0) { didwork = true; continue; }
+            deferreditem &it2 = deferredpreloadmodels[best];
+            it2.m = m;
+            it2.loaded = true;
+            int took = SDL_GetTicks() - pt0;
+            if(took >= 50)
+            {
+                printf("Init: [load] deferred model '%s' load took %dms (%d left)\n",
+                       it2.name, took, deferredpreloadmodels.length());
+                fflush(stdout);
+            }
+            if(deferredworkerfailed && it2.m) it2.m->preloadmeshes();
+            if(deferredworkerfailed || !it2.m)
+            {
+                delete[] it2.name;
+                deferredpreloadmodels.remove(best);
+            }
+        }
+        else
+        {
+            setcrumb(deferredcrumb, "deferred: preloadmeshes %s (%d queued)", it.name, deferredpreloadmodels.length());
+            if(it.m) it.m->preloadmeshes();
+            int took = SDL_GetTicks() - pt0;
+            if(took >= 50)
+            {
+                printf("Init: [load] deferred model '%s' meshes took %dms (%d left)\n",
+                       it.name, took, deferredpreloadmodels.length());
+                fflush(stdout);
+            }
+            delete[] it.name;
+            deferredpreloadmodels.remove(best);
+        }
+        didwork = true;
+    }
+    if(deferredpreloadmodels.empty())
+    {
+        enddeferredstagedtextures();
+        deferredstagedkeys.clear();
+        setcrumb(deferredcrumb, "deferred: drained");
+        printf("Init: [load] deferred preloads drained\n");
+        fflush(stdout);
+    }
+}
+
 // Parallel texture pre-decode for model preload (option D, Nov 3 load-time work).
 // Texture decode (PNG via SDL_image, DDS parse) is the dominant CPU cost
 // of the load screen, and it needs no GL context. So the flush splits
@@ -418,12 +903,23 @@ namespace
     // (makerelpath itself is not called: it returns a shared static
     // buffer, which is not safe to use from workers, and the scan runs
     // before workers spawn anyway.)
-    void addcfgkey(std::vector<std::string> &keys, const char *dir, const char *file)
+    void addcfgkey(std::vector<std::string> &keys, const char *dir, const char *file, const char *prefix = NULL)
     {
-        if(!file || !file[0] || file[0] == '<' || !isimagefile(file)) return;
+        // Cfg texture args are quoted (iqmskin "Body" "skin.png"):
+        // without stripping, isimagefile sees the extension as
+        // 'png"' and the scan emitted almost no keys (185 of 3038
+        // skin/bumpmap lines), so pre-decode was a no-op and every
+        // deferred/flush model decoded + BC-compressed synchronously
+        // on the main thread - the >=50ms-per-model streaming hitch.
+        std::string f = file ? file : "";
+        if(f.size() >= 2 && f[0] == '"' && f[f.size()-1] == '"') f = f.substr(1, f.size()-2);
+        if(f.empty() || f[0] == '<' || !isimagefile(f.c_str())) return;
         string buf;
-        formatstring(buf)("%s/%s", dir, file);
-        keys.push_back(path(buf));
+        formatstring(buf)("%s/%s", dir, f.c_str());
+        // Bumpmap loads go through makerelpath(dir, file, "<noff>"),
+        // so their cache/staged key carries the prefix; without it a
+        // staged bumpmap is never taken.
+        keys.push_back(std::string(prefix ? prefix : "") + path(buf));
     }
 
     // Plain-text scan of one model's iqm.cfg for skin/bumpmap textures.
@@ -475,8 +971,8 @@ namespace
             }
             else // iqmbumpmap: <mesh> <normal> <skin>
             {
-                if(tok.size() >= 2) addcfgkey(keys, dir.c_str(), tok[1].c_str());
-                if(tok.size() >= 3) addcfgkey(keys, dir.c_str(), tok[2].c_str());
+                if(tok.size() >= 2) addcfgkey(keys, dir.c_str(), tok[1].c_str(), "<noff>");
+                if(tok.size() >= 3) addcfgkey(keys, dir.c_str(), tok[2].c_str(), "<noff>");
             }
         }
     }
@@ -485,7 +981,10 @@ namespace
 
     struct decodejob
     {
-        const std::vector<std::string> *keys;
+        // (staged key, resolved filesystem path); resolution happens
+        // on the main thread because findfile/openzipfile keep
+        // shared static state and are not worker-safe.
+        const std::vector<std::pair<std::string, std::string> > *keys;
         size_t begin, end;
         std::unordered_map<std::string, decodedtex> *out;
     };
@@ -495,10 +994,10 @@ namespace
         decodejob *job = (decodejob *)data;
         for(size_t i = job->begin; i < job->end; ++i)
         {
-            const std::string &key = (*job->keys)[i];
+            const std::string &key = (*job->keys)[i].first;
             ImageData *img = new ImageData;
             int compress = 0;
-            if(predecodetexture(*img, key.c_str(), &compress) && img->data)
+            if(predecodetexturefile(*img, (*job->keys)[i].second.c_str(), &compress) && img->data)
             {
                 decodedtex dt;
                 dt.img = img;
@@ -529,17 +1028,27 @@ namespace
             want = SDL_GetCPUCount();
             if(want > 8) want = 8;
         }
-        if(want < 2 || keys.size() < 2) return;
-        if((size_t)want > keys.size()) want = (int)keys.size();
+        installcrashcrumbs();
+        // Resolve every key to a loose file on the main thread;
+        // zip-only textures are skipped and load normally in phase 2.
+        std::vector<std::pair<std::string, std::string> > resolved;
+        for(size_t i = 0; i < keys.size(); i++)
+        {
+            char pathbuf[MAXSTRLEN];
+            if(resolvetexturefile(keys[i].c_str(), pathbuf, sizeof(pathbuf)))
+                resolved.push_back(std::make_pair(keys[i], std::string(pathbuf)));
+        }
+        if(want < 2 || resolved.size() < 2) return;
+        if((size_t)want > resolved.size()) want = (int)resolved.size();
         std::vector<decodejob> jobs(want);
         std::vector<std::unordered_map<std::string, decodedtex> > results(want);
         std::vector<SDL_Thread *> threads(want, NULL);
-        size_t chunk = (keys.size() + want - 1) / want;
+        size_t chunk = (resolved.size() + want - 1) / want;
         for(int i = 0; i < want; ++i)
         {
-            jobs[i].keys = &keys;
+            jobs[i].keys = &resolved;
             jobs[i].begin = i * chunk;
-            jobs[i].end = keys.size() < (i + 1) * chunk ? keys.size() : (i + 1) * chunk;
+            jobs[i].end = resolved.size() < (i + 1) * chunk ? resolved.size() : (i + 1) * chunk;
             jobs[i].out = &results[i];
             threads[i] = SDL_CreateThread(decodeworker, "preload-decode", &jobs[i]);
         }
@@ -555,6 +1064,7 @@ namespace
 
 void flushpreloadedmodels(bool msg)
 {
+    int flush_t0 = SDL_GetTicks(), flush_n = preloadmodels.length();
     if(preloadthreads != 1)
     {
         std::vector<std::string> keys;
@@ -567,8 +1077,7 @@ void flushpreloadedmodels(bool msg)
         // claim a model is done while it is still loading.
         loadprogress = float(i)/preloadmodels.length();
         int pt0 = SDL_GetTicks(); // boot-perf instrumentation (Oct 21)
-        // DIAG .85: flush each step so a crash during a model load or
-        // mesh preload leaves the model name and stage in stdout.txt.
+        setcrumb(deferredcrumb, "flush: loadmodel %s (%d/%d)", preloadmodels[i], i + 1, preloadmodels.length());
         model *m = loadmodel(preloadmodels[i], -1, msg);
         if(!m) { if(msg) conoutf(CON_WARN, "could not load model: %s", preloadmodels[i]); }
         else
@@ -581,6 +1090,7 @@ void flushpreloadedmodels(bool msg)
     endstagedtextures();
     preloadmodels.deletearrays();
     loadprogress = 0;
+    printf("Init: [load] flushpreloadedmodels %d models %dms\n", flush_n, SDL_GetTicks() - flush_t0); fflush(stdout);
 }
 
 void preloadusedmapmodels(bool msg, bool bih)
@@ -686,11 +1196,20 @@ void preloadmodelshaders()
 
 void clear_mdls()
 {
+    // quit() cleanup path, before SDL_Quit: join the deferred
+    // workers and free staged pixels here so neither can race
+    // SDL_Quit or static destruction during exit().
+    stopdeferredpreloads("clear_mdls");
+    enddeferredstagedtextures();
+    endstagedtextures();
     enumerate(mdllookup, model *, m, delete m);
 }
 
 void cleanupmodels()
 {
+    // resetgl path: join workers (restartable on next pump) so they
+    // cannot race GL/texture teardown; staged pixels stay valid.
+    stopdeferredpreloads("cleanupmodels");
     enumerate(mdllookup, model *, m, m->cleanup());
 }
 
@@ -1442,7 +1961,7 @@ void renderclient(dynent *d, const char *mdlname, modelattach *attachments, int 
                 switch(animstates[i].cond)
                 {
                     case AS_SWIM:
-                        if(d->inwater && d->physstate<=PHYS_FALL)
+                        if(d->swimdepth > 10.0f || (d->inwater && d->physstate<=PHYS_FALL))
                             secondary = (((game::allowmove(d) && (d->move || d->strafe)) || d->vel.z+d->falling.z>0 ? ANIM_SWIM : ANIM_SINK)|ANIM_LOOP);
                         break;
                     case AS_JUMP:
@@ -1466,6 +1985,9 @@ void renderclient(dynent *d, const char *mdlname, modelattach *attachments, int 
             }
         }
 
+        // Full-body swim/sink primary (Dec 28): secondary-only lost to
+        // hold/loco blend in game, rendering upright guard over water.
+        if(d->swimdepth > 10.0f && !attacking) anim = (((game::allowmove(d) && (d->move || d->strafe)) ? ANIM_SWIM : ANIM_SINK)|ANIM_LOOP);
         if((anim&ANIM_INDEX)==ANIM_IDLE && (anim>>ANIM_SECONDARY)&ANIM_INDEX) anim >>= ANIM_SECONDARY;
     }
     if(d->ragdoll && (!ragdoll || (anim&ANIM_INDEX)!=ANIM_DYING)) DELETEP(d->ragdoll);
@@ -1505,6 +2027,10 @@ void renderclient(dynent *d, const char *mdlname, modelattach *attachments, int 
     static bool testaddactive = false;
     if(testanimadd>=0 && d==player) { d->setanimadd(testanimadd|ANIM_LOOP, 0, testanimaddweight); testaddactive = true; }
     else if(testaddactive && d==player) { d->setanimadd(0, 0, 0); testaddactive = false; }
+    // Prone clip centre sits ~8u above feet; lift so body rides at
+    // surface instead of fully submerged under buoyancy eye target.
+    if(((anim>>ANIM_SECONDARY)&ANIM_INDEX)==ANIM_SWIM || (anim&ANIM_INDEX)==ANIM_SWIM) o.z += 5.5f;
+    if((anim&ANIM_INDEX)==ANIM_SINK) o.z += 9.0f; // sink clip origin below feet
     if(attachments) for(int i = 0; attachments[i].tag; i++)
         if(attachments[i].name) attachments[i].scale = helditemscale(mdlname, attachments[i].name);
     rendermodel(NULL, mdlname, anim, o, yaw, pitch, flags, d, attachments, basetime, 0, fade);
