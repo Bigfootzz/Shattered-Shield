@@ -2027,10 +2027,43 @@ void renderclient(dynent *d, const char *mdlname, modelattach *attachments, int 
     static bool testaddactive = false;
     if(testanimadd>=0 && d==player) { d->setanimadd(testanimadd|ANIM_LOOP, 0, testanimaddweight); testaddactive = true; }
     else if(testaddactive && d==player) { d->setanimadd(0, 0, 0); testaddactive = false; }
-    // Prone clip centre sits ~8u above feet; lift so body rides at
-    // surface instead of fully submerged under buoyancy eye target.
-    if(((anim>>ANIM_SECONDARY)&ANIM_INDEX)==ANIM_SWIM || (anim&ANIM_INDEX)==ANIM_SWIM) o.z += 5.5f;
-    if((anim&ANIM_INDEX)==ANIM_SINK) o.z += 9.0f; // sink clip origin below feet
+    // Swim/sink placement (retuned Dec 28 for the bind-space clips):
+    // buoyancy holds the eye (o.z) at surface+2 and eyeheight is 15,
+    // so the model origin (feetpos) rides at surface-13. The old
+    // +5.5/+9 lifts were tuned to the broken clips whose body centre
+    // sat ~8u above the origin; the regenerated bind-space clips put
+    // the prone body at hips z~34.5 (Human) / ~25 (Dwarf) with head
+    // verts averaging z~44/42/29 (Human/Elf/Dwarf, skinned-vertex
+    // measure), and the upright tread head verts at z~60/58/41.
+    // The lifts below are therefore negative and per race: rendered
+    // head-vert mean lands ~+1..+1.5u above the surface prone (back
+    // p95 ~+4..+5, awash) and ~+3u treading (chin ~-2, shoulders
+    // submerged). Legacy warrior_male/female outfit dirs still use
+    // the old Slide swim/sink clips (head joint z~17), so they keep
+    // the old lifts; every selectable combo uses the new clips.
+    {
+        const char *base = mdlname;
+        for(const char *p = mdlname; *p; p++) if(*p == '/') base = p + 1;
+        bool slideclip = !strcmp(base, "warrior_male") || !strcmp(base, "warrior_female") ||
+                         !strcmp(base, "warrior_male_ranger") || !strcmp(base, "warrior_male_peasant") ||
+                         !strcmp(base, "warrior_female_ranger") || !strcmp(base, "warrior_female_peasant");
+        int race = 1; // 0 elf, 1 human, 2 dwarf (same rule as helditemscale)
+        if(!strncmp(base, "wizard", 6) || !strncmp(base, "sorceress", 9)) race = 0;
+        else for(const char *tok = base; *tok; )
+        {
+            int len = 0;
+            while(tok[len] && tok[len] != '_') len++;
+            if(len == 3 && !strncmp(tok, "elf", 3)) race = 0;
+            else if(len == 5 && !strncmp(tok, "dwarf", 5)) race = 2;
+            tok += len + (tok[len] == '_' ? 1 : 0);
+        }
+        static const float swimlift[3] = { -28.0f, -30.0f, -16.0f }; // elf/human/dwarf
+        static const float sinklift[3] = { -42.0f, -43.5f, -25.5f };
+        if(((anim>>ANIM_SECONDARY)&ANIM_INDEX)==ANIM_SWIM || (anim&ANIM_INDEX)==ANIM_SWIM)
+            o.z += slideclip ? 5.5f : swimlift[race];
+        if((anim&ANIM_INDEX)==ANIM_SINK)
+            o.z += slideclip ? 9.0f : sinklift[race];
+    }
     if(attachments) for(int i = 0; attachments[i].tag; i++)
         if(attachments[i].name) attachments[i].scale = helditemscale(mdlname, attachments[i].name);
     rendermodel(NULL, mdlname, anim, o, yaw, pitch, flags, d, attachments, basetime, 0, fade);

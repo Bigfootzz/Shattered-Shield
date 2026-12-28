@@ -129,7 +129,21 @@ namespace ai
         
         bool makeroute(fpsent *d, aistate &b, int node, bool changed, int retries)
         {
-            if(node == d->lastnode && iswaypoint(node)) return true; // Fortress: already at goal node (defender at flag); route() fails goal==start and defender fell through to pursuing an enemy across the map
+            if(node == d->lastnode && iswaypoint(node))
+            {
+                // Fortress: already at goal node (defender at flag);
+                // route() fails goal==start and defender fell through
+                // to pursuing an enemy across the map. Seed the route
+                // with the goal node: callers (dowait/bg_point_objective)
+                // read route[0] on a true return, and dowait cleared
+                // the route first, so returning true with an empty
+                // route was an out-of-bounds read at match start when
+                // a bot spawned on its objective waypoint (Riverbend
+                // countdown crash, Dec 28 .224).
+                BotAiInfo *ai = getBotState(d);
+                if(ai->route.empty() || ai->route[0] != node) { ai->route.setsize(0); ai->route.add(node); }
+                return true;
+            }
             if(!iswaypoint(d->lastnode)) return false;
             BotAiInfo *ai = getBotState(d);
             if(changed && ai->route.length() > 1 && ai->route[0] == node) return true;
