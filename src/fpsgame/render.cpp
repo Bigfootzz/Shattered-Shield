@@ -208,6 +208,19 @@ namespace game
             playermale = !strstr(pmi->ffa, "_female");
         }
         bool filterarmor = rpgmap && !bgmap && playerclass && !multiplayer(false);
+        // Deferred preload (Dec 27, Ed 65s load): online/BG used to block
+        // the loading screen on EVERY class/sex armor attach + weapon
+        // (~150 models) so another player could never hitch on first
+        // sight. Now only the player's own class/sex (what they spawn
+        // wearing/holding) blocks the load; the rest warm in 4ms slices
+        // after spawn (pumpdeferredpreloads). A piece rendered before
+        // its slice still loads synchronously on demand, so the worst
+        // case is the old one-piece hitch in the first seconds, not a
+        // minute on the loading screen for everyone. Unknown class
+        // keeps the old all-immediate behavior (cannot tell own from
+        // other). Offline filterarmor already queues only own.
+        const char *playerrace = (pmi && pmi->ffa && pmi->ffa[0]) ? rpg_racefrommodel(pmi->ffa) : NULL;
+        bool deferothers = rpgmap && playerclass && !filterarmor;
         // Shoulder (Nov 16, Ed: shoulders replace the visible cape):
         // the pauldron pair is preloaded by the data-driven loop below
         // (it reads every item's attach path), so no explicit preload
@@ -240,30 +253,36 @@ namespace game
             {
                 static const char *rccombos[6] = { "elf-ranger", "elf-warrior",
                     "human-warrior", "human-magi", "dwarf-ranger", "dwarf-magi" };
+                static const char *rcraces[6] = { "elf", "elf", "human", "human", "dwarf", "dwarf" };
+                static const char *rcclasses[6] = { "Ranger", "Warrior", "Warrior", "Magi", "Ranger", "Magi" };
                 loopi(6) loopj(2)
                 {
                     const char *sex = j ? "female" : "male";
                     bool dwarf = i >= 4, human = i == 2 || i == 3;
                     const char *variant = dwarf ? "02" : "01";
+                    bool owncombo = playerclass && playerrace &&
+                        !strcmp(rcraces[i], playerrace) && !strcmp(rcclasses[i], playerclass) &&
+                        ((j != 0) != playermale);
+                    void (*queue)(const char *) = (deferothers && !owncombo) ? preloadmodeldeferred : preloadmodel;
                     string rcpath;
                     // Human head armor is stat-only (equippedattach sends
                     // no head path for Humans): never preload its shell.
                     if(!human)
                     {
                         formatstring(rcpath)("playermodels/attachments/armor/raceclass/%s/%s/head/%s", rccombos[i], sex, variant);
-                        preloadmodel(rcpath);
+                        queue(rcpath);
                     }
                     formatstring(rcpath)("playermodels/attachments/armor/raceclass/%s/%s/torso/%s", rccombos[i], sex, variant);
-                    preloadmodel(rcpath);
+                    queue(rcpath);
                     if(!human)
                     {
                         formatstring(rcpath)("playermodels/attachments/armor/raceclass/%s/%s/legs/%s", rccombos[i], sex, variant);
-                        preloadmodel(rcpath);
+                        queue(rcpath);
                     }
                     formatstring(rcpath)("playermodels/attachments/armor/raceclass/%s/%s/feet/%s_l", rccombos[i], sex, variant);
-                    preloadmodel(rcpath);
+                    queue(rcpath);
                     formatstring(rcpath)("playermodels/attachments/armor/raceclass/%s/%s/feet/%s_r", rccombos[i], sex, variant);
-                    preloadmodel(rcpath);
+                    queue(rcpath);
                 }
                 // Shoulders are stat-only (Dec 18): no shoulder attach
                 // ever renders, so do not preload the dwarf pauldrons.
@@ -280,33 +299,41 @@ namespace game
                 // Shoulder attaches are stat-only and never render.
                 if(def.slot == rpg::SLOT_SHOULDER) continue;
                 const char *attaches[2];
+                bool attachmale[2] = { false, false };
                 int nattach = 0;
                 if(filterarmor)
                 {
                     const char *a = (playermale && def.attach_male && def.attach_male[0]) ? def.attach_male : def.attach;
-                    if(a && a[0]) attaches[nattach++] = a;
+                    if(a && a[0]) { attaches[nattach] = a; attachmale[nattach++] = playermale; }
                 }
                 else
                 {
-                    if(def.attach && def.attach[0]) attaches[nattach++] = def.attach;
-                    if(def.attach_male && def.attach_male[0]) attaches[nattach++] = def.attach_male;
+                    if(def.attach && def.attach[0]) { attaches[nattach] = def.attach; attachmale[nattach++] = false; }
+                    if(def.attach_male && def.attach_male[0]) { attaches[nattach] = def.attach_male; attachmale[nattach++] = true; }
                 }
+                bool ownclass = !def.armorclass || !def.armorclass[0] ||
+                    (playerclass && !strcmp(def.armorclass, playerclass));
                 loopj(nattach)
                 {
                     const char *apath = attaches[j];
+                    // Single-variant attaches serve both sexes; only defer
+                    // when a sex-specific variant exists for the other sex.
+                    bool sexspecific = def.attach && def.attach[0] && def.attach_male && def.attach_male[0];
+                    bool own = ownclass && (!sexspecific || attachmale[j] == playermale);
+                    void (*queue)(const char *) = (deferothers && !own) ? preloadmodeldeferred : preloadmodel;
                     if(def.slot == rpg::SLOT_FEET)
                     {
                         defformatstring(bootl)("%s_l", apath);
                         defformatstring(bootr)("%s_r", apath);
                         diaglog("preloadplayermodel: loading armor attach '%s'", bootl);
-                        preloadmodel(bootl);
+                        queue(bootl);
                         diaglog("preloadplayermodel: loading armor attach '%s'", bootr);
-                        preloadmodel(bootr);
+                        queue(bootr);
                     }
                     else
                     {
                         diaglog("preloadplayermodel: loading armor attach '%s'", apath);
-                        preloadmodel(apath);
+                        queue(apath);
                     }
                 }
                 // Weapon model (vwep, .132): the RPG item's hand weapon
@@ -317,7 +344,7 @@ namespace game
                 if(def.vwep && def.vwep[0])
                 {
                     bool vwepok = true;
-                    if(filterarmor && def.weaponcat && def.weaponcat[0])
+                    if((filterarmor || deferothers) && def.weaponcat && def.weaponcat[0])
                     {
                         if(!strcmp(playerclass, "Ranger"))
                             vwepok = !strcmp(def.weaponcat, "bow") || !strcmp(def.weaponcat, "crossbow");
@@ -330,6 +357,10 @@ namespace game
                     {
                         diaglog("preloadplayermodel: loading weapon '%s'", def.vwep);
                         preloadmodel(def.vwep);
+                    }
+                    else if(deferothers)
+                    {
+                        preloadmodeldeferred(def.vwep);
                     }
                 }
             }

@@ -374,6 +374,47 @@ void preloadmodel(const char *name)
     preloadmodels.add(newstring(name));
 }
 
+// Deferred preload (Dec 27, Ed 65s load): models that are not needed to
+// spawn (other classes'/sexes' armor and weapons online) used to block
+// the loading screen for every player, every cold start. They now queue
+// here and load in small slices from the main loop after spawn, so the
+// player is in game while they warm. If one is rendered before its slice
+// runs, the normal synchronous loadmodel path still loads it on demand
+// (the old first-sight hitch, only for that one piece, only in the first
+// seconds) - correctness never depends on the queue having drained.
+vector<const char *> deferredpreloadmodels;
+
+void preloadmodeldeferred(const char *name)
+{
+    if(!name || !name[0] || mdllookup.access(name)) return;
+    loopv(preloadmodels) if(!strcmp(preloadmodels[i], name)) return;
+    loopv(deferredpreloadmodels) if(!strcmp(deferredpreloadmodels[i], name)) return;
+    deferredpreloadmodels.add(newstring(name));
+}
+
+void pumpdeferredpreloads(int budgetms)
+{
+    if(deferredpreloadmodels.empty()) return;
+    int t0 = SDL_GetTicks();
+    while(!deferredpreloadmodels.empty())
+    {
+        const char *name = deferredpreloadmodels[0];
+        deferredpreloadmodels.remove(0);
+        int pt0 = SDL_GetTicks();
+        model *m = loadmodel(name, -1, false);
+        if(m) m->preloadmeshes();
+        int took = SDL_GetTicks() - pt0;
+        if(took >= 50) printf("Init: [load] deferred model '%s' took %dms (%d left)\n", name, took, deferredpreloadmodels.length());
+        delete[] name;
+        if(SDL_GetTicks() - t0 >= budgetms) break;
+    }
+    if(deferredpreloadmodels.empty())
+    {
+        printf("Init: [load] deferred preloads drained\n");
+        fflush(stdout);
+    }
+}
+
 // Parallel texture pre-decode for model preload (option D, Nov 3 load-time work).
 // Texture decode (PNG via SDL_image, DDS parse) is the dominant CPU cost
 // of the load screen, and it needs no GL context. So the flush splits
@@ -555,6 +596,7 @@ namespace
 
 void flushpreloadedmodels(bool msg)
 {
+    int flush_t0 = SDL_GetTicks(), flush_n = preloadmodels.length();
     if(preloadthreads != 1)
     {
         std::vector<std::string> keys;
@@ -581,6 +623,7 @@ void flushpreloadedmodels(bool msg)
     endstagedtextures();
     preloadmodels.deletearrays();
     loadprogress = 0;
+    printf("Init: [load] flushpreloadedmodels %d models %dms\n", flush_n, SDL_GetTicks() - flush_t0); fflush(stdout);
 }
 
 void preloadusedmapmodels(bool msg, bool bih)
