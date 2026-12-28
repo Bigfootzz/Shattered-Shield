@@ -6832,7 +6832,7 @@ namespace game
     bgpointinfo bg_points[8] = {};
     const char *bg_point_name(int idx)
     {
-        static const char *kothnames[] = { "Center", "Wolf Pit", "Raven Pit" };
+        static const char *kothnames[] = { "Island", "Farm", "Quarry" }; // Riverbend, server order (bg_koth_points)
         static const char *tffnames[] = { "Citadel", "Southwest", "Southeast", "Northeast", "Northwest" };
         if(bg_point_mode == BG_MODE_KOTH && idx >= 0 && idx < 3) return kothnames[idx];
         if(bg_point_mode == BG_MODE_TFF && idx >= 0 && idx < 5) return tffnames[idx];
