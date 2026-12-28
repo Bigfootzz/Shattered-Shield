@@ -163,6 +163,76 @@ namespace game
         return mname[0] ? mname : "[new map]";
     }
 
+
+    // Battleground scoreboard (Ed Dec 28 reference): modern Oswald
+    // panels, Victory/Defeat header, map/mode/time, Wolf/Raven tables.
+    // Available per-player stats today: kills (frags), CTF flag
+    // captures (flags), class. Assists/damage/healing/objective captures
+    // are NOT tracked/replicated server-side yet, so those columns are
+    // omitted rather than invented (flagged for a server-stats lane).
+    // Rewards: Embers bank server-side with no client match-total sync,
+    // so no rewards panel is shown rather than guessing a number.
+    static void renderbgscoreboard(g3d_gui &g)
+    {
+        int numgroups = groupplayers();
+        int wolfscore = cmode ? cmode->getteamscore(TEAM_0) : 0;
+        int ravenscore = cmode ? cmode->getteamscore(TEAM_1) : 0;
+        bool wolf = isteam(player1->team, TEAM_0);
+        const char *mode = m_ctf ? "CAPTURE THE FLAG" : m_koth ? "KING OF THE HILL" : "TEAM FREE-FOR-ALL";
+        if(intermission)
+        {
+            const char *result = wolfscore == ravenscore ? "DRAW" :
+                ((wolfscore > ravenscore) == wolf ? "VICTORY" : "DEFEAT");
+            g.title(result, wolfscore == ravenscore ? 0xF3F6FA : ((wolfscore > ravenscore) == wolf ? 0x7AB2FF : 0xFF8A93));
+        }
+        else g.title(mode, 0xF3F6FA);
+        int secs = max(maplimit - lastmillis, 0) / 1000;
+        if(intermission) g.textfcenter("%s  |  %s  |  %d:%02d", 0xA4B0C2, NULL, bgmapdisplay(), mode, secs/60, secs%60);
+        else g.textfcenter("%s  |  %d:%02d", 0xA4B0C2, NULL, bgmapdisplay(), secs/60, secs%60);
+        g.separator();
+        g.pushlist(); // parity: team panels vertical, columns horizontal, cells vertical
+        loopk(numgroups)
+        {
+            scoregroup &sg = *groups[k];
+            if(!sg.team) continue;
+            bool iswolf = isteam(sg.team, TEAM_0);
+            g.pushlist(); // vertical team panel
+            g.background(iswolf ? 0x163A70 : 0x691922);
+            g.textf("%s   %d", 0xF3F6FA, NULL, iswolf ? "WOLF" : "RAVEN", iswolf ? wolfscore : ravenscore);
+            g.pushlist(); // horizontal columns
+            // CLASS column
+            g.pushlist(); g.strut(7); g.text("CLASS", 0xA4B0C2);
+            loopv(sg.players) { fpsent *o = sg.players[i]; if(o==player1) { g.pushlist(); g.background(0x3A4456); } g.textf("%s", 0xA4B0C2, NULL, scoreboard_classname(o)); if(o==player1) g.poplist(); }
+            g.poplist();
+            g.space(1);
+            // NAME column
+            g.pushlist(); g.strut(14); g.text("NAME", 0xA4B0C2);
+            loopv(sg.players) { fpsent *o = sg.players[i]; if(o==player1) { g.pushlist(); g.background(0x3A4456); } g.textf(o==player1 ? "> %s" : "%s", o==player1 ? 0xFFB060 : (o->state==CS_DEAD ? 0x606060 : 0xF3F6FA), NULL, o->name); if(o==player1) g.poplist(); }
+            g.poplist();
+            g.space(1);
+            // K column
+            g.pushlist(); g.strut(4); g.text("K", 0xA4B0C2);
+            loopv(sg.players) { fpsent *o = sg.players[i]; if(o==player1) { g.pushlist(); g.background(0x3A4456); } g.textf("%d", 0xF3F6FA, NULL, o->frags); if(o==player1) g.poplist(); }
+            g.poplist();
+            if(m_ctf)
+            {
+                g.space(1);
+                g.pushlist(); g.strut(8); g.text("CAPTURES", 0xA4B0C2);
+                loopv(sg.players) { fpsent *o = sg.players[i]; if(o==player1) { g.pushlist(); g.background(0x3A4456); } g.textf("%d", 0xF3F6FA, NULL, o->flags); if(o==player1) g.poplist(); }
+                g.poplist();
+            }
+            g.poplist(); // columns
+            g.poplist(); // team panel
+            g.space(1);
+        }
+        g.poplist();
+        if(intermission)
+        {
+            int bret = g.buttoncenter("Leave", 0xF3F6FA, "action");
+            if(bret & (G3D_UP|G3D_DOWN)) executestr("bgleave");
+        }
+    }
+
     void renderscoreboard(g3d_gui &g, bool firstpass)
     {
         // v0.1.24: clean digital font instead of the default blackletter face
@@ -180,6 +250,15 @@ namespace game
         g.pushlist();
         g.space(2);
         g.pushlist();
+        if(m_ctf || m_koth || m_tff)
+        {
+            renderbgscoreboard(g);
+            g.poplist();
+            g.space(2);
+            g.poplist();
+            popfont();
+            return;
+        }
         const ENetAddress *address = connectedpeer();
         if(showservinfo && address)
         {
@@ -444,7 +523,7 @@ namespace game
 
         void gui(g3d_gui &g, bool firstpass)
         {
-            g.start(menustart, 0.03f, NULL, false);
+            g.start(menustart, 0.03f, NULL, intermission && (m_ctf || m_koth || m_tff));
             renderscoreboard(g, firstpass);
             g.end();
         }
