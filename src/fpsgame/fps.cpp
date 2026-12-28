@@ -4827,7 +4827,7 @@ namespace game
             // as the server talk check) so it never promises F-talk that
             // will fail with a System-tab-only message.
             float hdist = player1 ? vec(player1->o.x, player1->o.y, 0.0f).dist(vec(nd->x, nd->y, 0.0f)) : 0.0f;
-            rpg_hudtextshadow(hdist <= 16.0f ? "Press F to talk" : "Move closer to talk", cx, 148, 26.0f);
+            rpg_hudtextshadow(hdist <= 36.0f ? "Press F to talk" : "Move closer to talk", cx, 148, 26.0f);
             return;
         }
         int cn = rpg::selectedtarget();
@@ -5808,7 +5808,7 @@ namespace game
         drawradar(compx, compy, comp);
         glColor4f(1, 1, 1, 1.0f);
 
-        float msize = s*0.06f, qsize = s*0.09f;
+        float msize = s*0.028f, qsize = s*0.042f; // Dec 27: markers were orange blobs at 6%/9% of the map
         float m[3*64];        // scratch: up to 64 markers per wired category
         settexture("data/hud/blip_grey.png", 3); // neutral blip, tinted per category
         // NPCs: gold

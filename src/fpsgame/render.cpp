@@ -47,13 +47,20 @@ namespace game
         int color = opposition ? 0xFF4B19 :
             (rpg::mapactive(getclientmap()) ? 0x6496FF : namecolor);
         vec pos = d->abovehead();
+        // Dec 27: when camera collision pulls the lens inside/near the
+        // player the fixed-size plate filled the screen (huge SCOUTLVL).
+        // Skip plates closer than 14u to the camera and scale down
+        // smoothly inside 45u so a near plate never dominates.
+        float camd = camera1 ? camera1->o.dist(pos) : 999.0f;
+        if(camd < 14.0f) return;
+        float pscale = clamp(camd/45.0f, 0.35f, 1.0f);
         if(clan && clan[0])
         {
             defformatstring(clanline)("<%s>", clan);
-            particle_textcopy(vec(pos).add(vec(0, 0, -1.2f)), name, PART_TEXT, 1, color, 1.4f);
-            particle_textcopy(vec(pos).add(vec(0, 0, -2.6f)), clanline, PART_TEXT, 1, color, 1.2f);
+            particle_textcopy(vec(pos).add(vec(0, 0, -1.2f)), name, PART_TEXT, 1, color, 1.4f*pscale);
+            particle_textcopy(vec(pos).add(vec(0, 0, -2.6f)), clanline, PART_TEXT, 1, color, 1.2f*pscale);
         }
-        else particle_textcopy(vec(pos).add(vec(0, 0, -2.2f)), name, PART_TEXT, 1, color, 1.4f); // Fortress Scout: plate read tiny/high on wall ahead; larger + closer to head
+        else particle_textcopy(vec(pos).add(vec(0, 0, -2.2f)), name, PART_TEXT, 1, color, 1.4f*pscale); // Fortress Scout: plate read tiny/high on wall ahead; larger + closer to head
     }
 
     vector<fpsent *> ragdolls;

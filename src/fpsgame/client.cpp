@@ -1087,7 +1087,7 @@ namespace game
                     float nx = 0, ny = 0, nz = 0, nyaw = 0; bool nmoving = false;
                     rpg::npcpos(pk.npci, nx, ny, nz, nyaw, nmoving);
                     vec delta(nx - player1->o.x, ny - player1->o.y, 0);
-                    if(delta.magnitude() <= 16.0f) addmsg(N_RPG_TALK, "ri", pk.npci);
+                    if(delta.magnitude() <= 36.0f) addmsg(N_RPG_TALK, "ri", pk.npci);
                 }
                 conoutf("rpg: selected '%s'", nd ? nd->name : "npc");
             }
@@ -1425,9 +1425,9 @@ namespace game
         if(!fp) return;
         int pmana = -1; int pmaxmana = -1;
         if(player1) rpg::getmana(player1->name, pmana, pmaxmana);
-        fprintf(fp, "player o=%.0f,%.0f,%.0f health=%d maxhealth=%d mana=%d maxmana=%d state=%d yaw=%.1f\n",
+        fprintf(fp, "player o=%.0f,%.0f,%.0f health=%d maxhealth=%d mana=%d maxmana=%d state=%d yaw=%.1f dlg=%d\n",
             player1 ? player1->o.x : -1, player1 ? player1->o.y : -1, player1 ? player1->o.z : -1,
-            player1 ? player1->health : -1, player1 ? player1->maxhealth : -1, pmana, pmaxmana, player1 ? (int)player1->state : -1, player1 ? player1->yaw : -999);
+            player1 ? player1->health : -1, player1 ? player1->maxhealth : -1, pmana, pmaxmana, player1 ? (int)player1->state : -1, player1 ? player1->yaw : -999, rpg_isdlgo() ? 1 : 0);
         loopv(clients)
         {
             fpsent *d = clients[i];
@@ -1480,13 +1480,32 @@ namespace game
         // F press left no trace at all. Log why, and log every send, so
         // the console shows whether F reached the server or died here.
         if(!rpg::mapactive(getclientmap()) || !player1 || player1->state != CS_ALIVE) { conoutf("rpg: talk: F ignored (not on an RPG map, or not alive)"); return; }
-        int ni = rpg::selectednpc();
+        // Dec 27 leveling fix: a stale selection must never eat the talk.
+        // The nearest NPC inside talk range (36u) wins; the cursor pick
+        // only breaks ties toward the NPC in front, and a selection that
+        // is out of range (or farther than another NPC in range) is
+        // ignored. With nobody in range we send -1 so the server replies
+        // with a clear toast naming the nearest NPC and its distance.
+        int ni = -1;
+        float bestd = 36.0f;
+        loopi(rpg::npccount())
+        {
+            float nx = 0, ny = 0, nz = 0, nyaw = 0; bool nmoving = false;
+            rpg::npcpos(i, nx, ny, nz, nyaw, nmoving);
+            float d = vec(nx - player1->o.x, ny - player1->o.y, 0).magnitude();
+            if(d <= bestd) { bestd = d; ni = i; }
+        }
         if(ni < 0)
         {
             int w = 0; int h = 0; rpg_screenwh(w, h);
             float cx = 0; float cy = 0; rpg::cursorget(cx, cy); rpg::cursorclamp(cx, cy, w, h); rpg::cursorget(cx, cy);
             rpgpickresult pk = rpg_pick(cx, cy, w, h);
-            if(pk.kind == 3 && pk.npci >= 0) ni = pk.npci;
+            if(pk.kind == 3 && pk.npci >= 0)
+            {
+                float nx = 0, ny = 0, nz = 0, nyaw = 0; bool nmoving = false;
+                rpg::npcpos(pk.npci, nx, ny, nz, nyaw, nmoving);
+                if(vec(nx - player1->o.x, ny - player1->o.y, 0).magnitude() <= 36.0f) ni = pk.npci;
+            }
         }
         // Click-to-select ring (Nov 13): F-talk puts the gold ring on the
         // NPC being talked to, so the marker matches the dialogue. Only
@@ -2198,7 +2217,7 @@ namespace game
                 float ax = anchor->x, ay = anchor->y, az = anchor->z, ayaw = anchor->yaw; bool amoving = false;
                 rpg::npcpos(anchoridx, ax, ay, az, ayaw, amoving); // patrol live pos (Dec 16)
                 float dx = player1->o.x - ax, dy = player1->o.y - ay;
-                if(dx*dx + dy*dy > 16.0f*16.0f)
+                if(dx*dx + dy*dy > 36.0f*36.0f)
                 {
                     if(closedlg) { addmsg(N_RPG_RESPOND, "ri", -1); rpg_dlg_open = false; rpg_dlg_npcidx = -1; cleargui(1); }
                     else if(closevendor) { executestr("rpg_atvendor = 0"); cleargui(0); } // 0 = whole stack, like the bare Close Shop button

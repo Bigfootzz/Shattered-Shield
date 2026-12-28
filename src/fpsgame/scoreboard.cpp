@@ -6,6 +6,8 @@
 #include <string>
 
 extern float gtextscale; //TODO: move to some header file
+extern int g3d_gui_buttons();
+extern bool g3d_gui_cursor(float &hx, float &hy, void *&cb);
 
 namespace game
 {
@@ -504,7 +506,18 @@ namespace game
             else
             {
                 g.textcenter("Your journey is not over yet.", 0xFFFFDD);
-                if(g.buttoncenter("Respawn", 0xFFFFFF, "action")&G3D_UP) respawn();
+                int bret = g.buttoncenter("Respawn", 0xFFFFFF, "action");
+                // Dec 27: a click anywhere on the death window respawns,
+                // not only on the Respawn text row. The virtual GUI cursor
+                // starts at screen centre behind the logo and its row hit
+                // proved unreliable in Scout play (9+ dead clicks across
+                // fix7-fix14 while hover showed the row), so the whole
+                // window is the button once the countdown ends.
+                float hx = 0, hy = 0; void *cb = NULL;
+                bool winclick = !firstpass && (::g3d_gui_buttons()&(G3D_UP|G3D_DOWN)) &&
+                                ::g3d_gui_cursor(hx, hy, cb) && cb == (void*)this;
+                if((bret&(G3D_UP|G3D_DOWN)) || winclick)
+                { conoutf("rpg: respawn button clicked"); respawn(); }
             }
             g.end();
         }

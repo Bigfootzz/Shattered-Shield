@@ -10,8 +10,15 @@
 
 namespace rpg
 {
-    // XP awarded server-side per monster kill (additive to kill handling)
-    const int XP_PER_MONSTER_KILL = 25;
+    // XP awarded server-side per monster kill (Dec 27 leveling pacing):
+    // scaled by monster level, 20 + 10/level (rat 30, zombie 40, imp 60,
+    // puglin 80, juggernaut 120, forest giant 160). Was a flat 25 for
+    // every monster, which made level 10 (6200 XP) a ~217-kill grind
+    // after the 725 XP authored chain. With the Dec 27 quest XP raises
+    // (chain 2100 XP) a fresh character reaches level 10 in roughly
+    // 55 further imp kills after the chain: a 90-150 minute session.
+    const int XP_PER_MONSTER_KILL = 25; // legacy fallback only
+    inline int killxp(int monsterlevel) { return 20 + 10*(monsterlevel > 0 ? monsterlevel : 1); }
     // Highest level covered by the threshold table
     const int MAX_LEVEL = 50;
 
@@ -325,8 +332,8 @@ namespace rpg
     // health and mana climb at REGEN_RATE_PCT of max per second (min
     // REGEN_RATE_MIN points/s) back to full. Wisdom's in-combat mana regen
     // is separate and unchanged.
-    const int REGEN_DELAY_MS = 10000;
-    const int REGEN_RATE_PCT = 2;
+    const int REGEN_DELAY_MS = 5000; // Dec 27: was 10000, rests ran 12-40s
+    const int REGEN_RATE_PCT = 3; // Dec 27: was 2
     const int REGEN_RATE_MIN = 2;
     // Combat bookkeeping for the regen rule (session-only, like mana).
     void notecombat(const char *name, int now); // stamp last damage dealt/taken
