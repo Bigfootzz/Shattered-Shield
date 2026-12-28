@@ -63,6 +63,7 @@ struct physent                                  // base entity type, can be affe
     vec floor;                                  // the normal of floor the dynent is on
 
     int inwater, quake;
+    float swimdepth; // surface minus feet in water, 0 dry (Dec 28 swim state)
     bool jumping;
     int jumpbuffer;   // ms remaining of a buffered jump press (coyote/jump-buffer)
     bool jumpheld;    // jump key currently held (for variable jump height)
@@ -93,6 +94,7 @@ struct physent                                  // base entity type, can be affe
     void reset()
     {
         inwater = 0;
+        swimdepth = 0;
         timeinair = 0;
         strafe = move = 0;
         physstate = PHYS_FALL;

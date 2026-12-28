@@ -1431,9 +1431,9 @@ namespace game
         if(!fp) return;
         int pmana = -1; int pmaxmana = -1;
         if(player1) rpg::getmana(player1->name, pmana, pmaxmana);
-        fprintf(fp, "player o=%.0f,%.0f,%.0f health=%d maxhealth=%d mana=%d maxmana=%d state=%d yaw=%.1f dlg=%d\n",
+        fprintf(fp, "player o=%.0f,%.0f,%.0f health=%d maxhealth=%d mana=%d maxmana=%d state=%d yaw=%.1f dlg=%d phys=%d inwater=%d swimdepth=%.1f vel=%.1f,%.1f,%.1f\n",
             player1 ? player1->o.x : -1, player1 ? player1->o.y : -1, player1 ? player1->o.z : -1,
-            player1 ? player1->health : -1, player1 ? player1->maxhealth : -1, pmana, pmaxmana, player1 ? (int)player1->state : -1, player1 ? player1->yaw : -999, rpg_isdlgo() ? 1 : 0);
+            player1 ? player1->health : -1, player1 ? player1->maxhealth : -1, pmana, pmaxmana, player1 ? (int)player1->state : -1, player1 ? player1->yaw : -999, rpg_isdlgo() ? 1 : 0, player1 ? (int)player1->physstate : -1, player1 ? player1->inwater : -1, player1 ? player1->swimdepth : -1, player1 ? player1->vel.x : 0, player1 ? player1->vel.y : 0, player1 ? player1->vel.z : 0);
         loopv(clients)
         {
             fpsent *d = clients[i];

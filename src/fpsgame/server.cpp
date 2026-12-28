@@ -8650,8 +8650,8 @@ namespace server
         sendfnear(center, RPG_FAR_RADIUS, 1, -1, "ri2", N_RPG_AOEEND, aoeid);
         int mana = 0, maxmana = 0;
         rpg::getmana(cq->name, mana, maxmana);
-        sendf(msgcn, 1, "ri3", N_RPG_MANA, mana, maxmana);
-        sendf(msgcn, 1, "ri3", N_RPG_CD, ability, ab.cooldownms);
+        if(cq->state.ai.type == ai::AI_TYPE_NONE) sendf(msgcn, 1, "ri3", N_RPG_MANA, mana, maxmana);
+        if(cq->state.ai.type == ai::AI_TYPE_NONE) sendf(msgcn, 1, "ri3", N_RPG_CD, ability, ab.cooldownms);
         conoutf("rpg: '%s' casts %s (self burst, %d targets hit)", cq->name, ab.name, hits);
         fflush(stdout);
     }
@@ -8738,8 +8738,8 @@ namespace server
         }
         int mana = 0, maxmana = 0;
         rpg::getmana(cq->name, mana, maxmana);
-        sendf(msgcn, 1, "ri3", N_RPG_MANA, mana, maxmana);
-        sendf(msgcn, 1, "ri3", N_RPG_CD, ability, ab.cooldownms);
+        if(cq->state.ai.type == ai::AI_TYPE_NONE) sendf(msgcn, 1, "ri3", N_RPG_MANA, mana, maxmana);
+        if(cq->state.ai.type == ai::AI_TYPE_NONE) sendf(msgcn, 1, "ri3", N_RPG_CD, ability, ab.cooldownms);
         conoutf("rpg: '%s' casts %s (cone, %d targets hit)", cq->name, ab.name, hits);
         fflush(stdout);
     }
@@ -8868,8 +8868,8 @@ namespace server
         sendfnear(clamped, RPG_FAR_RADIUS, 1, -1, "ri8", N_RPG_AOE, e.id, cq->clientnum, ability, int(clamped.x*DMF), int(clamped.y*DMF), int(clamped.z*DMF), ae->delayms);
         int mana = 0, maxmana = 0;
         rpg::getmana(cq->name, mana, maxmana);
-        sendf(msgcn, 1, "ri3", N_RPG_MANA, mana, maxmana);
-        sendf(msgcn, 1, "ri3", N_RPG_CD, ability, ab.cooldownms);
+        if(cq->state.ai.type == ai::AI_TYPE_NONE) sendf(msgcn, 1, "ri3", N_RPG_MANA, mana, maxmana);
+        if(cq->state.ai.type == ai::AI_TYPE_NONE) sendf(msgcn, 1, "ri3", N_RPG_CD, ability, ab.cooldownms);
         conoutf("rpg: '%s' casts %s at (%.0f,%.0f,%.0f)", cq->name, ab.name, clamped.x, clamped.y, clamped.z);
         fflush(stdout);
     }
@@ -9134,10 +9134,10 @@ namespace server
             conoutf("rpg: cast: proj pre-mana, msgcn %d", msgcn);
             fflush(stdout);
             rpg::getmana(cq->name, mana, maxmana);
-            sendf(msgcn, 1, "ri3", N_RPG_MANA, mana, maxmana);
+            if(cq->state.ai.type == ai::AI_TYPE_NONE) sendf(msgcn, 1, "ri3", N_RPG_MANA, mana, maxmana);
             conoutf("rpg: cast: proj pre-cd, msgcn %d", msgcn);
             fflush(stdout);
-            sendf(msgcn, 1, "ri3", N_RPG_CD, ability, ab.cooldownms);
+            if(cq->state.ai.type == ai::AI_TYPE_NONE) sendf(msgcn, 1, "ri3", N_RPG_CD, ability, ab.cooldownms);
             conoutf("rpg: cast: proj done, msgcn %d", msgcn);
             fflush(stdout);
             return;
@@ -9201,8 +9201,8 @@ namespace server
             else if(atkoutcome == rpg::ATK_DODGE) { defformatstring(msg)("\f2%s \f7is dodged by %s.", ab.name, target->name); sendf(msgcn, 1, "ris", N_SERVMSG, msg); }
             else { defformatstring(msg)("\f2%s \f7is parried by %s.", ab.name, target->name); sendf(msgcn, 1, "ris", N_SERVMSG, msg); }
             rpg::getmana(cq->name, mana, maxmana);
-            sendf(msgcn, 1, "ri3", N_RPG_MANA, mana, maxmana);
-            sendf(msgcn, 1, "ri3", N_RPG_CD, ability, ab.cooldownms);
+            if(cq->state.ai.type == ai::AI_TYPE_NONE) sendf(msgcn, 1, "ri3", N_RPG_MANA, mana, maxmana);
+            if(cq->state.ai.type == ai::AI_TYPE_NONE) sendf(msgcn, 1, "ri3", N_RPG_CD, ability, ab.cooldownms);
             return;
         }
         if(!dodamage(target, cq, castdmg, WEAP_FIST, push, false)) // real plumbing: kills feed the XP hook
@@ -9213,8 +9213,8 @@ namespace server
             conoutf("rpg: '%s' casts %s on '%s': evaded", cq->name, ab.name, target->name);
             fflush(stdout);
             rpg::getmana(cq->name, mana, maxmana);
-            sendf(msgcn, 1, "ri3", N_RPG_MANA, mana, maxmana);
-            sendf(msgcn, 1, "ri3", N_RPG_CD, ability, ab.cooldownms);
+            if(cq->state.ai.type == ai::AI_TYPE_NONE) sendf(msgcn, 1, "ri3", N_RPG_MANA, mana, maxmana);
+            if(cq->state.ai.type == ai::AI_TYPE_NONE) sendf(msgcn, 1, "ri3", N_RPG_CD, ability, ab.cooldownms);
             return;
         }
         rpg_applydot(cq, target, ability, level); // Rend bleed (no-op for non-DoT abilities)
@@ -9248,8 +9248,8 @@ namespace server
         fflush(stdout);
         // push fresh mana + cooldown to the caster for the RPG HUD
         rpg::getmana(cq->name, mana, maxmana);
-        sendf(msgcn, 1, "ri3", N_RPG_MANA, mana, maxmana);
-        sendf(msgcn, 1, "ri3", N_RPG_CD, ability, ab.cooldownms);
+        if(cq->state.ai.type == ai::AI_TYPE_NONE) sendf(msgcn, 1, "ri3", N_RPG_MANA, mana, maxmana);
+        if(cq->state.ai.type == ai::AI_TYPE_NONE) sendf(msgcn, 1, "ri3", N_RPG_CD, ability, ab.cooldownms);
         conoutf("rpg: cast: mana/cd sent, '%s' cast done", cq->name);
         fflush(stdout);
     }

@@ -1233,8 +1233,8 @@ static bool texturedata(ImageData &d, const char *tname, Slot::Tex *tex = NULL, 
     SDL_Surface *s = loadsurface(file);
     if(!s) { if(msg) conoutf(CON_ERROR, "could not load texture %s", file); return false; }
     int bpp = s->format->BitsPerPixel;
-    if(bpp%8 || !texformat(bpp/8)) { SDL_FreeSurface(s); conoutf(CON_ERROR, "texture must be 8, 16, 24, or 32 bpp: %s", file); return false; }
-    if(max(s->w, s->h) > (1<<12)) { SDL_FreeSurface(s); conoutf(CON_ERROR, "texture size exceeded %dx%d pixels: %s", 1<<12, 1<<12, file); return false; }
+    if(bpp%8 || !texformat(bpp/8)) { SDL_FreeSurface(s); if(msg) conoutf(CON_ERROR, "texture must be 8, 16, 24, or 32 bpp: %s", file); return false; }
+    if(max(s->w, s->h) > (1<<12)) { SDL_FreeSurface(s); if(msg) conoutf(CON_ERROR, "texture size exceeded %dx%d pixels: %s", 1<<12, 1<<12, file); return false; }
     d.wrap(s);
 
     while(cmds)
@@ -1549,26 +1549,42 @@ static bool compressimagedata(ImageData &d)
     return true;
 }
 
-struct stagedtex { ImageData *img; int compress; };
+struct stagedtex { ImageData *img; int compress; bool deferred; };
 static std::unordered_map<std::string, stagedtex> stagedtextures;
 
 bool predecodetexture(ImageData &d, const char *name, int *compress)
 {
-    // CPU decode only: msg=false skips the progress draw and all
-    // msg-gated console output, so workers never touch GL or the
-    // console. (Two unconditional conoutf error paths for invalid files
-    // remain inside texturedata; they only fire on corrupt textures.)
+    // MAIN THREAD ONLY: texturedata resolves through findfile/
+    // openzipfile, which keep shared static state (findfile returns
+    // a static string; zip archives share one FILE*/owner), so this
+    // was never worker-safe despite msg=false. Workers use
+    // resolvetexturefile() (main thread) + predecodetexturefile().
     if(!texturedata(d, name, NULL, false, compress)) return false;
     compressimagedata(d); // worker-side BC compression (Dec 28)
     return true;
 }
 
-void addstagedtexture(const char *key, ImageData *img, int compress)
+static void addstagedtextureowned(const char *key, ImageData *img, int compress, bool deferred)
 {
     stagedtex &s = stagedtextures[key];
     if(s.img) delete s.img; // defensive: keys are deduped before merge
     s.img = img;
     s.compress = compress;
+    // Ownership only ever upgrades to deferred: a flush staging the
+    // same key must not let its endstagedtextures() free pixels a
+    // deferred model is still waiting to upload (that turned its
+    // pump slice back into a synchronous decode).
+    s.deferred = s.deferred || deferred;
+}
+
+void addstagedtexture(const char *key, ImageData *img, int compress)
+{
+    addstagedtextureowned(key, img, compress, false);
+}
+
+void addstagedtexturedeferred(const char *key, ImageData *img, int compress)
+{
+    addstagedtextureowned(key, img, compress, true);
 }
 
 ImageData *takestagedtexture(const char *key, int *compress)
@@ -1583,8 +1599,30 @@ ImageData *takestagedtexture(const char *key, int *compress)
 
 void endstagedtextures()
 {
-    for(auto &kv : stagedtextures) delete kv.second.img;
-    stagedtextures.clear();
+    // Flush/mapmodel staging only; deferred-owned pixels belong to
+    // models that have not loaded yet and must survive map loads.
+    for(auto it = stagedtextures.begin(); it != stagedtextures.end();)
+    {
+        if(it->second.deferred) ++it;
+        else
+        {
+            delete it->second.img;
+            it = stagedtextures.erase(it);
+        }
+    }
+}
+
+void enddeferredstagedtextures()
+{
+    for(auto it = stagedtextures.begin(); it != stagedtextures.end();)
+    {
+        if(!it->second.deferred) ++it;
+        else
+        {
+            delete it->second.img;
+            it = stagedtextures.erase(it);
+        }
+    }
 }
 
 Texture *textureload(const char *name, int clamp, bool mipit, bool msg)
@@ -3006,6 +3044,106 @@ bool loaddds(const char *filename, ImageData &image)
     size_t size = image.calcsize();
     if(f->read(image.data, size) != size) { delete f; image.cleanup(); return false; }
     delete f;
+    return true;
+}
+
+// Worker-safe texture pre-decode (Dec 28 streaming-exit fix).
+// resolvetexturefile runs on the MAIN thread: it mirrors texturedata's
+// DDS-sibling preference and findfile() search, copies the result out
+// of findfile's static string, and reports false for zip-only
+// textures (those load normally on the main thread; staging is only
+// an optimization). predecodetexturefile then runs on a worker with
+// nothing but that resolved path: no findfile/openzipfile statics, no
+// console, no GL. It reads hasS3TC/usetexcompress/texcompress via
+// compressimagedata; those only change on GL reset, which joins the
+// deferred workers first (cleanupmodels).
+bool resolvetexturefile(const char *key, char *out, int outlen)
+{
+    if(!key || !out || outlen <= 0) return false;
+    const char *file = key;
+    if(file[0] == '<')
+    {
+        file = strrchr(key, '>');
+        if(!file) return false;
+        file++;
+    }
+    string buf;
+    copystring(buf, file);
+    path(buf);
+    int len = (int)strlen(buf);
+    if(usedds && hasS3TC && len >= 4 && strcasecmp(buf + len - 4, ".dds"))
+    {
+        string dbuf;
+        copystring(dbuf, buf);
+        memcpy(dbuf + len - 4, ".dds", 4);
+        const char *found = findfile(dbuf, "rb");
+        if(fileexists(found, "r"))
+        {
+            copystring(out, found, outlen);
+            return true;
+        }
+    }
+    const char *found = findfile(buf, "rb");
+    if(!fileexists(found, "r")) return false;
+    copystring(out, found, outlen);
+    return true;
+}
+
+bool predecodetexturefile(ImageData &d, const char *filepath, int *compress)
+{
+    (void)compress; // scan keys carry no <compress> command; DDS sibling already resolved
+    int flen = (int)strlen(filepath);
+    if(flen >= 4 && !strcasecmp(filepath + flen - 4, ".dds"))
+    {
+        if(!hasS3TC) return false;
+        FILE *f = fopen(filepath, "rb");
+        if(!f) return false;
+        uchar magic[4];
+        DDSURFACEDESC2 desc;
+        bool ok = fread(magic, 1, 4, f) == 4 && !memcmp(magic, "DDS ", 4) &&
+                  fread(&desc, 1, sizeof(desc), f) == sizeof(desc);
+        if(ok)
+        {
+            lilswap((uint *)&desc, sizeof(desc)/sizeof(uint));
+            ok = desc.dwSize == sizeof(DDSURFACEDESC2) &&
+                 desc.ddpfPixelFormat.dwSize == sizeof(DDPIXELFORMAT) &&
+                 desc.dwWidth > 0 && desc.dwWidth <= (1<<12) &&
+                 desc.dwHeight > 0 && desc.dwHeight <= (1<<12);
+        }
+        GLenum format = GL_FALSE;
+        if(ok && (desc.ddpfPixelFormat.dwFlags & DDPF_FOURCC))
+        {
+            switch(desc.ddpfPixelFormat.dwFourCC)
+            {
+                case FOURCC_DXT1: format = desc.ddpfPixelFormat.dwFlags & DDPF_ALPHAPIXELS ? GL_COMPRESSED_RGBA_S3TC_DXT1_EXT : GL_COMPRESSED_RGB_S3TC_DXT1_EXT; break;
+                case FOURCC_DXT2:
+                case FOURCC_DXT3: format = GL_COMPRESSED_RGBA_S3TC_DXT3_EXT; break;
+                case FOURCC_DXT4:
+                case FOURCC_DXT5: format = GL_COMPRESSED_RGBA_S3TC_DXT5_EXT; break;
+            }
+        }
+        if(!ok || !format) { fclose(f); return false; }
+        int bpp = format == GL_COMPRESSED_RGB_S3TC_DXT1_EXT ||
+                  format == GL_COMPRESSED_RGBA_S3TC_DXT1_EXT ? 8 : 16;
+        int levels = desc.dwMipMapCount > 0 ? (int)desc.dwMipMapCount : 1;
+        if(levels > 13) levels = 13;
+        d.setdata(NULL, desc.dwWidth, desc.dwHeight, bpp, levels, 4, format);
+        size_t size = d.calcsize();
+        ok = fread(d.data, 1, size, f) == size;
+        fclose(f);
+        if(!ok) { d.cleanup(); return false; }
+        return true;
+    }
+    SDL_Surface *s = fixsurfaceformat(IMG_Load(filepath));
+    if(!s) return false;
+    int bpp = s->format->BitsPerPixel;
+    if(bpp%8 || !texformat(bpp/8) || max(s->w, s->h) > (1<<12))
+    {
+        SDL_FreeSurface(s);
+        return false;
+    }
+    d.wrap(s);
+    compressimagedata(d); // worker-side BC compression (Dec 28)
     return true;
 }
 

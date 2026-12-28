@@ -1971,22 +1971,36 @@ static GLuint createattenztex(int size)
 #define NUMCAUSTICS 32
 
 static Texture *caustictex[NUMCAUSTICS] = { NULL };
+static bool causticsloadfailed = false; // latch: never retry/re-warn every frame
+static bool causticswarned = false;
 
 void loadcaustics(bool force)
 {
     static bool needcaustics = false;
     if(force) needcaustics = true;
-    if(!caustics || !needcaustics) return;
+    else causticsloadfailed = false; // caustics var toggled: allow one retry
+    if(!caustics || !needcaustics || caustictex[0] || causticsloadfailed) return;
     useshaderbyname("caustic");
-    if(caustictex[0]) return;
+    int missing = 0;
     loopi(NUMCAUSTICS)
     {
         defformatstring(name)(
-            renderpath==R_FIXEDFUNCTION ? 
+            renderpath==R_FIXEDFUNCTION ?
                 "<grey><mad:0.6,0.4>packages/caustics/caust%.2d.png" :
                 "<grey><mad:-0.6,0.6>packages/caustics/caust%.2d.png",
             i);
-        caustictex[i] = textureload(name);
+        caustictex[i] = textureload(name, 0, true, false); // quiet: one summary below, no per-file spam
+        if(!caustictex[i] || caustictex[i]==notexture) missing++;
+    }
+    if(missing)
+    {
+        loopi(NUMCAUSTICS) caustictex[i] = NULL; // all-or-nothing: no notexture checkerboard pass
+        causticsloadfailed = true;
+        if(!causticswarned)
+        {
+            causticswarned = true;
+            conoutf(CON_ERROR, "could not load %d of %d caustic textures in packages/caustics, caustics disabled", missing, NUMCAUSTICS);
+        }
     }
 }
 
@@ -1997,15 +2011,17 @@ void cleanupva()
     if(attenxytex) { glDeleteTextures(1, &attenxytex); attenxytex = 0; }
     if(attenztex) { glDeleteTextures(1, &attenztex); attenztex = 0; }
     loopi(NUMCAUSTICS) caustictex[i] = NULL;
+    causticsloadfailed = false; // GL reset: allow reload (warning stays once-only)
 }
 
 VARR(causticscale, 0, 50, 10000);
 VARR(causticmillis, 0, 75, 1000);
 VARFP(caustics, 0, 1, 1, loadcaustics());
 
-void setupcaustics(int tmu, float blend, GLfloat *color = NULL)
+bool setupcaustics(int tmu, float blend, GLfloat *color = NULL)
 {
     if(!caustictex[0]) loadcaustics(true);
+    if(!caustictex[0]) return false; // missing textures: caller skips the pass, no null deref
 
     GLfloat s[4] = { 0.011f, 0, 0.0066f, 0 };
     GLfloat t[4] = { 0, 0.011f, 0.0066f, 0 };
@@ -2015,6 +2031,8 @@ void setupcaustics(int tmu, float blend, GLfloat *color = NULL)
         t[k] *= 100.0f/causticscale;
     }
     int tex = (lastmillis/causticmillis)%NUMCAUSTICS;
+    Texture *frame[2] = { caustictex[tex], caustictex[(tex+1)%NUMCAUSTICS] };
+    if(!frame[0] || frame[0]==notexture || !frame[1] || frame[1]==notexture) return false;
     float frac = float(lastmillis%causticmillis)/causticmillis;
     if(color) color[3] = frac;
     else glColor4f(1, 1, 1, frac);
@@ -2022,7 +2040,7 @@ void setupcaustics(int tmu, float blend, GLfloat *color = NULL)
     {
         glActiveTexture_(GL_TEXTURE0_ARB+tmu+i);
         glEnable(GL_TEXTURE_2D);
-        glBindTexture(GL_TEXTURE_2D, caustictex[(tex+i)%NUMCAUSTICS]->id);
+        glBindTexture(GL_TEXTURE_2D, frame[i]->id);
         if(renderpath==R_FIXEDFUNCTION)
         {
             setuptexgen();
@@ -2039,6 +2057,7 @@ void setupcaustics(int tmu, float blend, GLfloat *color = NULL)
         setlocalparamfv("texgenT", SHPARAM_VERTEX, 1, t);
         setlocalparamf("frameoffset", SHPARAM_PIXEL, 0, blend*(1-frac), blend*frac, blend);
     }
+    return true;
 }
 
 void setupTMUs(renderstate &cur, float causticspass, bool fogpass)
@@ -2069,7 +2088,7 @@ void setupTMUs(renderstate &cur, float causticspass, bool fogpass)
             glLoadIdentity();
             glMatrixMode(GL_MODELVIEW);
         }
-        if(cur.causticstmu>=0) setupcaustics(cur.causticstmu, causticspass, cur.color);
+        if(cur.causticstmu>=0 && !setupcaustics(cur.causticstmu, causticspass, cur.color)) cur.causticstmu = -1;
     }
     else
     {
@@ -2267,6 +2286,11 @@ static void cleanupenvpass(renderstate &cur)
 void rendergeom(float causticspass, bool fogpass)
 {
     if(causticspass && ((renderpath==R_FIXEDFUNCTION && maxtmus<2) || !causticscale || !causticmillis)) causticspass = 0;
+    if(causticspass)
+    {
+        if(!caustictex[0]) loadcaustics(true);
+        if(!caustictex[0]) causticspass = 0; // textures missing: skip pass entirely instead of spamming/dereferencing
+    }
 
     bool mainpass = !reflecting && !refracting && !envmapping && !glaring,
          doOQ = hasOQ && oqfrags && oqgeom && mainpass,
