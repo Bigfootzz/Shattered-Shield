@@ -123,7 +123,15 @@ namespace game
     // player's FPS playerclass is not their RPG archetype (4 FPS classes
     // vs 3 RPG classes, and bot FPS classes are assigned independently).
     // Empty archetype (no character row, or an empty stored archetype)
-    // falls back to the FPS class name, so non-RPG games are unchanged.
+    // falls back to the class derived from the replicated playermodel
+    // dir (Dec 29, Ed: bot rows showed the FPS Defense/Stealth/
+    // Offense/Medic names). chararchetype() reads the LOCAL DB, which
+    // has no row for remote players or BG bots, while playermodel is
+    // broadcast (N_INITAI/N_RPG_APPEAR) and bot models are set to
+    // match their server archetype (warrior_male_dwarf/ranger_male/
+    // wizard_male), so every client derives the same Warrior/Ranger/
+    // Magi. FPS class name remains only when the model is unknown,
+    // so non-RPG games are unchanged.
     // Cached per name with a 5s refresh: renderscoreboard runs every
     // frame while open, and chararchetype() opens the character DB per
     // call, so an uncached lookup would hammer the DB at intermission.
@@ -137,6 +145,12 @@ namespace game
             string arch;
             const char *shown = game::getplayerclassinfo(o).name;
             if(rpg::chararchetype(o->name, arch, sizeof(arch)) && arch[0]) shown = arch;
+            else
+            {
+                const playermodelinfo &mdl = getplayermodelinfo(o);
+                const char *frommodel = mdl.ffa ? rpg_classfrommodel(mdl.ffa) : NULL;
+                if(frommodel) shown = frommodel;
+            }
             scorearch entry; entry.text = shown; entry.when = lastmillis;
             if(it == cache.end()) it = cache.insert(std::make_pair(std::string(o->name), entry)).first;
             else it->second = entry;

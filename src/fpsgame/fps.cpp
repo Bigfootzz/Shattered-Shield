@@ -6276,7 +6276,7 @@ namespace game
     // scoreboard is open (Tab mid-match or intermission auto-show).
     // Dimmed loadscreen art behind, large Victory/Defeat header top
     // left, map/mode/time top right, two stacked team tables with
-    // banner medallion + ribbon, own row highlighted amber, Leave
+    // capture-banner logo hanging at the left, own row amber, Leave
     // bottom right at intermission. Modern Oswald, no gold/ornate
     // copy. Stats shown are only what replicates today: kills and
     // CTF captures (+ class). Assists/damage/objective captures and
@@ -6300,12 +6300,12 @@ namespace game
         executestr("bgleave");
         return true;
     }
-    static void bgdrawtex(const char *path, float x, float y, float w, float h, float r = 1, float g = 1, float b = 1, float a = 1)
+    static void bgdrawtex(const char *path, float x, float y, float w, float h, float r = 1, float g = 1, float b = 1, float a = 1, float ty2 = 1)
     {
         glBindTexture(GL_TEXTURE_2D, rpg_loadtex(path)->id);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         glColor4f(r, g, b, a);
-        drawquad(x, y, w, h, 0, 0, 1, 1, false, false);
+        drawquad(x, y, w, h, 0, 0, 1, ty2, false, false);
         glColor4f(1, 1, 1, 1);
     }
     static void bgformatnum(char *out, int n)
@@ -6321,13 +6321,9 @@ namespace game
     }
     static const char *bgclassicon(const char *cls)
     {
-        if(!strcmp(cls, "Warrior")) return "packages/ui/rpg/hud/scoreboard_icon_kills.png";
+        if(!strcmp(cls, "Warrior")) return "packages/ui/rpg/hud/scoreboard_class_warrior.png";
         if(!strcmp(cls, "Ranger")) return "packages/ui/rpg/hud/scoreboard_class_ranger.png";
         if(!strcmp(cls, "Magi")) return "packages/ui/rpg/hud/scoreboard_class_magi.png";
-        if(!strcmp(cls, "Defense")) return "packages/ui/rpg/hud/scoreboard_class_defense.png";
-        if(!strcmp(cls, "Stealth")) return "packages/ui/rpg/hud/scoreboard_class_stealth.png";
-        if(!strcmp(cls, "Offense")) return "packages/ui/rpg/hud/scoreboard_class_offense.png";
-        if(!strcmp(cls, "Medic")) return "packages/ui/rpg/hud/scoreboard_class_medic.png";
         return "packages/ui/rpg/hud/scoreboard_crossed_swords.png";
     }
 
@@ -6383,7 +6379,7 @@ namespace game
             "packages/ui/rpg/hud/scoreboard_icon_kills.png",
             "packages/ui/rpg/hud/scoreboard_icon_deaths.png",
             "packages/ui/rpg/hud/scoreboard_icon_assists.png",
-            "packages/ui/rpg/hud/scoreboard_crossed_swords.png",
+            "packages/ui/rpg/hud/scoreboard_icon_damage.png",
             "packages/ui/rpg/hud/scoreboard_icon_objectives.png"
         };
         float tx = 0.115f*X, tw = 0.705f*X, ty = 0.190f*V;
@@ -6405,13 +6401,6 @@ namespace game
             float ar = iswolf ? 0.17f : 0.88f, ag = iswolf ? 0.50f : 0.24f, ab = iswolf ? 1.0f : 0.29f;
             float headh = 0.055f*V;
             float tabletop = ty;
-            float tableh = headh + sg.players.length()*rowh;
-            // Tapered ribbon hanging below the medallion.
-            float ribx = tx-0.034f*X, ribw = 0.024f*X, riby = ty+headh*0.55f, ribh = tableh*0.72f;
-            rpg_solidquad(ribx, riby, ribw, ribh*0.78f, ar*0.72f, ag*0.72f, ab*0.72f, 0.95f);
-            rpg_solidquad(ribx+ribw*0.12f, riby+ribh*0.78f, ribw*0.76f, ribh*0.12f, ar*0.62f, ag*0.62f, ab*0.62f, 0.95f);
-            rpg_solidquad(ribx+ribw*0.30f, riby+ribh*0.90f, ribw*0.40f, ribh*0.10f, ar*0.52f, ag*0.52f, ab*0.52f, 0.95f);
-            rpg_solidquad(ribx+ribw*0.42f, riby, 2, ribh*0.78f, 0, 0, 0, 0.22f);
             // Header bar: team, score, icon columns.
             rpg_solidquad(tx, ty, tw, headh, fr*0.72f, fg*0.72f, fb*0.72f, 0.96f);
             rpg_solidquad(tx, ty, tw, 3, ar, ag, ab, 1.0f);
@@ -6439,9 +6428,9 @@ namespace game
                 {
                     // Cache the texture object: textureload() per row
                     // stretched every icon after the first (Dec 29 proof).
-                    static Texture *classicons[8] = {0};
+                    static Texture *classicons[4] = {0};
                     const char *iconpath = bgclassicon(cls);
-                    int iconidx = !strcmp(cls, "Warrior") ? 0 : !strcmp(cls, "Ranger") ? 1 : !strcmp(cls, "Magi") ? 2 : !strcmp(cls, "Defense") ? 3 : !strcmp(cls, "Stealth") ? 4 : !strcmp(cls, "Offense") ? 5 : !strcmp(cls, "Medic") ? 6 : 7;
+                    int iconidx = !strcmp(cls, "Warrior") ? 0 : !strcmp(cls, "Ranger") ? 1 : !strcmp(cls, "Magi") ? 2 : 3;
                     if(!classicons[iconidx]) classicons[iconidx] = rpg_loadtex(iconpath);
                     glBindTexture(GL_TEXTURE_2D, classicons[iconidx]->id);
                     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
@@ -6464,12 +6453,17 @@ namespace game
                 settextscale(1.f); popfont();
                 ty += rowh;
             }
-            // Circular logo medallion overlapping the left side.
-            float med = 0.068f*X;
-            bgdrawtex("packages/ui/rpg/hud/scoreboard_medallion.png", tx-med*0.78f, tabletop-headh*0.22f, med, med, 0.72f, 0.76f, 0.82f, 1.0f);
-            bgdrawtex("packages/ui/rpg/hud/scoreboard_medallion.png", tx-med*0.72f, tabletop-headh*0.22f+med*0.06f, med*0.88f, med*0.88f, ar, ag, ab, 1.0f);
-            bgdrawtex(iswolf ? "packages/ui/rpg/hud/scoreboard_wolf.png" : "packages/ui/rpg/hud/scoreboard_raven.png",
-                      tx-med*0.62f, tabletop-headh*0.22f+med*0.14f, med*0.68f, med*0.68f);
+            // Team logo: the exact capture-banner asset (Ed Dec 29:
+            // use the banner logos, not generated marks), hanging at
+            // the left of the table. Drawn cropped to the logo
+            // portion (top 62% of the 512x1024 banner; the rest is
+            // empty cloth) at native aspect, undistorted.
+            float banw = 0.088f*X, banh = banw*1.24f;
+            float banx = tx-banw-0.004f*X, bany = tabletop-headh*0.22f;
+            rpg_solidquad(banx+3, bany+3, banw, banh, 0, 0, 0, 0.45f);
+            bgdrawtex(iswolf ? "packages/models/gamemodels/capturebanner/wolf/banner.png"
+                             : "packages/models/gamemodels/capturebanner/raven/banner.png",
+                      banx, bany, banw, banh, 1, 1, 1, 1, 0.62f);
             ty += 0.025f*V;
         }
 
