@@ -89,6 +89,11 @@ namespace lua_ui
     // Phase 4 — list the loaded add-ons (lua_ui_addons).
     void list_addons();
 
+    // Dec 29 defect lane — close the open retained panel, if any;
+    // true when one was open. cleargui() (menus.cpp) calls this so
+    // Lua panels close on cleargui/Esc like CubeScript windows.
+    bool close_open_frame_panel();
+
     // Phase 2 — drain the deferred frame-event queue (button clicks,
     // slider/checkbox changes queued by the ui_frame emitter during the
     // render pass). Called from menuprocess() inside its

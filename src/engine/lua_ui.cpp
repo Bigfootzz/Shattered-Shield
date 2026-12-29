@@ -284,6 +284,29 @@ namespace lua_ui
         if(L) emit_event(L, event, panel);
     }
 
+    // Dec 29 defect lane: close the open retained panel, if any, and
+    // report whether one was open. cleargui() (menus.cpp) calls this
+    // so the Lua journal/craft (and every other retained panel)
+    // close on cleargui/Esc like a CubeScript window instead of
+    // staying up while the pause menu opens behind them. The
+    // panel_closed producer set stays social/journal/inventory
+    // (the Dec 11 slice above); other panels close silently, as
+    // their X buttons always have. The name is copied before the
+    // close so the event arg never aliases freed state, and the
+    // event fires after the close so a handler that opens another
+    // panel is not undone by this call.
+    bool close_open_frame_panel()
+    {
+        if(!ui_frame::panel_open()) return false;
+        char name[64];
+        copystring(name, ui_frame::open_panel_name(), sizeof(name));
+        ui_frame::close_panel();
+        if(!strcmp(name, "LuaSocialPanel") || !strcmp(name, "LuaJournalPanel")
+            || !strcmp(name, "LuaInventoryPanel"))
+            emit_panel_event("panel_closed", name);
+        return true;
+    }
+
     // ------------------------------------------------------------------
     // Phase 2 — frame userdata + CreateFrame API (raw LuaJIT C API).
     // Frames are owned by the C++ registry (ui_frame::create reuses by
@@ -415,7 +438,9 @@ namespace lua_ui
     static int l_closeframepanel(lua_State *L)
     {
         (void)L;
-        ui_frame::close_panel();
+        // Same close path as cleargui/toggle, so an X-button close
+        // emits panel_closed for the producer panels too.
+        close_open_frame_panel();
         lua_pushboolean(L, 1);
         return 1;
     }
@@ -1636,8 +1661,7 @@ namespace lua_ui
         ScopedHardwareEvent hwe;
         if(ui_frame::panel_open() && !strcmp(ui_frame::open_panel_name(), "LuaSocialPanel"))
         {
-            ui_frame::close_panel();
-            emit_panel_event("panel_closed", "LuaSocialPanel");
+            close_open_frame_panel();
             return true;
         }
         if(!init()) { conoutf(CON_ERROR, "lua_ui: could not create Lua state"); return false; }
@@ -1662,8 +1686,7 @@ namespace lua_ui
         ScopedHardwareEvent hwe;
         if(ui_frame::panel_open() && !strcmp(ui_frame::open_panel_name(), "LuaJournalPanel"))
         {
-            ui_frame::close_panel();
-            emit_panel_event("panel_closed", "LuaJournalPanel");
+            close_open_frame_panel();
             return true;
         }
         if(!init()) { conoutf(CON_ERROR, "lua_ui: could not create Lua state"); return false; }
@@ -1689,8 +1712,7 @@ namespace lua_ui
         ScopedHardwareEvent hwe;
         if(ui_frame::panel_open() && !strcmp(ui_frame::open_panel_name(), "LuaInventoryPanel"))
         {
-            ui_frame::close_panel();
-            emit_panel_event("panel_closed", "LuaInventoryPanel");
+            close_open_frame_panel();
             return true;
         }
         if(!init()) { conoutf(CON_ERROR, "lua_ui: could not create Lua state"); return false; }

@@ -254,18 +254,48 @@ bool guishowing(const char *name)
     return false;
 }
 
-int cleargui(int n)
+// CubeScript stack half of cleargui(): pop up to n menus (n <= 0 pops
+// the whole stack), never popping the main menu out from under the
+// main-menu state. Returns how many actually popped; guarded is set
+// when that main-menu rule held a menu back.
+static int cleargui_stack(int n, bool &guarded)
 {
+    guarded = false;
     int clear = guistack.length();
     if(mainmenu && !isconnected(true) && clear > 0 && guistack[0]->name && !strcmp(guistack[0]->name, "main"))
     {
         clear--;
-        if(!clear) return 1;
+        guarded = true;
     }
     if(n>0) clear = min(clear, n);
     loopi(clear) popgui();
     if(!guistack.empty()) restoregui(guistack.length()-1);
     return clear;
+}
+
+int cleargui(int n)
+{
+    // Dec 29 defect lane: a retained Lua panel (journal, craft, ...)
+    // is a GUI layer above the CubeScript stack, so cleargui must
+    // close it too -- before this, Esc (togglemainmenu: cleargui 1,
+    // pause only when it cleared nothing) left the journal/craft
+    // panel up and opened the pause menu behind it. The panel is
+    // the topmost layer, so it consumes one of the n clears:
+    // cleargui 1 closes the panel and leaves any menu under it for
+    // the next Esc, cleargui 0 / bare cleargui clears panel + stack.
+    int budget = n > 0 ? n : 0; // 0 = clear everything
+    int cleared = 0;
+    if(lua_ui::close_open_frame_panel())
+    {
+        cleared++;
+        if(n > 0 && --budget == 0) return cleared;
+    }
+    bool guarded = false;
+    cleared += cleargui_stack(budget, guarded);
+    // Legacy return: with only the guarded main menu up, cleargui
+    // reported 1 (Esc must not stack the pause menu over main).
+    if(!cleared && guarded) return 1;
+    return cleared;
 }
 
 void clearguis(int level = -1)
@@ -282,7 +312,13 @@ void clearguis(int level = -1)
            freecode(action);
        }
     }
-    cleargui(level);
+    // Stack only, never the retained panel: clearguis is the
+    // menuprocess auto-clear after a button action, and an action
+    // that just opened a Lua panel (shop -> inventory, clan X ->
+    // social) must not have that panel closed under it. Explicit
+    // cleargui() above is the panel-closing path.
+    bool guarded = false;
+    cleargui_stack(level, guarded);
 }
 
 void guionclear(char *action)
