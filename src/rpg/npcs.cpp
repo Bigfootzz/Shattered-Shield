@@ -51,7 +51,7 @@ namespace rpg
         { "roland", "Ser Roland", "npcs/oga_knight", 1832.0f, 2088.0f, 2144.0f, 25.0f, "roland_main", "questgiver" },
         // Elf blacksmith (Dec 29): appended LAST so existing fallback
         // indices do not shift. Required here, not optional: quests
-        // 15-17 resolve giver "blacksmith" against this table when the
+        // 15-18 resolve giver "blacksmith" against this table when the
         // NPC file is missing/invalid, and an unknown giver disables
         // ALL quest content (same reason as the board row). Name
         // "Faelar" is a PROPOSAL for Ed. No hammer in fallback (the

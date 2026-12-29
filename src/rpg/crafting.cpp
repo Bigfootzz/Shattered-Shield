@@ -8,6 +8,9 @@
 //   ss_recipe_ing <itemid> <count> // exactly 2 per recipe, materials only
 //   ss_recipe_out <itemid> <count> // exactly 1 per recipe, consumable only
 //   ss_recipe_out_tier <tier> <itemid> <count> // optional tier variants (1..4)
+//   ss_recipe_station "forge"      // optional: station-only recipe
+//                                  // (smelting); material output allowed
+//                                  // ONLY with a station (Dec 29)
 //
 // Tier math lives here (pure, seedable): craft_tier() draws from the
 // range between the lowest and highest ingredient tiers with triangular
@@ -82,6 +85,7 @@ namespace rpg
     {
         bool active = false;
         bool enhance = false; // Phase 3: ss_recipe_enh flag (gear + material)
+        std::string station;  // ss_recipe_station value, "" = anywhere
         std::string label;
         std::vector<std::pair<std::string, int> > ings;
         std::string out;
@@ -141,6 +145,16 @@ namespace rpg
             currecipe.enhance = true;
             return true;
         }
+        if(c == "ss_recipe_station")
+        {
+            if(argc != 1) { err = "ss_recipe_station: expected 1 argument (station id)"; return false; }
+            if(!currecipe.station.empty()) { err = "ss_recipe_station: recipe already has a station"; return false; }
+            // Closed vocabulary: a typo must fail the load loudly, not
+            // silently make the recipe uncraftable (or craftable anywhere).
+            if(std::string(argv[0]) != "forge") { err = std::string("ss_recipe_station: unknown station '") + argv[0] + "' (known: forge)"; return false; }
+            currecipe.station = argv[0];
+            return true;
+        }
         if(c == "ss_recipe_ing")
         {
             if(argc != 2) { err = "ss_recipe_ing: expected 2 arguments (item id, count)"; return false; }
@@ -192,6 +206,8 @@ namespace rpg
             // Exactly two ingredients and one output for every recipe kind.
             if(r.ings.size() != 2) { err = "recipe '" + r.label + "' must have exactly 2 ingredients"; return false; }
             if(!r.hasout) { err = "recipe '" + r.label + "' has no output"; return false; }
+            if(r.enhance && !r.station.empty())
+            { err = "recipe '" + r.label + "' is both enhancement and station (not supported)"; return false; }
             if(r.enhance)
             {
                 // Phase 3 enhancement: declared order is gear, material.
@@ -240,12 +256,16 @@ namespace rpg
             }
             int oid = finditem(r.out.c_str());
             if(oid < 0) { err = "recipe '" + r.label + "' names unknown output '" + r.out + "'"; return false; }
-            if(item(oid).type != ITEM_CONSUMABLE) { err = "recipe '" + r.label + "' output '" + r.out + "' is not a consumable (Phase 1)"; return false; }
+            // Station recipes (smelting) are the only material-output
+            // recipes; everywhere else Phase 1 consumable-only stands.
+            int wanttype = r.station.empty() ? ITEM_CONSUMABLE : ITEM_MATERIAL;
+            const char *wantname = r.station.empty() ? "a consumable (Phase 1)" : "a material (station recipe)";
+            if(item(oid).type != wanttype) { err = "recipe '" + r.label + "' output '" + r.out + "' is not " + wantname; return false; }
             for(int t = 1; t <= 4; t++) if(r.hastier[t])
             {
                 int vid = finditem(r.outtier[t].c_str());
                 if(vid < 0) { err = "recipe '" + r.label + "' names unknown tier output '" + r.outtier[t] + "'"; return false; }
-                if(item(vid).type != ITEM_CONSUMABLE) { err = "recipe '" + r.label + "' tier output '" + r.outtier[t] + "' is not a consumable (Phase 1)"; return false; }
+                if(item(vid).type != wanttype) { err = "recipe '" + r.label + "' tier output '" + r.outtier[t] + "' is not " + wantname; return false; }
             }
             }
             char key[MAXSTRLEN];
@@ -290,6 +310,7 @@ namespace rpg
             r.outcount = b.outcount;
             for(int t = 0; t < 5; t++) r.outtier[t] = b.hastier[t] ? craftpoolstr(b.outtier[t]) : NULL;
             r.enhance = b.enhance;
+            r.station = b.station.empty() ? NULL : craftpoolstr(b.station);
             craftrecipes.push_back(r);
         }
         builtrecipes.clear();

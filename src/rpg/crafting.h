@@ -10,6 +10,13 @@
 // phases and are rejected by validation here, so they cannot sneak in
 // through content alone.
 //
+// Station recipes (mining/smelting, Dec 29): ss_recipe_station "forge"
+// marks a recipe that only resolves at that station (the server checks
+// the crafter stands at the smithy forge). Station recipes are the one
+// place material -> material is allowed (2 ore -> 1 bar, same-item fold
+// through the two-slot window); a material output WITHOUT a station is
+// still rejected, and enhancement recipes cannot name a station.
+//
 // Recipe identity is the canonical ingredient key (sorted, counts folded),
 // not the ss_recipe label: slot order never matters, and the same pair in
 // either order is the same recipe. Discovery is keyed the same way.
@@ -42,6 +49,9 @@ namespace rpg
         const char *outtier[5]; // per-tier output variants, NULL when undefined
         bool enhance;           // Phase 3: gear + material -> enhanced gear
                                 // (output tier = material tier, tier-gated)
+        const char *station;    // NULL = craft anywhere; "forge" = smithy
+                                // forge only (smelting, Dec 29). The server
+                                // enforces proximity; content only names it.
     };
     int craftrecipecount();
     const craftrecipe *craftrecipebykey(const char *key);
