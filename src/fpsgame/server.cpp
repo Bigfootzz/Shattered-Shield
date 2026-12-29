@@ -94,6 +94,9 @@ namespace server
     VAR(bg_bot_teamsize, 1, 10, 10);      // players per team a full game targets (10v10 standard, Ed Nov 6)
     static bool bg_match_active = false; // a match is running
     static std::map<std::string, int> bg_pending; // pending Embers per character name; declared here because changemap() clears it (defined here, used below)
+    static std::map<std::string, int> bg_match_embers; // scoreboard: real Embers earned this match (pending kills + win), survives banking
+    static int bg_stats_lastsync = 0;
+    static void bg_stats_sync(bool force = false); // protocol 288 scoreboard lines, defined with bg_result_add
     // Step E (Dec 8): match results for the master. On an instance the
     // Embers are NOT banked locally: the instance's rpg.db is a stale
     // copy of the world's, and the instance must never write RPG world
@@ -249,6 +252,8 @@ namespace server
         int lastshot;
         projectilestate<32> rockets, grenades;//, flames;
         int frags, flags, deaths, teamkills, shotdamage, damage;
+        int assists, objectives; // BG scoreboard (protocol 288)
+        int recentdamager[16]; int recentdamagems[16]; // assist window: enemy damagers this life
         int lasttimeplayed, timeplayed;
         float effectiveness;
         int lastburnpain, burnmillis;
@@ -278,6 +283,8 @@ namespace server
             timeplayed = 0;
             effectiveness = 0;
             frags = flags = deaths = teamkills = shotdamage = damage = 0;
+            assists = objectives = 0;
+            loopi(16) { recentdamager[i] = -1; recentdamagems[i] = 0; }
 
             lastdeath = 0;
 
@@ -298,6 +305,7 @@ namespace server
             lastshot = 0;
             onfire = false;
             fireattacker = NULL; // MMO hardening (Nov 27): never carry a stale attacker across a respawn
+            loopi(16) { recentdamager[i] = -1; recentdamagems[i] = 0; }
         }
 
         void reassign()
@@ -313,6 +321,7 @@ namespace server
         uint ip;
         string name;
         int maxhealth, frags, flags, deaths, teamkills, shotdamage, damage;
+        int assists, objectives;
         int timeplayed;
         float effectiveness;
         int infectedType;
@@ -326,6 +335,8 @@ namespace server
             teamkills = gs.teamkills;
             shotdamage = gs.shotdamage;
             damage = gs.damage;
+            assists = gs.assists;
+            objectives = gs.objectives;
             timeplayed = gs.timeplayed;
             effectiveness = gs.effectiveness;
             infectedType = gs.infectedType;
@@ -341,6 +352,8 @@ namespace server
             gs.teamkills = teamkills;
             gs.shotdamage = shotdamage;
             gs.damage = damage;
+            gs.assists = assists;
+            gs.objectives = objectives;
             gs.timeplayed = timeplayed;
             gs.effectiveness = effectiveness;
             gs.infectedType = infectedType;
@@ -695,6 +708,7 @@ namespace server
         bg_points_reset(0, smapname);
         bg_deletebots();
         bg_pending.clear();
+        bg_match_embers.clear();
         bg_winner = 0;
         bg_pending_winner = 0;
         bg_hold_ms[0] = bg_hold_ms[1] = 0;
@@ -3577,6 +3591,7 @@ namespace server
             // there, and disconnected players' entries are forfeited
             // either way (banking applies only to connected players).
             bg_pending.clear();
+            bg_match_embers.clear();
             // Step E: a map change away from a battleground drops any
             // unreported match result (same forfeiture as pending
             // Embers above). The normal path reports first (Lua polls
@@ -3871,6 +3886,29 @@ namespace server
     // pending master result (instance) instead of banking locally.
     // Accumulates across kill earnings (bg_pending_bank) and the win
     // bonus (bg_grantwin); the team/won flags come from the latest call.
+    // BG scoreboard (protocol 288): broadcast every player's real
+    // match line. Objectives: CTF flag captures (state.flags) or
+    // KOTH/TFF point captures credited at completion. Embers are
+    // this match's earned total, never the banked balance.
+    static void bg_stats_sync(bool force)
+    {
+        if(!(m_ctf || m_koth || m_tff)) return;
+        if(!force && totalmillis - bg_stats_lastsync < 1000) return;
+        bg_stats_lastsync = totalmillis;
+        loopv(clients)
+        {
+            clientinfo *ci = clients[i];
+            if(!ci || !ci->name[0] || ci->state.state == CS_SPECTATOR) continue;
+            if(ci->state.ai.type != ai::AI_TYPE_NONE && ci->state.ai.type != ai::AI_TYPE_BOT) continue;
+            int objectives = m_ctf ? ci->state.flags : ci->state.objectives;
+            int embers = 0;
+            std::map<std::string, int>::iterator it = bg_match_embers.find(ci->name);
+            if(it != bg_match_embers.end()) embers = it->second;
+            sendf(-1, 1, "ri7", N_BG_STATS, ci->clientnum, ci->state.frags, ci->state.deaths,
+                  ci->state.assists, ci->state.damage, objectives, embers);
+        }
+    }
+
     static void bg_result_add(const char *name, int team, int embers, bool won)
     {
         loopv(bg_match_results)
@@ -3940,6 +3978,7 @@ namespace server
             if(!ci || ci->state.ai.type != ai::AI_TYPE_NONE) continue; // bots bank nothing
             if(ctfteamflag(ci->team) != winnerteam) continue; // winning team only
             if(!ci->name[0]) continue;
+            bg_match_embers[ci->name] += 100;
             if(bg_isinstance())
             {
                 // Step E: do NOT bank into this instance's rpg.db (a
@@ -4043,6 +4082,7 @@ namespace server
                 }
                 if(rpg::connected()) bg_pending_bank();
                 if(rpg::connected()) bg_grantwin(winner);
+                bg_stats_sync(true); // final real lines incl. win Embers for the scoreboard
                 if(bg_isinstance())
                 {
                     // Step E: the match result is ready for the master.
@@ -4484,6 +4524,24 @@ namespace server
         if(envdamage) ts.health = min(ts.health - damage, ts.maxhealth);
         else ts.dodamage(damage);
         if (damage>0 && target!=actor && !isteam(target->team, actor->team)) actor->state.damage += damage;
+        // BG assists: remember enemy damagers this life (10s window);
+        // on death everyone except the killer earns an assist.
+        if(damage>0 && actor && target!=actor && (m_ctf || m_koth || m_tff) &&
+           !isteam(target->team, actor->team) &&
+           (actor->state.ai.type == ai::AI_TYPE_NONE || actor->state.ai.type == ai::AI_TYPE_BOT) &&
+           (target->state.ai.type == ai::AI_TYPE_NONE || target->state.ai.type == ai::AI_TYPE_BOT))
+        {
+            int slot = -1, oldest = 0;
+            loopi(16)
+            {
+                if(target->state.recentdamager[i] == actor->clientnum) { slot = i; break; }
+                if(target->state.recentdamager[i] < 0) { slot = i; break; }
+                if(target->state.recentdamagems[i] < target->state.recentdamagems[oldest]) oldest = i;
+            }
+            if(slot < 0) slot = oldest;
+            target->state.recentdamager[slot] = actor->clientnum;
+            target->state.recentdamagems[slot] = totalmillis;
+        }
         // Diagnostic (v0.1.65): bracket the N_DAMAGE broadcast — prime suspect for the .64b crash (stale bot slot in the all-clients send).
         conoutf("rpg: dodamage: pre-ndamage, target '%s' (cn %d), actor cn %d", target->name, target->clientnum, actor->clientnum);
         fflush(stdout);
@@ -4686,6 +4744,7 @@ namespace server
                 // sync here, so the shop shows banked Embers only and
                 // pending never inflates the spendable balance.
                 bg_pending[actor->name] += 10;
+                bg_match_embers[actor->name] += 10;
                 rpg_qmsg(actor, "+10 Embers (pending — banked at scoreboard).");
                 conoutf("rpg: battleground kill: +10 Embers pending to '%s' (victim '%s')", actor->name, target->name);
             }
@@ -4751,6 +4810,17 @@ namespace server
                         }
                     }
                     rpg_syncquest(actor);
+                }
+            }
+            if((m_ctf || m_koth || m_tff) && actor && actor != target && !isteam(actor->team, target->team))
+            {
+                loopi(16)
+                {
+                    int cn = target->state.recentdamager[i];
+                    if(cn < 0 || cn == actor->clientnum) continue;
+                    if(totalmillis - target->state.recentdamagems[i] > 10000) continue;
+                    clientinfo *helper = getinfo(cn);
+                    if(helper && !isteam(helper->team, target->team)) helper->state.assists++;
                 }
             }
             target->state.deaths++;
@@ -5406,6 +5476,15 @@ namespace server
         bg_match_score2 = 0;
         bg_match_ended_at = 0;
         bg_match_results_ready = false;
+        bg_pending.clear();
+        bg_match_embers.clear();
+        loopv(clients) if(clients[i])
+        {
+            gamestate &gs = clients[i]->state;
+            gs.frags = gs.flags = gs.deaths = gs.teamkills = gs.shotdamage = gs.damage = 0;
+            gs.assists = gs.objectives = 0;
+            loopj(16) { gs.recentdamager[j] = -1; gs.recentdamagems[j] = 0; }
+        }
         if(!bg_botfilled) { bg_botfilled = true; bg_fillbots(); }
         bg_assignbotteams();
         bg_trimexcessbots();
@@ -5703,6 +5782,7 @@ namespace server
             const bg_pointdef &def = defs[i];
             bg_pointstate &pt = bg_points[i];
             int present[3] = { 0, 0, 0 };
+            clientinfo *presenters[64]; int npresenters = 0;
             loopvj(clients)
             {
                 clientinfo *ci = clients[j];
@@ -5713,6 +5793,7 @@ namespace server
                 if(delta.x*delta.x + delta.y*delta.y > def.radius*def.radius) continue;
                 if(delta.z < -48 || delta.z > 48) continue;
                 present[team]++;
+                if(npresenters < 64) presenters[npresenters++] = ci;
             }
             if(present[1] > 0 && present[2] == 0)
             {
@@ -5725,6 +5806,7 @@ namespace server
                         if(pt.owner == 0)
                         {
                             pt.owner = 1; pt.capteam = 0; pt.capms = 0; pt.earnms = 0;
+                            for(int q = 0; q < npresenters; q++) if(ctfteamflag(presenters[q]->team) == 1) presenters[q]->state.objectives++;
                             sendservmsgf("Wolf captures the %s!", def.name);
                             conoutf("bg: Wolf captures %s (mode %d)", def.name, gamemode);
                         }
@@ -5756,6 +5838,7 @@ namespace server
                         if(pt.owner == 0)
                         {
                             pt.owner = 2; pt.capteam = 0; pt.capms = 0; pt.earnms = 0;
+                            for(int q = 0; q < npresenters; q++) if(ctfteamflag(presenters[q]->team) == 2) presenters[q]->state.objectives++;
                             sendservmsgf("Raven captures the %s!", def.name);
                             conoutf("bg: Raven captures %s (mode %d)", def.name, gamemode);
                         }
@@ -6298,6 +6381,7 @@ namespace server
         // as the kill reward and bot casting (game time only — not the
         // 10s start countdown, not the 30s scoreboard window).
         if(bg_match_active && !bg_start_active && !bg_match_starting && interm <= 0 && (m_koth || m_tff)) bg_points_tick();
+        if(bg_match_active && (m_ctf || m_koth || m_tff)) bg_stats_sync();
     }
 
     // --- dialogue sessions ---

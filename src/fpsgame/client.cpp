@@ -6086,6 +6086,20 @@ namespace game
                 }
                 break;
             }
+            case N_BG_STATS:
+            {
+                // BG scoreboard (protocol 288): authoritative match line.
+                int cn = getint(p);
+                int frags = getint(p), deaths = getint(p), assists = getint(p);
+                int damage = getint(p), objectives = getint(p), embers = getint(p);
+                fpsent *d = getclient(cn);
+                if(d)
+                {
+                    d->frags = frags; d->deaths = deaths; d->assists = assists;
+                    d->totaldamage = damage; d->objectives = objectives; d->bgembers = embers;
+                }
+                break;
+            }
             case N_RPG_FLOATDMG:
             {
                 int dmg = getint(p);

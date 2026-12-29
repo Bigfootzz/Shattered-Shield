@@ -6300,16 +6300,43 @@ namespace game
         executestr("bgleave");
         return true;
     }
+    static void bgdrawtex(const char *path, float x, float y, float w, float h, float r = 1, float g = 1, float b = 1, float a = 1)
+    {
+        glBindTexture(GL_TEXTURE_2D, rpg_loadtex(path)->id);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glColor4f(r, g, b, a);
+        drawquad(x, y, w, h, 0, 0, 1, 1, false, false);
+        glColor4f(1, 1, 1, 1);
+    }
+    static void bgformatnum(char *out, int n)
+    {
+        char tmp[32]; formatstring(tmp)("%d", n);
+        int len = strlen(tmp), o = 0;
+        loopi(len)
+        {
+            if(i && tmp[i-1] != '-' && (len-i)%3 == 0) out[o++] = ',';
+            out[o++] = tmp[i];
+        }
+        out[o] = '\0';
+    }
+    static const char *bgclassicon(const char *cls)
+    {
+        if(!strcmp(cls, "Warrior")) return "packages/ui/rpg/hud/scoreboard_icon_kills.png";
+        if(!strcmp(cls, "Ranger")) return "packages/ui/rpg/hud/scoreboard_class_ranger.png";
+        if(!strcmp(cls, "Magi")) return "packages/ui/rpg/hud/scoreboard_class_magi.png";
+        if(!strcmp(cls, "Defense")) return "packages/ui/rpg/hud/scoreboard_class_defense.png";
+        if(!strcmp(cls, "Stealth")) return "packages/ui/rpg/hud/scoreboard_class_stealth.png";
+        if(!strcmp(cls, "Offense")) return "packages/ui/rpg/hud/scoreboard_class_offense.png";
+        if(!strcmp(cls, "Medic")) return "packages/ui/rpg/hud/scoreboard_class_medic.png";
+        return "packages/ui/rpg/hud/scoreboard_crossed_swords.png";
+    }
+
     static void drawbgscoreboard2d(int w, int h)
     {
         float V = hudvirtualheight(h), X = w*V/h;
-        // Dimmed loadscreen art backdrop + dark veil for readability.
-        glBindTexture(GL_TEXTURE_2D, rpg_loadtex("packages/ui/rpg/menu/loadscreen.png")->id);
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-        glColor4f(0.30f, 0.30f, 0.34f, 1.0f);
-        drawquad(0, 0, X, V, 0, 0, 1, 1, false, false);
-        glColor4f(1, 1, 1, 1);
-        rpg_solidquad(0, 0, X, V, 0.02f, 0.03f, 0.05f, 0.58f);
+        // Dimmed loadscreen art backdrop + veil (Ed Dec 28/29 reference).
+        bgdrawtex("packages/ui/rpg/menu/loadscreen.png", 0, 0, X, V, 0.42f, 0.42f, 0.46f, 1.0f);
+        rpg_solidquad(0, 0, X, V, 0.02f, 0.03f, 0.05f, 0.50f);
 
         int numgroups = groupplayers();
         int wolfscore = cmode ? cmode->getteamscore(TEAM_0) : 0;
@@ -6317,10 +6344,11 @@ namespace game
         bool wolf = isteam(player1->team, TEAM_0);
         const char *mode = m_ctf ? "CAPTURE THE FLAG" : m_koth ? "KING OF THE HILL" : "TEAM FREE-FOR-ALL";
         int secs = intermission ? 0 : max(maplimit - lastmillis, 0) / 1000;
+        int bestdamage = 0, bestobjectives = 0;
+        loopv(players) { bestdamage = max(bestdamage, players[i]->totaldamage); bestobjectives = max(bestobjectives, players[i]->objectives); }
 
-        // Header: result (intermission) or mode (Tab), large, top left
-        // with a simple crossed-diamond emblem (no copied art).
-        const char *result = !intermission ? mode :
+        // Header: crossed-swords emblem left of huge result, clock beside it.
+        const char *result = !intermission ? "SCOREBOARD" :
             wolfscore == ravenscore ? "DRAW" : ((wolfscore > ravenscore) == wolf ? "VICTORY" : "DEFEAT");
         int hr = 243, hg = 246, hb = 250;
         if(intermission && wolfscore != ravenscore)
@@ -6328,89 +6356,128 @@ namespace game
             if((wolfscore > ravenscore) == wolf) { hr = 122; hg = 178; hb = 255; }
             else { hr = 255; hg = 138; hb = 147; }
         }
-        float hx = 0.10f*X, hy = 0.045f*V;
-        // emblem: crossed swords from the existing sword icon
-        // (mirrored pair), like the reference header crest.
-        glBindTexture(GL_TEXTURE_2D, rpg_loadtex("packages/ui/rpg/hud/scoreboard_crossed_swords.png")->id);
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-        glColor4f(1, 1, 1, 1);
-        drawquad(hx-0.016f*X, hy-0.012f*V, 0.078f*X, 0.078f*X, 0, 0, 1, 1, false, false);
-        pushfont(); setfont("oswald_bold"); settextscale(2.3f);
-        draw_textx(result, hx+0.045f*X, hy+0.105f*V, hr, hg, hb, 255, TEXT_UPWARD|TEXT_SHADOW);
-        settextscale(1.f); popfont();
-        rpg_solidquad(hx+0.045f*X, hy+0.115f*V, 0.34f*X, 3, 0.85f, 0.45f, 0.12f, 0.8f);
+        float hx = 0.055f*X, hy = 0.020f*V;
+        bgdrawtex("packages/ui/rpg/hud/scoreboard_crossed_swords.png", hx, hy, 0.105f*X, 0.105f*X);
+        pushfont(); setfont("oswald_bold"); settextscale(intermission ? 3.1f : 1.65f);
+        draw_textx(result, hx+0.115f*X, hy+0.135f*V, hr, hg, hb, 255, TEXT_UPWARD|TEXT_SHADOW);
+        settextscale(1.0f);
+        draw_textx("%d:%02d", 0.665f*X, 0.132f*V, 243, 246, 250, 255, TEXT_RIGHT_UP|TEXT_SHADOW, -1, -1, secs/60, secs%60);
+        popfont();
+        bgdrawtex("packages/ui/rpg/hud/scoreboard_icon_clock.png", 0.672f*X, 0.082f*V, 0.034f*X, 0.034f*X);
+        rpg_solidquad(hx+0.115f*X, 0.152f*V, 0.42f*X, 3, 0.85f, 0.45f, 0.12f, 0.85f);
 
-        // Map / mode / time, top right (reference placement).
-        pushfont(); setfont("oswald_bold"); settextscale(0.95f);
-        draw_textx(bgmapdisplayname(), X-0.06f*X, 0.075f*V, 243, 246, 250, 255, TEXT_RIGHT_UP|TEXT_SHADOW);
-        settextscale(0.7f);
-        if(intermission) draw_textx(mode, X-0.06f*X, 0.125f*V, 164, 176, 194, 255, TEXT_RIGHT_UP|TEXT_SHADOW);
-        settextscale(0.85f);
-        draw_textx("%d:%02d", X-0.06f*X, 0.185f*V, 243, 246, 250, 255, TEXT_RIGHT_UP|TEXT_SHADOW, -1, -1, secs/60, secs%60);
+        // Map / mode stacked top-right with divider lines.
+        float rx = X-0.045f*X;
+        rpg_solidquad(rx-0.19f*X, 0.035f*V, 0.19f*X, 2, 0.85f, 0.65f, 0.35f, 0.8f);
+        pushfont(); setfont("oswald_bold"); settextscale(1.05f);
+        draw_textx(bgmapdisplayname(), rx, 0.095f*V, 243, 246, 250, 255, TEXT_RIGHT_UP|TEXT_SHADOW);
+        settextscale(0.78f);
+        draw_textx(mode, rx, 0.140f*V, 205, 214, 228, 255, TEXT_RIGHT_UP|TEXT_SHADOW);
         settextscale(1.f); popfont();
+        rpg_solidquad(rx-0.19f*X, 0.152f*V, 0.19f*X, 2, 0.85f, 0.65f, 0.35f, 0.8f);
 
-        // Stacked team tables, left of center like the reference.
-        float tx = 0.115f*X, tw = 0.60f*X, ty = 0.215f*V;
+        // Stacked Wolf/Raven tables. Columns (Ed, minus healing):
+        // kills, deaths, assists, damage, objectives.
+        static const float colx[5] = { 0.585f, 0.665f, 0.745f, 0.885f, 0.970f }; // right edges, fraction of table width
+        static const char *colicon[5] = {
+            "packages/ui/rpg/hud/scoreboard_icon_kills.png",
+            "packages/ui/rpg/hud/scoreboard_icon_deaths.png",
+            "packages/ui/rpg/hud/scoreboard_icon_assists.png",
+            "packages/ui/rpg/hud/scoreboard_crossed_swords.png",
+            "packages/ui/rpg/hud/scoreboard_icon_objectives.png"
+        };
+        float tx = 0.115f*X, tw = 0.705f*X, ty = 0.190f*V;
         int totalrows = 0;
         loopk(numgroups) if(groups[k]->team) totalrows += groups[k]->players.length();
-        float avail = 0.70f*V;
-        float rowh = totalrows > 0 ? min(0.040f*V, (avail - 2*0.052f*V - 0.03f*V)/totalrows) : 0.040f*V;
-        if(rowh < 0.018f*V) rowh = 0.018f*V;
-        float textscale = rowh/(0.040f*V)*0.62f;
-        loopk(numgroups)
+        float avail = 0.665f*V;
+        float rowh = totalrows > 0 ? min(0.042f*V, (avail - 2*0.055f*V - 0.025f*V)/totalrows) : 0.042f*V;
+        if(rowh < 0.019f*V) rowh = 0.019f*V;
+        float textscale = rowh/(0.042f*V)*0.66f;
+        // Wolf above Raven regardless of score order.
+        for(int order = 0; order < 2; order++)
         {
-            scoregroup &sg = *groups[k];
-            if(!sg.team) continue;
-            bool iswolf = isteam(sg.team, TEAM_0);
-            float fr = iswolf ? 0.09f : 0.41f, fg = iswolf ? 0.23f : 0.10f, fb = iswolf ? 0.44f : 0.13f;
+            scoregroup *sgp = NULL;
+            loopk(numgroups) if(groups[k]->team && isteam(groups[k]->team, order ? TEAM_1 : TEAM_0)) { sgp = groups[k]; break; }
+            if(!sgp) continue;
+            scoregroup &sg = *sgp;
+            bool iswolf = !order;
+            float fr = iswolf ? 0.055f : 0.34f, fg = iswolf ? 0.16f : 0.055f, fb = iswolf ? 0.36f : 0.09f;
             float ar = iswolf ? 0.17f : 0.88f, ag = iswolf ? 0.50f : 0.24f, ab = iswolf ? 1.0f : 0.29f;
-            float headh = 0.052f*V;
-            // ribbon + medallion at the table's left edge
-            rpg_solidquad(tx-0.032f*X, ty+headh*0.7f, 0.020f*X, headh + sg.players.length()*rowh*0.55f, ar*0.75f, ag*0.75f, ab*0.75f, 0.9f);
+            float headh = 0.055f*V;
             float tabletop = ty;
-            // team header bar: name, team score, column labels
-            rpg_solidquad(tx, ty, tw, headh, fr, fg, fb, 0.94f);
+            float tableh = headh + sg.players.length()*rowh;
+            // Tapered ribbon hanging below the medallion.
+            float ribx = tx-0.034f*X, ribw = 0.024f*X, riby = ty+headh*0.55f, ribh = tableh*0.72f;
+            rpg_solidquad(ribx, riby, ribw, ribh*0.78f, ar*0.72f, ag*0.72f, ab*0.72f, 0.95f);
+            rpg_solidquad(ribx+ribw*0.12f, riby+ribh*0.78f, ribw*0.76f, ribh*0.12f, ar*0.62f, ag*0.62f, ab*0.62f, 0.95f);
+            rpg_solidquad(ribx+ribw*0.30f, riby+ribh*0.90f, ribw*0.40f, ribh*0.10f, ar*0.52f, ag*0.52f, ab*0.52f, 0.95f);
+            rpg_solidquad(ribx+ribw*0.42f, riby, 2, ribh*0.78f, 0, 0, 0, 0.22f);
+            // Header bar: team, score, icon columns.
+            rpg_solidquad(tx, ty, tw, headh, fr*0.72f, fg*0.72f, fb*0.72f, 0.96f);
             rpg_solidquad(tx, ty, tw, 3, ar, ag, ab, 1.0f);
-            pushfont(); setfont("oswald_bold"); settextscale(0.78f);
-            draw_textx(iswolf ? "Wolf" : "Raven", tx+0.018f*X, ty+headh-0.010f*V, 243, 246, 250, 255, TEXT_UPWARD);
-            if(m_koth) draw_textx("%d:%02d", tx+0.20f*X, ty+headh-0.010f*V, 243, 246, 250, 255, TEXT_UPWARD, -1, -1, (iswolf?wolfscore:ravenscore)/60, (iswolf?wolfscore:ravenscore)%60);
-            else draw_textx("%d", tx+0.20f*X, ty+headh-0.010f*V, 243, 246, 250, 255, TEXT_UPWARD, -1, -1, iswolf ? wolfscore : ravenscore);
-            settextscale(0.55f);
-            draw_textx("K", tx+tw*(m_ctf ? 0.80f : 0.90f), ty+headh-0.012f*V, 200, 208, 220, 255, TEXT_CENTER_UP);
-            if(m_ctf) draw_textx("CAPTURES", tx+tw*0.93f, ty+headh-0.012f*V, 200, 208, 220, 255, TEXT_CENTER_UP);
+            pushfont(); setfont("oswald_bold"); settextscale(0.92f);
+            draw_textx(iswolf ? "Wolf" : "Raven", tx+0.018f*X, ty+headh-0.011f*V, 243, 246, 250, 255, TEXT_UPWARD);
+            if(m_koth) draw_textx("%d:%02d", tx+0.205f*X, ty+headh-0.011f*V, 243, 246, 250, 255, TEXT_UPWARD, -1, -1, (iswolf?wolfscore:ravenscore)/60, (iswolf?wolfscore:ravenscore)%60);
+            else draw_textx("%d", tx+0.205f*X, ty+headh-0.011f*V, 243, 246, 250, 255, TEXT_UPWARD, -1, -1, iswolf ? wolfscore : ravenscore);
             settextscale(1.f); popfont();
+            loopi(5)
+            {
+                float icons = headh*0.72f;
+                bgdrawtex(colicon[i], tx+tw*colx[i]-icons*0.72f, ty+(headh-icons)/2, icons, icons);
+            }
             ty += headh;
             loopv(sg.players)
             {
                 fpsent *o = sg.players[i];
                 bool own = o == player1;
-                if(own) rpg_solidquad(tx, ty, tw, rowh, 0.72f, 0.48f, 0.16f, 0.92f);
-                else rpg_solidquad(tx, ty, tw, rowh, fr, fg, fb, (i%2) ? 0.94f : 0.98f);
-                pushfont(); setfont("oswald"); settextscale(textscale*0.82f);
-                draw_textx(scoreboardclassname(o), tx+0.018f*X, ty+rowh-0.006f*V, own?255:205, own?240:214, own?220:228, 255, TEXT_UPWARD);
+                float shade = (i%2) ? 1.28f : 0.82f;
+                if(own) rpg_solidquad(tx, ty, tw, rowh, 0.78f, 0.52f, 0.17f, 0.94f);
+                else rpg_solidquad(tx, ty, tw, rowh, min(fr*shade,1.0f), min(fg*shade,1.0f), min(fb*shade,1.0f), (i%2) ? 0.88f : 0.94f);
+                loopj(5) rpg_solidquad(tx+tw*(colx[j]-0.055f), ty, 1, rowh, 0, 0, 0, 0.18f);
+                const char *cls = scoreboardclassname(o);
+                float icons = rowh*0.74f;
+                {
+                    // Cache the texture object: textureload() per row
+                    // stretched every icon after the first (Dec 29 proof).
+                    static Texture *classicons[8] = {0};
+                    const char *iconpath = bgclassicon(cls);
+                    int iconidx = !strcmp(cls, "Warrior") ? 0 : !strcmp(cls, "Ranger") ? 1 : !strcmp(cls, "Magi") ? 2 : !strcmp(cls, "Defense") ? 3 : !strcmp(cls, "Stealth") ? 4 : !strcmp(cls, "Offense") ? 5 : !strcmp(cls, "Medic") ? 6 : 7;
+                    if(!classicons[iconidx]) classicons[iconidx] = rpg_loadtex(iconpath);
+                    glBindTexture(GL_TEXTURE_2D, classicons[iconidx]->id);
+                    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                    glColor4f(1, 1, 1, 1);
+                    drawquad(tx+0.014f*X, ty+(rowh-icons)/2, icons, icons, 0, 0, 1, 1, false, false);
+                }
+                pushfont(); setfont("oswald"); settextscale(textscale*0.78f);
+                draw_textx(cls, tx+0.048f*X, ty+rowh-0.007f*V, own?255:198, own?240:208, own?220:222, 255, TEXT_UPWARD);
                 settextscale(textscale);
-                int nr = own ? 255 : (o->state==CS_DEAD ? 130 : 243);
-                draw_textx(o->name, tx+0.115f*X, ty+rowh-0.006f*V, nr, nr, nr, 255, TEXT_UPWARD);
+                int nr = own ? 255 : (o->state==CS_DEAD ? 145 : 243);
+                draw_textx(o->name, tx+0.132f*X, ty+rowh-0.007f*V, nr, nr, nr, 255, TEXT_UPWARD);
                 setfont("oswald_bold");
-                draw_textx("%d", tx+tw*(m_ctf ? 0.80f : 0.90f), ty+rowh-0.006f*V, 243, 246, 250, 255, TEXT_CENTER_UP, -1, -1, o->frags);
-                if(m_ctf) draw_textx("%d", tx+tw*0.93f, ty+rowh-0.006f*V, 243, 246, 250, 255, TEXT_CENTER_UP, -1, -1, o->flags);
+                int vals[5] = { o->frags, o->deaths, o->assists, o->totaldamage, o->objectives };
+                loopj(5)
+                {
+                    char num[32]; bgformatnum(num, vals[j]);
+                    bool lead = (j == 3 && vals[j] > 0 && vals[j] == bestdamage) || (j == 4 && vals[j] > 0 && vals[j] == bestobjectives);
+                    draw_textx(num, tx+tw*colx[j], ty+rowh-0.007f*V, lead?255:243, lead?196:246, lead?64:250, 255, TEXT_RIGHT_UP);
+                }
                 settextscale(1.f); popfont();
                 ty += rowh;
             }
-            // medallion overlapping the table corner (reference):
-            // steel ring, faction disc, team initial.
-            glBindTexture(GL_TEXTURE_2D, rpg_loadtex("packages/ui/rpg/hud/scoreboard_medallion.png")->id);
-            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-            glColor4f(0.62f, 0.66f, 0.72f, 1.0f);
-            drawquad(tx-0.052f*X, tabletop-0.020f*V, 0.064f*X, 0.064f*X, 0, 0, 1, 1, false, false);
-            glColor4f(ar, ag, ab, 1.0f);
-            drawquad(tx-0.048f*X, tabletop-0.020f*V+0.004f*X, 0.056f*X, 0.056f*X, 0, 0, 1, 1, false, false);
-            glColor4f(1, 1, 1, 1);
-            pushfont(); setfont("oswald_bold"); settextscale(0.85f);
-            draw_textx(iswolf ? "W" : "R", tx-0.020f*X, tabletop+0.048f*V, 255, 255, 255, 255, TEXT_CENTER_UP|TEXT_SHADOW);
-            settextscale(1.f); popfont();
-            ty += 0.03f*V;
+            // Circular logo medallion overlapping the left side.
+            float med = 0.068f*X;
+            bgdrawtex("packages/ui/rpg/hud/scoreboard_medallion.png", tx-med*0.78f, tabletop-headh*0.22f, med, med, 0.72f, 0.76f, 0.82f, 1.0f);
+            bgdrawtex("packages/ui/rpg/hud/scoreboard_medallion.png", tx-med*0.72f, tabletop-headh*0.22f+med*0.06f, med*0.88f, med*0.88f, ar, ag, ab, 1.0f);
+            bgdrawtex(iswolf ? "packages/ui/rpg/hud/scoreboard_wolf.png" : "packages/ui/rpg/hud/scoreboard_raven.png",
+                      tx-med*0.62f, tabletop-headh*0.22f+med*0.14f, med*0.68f, med*0.68f);
+            ty += 0.025f*V;
         }
+
+        // One earned-Ember line, real synced match total only.
+        bgdrawtex("packages/ui/rpg/hud/scoreboard_icon_ember.png", tx, ty+0.002f*V, 0.030f*X, 0.030f*X);
+        pushfont(); setfont("oswald_bold"); settextscale(0.82f);
+        draw_textx("+%d Embers earned", tx+0.038f*X, ty+0.045f*V, 255, 196, 96, 255, TEXT_UPWARD|TEXT_SHADOW, -1, -1, player1->bgembers);
+        settextscale(1.f); popfont();
 
         if(intermission)
         {
@@ -6418,10 +6485,10 @@ namespace game
             float mx = 0, my = 0; rpg::cursorget(mx, my);
             float vx = mx*V/h, vy = my*V/h;
             bool hover = vx >= bx && vx <= bx+bw && vy >= by && vy <= by+bh;
-            rpg_solidquad(bx, by, bw, bh, hover?0.62f:0.45f, 0.10f, 0.12f, 0.96f);
-            rpg_solidquad(bx, by, bw, 3, 0.88f, 0.24f, 0.29f, 1.0f);
-            pushfont(); setfont("oswald_bold"); settextscale(0.85f);
-            draw_textx("Leave", bx+bw/2, by+bh-0.012f*V, 255, 255, 255, 255, TEXT_CENTER_UP);
+            rpg_solidquad(bx, by, bw, bh, hover?0.66f:0.50f, 0.09f, 0.11f, 0.97f);
+            rpg_solidquad(bx, by, bw, 3, 0.95f, 0.30f, 0.34f, 1.0f);
+            pushfont(); setfont("oswald_bold"); settextscale(0.95f);
+            draw_textx("Leave", bx+bw/2, by+bh-0.013f*V, 255, 255, 255, 255, TEXT_CENTER_UP);
             settextscale(1.f); popfont();
         }
     }

@@ -22,20 +22,14 @@ namespace game
 
     static inline bool playersort(fpsent *&a, fpsent *&b)
     {
-        if(a->state==CS_SPECTATOR)
-        {
-            if(a->state==CS_SPECTATOR) return strcmp(a->name, a->name);
-            else return 1;
-        }
-        else if(a->state==CS_SPECTATOR) return -1;
-        if(m_ctf)
-        {
-            if(a->flags > a->flags) return -1;
-            if(a->flags < a->flags) return 1;
-        }
-        if(a->frags > a->frags) return -1;
-        if(a->frags < a->frags) return 1;
-        return strcmp(a->name, a->name);
+        if((a->state==CS_SPECTATOR) != (b->state==CS_SPECTATOR)) return b->state==CS_SPECTATOR;
+        // BG scoreboard order (Ed Dec 29): kills, then damage.
+        // vector::sort takes a less-than predicate, not strcmp-style.
+        if(a->frags != b->frags) return a->frags > b->frags;
+        if(a->totaldamage != b->totaldamage) return a->totaldamage > b->totaldamage;
+        if(a->assists != b->assists) return a->assists > b->assists;
+        if(a->objectives != b->objectives) return a->objectives > b->objectives;
+        return strcmp(a->name, b->name) < 0;
     }
 
     void getbestplayers(vector<fpsent *> &best)
