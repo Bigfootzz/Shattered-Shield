@@ -4561,8 +4561,8 @@ namespace game
         float X = w*hudvirtualheight(h)/h;   // virtual width (hudV = virtual height)
         // strip right edge, same geometry as drawrpghud (sw=1500 centered)
         float stripr = (X + 1500.0f)/2;
-        float bw = min(774.4f, X - stripr - 48.0f);
-        if(bw < 387.2f) bw = 387.2f;
+        float bw = min(851.84f, X - stripr - 48.0f); // Dec 29 (Ed): chat panel 10% larger overall (774.4*1.10)
+        if(bw < 425.92f) bw = 425.92f; // 387.2*1.10
         if(bw > X - 48.0f) bw = max(X - 48.0f, 1.0f); // extreme narrow/custom-scale: box (and its tabs) stays on screen, tabs shrink to fit
         // WoW chat Phase 3 (Nov 25): dock anchor. Bottom-right is the v1
         // position; bottom-left mirrors it (the strip is centered, so the
@@ -4570,12 +4570,12 @@ namespace game
         float bx0, bx1;
         if(rpg_chatdock == 1) { bx0 = 24.0f; bx1 = bx0 + bw; }
         else { bx1 = X - 36.0f; bx0 = bx1 - bw; } // Fortress Scout: tab strip clipped at right edge; inset box
-        float tabh = 53.13f, lineh = 34.65f, pad = 13.86f;
+        float tabh = 58.443f, lineh = 38.115f, pad = 15.246f; // each *1.10 (Dec 29)
         int nlines = RPG_CHAT_VISIBLE;
         // framed in-panel input field (MMO layout): the panel grows by the
         // field's height while a chat input is open, history above it.
         bool inputopen = consoleinputisbox();
-        float fieldh = inputopen ? 64.68f : 0.0f;
+        float fieldh = inputopen ? 71.148f : 0.0f; // 64.68*1.10
         float bh = tabh + pad + nlines*lineh + pad + fieldh;
         float by1 = hudvirtualheight(h) - 24.0f, by0 = by1 - bh;
         float msgby1 = by1 - fieldh; // message area bottom (above the field)
@@ -4613,7 +4613,7 @@ namespace game
         {
             float save = gtextscale;
             float baseh = (curfont && curfont->scale > 0) ? float(curfont->scale) : 59.0f;
-            settextscale(30.03f/baseh);
+            settextscale(33.033f/baseh);
             loopi(RPG_CHAT_NTABS)
             {
                 if(rpg_chatunread[i] > 0 && i != rpg_chattab)
@@ -4624,7 +4624,7 @@ namespace game
             }
             settextscale(save);
         }
-        float tabfont = 30.03f * (tabtotal > bw ? (bw-16.0f)/tabtotal : 1.0f); // 16u guard so last tab unread suffix stays inside box
+        float tabfont = 33.033f * (tabtotal > bw ? (bw-16.0f)/tabtotal : 1.0f); // 16u guard so last tab unread suffix stays inside box
         float tx = bx0;
         loopi(RPG_CHAT_NTABS)
         {
@@ -4687,7 +4687,7 @@ namespace game
         // Typed text + caret render inside the field while typing.
         if(inputopen)
         {
-            float fx0 = bx0 + 8, fx1 = bx1 - 8, fy1 = by1 - 8, fy0 = fy1 - 44.0f;
+            float fx0 = bx0 + 8, fx1 = bx1 - 8, fy1 = by1 - 8, fy0 = fy1 - 48.4f;
             // field fill + steel frame (v0.1.8: solidquad fill, same as panel)
             rpg_solidquad(fx0, fy0, fx1-fx0, fy1-fy0, 0.0f, 0.0f, 0.0f, 0.85f);
             rpg_fillrect(fx0, fy0, fx1-fx0, 2, 0.45f, 0.47f, 0.52f, 0.9f);
@@ -4699,7 +4699,7 @@ namespace game
             defformatstring(is)("%s %s", liveprompt, consoleinputbuf());
             int cpos = consoleinputpos();
             int cursor = cpos >= 0 ? cpos + 1 + (int)strlen(liveprompt) : (int)strlen(is);
-            float pxh = 30.03f;
+            float pxh = 33.033f;
             float save = gtextscale;
             float baseh = (curfont && curfont->scale > 0) ? float(curfont->scale) : 59.0f;
             settextscale(pxh/baseh);
