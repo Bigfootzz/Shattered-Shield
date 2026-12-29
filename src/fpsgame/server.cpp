@@ -120,6 +120,12 @@ namespace server
     static void rpg_patroltick();  // NPC patrol (Dec 16): serverupdate() calls it
     static void rpg_env_loadmapwater(); // breath/fall (Dec 26): parse terrainwater from map cfg; loaditems() calls it
     static void rpg_env_tick();    // breath/drowning tick; serverupdate() calls it
+    // Gathering/mining (Dec 29, protocol 290): defined with the inventory
+    // ops below; changemap/cast/talk/disconnect hook these.
+    static void rpg_gather_mapchange(const char *mapname);
+    static void rpg_gather_stop(clientinfo *cq, int clientnum, const char *reason, bool notice);
+    static void rpg_gather_syncworld(clientinfo *cq);
+    static void rpg_gathertick();
     static void rpg_env_postrack(clientinfo *cp, const vec &pos, int physstate); // fall tracking; N_POS handler calls it
     static void rpg_aoetick(); // Magi AoE (Nov 29): tick live AoEs (delayed bursts + zones); defined before rpg_cast
     static void rpg_purgeaoes(); // Magi AoE (Nov 29): end + clear all AoEs (changemap / intermission); defined before rpg_cast
@@ -3717,6 +3723,10 @@ namespace server
         // after quests on every map change, same hook as loadnpcs/loadquests.
         // Falls back to the hardcoded table when the file is missing.
         if(s && s[0]) rpg::loadspawns(s);
+        // --- RPG: gathering nodes (Dec 29, mining) ---
+        // Load gather_<map>.cfg + pick the rotating active subset, same
+        // hook as loadnpcs/loadspawns. Also drops channels/sync tokens.
+        if(s && s[0]) rpg_gather_mapchange(s);
         // --- RPG: quest cache reload (quest-save load-drop fix) ---
         // ENTER WORLD connects before the first map change, so the
         // connect-time questcacheload ran with zero quest definitions and
@@ -3742,6 +3752,7 @@ namespace server
                     rpg::reloadquestcaches(ci->name);
                     rpg_syncquest(ci);
                     rpg_syncbuffs(ci); // bundle: fresh buff list on every map load (covers reconnect)
+                    rpg_gather_syncworld(ci); // mining: node states + skills on world entry
                 }
             }
         }
@@ -5201,6 +5212,13 @@ namespace server
                 if(have > amount) have = amount;
                 formatstring(out)("%dx %s (%d/%d)", amount, rpg::itemname(iid), have, amount);
             }
+        }
+        else if(qs->objtype == rpg::QOBJ_GATHER)
+        {
+            int have = 0, need = 0;
+            rpg::questprogress(name, qid, have, need);
+            int iid = rpg::finditem(qs->objarg);
+            formatstring(out)("%d/%d %s gathered", have, need, iid >= 0 ? rpg::item(iid).name : qs->objarg); // plain name: Lua journal cannot parse \fs color codes
         }
         else if(qs->objtype == rpg::QOBJ_TALK)
         {
@@ -6749,6 +6767,9 @@ namespace server
 
     void rpg_talk(clientinfo *cq, int npcidx)
     {
+        // Mining channel interrupt (Dec 29): F-talk breaks the channel.
+        if(cq && cq->state.ai.type == ai::AI_TYPE_NONE)
+            rpg_gather_stop(cq, cq->clientnum, "You stop mining.", true);
         // v0.1.27 (item 1): NO silent failure here anymore. v0.1.26 F-talk
         // failed for every NPC with no message at all, and these three
         // early returns were the only paths that could produce exactly
@@ -9166,6 +9187,8 @@ namespace server
     // a rejected point).
     static void rpg_castground(clientinfo *cq, int ability, const vec &pos)
     {
+        if(cq && cq->state.ai.type == ai::AI_TYPE_NONE)
+            rpg_gather_stop(cq, cq->clientnum, "You stop mining.", true);
         const rpg::abilitydef &ab = rpg::ability(ability);
         const rpg::aoedef *ae = rpg::abilityaoe(ability);
         int msgcn = cq->state.ai.type != ai::AI_TYPE_NONE ? cq->ownernum : cq->clientnum;
@@ -9362,6 +9385,9 @@ namespace server
 
     void rpg_cast(clientinfo *cq, int ability, int yaw, int advisory)
     {
+        // Mining channel interrupt (Dec 29): casting breaks the channel.
+        if(cq && cq->state.ai.type == ai::AI_TYPE_NONE)
+            rpg_gather_stop(cq, cq->clientnum, "You stop mining.", true);
         if(!rpg::connected() || !rpg::validability(ability)) return;
         // Battlegrounds (v0.1.40): BG bots cast during a match (their
         // owner client sends N_RPG_CAST as the bot); outside matches
@@ -9672,6 +9698,465 @@ namespace server
     // id / slot; every validation happens here. Equipment effects never leak
     // into FPS modes: the RPG map gate (rpg::mapactive) is checked on every op.
 
+    // --- RPG: gathering / mining (Dec 29, Ed-approved; protocol 290) ---
+    // Shared world nodes with a rotating active subset. The server owns
+    // node state, the swing channel, yields, skill XP and quest credit;
+    // content (placements/kinds) is data/rpg/gather_<map>.cfg via
+    // rpg::loadgather, called from changemap beside loadnpcs/loadspawns.
+    // Wire formats are documented in src/rpg/gathering.h. Every refusal
+    // is a plain notice (rpg_qtoast) plus a loud log line, never silent.
+    struct rpg_gathernodestate
+    {
+        bool active;
+        int charges;
+        int readyat; // totalmillis when a depleted node may rotate back in
+    };
+    static rpg_gathernodestate rpg_gathernodes[rpg::MAXGATHERNODES];
+    struct rpg_gatherchan
+    {
+        int clientnum;
+        int nodeid;
+        int swingend;  // totalmillis the current swing lands
+        vec startpos;  // drift past GATHER_MOVE_BREAK interrupts
+    };
+    static vector<rpg_gatherchan> rpg_gatherchans;
+    // Full node sync is once per client per map (world entry); the map
+    // name is the token, cleared on disconnect and map change.
+    static std::map<int, std::string> rpg_gathersynced;
+
+    static void rpg_gather_sendnode(clientinfo *cq, int nodeid)
+    {
+        if(nodeid < 0 || nodeid >= rpg::gathernodecount()) return;
+        sendf(cq->clientnum, 1, "ri4", N_RPG_GATHERNODE, nodeid,
+              rpg_gathernodes[nodeid].active ? 1 : 0, rpg_gathernodes[nodeid].charges);
+    }
+    static void rpg_gather_broadcastnode(int nodeid)
+    {
+        if(nodeid < 0 || nodeid >= rpg::gathernodecount()) return;
+        sendf(-1, 1, "ri4", N_RPG_GATHERNODE, nodeid,
+              rpg_gathernodes[nodeid].active ? 1 : 0, rpg_gathernodes[nodeid].charges);
+    }
+    static void rpg_gather_syncskill(clientinfo *cq)
+    {
+        loopi(rpg::SKILL_COUNT)
+        {
+            int xp = rpg::skillxp(cq->name, i);
+            sendf(cq->clientnum, 1, "ri4", N_RPG_SKILL, i, xp, rpg::skilllevelforxp(xp));
+        }
+    }
+    // World-entry sync: every node (inactive included, so the client
+    // hides rotated-out models/markers) + skill rows. Called from
+    // rpg_syncinv; the per-map token keeps repeat inv syncs cheap.
+    static void rpg_gather_syncworld(clientinfo *cq)
+    {
+        if(!cq || cq->state.ai.type != ai::AI_TYPE_NONE) return;
+        std::map<int, std::string>::iterator it = rpg_gathersynced.find(cq->clientnum);
+        if(it != rpg_gathersynced.end() && it->second == smapname) return;
+        rpg_gathersynced[cq->clientnum] = smapname;
+        loopi(rpg::gathernodecount()) rpg_gather_sendnode(cq, i);
+        rpg_gather_syncskill(cq);
+        if(rpg::gathernodecount() > 0)
+            conoutf("rpg: gathering: synced %d nodes + skills to '%s' on '%s'",
+                    rpg::gathernodecount(), cq->name, smapname);
+    }
+
+    static rpg_gatherchan *rpg_gather_findchan(int clientnum)
+    {
+        loopv(rpg_gatherchans) if(rpg_gatherchans[i].clientnum == clientnum) return &rpg_gatherchans[i];
+        return NULL;
+    }
+    // End a channel: tell nearby clients to stop the swing and restore
+    // the equipped weapon model (the pickaxe was only ever a temporary
+    // N_RPG_VWEP override; the pickaxe item is never equipped). Safe to
+    // call when not channeling. cq may be NULL on disconnect teardown
+    // paths where only the clientnum survives: then the stop still
+    // broadcasts and the vwep restore is skipped (the client is gone,
+    // and everyone else drops the model on N_CDIS).
+    static void rpg_gather_stop(clientinfo *cq, int clientnum, const char *reason, bool notice)
+    {
+        loopvrev(rpg_gatherchans) if(rpg_gatherchans[i].clientnum == clientnum)
+        {
+            int nodeid = rpg_gatherchans[i].nodeid;
+            rpg_gatherchans.remove(i);
+            const rpg::gathernode *nd = rpg::gathernodeat(nodeid);
+            vec at = nd ? vec(nd->x, nd->y, nd->z) : (cq ? cq->state.o : vec(0, 0, 0));
+            sendfnear(at, RPG_NEAR_RADIUS, 1, -1, "ri6", N_RPG_GATHERACT, clientnum, nodeid, 0, 0, 0);
+            if(cq) rpg_sendvwep(cq); // restore equipped weapon model
+            conoutf("rpg: gathering: '%s' stops mining node %d (%s)",
+                    cq ? cq->name : "?", nodeid, reason ? reason : "");
+            if(notice && cq && reason && reason[0]) rpg_qtoast(cq, false, reason);
+            return;
+        }
+    }
+    static void rpg_gather_stopall(const char *reason)
+    {
+        while(rpg_gatherchans.length() > 0)
+        {
+            int cn = rpg_gatherchans[0].clientnum;
+            rpg_gather_stop(getinfo(cn), cn, reason, false);
+        }
+    }
+
+    // Map change: load this map's nodes, pick the starting active subset
+    // per kind (random rotation), drop channels + sync tokens. Called
+    // from changemap beside loadnpcs/loadspawns.
+    static void rpg_gather_mapchange(const char *mapname)
+    {
+        rpg_gather_stopall("map change");
+        rpg_gathersynced.clear();
+        loopi(rpg::MAXGATHERNODES)
+        {
+            rpg_gathernodes[i].active = false;
+            rpg_gathernodes[i].charges = 0;
+            rpg_gathernodes[i].readyat = 0;
+        }
+        rpg::loadgather(mapname);
+        // Starting subset: shuffle each kind's points, activate the first
+        // `active` of them at full charges. The rest rotate in as live
+        // nodes deplete (rpg_gathertick).
+        loopi(rpg::gathernodecount())
+        {
+            const rpg::gathernode *nd = rpg::gathernodeat(i);
+            if(nd) rpg_gathernodes[i].charges = nd->charges;
+        }
+        for(int k = 0; k < rpg::MAXGATHERKINDS; k++)
+        {
+            const rpg::gatherkind *kind = rpg::gatherkindat(k);
+            if(!kind) break;
+            int ids[rpg::MAXGATHERNODES], n = 0;
+            loopi(rpg::gathernodecount())
+                if(rpg::gathernodeat(i)->kindidx == k) ids[n++] = i;
+            loopi(n) { int j = rnd(n); int t = ids[i]; ids[i] = ids[j]; ids[j] = t; }
+            loopi(min(kind->active, n)) rpg_gathernodes[ids[i]].active = true;
+            conoutf("rpg: gathering: kind '%s': %d of %d nodes active on '%s'",
+                    kind->kind, min(kind->active, n), n, mapname ? mapname : "");
+        }
+    }
+
+    // Bag-space pre-check BEFORE any charge/ingredient is consumed (the
+    // loot-drop order bug must never repeat here): the item fits when a
+    // stack already exists or a bag slot is free.
+    static bool rpg_bagfits(clientinfo *cq, const char *itemid)
+    {
+        if(rpg::itemcount(cq->name, itemid) > 0) return true;
+        rpg::itemstack inv[rpg::BAG_SLOTS];
+        int n = 0;
+        if(!rpg::getinventory(cq->name, inv, rpg::BAG_SLOTS, n)) return false;
+        loopi(n) if(inv[i].item < 0) return true;
+        return false;
+    }
+
+    static float rpg_gather_hdist(clientinfo *cq, const rpg::gathernode *nd)
+    {
+        float dx = cq->state.o.x - nd->x, dy = cq->state.o.y - nd->y;
+        return sqrtf(dx*dx + dy*dy);
+    }
+    // Swing duration with the soft skill gate: below the requirement
+    // each missing level adds 15% (cap x2.5); above it each level shaves
+    // 2% (cap -30%). Never a hard lock.
+    static int rpg_gather_swingms(const rpg::gatherkind *kind, int skilllevel)
+    {
+        float mult = 1.0f;
+        int diff = skilllevel - kind->skillreq;
+        if(diff < 0) { mult = 1.0f + 0.15f * (-diff); if(mult > 2.5f) mult = 2.5f; }
+        else { mult = 1.0f - 0.02f * diff; if(mult < 0.7f) mult = 0.7f; }
+        return (int)(kind->swingms * mult);
+    }
+    static void rpg_gather_startswing(clientinfo *cq, rpg_gatherchan *ch)
+    {
+        const rpg::gathernode *nd = rpg::gathernodeat(ch->nodeid);
+        const rpg::gatherkind *kind = rpg::gatherkindof(nd);
+        int level = rpg::skilllevelforxp(rpg::skillxp(cq->name, kind->skill));
+        int ms = rpg_gather_swingms(kind, level);
+        ch->swingend = totalmillis + ms;
+        sendfnear(vec(nd->x, nd->y, nd->z), RPG_NEAR_RADIUS, 1, -1, "ri6",
+                  N_RPG_GATHERACT, cq->clientnum, ch->nodeid, 1, ms, 0);
+    }
+
+    // N_RPG_GATHER handler. Pressing F on a node starts the channel;
+    // pressing it again (any node) stops. All refusals are plain.
+    static void rpg_gather(clientinfo *cq, int nodeid)
+    {
+        if(!cq) return;
+        if(rpg_gather_findchan(cq->clientnum))
+        {
+            rpg_gather_stop(cq, cq->clientnum, "You stop mining.", true);
+            return;
+        }
+        if(!rpg::connected() || cq->state.ai.type != ai::AI_TYPE_NONE)
+        { rpg_qtoast(cq, false, "Mining is not available right now."); return; }
+        if(!rpg::mapactive(smapname))
+        { rpg_qtoast(cq, false, "You cannot mine here."); return; }
+        if(cq->state.state != CS_ALIVE)
+        { rpg_qtoast(cq, false, "You must be alive to mine."); return; }
+        int level = 1, xp = 0;
+        if(!rpg::getstats(cq->name, level, xp))
+        { rpg_qtoast(cq, false, "Mining is not available right now (character data is not ready)."); return; }
+        const rpg::gathernode *nd = rpg::gathernodeat(nodeid);
+        const rpg::gatherkind *kind = rpg::gatherkindof(nd);
+        if(!nd || !kind)
+        {
+            rpg_qtoast(cq, false, "There is nothing to mine there.");
+            conoutf("rpg: gathering: '%s' asked for unknown node %d on '%s'", cq->name, nodeid, smapname);
+            return;
+        }
+        if(!rpg_gathernodes[nodeid].active || rpg_gathernodes[nodeid].charges <= 0)
+        {
+            defformatstring(msg)("That %s vein is tapped out. Look for another.", kind->kind);
+            rpg_qtoast(cq, false, msg);
+            rpg_gather_sendnode(cq, nodeid); // resync the stale client view
+            return;
+        }
+        if(rpg_gather_hdist(cq, nd) > rpg::GATHER_RANGE ||
+           fabsf(cq->state.o.z - nd->z) > rpg::GATHER_RANGE_Z)
+        {
+            rpg_qtoast(cq, false, "Too far away to mine that. Move closer and press F.");
+            return;
+        }
+        if(rpg::itemcount(cq->name, rpg::GATHER_TOOL_ITEM) < 1)
+        {
+            rpg_qtoast(cq, false, "You need a pickaxe in your pack to mine.");
+            conoutf("rpg: gathering: '%s' refused at node %d: no pickaxe", cq->name, nodeid);
+            return;
+        }
+        if(!rpg_bagfits(cq, kind->item))
+        {
+            rpg_qtoast(cq, false, "Your pack is full. Make room before mining.");
+            return;
+        }
+        rpg_gatherchan &ch = rpg_gatherchans.add();
+        ch.clientnum = cq->clientnum;
+        ch.nodeid = nodeid;
+        ch.startpos = cq->state.o;
+        // Pickaxe in hand for everyone watching; restored on stop.
+        sendf(-1, 1, "riis", N_RPG_VWEP, cq->clientnum, rpg::GATHER_TOOL_VWEP);
+        int skilllevel = rpg::skilllevelforxp(rpg::skillxp(cq->name, kind->skill));
+        if(skilllevel < kind->skillreq)
+        {
+            defformatstring(msg)("This %s vein is hard work at %s %d (recommended %d) - swings are slower and may fail.",
+                                 kind->kind, rpg::skillname(kind->skill), skilllevel, kind->skillreq);
+            rpg_qmsg(cq, msg);
+        }
+        conoutf("rpg: gathering: '%s' starts mining node %d (%s, %d charges, %s %d)",
+                cq->name, nodeid, kind->kind, rpg_gathernodes[nodeid].charges,
+                rpg::skillname(kind->skill), skilllevel);
+        rpg_gather_startswing(cq, &ch);
+    }
+
+    // One landed swing. Charge consumption is atomic per swing and
+    // happens only after every check that can refuse has passed, so
+    // multiple channelers on one node can never double-spend a charge:
+    // whoever's swing lands first takes it, the rest see the new count.
+    static void rpg_gather_landswing(clientinfo *cq, rpg_gatherchan *ch)
+    {
+        int nodeid = ch->nodeid;
+        const rpg::gathernode *nd = rpg::gathernodeat(nodeid);
+        const rpg::gatherkind *kind = rpg::gatherkindof(nd);
+        if(!nd || !kind) { rpg_gather_stop(cq, cq->clientnum, "There is nothing to mine there.", true); return; }
+        // Re-validate the world at land time (node may have depleted
+        // under another miner, pickaxe may have left the pack).
+        if(!rpg_gathernodes[nodeid].active || rpg_gathernodes[nodeid].charges <= 0)
+        {
+            defformatstring(msg)("That %s vein is tapped out. Look for another.", kind->kind);
+            rpg_gather_stop(cq, cq->clientnum, msg, true);
+            return;
+        }
+        if(rpg::itemcount(cq->name, rpg::GATHER_TOOL_ITEM) < 1)
+        { rpg_gather_stop(cq, cq->clientnum, "You need a pickaxe in your pack to mine.", true); return; }
+        if(!rpg_bagfits(cq, kind->item))
+        { rpg_gather_stop(cq, cq->clientnum, "Your pack is full. Make room before mining.", true); return; }
+
+        int skilllevel = rpg::skilllevelforxp(rpg::skillxp(cq->name, kind->skill));
+        // Soft gate fail: no charge consumed, no XP, channel continues.
+        if(skilllevel < kind->skillreq)
+        {
+            int failpct = 8 * (kind->skillreq - skilllevel);
+            if(failpct > 60) failpct = 60;
+            if(rnd(100) < failpct)
+            {
+                int ms = rpg_gather_swingms(kind, skilllevel);
+                ch->swingend = totalmillis + ms;
+                sendfnear(vec(nd->x, nd->y, nd->z), RPG_NEAR_RADIUS, 1, -1, "ri6",
+                          N_RPG_GATHERACT, cq->clientnum, nodeid, 3, ms, 0);
+                rpg_qmsg(cq, "The vein resists your pick. No ore this swing.");
+                conoutf("rpg: gathering: '%s' swing failed on node %d (%s, %s %d < %d, %d%%)",
+                        cq->name, nodeid, kind->kind, rpg::skillname(kind->skill),
+                        skilllevel, kind->skillreq, failpct);
+                return;
+            }
+        }
+
+        // Rolls first, charge last: a rich swing grants 2 ore; stone and
+        // gem are bonus rolls on top (never instead of the ore).
+        int orecount = rnd(100) < 15 ? 2 : 1;
+        int stonepct = !strcmp(kind->kind, "silver") ? 15 : 25;
+        int gempct = !strcmp(kind->kind, "silver") ? 10 : (!strcmp(kind->kind, "iron") ? 4 : 2);
+        bool bonusstone = rnd(100) < stonepct;
+        bool bonusgem = rnd(100) < gempct;
+
+        rpg_gathernodes[nodeid].charges--;
+        bool depleted = rpg_gathernodes[nodeid].charges <= 0;
+        if(depleted)
+        {
+            rpg_gathernodes[nodeid].active = false;
+            rpg_gathernodes[nodeid].readyat = totalmillis + kind->respawnsec * 1000;
+        }
+        rpg_gather_broadcastnode(nodeid);
+
+        if(!rpg::additem(cq->name, kind->item, orecount))
+        {
+            // Bag check above makes this unreachable in practice; if it
+            // ever fires, refund the charge so the ore is not destroyed.
+            rpg_gathernodes[nodeid].charges++;
+            if(depleted) rpg_gathernodes[nodeid].active = true;
+            rpg_gather_broadcastnode(nodeid);
+            conoutf(CON_ERROR, "rpg: gathering: additem failed for '%s' %s x%d, charge refunded",
+                    cq->name, kind->item, orecount);
+            rpg_gather_stop(cq, cq->clientnum, "Your pack is full. Make room before mining.", true);
+            return;
+        }
+        int counted[8];
+        int ncounted = rpg::questongather(cq->name, kind->item, orecount, counted, 8);
+        (void)ncounted;
+        bool leveled = false;
+        int newxp = rpg::addskillxp(cq->name, kind->skill, kind->xp, &leveled);
+        if(newxp >= 0)
+        {
+            sendf(cq->clientnum, 1, "ri4", N_RPG_SKILL, kind->skill, newxp,
+                  rpg::skilllevelforxp(newxp));
+            if(leveled)
+            {
+                defformatstring(msg)("%s increased to %d!", rpg::skillname(kind->skill),
+                                     rpg::skilllevelforxp(newxp));
+                rpg_qtoast(cq, true, msg);
+            }
+        }
+        int oreidx = rpg::finditem(kind->item);
+        defformatstring(msg)("You mine %s%s.", rpg::itemname(oreidx), orecount > 1 ? " x2" : "");
+        rpg_qmsg(cq, msg);
+        conoutf("rpg: gathering: '%s' mines %s x%d from node %d (%d charges left%s, +%d %s xp)",
+                cq->name, kind->item, orecount, nodeid, rpg_gathernodes[nodeid].charges,
+                depleted ? ", depleted" : "", kind->xp, rpg::skillname(kind->skill));
+
+        // Bonuses: granted only if they fit; a full pack loses the bonus,
+        // never the ore, and the player is told.
+        const char *bonuses[2] = { bonusstone ? "stone" : NULL, bonusgem ? "gem" : NULL };
+        loopi(2) if(bonuses[i])
+        {
+            if(rpg_bagfits(cq, bonuses[i]) && rpg::additem(cq->name, bonuses[i], 1))
+            {
+                int bidx = rpg::finditem(bonuses[i]);
+                rpg::questongather(cq->name, bonuses[i], 1, counted, 8);
+                sendfnear(vec(nd->x, nd->y, nd->z), RPG_NEAR_RADIUS, 1, -1, "ri6",
+                          N_RPG_GATHERACT, cq->clientnum, nodeid, 2, -1, bidx | (1 << 16));
+                defformatstring(bmsg)("You also find %s.", rpg::itemname(bidx));
+                rpg_qmsg(cq, bmsg);
+                conoutf("rpg: gathering: '%s' bonus %s from node %d", cq->name, bonuses[i], nodeid);
+            }
+            else
+            {
+                defformatstring(bmsg)("No room in your pack for the %s you uncovered.", bonuses[i]);
+                rpg_qmsg(cq, bmsg);
+                conoutf("rpg: gathering: '%s' bonus %s lost, pack full (node %d)",
+                        cq->name, bonuses[i], nodeid);
+            }
+        }
+
+        rpg_syncinv(cq);
+        if(ncounted > 0) rpg_syncquest(cq);
+
+        if(depleted)
+        {
+            sendfnear(vec(nd->x, nd->y, nd->z), RPG_NEAR_RADIUS, 1, -1, "ri6",
+                      N_RPG_GATHERACT, cq->clientnum, nodeid, 2, 0, oreidx | (orecount << 16));
+            defformatstring(dmsg)("That %s vein is tapped out. Look for another.", kind->kind);
+            rpg_gather_stop(cq, cq->clientnum, dmsg, true);
+            return;
+        }
+        // Channel continues: report the yield with the next swing time,
+        // then arm it (startswing re-sends state 1 for the anim loop).
+        int level2 = rpg::skilllevelforxp(rpg::skillxp(cq->name, kind->skill));
+        int ms = rpg_gather_swingms(kind, level2);
+        sendfnear(vec(nd->x, nd->y, nd->z), RPG_NEAR_RADIUS, 1, -1, "ri6",
+                  N_RPG_GATHERACT, cq->clientnum, nodeid, 2, ms, oreidx | (orecount << 16));
+        rpg_gather_startswing(cq, ch);
+    }
+
+    // Channel + rotation tick, from serverupdate. Interrupts: movement
+    // drift, death, leaving the RPG map, disconnect (client gone).
+    // Cast/F interrupts hook their handlers directly.
+    static void rpg_gathertick()
+    {
+        if(rpg::gathernodecount() <= 0 && rpg_gatherchans.length() <= 0) return;
+        loopvrev(rpg_gatherchans)
+        {
+            rpg_gatherchan ch = rpg_gatherchans[i]; // copy: stop/land mutate the vector
+            clientinfo *cq = getinfo(ch.clientnum);
+            if(!cq || cq->connectionState != CONNECTION_STATE_CONNECTED ||
+               cq->state.ai.type != ai::AI_TYPE_NONE)
+            {
+                rpg_gather_stop(NULL, ch.clientnum, "disconnect", false);
+                continue;
+            }
+            if(cq->state.state != CS_ALIVE)
+            {
+                rpg_gather_stop(cq, ch.clientnum, "You stop mining.", false);
+                continue;
+            }
+            float dx = cq->state.o.x - ch.startpos.x, dy = cq->state.o.y - ch.startpos.y;
+            if(sqrtf(dx*dx + dy*dy) > rpg::GATHER_MOVE_BREAK)
+            {
+                rpg_gather_stop(cq, ch.clientnum, "You stop mining.", true);
+                continue;
+            }
+            if(totalmillis >= ch.swingend)
+            {
+                rpg_gatherchan *live = rpg_gather_findchan(ch.clientnum);
+                if(live) rpg_gather_landswing(cq, live);
+            }
+        }
+        // Rotation: a kind below its active target pulls in a random
+        // ready node (respawn delay elapsed) at full charges.
+        for(int k = 0; k < rpg::MAXGATHERKINDS; k++)
+        {
+            const rpg::gatherkind *kind = rpg::gatherkindat(k);
+            if(!kind) break;
+            int active = 0;
+            loopi(rpg::gathernodecount())
+                if(rpg::gathernodeat(i)->kindidx == k && rpg_gathernodes[i].active) active++;
+            while(active < kind->active)
+            {
+                int ready[rpg::MAXGATHERNODES], nready = 0;
+                loopi(rpg::gathernodecount())
+                {
+                    if(rpg::gathernodeat(i)->kindidx != k) continue;
+                    if(rpg_gathernodes[i].active) continue;
+                    if(totalmillis < rpg_gathernodes[i].readyat) continue;
+                    ready[nready++] = i;
+                }
+                if(nready <= 0) break;
+                int id = ready[rnd(nready)];
+                rpg_gathernodes[id].active = true;
+                rpg_gathernodes[id].charges = rpg::gathernodeat(id)->charges;
+                rpg_gather_broadcastnode(id);
+                conoutf("rpg: gathering: node %d (%s) rotates in with %d charges",
+                        id, kind->kind, rpg_gathernodes[id].charges);
+                active++;
+            }
+        }
+    }
+
+    // Forge station anchor (smelting): the smithy forge mapmodel entity
+    // (slot 100) at 2456,2300,2084 on rpg_01, measured from the .ogz.
+    // Anchored to the forge itself, NOT the blacksmith NPC (~96u away),
+    // so standing at the smith does not count as standing at the forge.
+    static bool rpg_atforge(clientinfo *cq)
+    {
+        if(strcmp(smapname, "rpg_01")) return false;
+        float dx = cq->state.o.x - 2456.0f, dy = cq->state.o.y - 2300.0f;
+        return sqrtf(dx*dx + dy*dy) <= 40.0f && fabsf(cq->state.o.z - 2084.0f) <= 64.0f;
+    }
+
     static bool rpg_checkinv(clientinfo *cq) // shared validation for inventory ops
     {
         if(!rpg::connected()) return false;
@@ -9730,6 +10215,7 @@ namespace server
         rpg_syncquest(cq); // quest chain v1: tracker + radar stay in sync
         rpg_syncclan(cq); // clan system v1: membership sync
         rpg_party_sync(cq); // Dec 29: roster + pending group/clan invite windows resync on login/map enter
+        rpg_gather_syncworld(cq); // mining: full node + skill sync once per map (world entry)
         // .148: message of the day on login (System tab, like other clan notices).
         {
             int cid = rpg::clan_of(cq->name);
@@ -9868,6 +10354,7 @@ namespace server
 
     void rpg_equip(clientinfo *cq, const char *itemid)
     {
+        if(cq) rpg_gather_stop(cq, cq->clientnum, "You stop mining.", true);
         if(!rpg_checkinv(cq)) return;
         if(cq->state.state != CS_ALIVE) { sendf(cq->clientnum, 1, "ris", N_SERVMSG, "\f2You must be alive to equip."); return; }
         int id = rpg::finditem(itemid);
@@ -9892,6 +10379,7 @@ namespace server
 
     void rpg_unequip(clientinfo *cq, int slot)
     {
+        if(cq) rpg_gather_stop(cq, cq->clientnum, "You stop mining.", true);
         if(!rpg_checkinv(cq)) return;
         // Outfit unequip: remember whether the slot held an outfit BEFORE the
         // unequip, so the appearance can revert to the base model after.
@@ -10198,6 +10686,16 @@ namespace server
         else if(rpg::itemcount(cq->name, itema) < 1 || rpg::itemcount(cq->name, itemb) < 1)
         { rpg_craftresult(cq, 0, "You don't have those ingredients."); return; }
 
+        // Station recipes (Dec 29, smelting): forge-only. Refused plainly
+        // with nothing consumed when the crafter is not at the smithy
+        // forge (anchored to the forge entity, not the blacksmith NPC).
+        if(r && r->station && !strcmp(r->station, "forge") && !rpg_atforge(cq))
+        {
+            rpg_craftresult(cq, 0, "You need to be at the forge in the smithy to smelt that.");
+            conoutf("rpg: '%s' refused station craft %s + %s: not at the forge", cq->name, itema, itemb);
+            return;
+        }
+
         if(!r)
         {
             // Failed combo: settled behavior is NOTHING happens, items
@@ -10277,6 +10775,29 @@ namespace server
             return;
         }
 
+        // Bag-space check BEFORE consuming anything (Dec 29): the output
+        // must fit once ingredients are gone. It fits when its stack
+        // already exists, a slot is free, or consuming an ingredient
+        // stack empties it and frees its slot. Refusing here keeps the
+        // ingredients, instead of the old consume-then-refund path.
+        {
+            const char *outbase = r->out;
+            bool fits = rpg::itemcount(cq->name, outbase) > 0 || rpg_bagfits(cq, outbase);
+            if(!fits)
+            {
+                if(!strcmp(r->ing[0], r->ing[1]))
+                    fits = rpg::itemcount(cq->name, r->ing[0]) <= r->ingcount[0] + r->ingcount[1];
+                else
+                    fits = rpg::itemcount(cq->name, r->ing[0]) <= r->ingcount[0] ||
+                           rpg::itemcount(cq->name, r->ing[1]) <= r->ingcount[1];
+            }
+            if(!fits)
+            {
+                rpg_craftresult(cq, 0, "Your pack is full. Make room before crafting.");
+                conoutf("rpg: '%s' refused craft %s + %s: pack full", cq->name, itema, itemb);
+                return;
+            }
+        }
         // Success: tier from ingredient tiers (Phase 1 materials are all
         // common, so this is tier 0 today; the math is the real one, and
         // rarer variants will flow through it when they exist).
@@ -10900,6 +11421,7 @@ namespace server
         // --- RPG: Magi AoE (Nov 29, additive) ---
         rpg_aoetick(); // lands delayed bursts, ticks lingering zones; no-op when empty
         rpg_env_tick(); // breath/drowning (Dec 26); fall damage tracks in the N_POS handler
+        rpg_gathertick(); // gathering/mining channels + node rotation (Dec 29)
         // --- Battlegrounds (v0.1.40): queue + start-countdown tick ---
         bg_tick();
         rpg_patroltick(); // NPC patrol (Dec 16): town knight loop, talk-hold
@@ -11558,6 +12080,8 @@ namespace server
             if(smode) smode->leavegame(ci, true);
             ci->state.timeplayed += lastmillis - ci->state.lasttimeplayed;
             // --- RPG: Shattered Shield persistence (milestone steps 1+2, additive; see src/rpg) ---
+            rpg_gather_stop(ci, n, "disconnect", false); // mining: end channel, restore vwep
+            rpg_gathersynced.erase(n);
             rpg::ondisconnect(ci->name, smapname, ci->state.o.x, ci->state.o.y, ci->state.o.z, 0.0f /* yaw: not on gamestate; reserved for later */);
             { // quest engine v2: drop any open dialogue session (talk state is never persisted)
                 rpg_talksinit();
@@ -12976,6 +13500,14 @@ namespace server
             case N_RPG_CRAFTL:
             {
                 if(cq) rpg_sendrecipes(cq);
+                break;
+            }
+            // Gathering/mining (protocol 290, Dec 29): nodeid only; the
+            // server validates range/tool/node state and owns the channel.
+            case N_RPG_GATHER:
+            {
+                int nodeid = getint(p);
+                if(cq) rpg_gather(cq, nodeid);
                 break;
             }
 

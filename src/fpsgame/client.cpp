@@ -12,6 +12,11 @@
 #include "rpg/crafting.h"
 #include "auth.h"
 #include "bgmapsync.h" // BG map auto-sync bundle (protocol 289, Dec 29)
+// Mining/gathering (Dec 29, protocol 290): node table + loadgather
+// from the server lane's gathering.h (data/rpg/gather_<map>.cfg,
+// same pattern as loadnpcs). fps.cpp/render.cpp talk to the
+// rpg_gather_* helpers in this file instead of including it.
+#include "rpg/gathering.h"
 
 // rendergl.cpp ground-truth camera basis (global scope)
 extern vec camdir, camright, camup;
@@ -506,6 +511,204 @@ namespace game
         player1->yaw = yaw;
         rpg_facetill = totalmillis + 1000;
     }
+
+    // --- RPG: mining/gathering client state (Dec 29, protocol 290) ---
+    // Node table, active/charges cache and skill cache live in
+    // src/rpg/gathering.h (loadgather / gathersetnode / gatherstate /
+    // gathersetskill); this block is the client presentation glue the
+    // header does not cover: who is swinging (N_RPG_GATHERACT), the
+    // F-key nearest decision, node collision, and name/model lookup
+    // for render.cpp + fps.cpp, which never include gathering.h
+    // themselves. Display only: the server validates range, pickaxe,
+    // skill and charges on every N_RPG_GATHER and answers refusals
+    // with an N_RPG_NOTICE toast.
+    struct rpg_gatherminer { int cn; int nodeid; int nodeidx; int start; int duration; };
+    static vector<rpg_gatherminer> rpg_gatherminers;
+
+    void rpg_gather_reset() // map change: swings are per-map (loadgather clears node/skill caches itself)
+    {
+        rpg_gatherminers.shrink(0);
+    }
+    void rpg_gather_nodesync(int id, int active, int charges) { rpg::gathersetnode(id, active, charges); }
+    int rpg_gather_nodecount() { return rpg::gathernodecount(); }
+    bool rpg_gather_nodeinfo(int idx, int &id, float &x, float &y, float &z, float &yaw)
+    {
+        const rpg::gathernode *nd = rpg::gathernodeat(idx);
+        if(!nd) return false;
+        id = nd->id; x = nd->x; y = nd->y; z = nd->z; yaw = nd->yaw;
+        return true;
+    }
+    // Unsynced = inactive (gathering.h): the full sync on world entry
+    // includes inactive nodes, so nothing renders/prompts/blocks
+    // until the server has spoken for it.
+    bool rpg_gather_nodeactive(int idx)
+    {
+        int active, charges;
+        return rpg::gatherstate(idx, active, charges) && active != 0;
+    }
+    int rpg_gather_nodecharges(int idx) // -1 = not synced yet
+    {
+        int active, charges;
+        return rpg::gatherstate(idx, active, charges) ? charges : -1;
+    }
+    const char *rpg_gather_nodename(int idx)
+    {
+        // Kind id capitalised + " Vein" ("copper" -> "Copper Vein").
+        // Static buffer: callers use it immediately (prompt/label/log).
+        static string name;
+        const rpg::gathernode *nd = rpg::gathernodeat(idx);
+        const rpg::gatherkind *kd = nd ? rpg::gatherkindof(nd) : NULL;
+        if(!kd || !kd->kind[0]) return "Vein";
+        formatstring(name)("%s Vein", kd->kind);
+        if(name[0] >= 'a' && name[0] <= 'z') name[0] -= 'a' - 'A';
+        return name;
+    }
+    const char *rpg_gather_nodemodel(int idx) // content model path, e.g. "mining/node_copper"
+    {
+        const rpg::gathernode *nd = rpg::gathernodeat(idx);
+        const rpg::gatherkind *kd = nd ? rpg::gatherkindof(nd) : NULL;
+        return kd && kd->model[0] ? kd->model : "mining/node_copper";
+    }
+    // Nearest talkable NPC (36u, the rpg_dtalk range) and nearest
+    // active node (rpg::GATHER_RANGE, the shared client/server
+    // tuning) from the local player, horizontal distance. One source
+    // of truth for the F key (rpg_dtalk) and the prompt (fps.cpp
+    // drawrpgtarget) so the prompt never promises the other action.
+    // Node wins only when strictly nearer than the NPC.
+    void rpg_gather_nearestboth(int &npcidx, float &npcdist, int &nodeidx, float &nodedist)
+    {
+        npcidx = -1; npcdist = 36.0f;
+        nodeidx = -1; nodedist = rpg::GATHER_RANGE;
+        if(!player1 || player1->state != CS_ALIVE || !rpg::mapactive(getclientmap())) return;
+        loopi(rpg::npccount())
+        {
+            float nx = 0, ny = 0, nz = 0, nyaw = 0; bool nmoving = false;
+            rpg::npcpos(i, nx, ny, nz, nyaw, nmoving);
+            float d = vec(nx - player1->o.x, ny - player1->o.y, 0).magnitude();
+            if(d <= npcdist) { npcdist = d; npcidx = i; }
+        }
+        loopi(rpg_gather_nodecount())
+        {
+            if(!rpg_gather_nodeactive(i) || rpg_gather_nodecharges(i) <= 0) continue; // same eligibility as radar markers
+            int id; float x, y, z, yaw;
+            if(!rpg_gather_nodeinfo(i, id, x, y, z, yaw)) continue;
+            if(fabsf(player1->o.z - z) > rpg::GATHER_RANGE_Z) continue; // shared eye-z allowance
+            float d = vec(x - player1->o.x, y - player1->o.y, 0).magnitude();
+            if(d <= nodedist) { nodedist = d; nodeidx = i; }
+        }
+    }
+    // Solid veins, NPC-body style (rpg::npccollidepush): push the
+    // player circle out of every ACTIVE node cylinder. Inactive
+    // (rotated-out/depleted) nodes are hidden, so they must not
+    // block invisibly. Radius/height are first-pass against the
+    // node models; Scout grip/feel proof tunes them. Client-side
+    // only, same as NPC bodies.
+    bool rpg_gather_collidepush(float px, float py, float pfeet, float phead, float pradius, float &outx, float &outy)
+    {
+        static const float NODE_RADIUS = 9.0f; // node model ~25u visible above ground (iqm.cfg)
+        static const float NODE_HEIGHT = 26.0f;
+        outx = px; outy = py;
+        bool pushed = false;
+        loopk(2) loopi(rpg_gather_nodecount())
+        {
+            if(!rpg_gather_nodeactive(i)) continue;
+            int id; float x, y, z, yaw;
+            if(!rpg_gather_nodeinfo(i, id, x, y, z, yaw)) continue;
+            if(phead <= z || pfeet >= z + NODE_HEIGHT) continue;
+            float dx = outx - x, dy = outy - y;
+            float mind = pradius + NODE_RADIUS;
+            float d2 = dx*dx + dy*dy;
+            if(d2 >= mind*mind) continue;
+            float d = sqrtf(d2);
+            if(d < 0.001f) { dx = 1.0f; dy = 0.0f; d = 1.0f; }
+            outx = x + dx/d*mind;
+            outy = y + dy/d*mind;
+            pushed = true;
+        }
+        return pushed;
+    }
+    bool rpg_gather_mining(int cn, int &startms, int &durationms, int &nodeidx)
+    {
+        loopvrev(rpg_gatherminers)
+        {
+            rpg_gatherminer &m = rpg_gatherminers[i];
+            // +750ms grace past the swing: the yield act carrying the
+            // next swing lands on the server's clock, and expiring on
+            // the exact ms would flicker swing/pickaxe between swings.
+            // Real channel ends arrive as explicit acts and clear at once.
+            if(m.duration > 0 && lastmillis - m.start >= m.duration + 750) { rpg_gatherminers.remove(i); continue; }
+            if(m.cn == cn) { startms = m.start; durationms = m.duration; nodeidx = m.nodeidx; return true; }
+        }
+        return false;
+    }
+    static void rpg_gather_faceminer(int cn, int nodeidx, int duration)
+    {
+        int id; float x, y, z, yaw;
+        if(nodeidx < 0 || !rpg_gather_nodeinfo(nodeidx, id, x, y, z, yaw)) return;
+        fpsent *d = player1 && cn == player1->clientnum ? player1 : getclient(cn);
+        if(!d) return;
+        vec delta(x - d->o.x, y - d->o.y, 0);
+        if(delta.magnitude() >= 0.01f)
+        {
+            float fyaw, fpitch;
+            vectoyawpitch(delta, fyaw, fpitch);
+            d->yaw = fyaw;
+        }
+        if(d == player1 && duration > 0) rpg_facetill = totalmillis + duration;
+    }
+    // N_RPG_GATHERACT (cn, nodeid, state, durationms, result), exact
+    // states from gathering.h: 0 stop/interrupt, 1 swing started,
+    // 2 yield (result = item | count<<16; duration = next swing, 0 =
+    // channel ended, -1 = bonus, unchanged), 3 swing failed (duration
+    // = next swing or 0). The pickaxe itself rides the server's
+    // N_RPG_VWEP broadcast; render.cpp also overrides from this state
+    // so swing and tool can never disagree, and both restore at
+    // channel end. Yield/skill lines arrive as their own syncs, so
+    // no duplicate toast here -- console log only.
+    void rpg_gather_act(int cn, int nodeid, int state, int duration, int result)
+    {
+        if(state == 0 || ((state == 2 || state == 3) && duration == 0))
+        {
+            loopvrev(rpg_gatherminers) if(rpg_gatherminers[i].cn == cn) rpg_gatherminers.remove(i);
+            if(state != 0) conoutf("rpg: gather: cn %d node %d channel ended state %d result %d", cn, nodeid, state, result);
+            return;
+        }
+        if(state == 2 && duration < 0) return; // bonus yield: channel state unchanged
+        if(duration <= 0) return;
+        int nodeidx = nodeid; // node identity is the file-order index (gathering.h)
+        bool found = false;
+        loopv(rpg_gatherminers) if(rpg_gatherminers[i].cn == cn)
+        {
+            rpg_gatherminers[i].nodeid = nodeid;
+            rpg_gatherminers[i].nodeidx = nodeidx;
+            rpg_gatherminers[i].start = lastmillis;
+            rpg_gatherminers[i].duration = duration;
+            found = true;
+            break;
+        }
+        if(!found)
+        {
+            rpg_gatherminer m; m.cn = cn; m.nodeid = nodeid; m.nodeidx = nodeidx;
+            m.start = lastmillis; m.duration = duration;
+            rpg_gatherminers.add(m);
+        }
+        if(state == 2) conoutf("rpg: gather: cn %d yielded item %d x%d", cn, result & 0xFFFF, int(uint(result) >> 16));
+        else if(state == 3) conoutf("rpg: gather: cn %d swing failed (skill gate)", cn);
+        rpg_gather_faceminer(cn, nodeidx, duration);
+    }
+    void rpg_gather_skill(int skill, int xp, int level)
+    {
+        int oldxp, oldlevel;
+        bool known = rpg::gathergetskill(skill, oldxp, oldlevel);
+        rpg::gathersetskill(skill, xp, level);
+        conoutf("rpg: skill %s level %d xp %d", rpg::skillname(skill), level, xp);
+        if(known && level > oldlevel)
+        {
+            defformatstring(msg)("\f2%s level %d!", rpg::skillname(skill), level);
+            rpg_shownotice(msg);
+        }
+    }
+    bool rpg_gather_skillget(int skill, int &xp, int &level) { return rpg::gathergetskill(skill, xp, level); }
 
     // Enter ground placing for a ground AoE, or drop it on the selected
     // target as a shortcut (Ed, Nov 29). Called from rpg_castability.
@@ -1505,14 +1708,30 @@ namespace game
         // is out of range (or farther than another NPC in range) is
         // ignored. With nobody in range we send -1 so the server replies
         // with a clear toast naming the nearest NPC and its distance.
-        int ni = -1;
-        float bestd = 36.0f;
-        loopi(rpg::npccount())
+        // Mining (Dec 29): F is unified -- nearest NPC (36u) vs
+        // nearest active vein (rpg::GATHER_RANGE 32u), strictly nearer
+        // wins, the same decision the drawrpgtarget prompt shows. A
+        // vein beside a quest giver never steals the talk, and
+        // talking never eats a mine the player is standing on.
+        // Refusals (no pickaxe in pack, depleted) come back as server
+        // notice toasts; the skill gate is soft (slower/failable
+        // swings, gathering.h), never a refusal. While channeling, F
+        // toggles the channel off (same node id again, per protocol).
+        int startms, durationms, miningnode;
+        if(rpg_gather_mining(player1->clientnum, startms, durationms, miningnode) && miningnode >= 0)
         {
-            float nx = 0, ny = 0, nz = 0, nyaw = 0; bool nmoving = false;
-            rpg::npcpos(i, nx, ny, nz, nyaw, nmoving);
-            float d = vec(nx - player1->o.x, ny - player1->o.y, 0).magnitude();
-            if(d <= bestd) { bestd = d; ni = i; }
+            conoutf("rpg: gather: sending N_RPG_GATHER node %d (stop toggle)", miningnode);
+            addmsg(N_RPG_GATHER, "ri", miningnode);
+            return;
+        }
+        int ni = -1, nodei = -1;
+        float bestd = 36.0f, noded = rpg::GATHER_RANGE;
+        rpg_gather_nearestboth(ni, bestd, nodei, noded);
+        if(nodei >= 0 && (ni < 0 || noded < bestd))
+        {
+            conoutf("rpg: gather: sending N_RPG_GATHER node %d (%s)", nodei, rpg_gather_nodename(nodei));
+            addmsg(N_RPG_GATHER, "ri", nodei);
+            return;
         }
         if(ni < 0)
         {
@@ -3796,6 +4015,13 @@ namespace game
         // preloads the models for THIS map's NPC file, not the previous map's.
         // Falls back to the hardcoded table when npcs_<map>.cfg is missing.
         if(name && name[0]) rpg::loadnpcs(name);
+        // Mining (Dec 29): gather nodes are per-map content beside
+        // the NPCs (data/rpg/gather_<map>.cfg); reset the synced
+        // active/charges + swing cache so the old map's veins never
+        // render or prompt on the new one. The server full-syncs
+        // node state on join (N_RPG_GATHERNODE).
+        rpg_gather_reset();
+        if(name && name[0]) rpg::loadgather(name);
         // --- RPG: quest load fix (Oct 26, 2026) ---
         // Load quests AFTER NPCs, so ss_quest_giver ids resolve against the
         // full NPC table. loadquests() is a no-op once loaded and retries
@@ -3826,6 +4052,12 @@ namespace game
                 }
             }
             diaglog("changemapserv: NPC models warmed");
+            // Mining (Dec 29): warm the vein models (from the loaded
+            // kind table, so content renames just work; duplicates
+            // are cached) + the pickaxe vwep behind the same load
+            // bar, so the first vein/swing never cold-decodes.
+            loopi(rpg_gather_nodecount()) preloadmodel(rpg_gather_nodemodel(i));
+            preloadmodel("playermodels/vwep/pickaxe");
         }
         int t0 = SDL_GetTicks();
         if(samemap)
@@ -6476,6 +6708,24 @@ namespace game
                 float nyaw = getint(p) / DMF;
                 int nmoving = getint(p);
                 rpg::npcsetlive(ni, nx, ny, nz, nyaw, nmoving != 0, false);
+                break;
+            }
+            case N_RPG_GATHERNODE: // mining node state (Dec 29, protocol 290): node id, active, charges; full sync on join, then on change
+            {
+                int nodeid = getint(p), active = getint(p), charges = getint(p);
+                rpg_gather_nodesync(nodeid, active, charges);
+                break;
+            }
+            case N_RPG_GATHERACT: // mining swing (Dec 29, protocol 290): clientnum, node id, state, duration ms, result
+            {
+                int cn = getint(p), nodeid = getint(p), state = getint(p), duration = getint(p), result = getint(p);
+                rpg_gather_act(cn, nodeid, state, duration, result);
+                break;
+            }
+            case N_RPG_SKILL: // skill sync (Dec 29, protocol 290): skill id, xp, level (0 = Mining)
+            {
+                int skill = getint(p), xp = getint(p), level = getint(p);
+                rpg_gather_skill(skill, xp, level);
                 break;
             }
             case N_RPG_SOCSYNC: // social window v1 (.148): chunked data sync

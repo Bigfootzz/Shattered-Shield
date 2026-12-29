@@ -45,6 +45,15 @@ namespace game
 
     fpsent *player1 = NULL;         // our client
     vector<fpsent *> players;       // other clients
+    // Mining client state (Dec 29, protocol 290; client.cpp): node
+    // sync/swing/skill cache + nearest-NPC-vs-vein decision, shared
+    // with render.cpp. Declared here rather than game.h (server lane
+    // owns that file this round); definitions in client.cpp.
+    void rpg_gather_nearestboth(int &npcidx, float &npcdist, int &nodeidx, float &nodedist);
+    const char *rpg_gather_nodename(int idx);
+    bool rpg_gather_mining(int cn, int &startms, int &durationms, int &nodeidx);
+    bool rpg_gather_skillget(int skill, int &xp, int &level);
+    bool rpg_gather_collidepush(float px, float py, float pfeet, float phead, float pradius, float &outx, float &outy);
     int savedammo[NUMWEAPS];
 
     bool clientoption(const char *arg) { return false; }
@@ -859,14 +868,11 @@ namespace game
     // pauses while talked to, so it cannot fight a conversation.
     // Edit/spectator/dead are untouched. Client-side only: c2sinfo()
     // then reports the pushed position, no protocol change.
-    static void rpg_npccollide()
+    // One push-out application, shared by NPC bodies and mining
+    // veins (Dec 29): world-geometry veto, newpos shift, inward
+    // velocity kill. Returns false when the veto kept the old spot.
+    static bool rpg_applypush(float outx, float outy)
     {
-        if(!player1 || player1->state != CS_ALIVE || editmode || intermission) return;
-        if(!rpg::mapactive(getclientmap())) return;
-        float feet = player1->o.z - player1->eyeheight;
-        float head = player1->o.z + player1->aboveeye;
-        float outx, outy;
-        if(!rpg::npccollidepush(player1->o.x, player1->o.y, feet, head, player1->radius, outx, outy)) return;
         vec old = player1->o;
         vec delta(outx - old.x, outy - old.y, 0);
         player1->o.add(delta);
@@ -878,7 +884,7 @@ namespace game
         if(collide(player1, vec(0, 0, 0), 0, false))
         {
             player1->o = old;
-            if(!collide(player1, vec(0, 0, 0), 0, false)) return;
+            if(!collide(player1, vec(0, 0, 0), 0, false)) return false;
             player1->o.add(delta); // old spot already collided (floor contact): accept the push
         }
         // moveplayer(local) snaps o to newpos next frame and interppos
@@ -890,6 +896,22 @@ namespace game
         vec n = vec(delta).normalize();
         float vn = player1->vel.x*n.x + player1->vel.y*n.y;
         if(vn < 0) { player1->vel.x -= n.x*vn; player1->vel.y -= n.y*vn; }
+        return true;
+    }
+    static void rpg_npccollide()
+    {
+        if(!player1 || player1->state != CS_ALIVE || editmode || intermission) return;
+        if(!rpg::mapactive(getclientmap())) return;
+        float feet = player1->o.z - player1->eyeheight;
+        float head = player1->o.z + player1->aboveeye;
+        float outx, outy;
+        if(rpg::npccollidepush(player1->o.x, player1->o.y, feet, head, player1->radius, outx, outy))
+            rpg_applypush(outx, outy);
+        // Mining veins are solid the same way (Dec 29), active ones
+        // only (inactive are hidden); resolved after NPCs so a vein beside a quest
+        // giver cannot shove the player through the giver.
+        if(rpg_gather_collidepush(player1->o.x, player1->o.y, feet, head, player1->radius, outx, outy))
+            rpg_applypush(outx, outy);
     }
     // Logic-test hook (rpgtest* family): run the push-out math for a
     // hypothetical player circle without moving the real player.
@@ -4958,6 +4980,42 @@ namespace game
         if(!rpg::mapactive(getclientmap())) return;
         float X = w*hudvirtualheight(h)/h;
         float cx = X/2;
+        // Mining prompt (Dec 29): same nearest-NPC-vs-vein decision
+        // as the F key (rpg_gather_nearestboth), drawn above the HUD
+        // strip (strip top = virtual height - 252) so it never fights
+        // the target frame or the notice toasts at the top. While the
+        // local swing runs it becomes the channel readout: vein name,
+        // progress bar, and the Mining level/xp line under it (the
+        // minimal skill readout; level-ups also toast via N_RPG_SKILL).
+        bool mineprompt = false;
+        if(player1 && player1->state == CS_ALIVE && !rpg::bgmap(getclientmap()))
+        {
+            int npcidx, nodeidx; float npcdist, nodedist;
+            rpg_gather_nearestboth(npcidx, npcdist, nodeidx, nodedist);
+            int startms, durationms, miningnode;
+            bool mining = rpg_gather_mining(player1->clientnum, startms, durationms, miningnode);
+            if(mining && miningnode >= 0) nodeidx = miningnode;
+            if(nodeidx >= 0 && (mining || npcidx < 0 || nodedist < npcdist))
+            {
+                mineprompt = true;
+                float vh = hudvirtualheight(h);
+                defformatstring(prompt)(mining ? "Mining %s... (F to stop)" : "Press F to mine %s", rpg_gather_nodename(nodeidx));
+                rpg_solidquad(cx - 300, vh - 362, 600, 96, 0.03f, 0.03f, 0.05f, 0.72f);
+                rpg_hudtextshadow(prompt, cx, vh - 330, 34.0f);
+                if(mining && durationms > 0)
+                {
+                    float frac = clamp(float(lastmillis - startms)/float(durationms), 0.0f, 1.0f);
+                    rpg_solidquad(cx - 210, vh - 304, 420, 14, 0.0f, 0.0f, 0.0f, 0.75f);
+                    if(frac > 0) rpg_solidquad(cx - 210, vh - 304, 420*frac, 14, 0.85f, 0.55f, 0.20f, 1.0f); // copper
+                }
+                int skillxp, skilllevel;
+                if(rpg_gather_skillget(0, skillxp, skilllevel))
+                {
+                    defformatstring(skilline)("Mining level %d - %d XP", skilllevel, skillxp);
+                    rpg_hudtextshadow(skilline, cx, vh - 278, 24.0f);
+                }
+            }
+        }
         // NPC selection (quest chain v1): name + full gold bar + talk hint.
         // NPCs are static data, not entities, so there is no clientnum to resolve.
         int npci = rpg::selectednpc();
@@ -4974,7 +5032,9 @@ namespace game
             // as the server talk check) so it never promises F-talk that
             // will fail with a System-tab-only message.
             float hdist = player1 ? vec(player1->o.x, player1->o.y, 0.0f).dist(vec(nd->x, nd->y, 0.0f)) : 0.0f;
-            rpg_hudtextshadow(hdist <= 36.0f ? "Press F to talk" : "Move closer to talk", cx, 148, 26.0f);
+            // Suppressed while the mine prompt owns F (vein nearer
+            // than this NPC): two prompts, one key, is a lie.
+            if(!mineprompt) rpg_hudtextshadow(hdist <= 36.0f ? "Press F to talk" : "Move closer to talk", cx, 148, 26.0f);
             return;
         }
         int cn = rpg::selectedtarget();

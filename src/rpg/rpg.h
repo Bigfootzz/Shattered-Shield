@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include "items.h"
+#include "gathering.h" // gathering nodes + skills (mining, Dec 29)
 
 namespace rpg
 {
@@ -466,7 +467,10 @@ namespace rpg
     enum { RPG_MARK_NPC = 0, RPG_MARK_QUESTMOB = 1, RPG_MARK_HOSTILE = 2, RPG_MARK_GATHER = 3, RPG_MARK_N = 4 };
     int npcmarkers(float *out, int maxout);       // 0 today: no NPC system yet
     int questmobmarkers(float *out, int maxout); // 0 today: no quest system yet
-    int gathermarkers(float *out, int maxout);    // 0 today: no gathering yet
+    // Gathering (Dec 29): ACTIVE nodes only, from the client node-state
+    // cache (N_RPG_GATHERNODE). Inactive/unsynced nodes never mark, so
+    // the radar cannot point at a node that is rotated out.
+    int gathermarkers(float *out, int maxout);
 
     // --- quest chain v1: NPC quest givers (data-driven since editor Phase 1) ---
     // NPCs are NOT entities: one per-map data file (data/rpg/npcs_<map>.cfg)
@@ -598,15 +602,21 @@ namespace rpg
     // column (semantically "stage progress" for kill-like objectives, NOT
     // a monster-kill count) so no schema change is needed; BGWINALL
     // progress lives in rpg_bgmodewins rows (see bgrecordmodewin).
+    // QOBJ_GATHER (Dec 29, mining): gather <itemid> <count> — progress
+    // counts items actually yielded by gathering (questongather), reusing
+    // the kills counter like the other count objectives. It is NOT a
+    // fetch: buying/trading the item does not advance it, and the item
+    // stays in the bag (turn-in dialogue may takeitem it if designed so).
     enum { QOBJ_NONE = 0, QOBJ_KILL, QOBJ_FETCH, QOBJ_TALK,
-           QOBJ_BGKILL, QOBJ_BGWIN, QOBJ_BGWINALL };
+           QOBJ_BGKILL, QOBJ_BGWIN, QOBJ_BGWINALL, QOBJ_GATHER };
     struct queststage
     {
         int stage;            // stage number (>= 1)
         int objtype;          // QOBJ_*
         char objarg[64];      // kill: monster class ("any"/"champion"/"imp"...);
                               // fetch: unused (roll from fetch pool); talk: npc id;
-                              // bgwin: mode key ("any" = any mode, else "ctf"/"koth"/"tff")
+                              // bgwin: mode key ("any" = any mode, else "ctf"/"koth"/"tff");
+                              // gather: item id ("copper_ore")
         int objcount;         // kill/fetch/bgkill count; bgwinmodes = modes required
         char journal[256];    // journal line for this stage
     };
@@ -770,6 +780,20 @@ namespace rpg
     // the caller gates on game time, human actor, and enemy/winning-team.
     int questonbgkill(const char *name, int *counted, int maxcounted);
     int questonbgwin(const char *name, const char *mode, int *counted, int maxcounted);
+    // Called from the server gathering yield path for every item a swing
+    // grants (main ore and bonuses alike). Counts toward EVERY active
+    // quest whose current stage is gather <itemid> (exact item match),
+    // by the granted count. Appends counted qids, returns how many.
+    // The smith's first quest is gather copper_ore 5 (content lane).
+    int questongather(const char *name, const char *itemid, int count, int *counted, int maxcounted);
+    // --- gathering skills (Dec 29): additive table rpg_skills(name,
+    // skill, xp); level derived via skilllevelforxp, never stored.
+    // Direct SQL like recipes (a handful of rows per character).
+    // skillxp returns stored XP (0 when no row / DB closed).
+    // addskillxp adds and returns the new total (-1 on DB failure);
+    // *leveledup (may be NULL) is set when the level rose.
+    int skillxp(const char *name, int skill);
+    int addskillxp(const char *name, int skill, int amount, bool *leveledup = NULL);
     // --- crafting recipes (Phase 1, Oct 27): per-character discovered
     // recipes, additive table rpg_recipes. One row per (character, recipe
     // key); the key is the canonical ingredient key from crafting.h, so a

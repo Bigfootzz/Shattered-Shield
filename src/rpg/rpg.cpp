@@ -470,6 +470,12 @@ namespace rpg
                 "readyat INTEGER NOT NULL DEFAULT 0,"
                 "PRIMARY KEY(name, quest))");
         // --- crafting recipes (Phase 1, Oct 27): discovered-recipe rows ---
+        // --- gathering skills (Dec 29, mining): additive, level derived ---
+        execsql("CREATE TABLE IF NOT EXISTS rpg_skills("
+                "name TEXT NOT NULL,"
+                "skill INTEGER NOT NULL,"
+                "xp INTEGER NOT NULL DEFAULT 0,"
+                "PRIMARY KEY(name, skill))");
         execsql("CREATE TABLE IF NOT EXISTS rpg_recipes("
                 "name TEXT NOT NULL,"
                 "recipe TEXT NOT NULL,"
@@ -2642,8 +2648,8 @@ namespace rpg
     void setautoattack(bool on) { clautoattack = on; }
     void cleartargeting() { clselclient = -1; clnpcsel = -1; clautoattack = false; }
 
-    // RPG radar marker sources. Gathering does not exist yet: gathermarkers
-    // returns 0 today and lights up when that system lands. NPC markers are
+    // RPG radar marker sources. Gathering markers are LIVE (Dec 29):
+    // active nodes only, from the N_RPG_GATHERNODE client cache. NPC markers are
     // LIVE (quest chain v1). Quest-mob positions are dynamic, so the HUD
     // enumerates them from AI state filtered by isquestmobtarget() (same
     // pattern as the red hostile pass); questmobmarkers stays 0 by design.
@@ -2660,7 +2666,19 @@ namespace rpg
         return n;
     }
     int questmobmarkers(float *out, int maxout) { (void)out; (void)maxout; return 0; }
-    int gathermarkers(float *out, int maxout) { (void)out; (void)maxout; return 0; }
+    int gathermarkers(float *out, int maxout)
+    {
+        int n = 0;
+        for(int i = 0; i < gathernodecount() && n < maxout; i++)
+        {
+            const gathernode *nd = gathernodeat(i);
+            int active = 0, charges = 0;
+            if(!nd || !gatherstate(i, active, charges) || !active || charges <= 0) continue;
+            out[3*n] = nd->x; out[3*n+1] = nd->y; out[3*n+2] = nd->z;
+            n++;
+        }
+        return n;
+    }
 
     // --- quest chain v1: NPCs (editor Phase 1, Oct 24, 2026) ---
     // NPC data moved to data/rpg/npcs_<map>.cfg, parsed by src/rpg/npcs.cpp.
@@ -3015,8 +3033,9 @@ namespace rpg
         if(it == m.end()) return;
         const queststage *qs = queststageof(qd, it->second.state);
         // Kill-like stages share the kills counter: monster kills (KILL),
-        // battleground kills (BGKILL), battleground wins (BGWIN, count 1).
-        if(!qs || (qs->objtype != QOBJ_KILL && qs->objtype != QOBJ_BGKILL && qs->objtype != QOBJ_BGWIN)) return;
+        // battleground kills (BGKILL), battleground wins (BGWIN, count 1),
+        // gathering yields (GATHER, Dec 29).
+        if(!qs || (qs->objtype != QOBJ_KILL && qs->objtype != QOBJ_BGKILL && qs->objtype != QOBJ_BGWIN && qs->objtype != QOBJ_GATHER)) return;
         it->second.kills += n;
         if(qs->objcount > 0 && it->second.kills > qs->objcount) it->second.kills = qs->objcount; // Dec 27: no 6/5, 9/8 overcount
         questsave(name, qid);
@@ -3042,6 +3061,7 @@ namespace rpg
         else if(qs->objtype == QOBJ_BGKILL) { have = questkills(name, qid); need = qs->objcount; }
         else if(qs->objtype == QOBJ_BGWIN) { have = questkills(name, qid); need = qs->objcount; }
         else if(qs->objtype == QOBJ_BGWINALL) { have = bgmodewincount(name); need = qs->objcount; }
+        else if(qs->objtype == QOBJ_GATHER) { have = questkills(name, qid); need = qs->objcount; }
         else if(qs->objtype == QOBJ_FETCH)
         {
             char item[64]; int amount = 0;
@@ -3336,6 +3356,74 @@ namespace rpg
         return n;
     }
 
+
+
+    // Gathering yield hook (Dec 29, mining): counts granted items toward
+    // active gather objectives with an exact item match. Deliberately
+    // yield-based, not bag-based: bought/traded ore never advances the
+    // smith's mine-5-copper quest, and spending the ore afterwards does
+    // not un-advance it.
+    int questongather(const char *name, const char *itemid, int count, int *counted, int maxcounted)
+    {
+        int n = 0;
+        if(!name || !name[0] || !itemid || !itemid[0] || count <= 0 || !counted || maxcounted <= 0) return 0;
+        int nq = questdefcount();
+        loopi(nq)
+        {
+            const questdef *qd = questdefbyindex(i);
+            const queststage *qs = queststageof(qd, queststate(name, qd->qid));
+            if(!qs || qs->objtype != QOBJ_GATHER) continue;
+            if(strcmp(qs->objarg, itemid)) continue;
+            questaddprogress(name, qd->qid, count);
+            if(n < maxcounted) counted[n] = qd->qid;
+            n++;
+        }
+        return n;
+    }
+
+    // --- gathering skills (Dec 29): rpg_skills(name, skill, xp), direct
+    // SQL like recipes. Level is always derived from XP (gathering.h).
+    int skillxp(const char *name, int skill)
+    {
+        if(!db || !name || !name[0] || skill < 0 || skill >= SKILL_COUNT) return 0;
+        sqlite3_stmt *st = NULL;
+        int xp = 0;
+        if(sqlite3_prepare_v2(db, "SELECT xp FROM rpg_skills WHERE name=?1 AND skill=?2", -1, &st, NULL) == SQLITE_OK)
+        {
+            sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int(st, 2, skill);
+            if(sqlite3_step(st) == SQLITE_ROW) xp = sqlite3_column_int(st, 0);
+            sqlite3_finalize(st);
+        }
+        return xp < 0 ? 0 : xp;
+    }
+
+    int addskillxp(const char *name, int skill, int amount, bool *leveledup)
+    {
+        if(leveledup) *leveledup = false;
+        if(!db || !name || !name[0] || skill < 0 || skill >= SKILL_COUNT || amount <= 0) return -1;
+        int before = skillxp(name, skill);
+        sqlite3_stmt *st = NULL;
+        bool ok = false;
+        if(sqlite3_prepare_v2(db,
+            "INSERT INTO rpg_skills(name, skill, xp) VALUES(?1, ?2, ?3) "
+            "ON CONFLICT(name, skill) DO UPDATE SET xp = xp + ?3", -1, &st, NULL) == SQLITE_OK)
+        {
+            sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int(st, 2, skill);
+            sqlite3_bind_int(st, 3, amount);
+            ok = stepdone(db, st, "addskillxp");
+            sqlite3_finalize(st);
+        }
+        if(!ok)
+        {
+            conoutf(CON_ERROR, "rpg: gathering: skill XP write failed for '%s' skill %d (+%d)", name, skill, amount);
+            return -1;
+        }
+        int after = skillxp(name, skill);
+        if(leveledup) *leveledup = skilllevelforxp(after) > skilllevelforxp(before);
+        return after;
+    }
 
     // --- party + safety v1: mute/block lists (server-side) ---
     static bool hasrow(const char *table, const char *owner, const char *target)
@@ -5585,6 +5673,8 @@ namespace rpg
                     formatstring(obj)("%d/%d battleground wins", it->second.kills, it->second.need);
                 else if(qs && qs->objtype == QOBJ_BGWINALL)
                     formatstring(obj)("%d/%d modes won", it->second.kills, it->second.need);
+                else if(qs && qs->objtype == QOBJ_GATHER)
+                    formatstring(obj)("%d/%d gathered", it->second.kills, qs->objcount);
                 char desc[512];
                 formatstring(desc)("%s%s%s", qs ? qs->journal : "",
                     obj[0] ? " [" : "", obj[0] ? obj : "");
@@ -5645,6 +5735,7 @@ namespace rpg
                     else if(qs && qs->objtype == QOBJ_BGKILL) formatstring(obj)("%d/%d enemies defeated", row.have, row.need);
                     else if(qs && qs->objtype == QOBJ_BGWIN) formatstring(obj)("%d/%d battleground wins", row.have, row.need);
                     else if(qs && qs->objtype == QOBJ_BGWINALL) formatstring(obj)("%d/%d modes won", row.have, row.need);
+                    else if(qs && qs->objtype == QOBJ_GATHER) formatstring(obj)("%d/%d gathered", row.have, qs->objcount);
                     formatstring(row.detail)("%s%s%s%s", qs ? qs->journal : "",
                         obj[0] ? " [" : "", obj, obj[0] ? "]" : "");
                 }

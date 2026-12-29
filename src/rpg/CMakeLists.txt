@@ -12,6 +12,7 @@ add_library(rpg STATIC
     quests.cpp
     npcs.cpp
     crafting.cpp
+    gathering.cpp
     navmesh.cpp
     detour/Source/DetourAlloc.cpp
     detour/Source/DetourAssert.cpp

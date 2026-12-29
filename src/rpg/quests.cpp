@@ -217,6 +217,17 @@ namespace rpg
                 if(st.objcount < 1) QERR("bgwinmodes count must be >= 1");
                 return true;
             }
+            // Gathering (Dec 29, mining): gather <itemid> <count>, e.g.
+            // gather copper_ore 5 for the smith's first quest. Progress
+            // is questongather yields only, never bag contents.
+            if(!strcmp(argv[0], "gather") && argc == 3)
+            {
+                if(finditem(argv[1]) < 0) QERR("gather objective names unknown item '%s'", argv[1]);
+                st.objtype = QOBJ_GATHER; copystring(st.objarg, argv[1], sizeof(st.objarg));
+                st.objcount = atoi(argv[2]);
+                if(st.objcount < 1) QERR("gather count must be >= 1");
+                return true;
+            }
             if(!strcmp(argv[0], "none") && argc == 1) { st.objtype = QOBJ_NONE; return true; }
             QERR("bad ss_objective");
         }
@@ -593,7 +604,8 @@ namespace rpg
                 const queststage *qs = queststageof(qd, st);
                 if(!qs || st <= 0 || st == qd->finalstage) return false;
                 if(qs->objtype == QOBJ_KILL || qs->objtype == QOBJ_BGKILL ||
-                   qs->objtype == QOBJ_BGWIN || qs->objtype == QOBJ_BGWINALL)
+                   qs->objtype == QOBJ_BGWIN || qs->objtype == QOBJ_BGWINALL ||
+                   qs->objtype == QOBJ_GATHER)
                 {
                     questprogress(name, c.qid, have, need);
                     return have >= need && need > 0;
@@ -641,7 +653,8 @@ namespace rpg
                 else diaglog("rpg: dlgdiag: questtextsubst qid %d NO ROLL (repeatableget false)", qid);
             }
             else if(qs && (qs->objtype == QOBJ_KILL || qs->objtype == QOBJ_BGKILL ||
-                            qs->objtype == QOBJ_BGWIN || qs->objtype == QOBJ_BGWINALL))
+                            qs->objtype == QOBJ_BGWIN || qs->objtype == QOBJ_BGWINALL ||
+                            qs->objtype == QOBJ_GATHER))
             {
                 questprogress(name, qid, have, need);
                 formatstring(progress)("%d", have);

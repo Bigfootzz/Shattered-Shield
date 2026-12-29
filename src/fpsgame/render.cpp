@@ -20,6 +20,16 @@ namespace game
     VARP(ragdollmillis, 0, 10000, 300000);
     VARP(ragdollfade, 0, 1000, 300000);
     extern int playermodel;
+    // Mining client state (Dec 29, protocol 290; client.cpp).
+    // Declared here rather than game.h (server lane owns that file
+    // this round); definitions in client.cpp.
+    int rpg_gather_nodecount();
+    bool rpg_gather_nodeinfo(int idx, int &id, float &x, float &y, float &z, float &yaw);
+    int rpg_gather_nodecharges(int idx);
+    bool rpg_gather_nodeactive(int idx);
+    const char *rpg_gather_nodemodel(int idx);
+    const char *rpg_gather_nodename(int idx);
+    bool rpg_gather_mining(int cn, int &startms, int &durationms, int &nodeidx);
 #ifdef _DEBUG
     VARP(forceplayermodels, 0, 0, 1);
     VARP(allplayermodels, 0, 0, 1);
@@ -605,6 +615,27 @@ namespace game
             hold = attack = ANIM_TAUNT;
             delay = 1000;
         }
+        // Mining swing (Dec 29, protocol 290): while N_RPG_GATHERACT
+        // says this client is channeling a vein, loop the 1H swing
+        // (attack 1, the sword-swing clip on every combo model) at a
+        // steady cadence for the whole channel, local and remote
+        // alike. lastaction is re-based each frame to the current
+        // swing's start so renderclient's attack window never lapses
+        // into hold/idle between swings. The pickaxe vwep override
+        // below keys off the same flag and restores itself the frame
+        // the channel ends (server end act or local expiry) -- the
+        // equipped-weapon cache (rpg::vwepfor) is never touched.
+        int gatherstart = 0, gatherdur = 0, gathernode = -1;
+        bool gathering = d->state==CS_ALIVE && !intermission && rpg::mapactive(getclientmap()) &&
+            rpg_gather_mining(d->clientnum, gatherstart, gatherdur, gathernode);
+        if(gathering)
+        {
+            static const int GATHER_SWINGMS = 850;
+            attack = ANIM_ATTACK1;
+            delay = GATHER_SWINGMS;
+            lastaction = lastmillis - ((lastmillis - gatherstart) % GATHER_SWINGMS);
+            showpain = 0;
+        }
         // Body model name first (moved up from below the attaches,
         // Dec 17): the weapon tag choice and the quiver class/race
         // derivation need it before the attach list is built.
@@ -629,16 +660,24 @@ namespace game
         // --- RPG: Shattered Shield inventory (milestone step 4, additive; see src/rpg) ---
         // An equipped RPG weapon is always shown (even with fists selected, the normal RPG state).
         const char *rpgvwep = rpg::mapactive(getclientmap()) ? rpg::vwepfor(d->clientnum) : NULL;
-        if(((rpgvwep && rpgvwep[0]) || !mdl.vwep || d->gunselect!=WEAP_FIST) && d->gunselect<=WEAP_PISTOL && !d->isInfected())
+        if((gathering || (((rpgvwep && rpgvwep[0]) || !mdl.vwep || d->gunselect!=WEAP_FIST) && d->gunselect<=WEAP_PISTOL)) && !d->isInfected())
         {
             int vanim = ANIM_VWEP_IDLE|ANIM_LOOP, vtime = 0;
-            if(lastaction && d->lastattackgun==d->gunselect && lastmillis < lastaction + delay)
+            if(gathering || (lastaction && d->lastattackgun==d->gunselect && lastmillis < lastaction + delay))
             {
                 vanim = ANIM_VWEP_SHOOT;
                 vtime = lastaction;
             }
+            // Mining (Dec 29): the pickaxe replaces the equipped
+            // weapon for the channel only. Its path deliberately
+            // carries no /sword/ /mace/ /bow/ /staff/ substring, so
+            // the tag choice below lands it on tag_mainhand (right
+            // hand, keyframed grip) like a plain 1H tool. Restore is
+            // automatic: gathering goes false at channel end and the
+            // equipped rpgvwep path takes over again next frame.
             // RPG vwep (computed above) overrides the model default; falls back to model/gun vwep.
-            const char *vweppath = rpgvwep && rpgvwep[0] ? rpgvwep : (mdl.vwep ? mdl.vwep : vweps[
+            const char *vweppath = gathering ? "playermodels/vwep/pickaxe" :
+                rpgvwep && rpgvwep[0] ? rpgvwep : (mdl.vwep ? mdl.vwep : vweps[
                 d->gunselect + (d->gunselect == WEAP_FIST && d->ammo[d->gunselect] < 1 ? sizeof(vweps)/sizeof(vweps[0]) - 1 : 0)
             ]);
             // Hand choice (Dec 17, Ed): bow in the LEFT hand, draw
@@ -677,7 +716,7 @@ namespace game
             // tag_tip inside the just-attached vwep and records its world
             // position (same mechanism as tag_muzzle, one level deeper).
             // A vwep without tag_tip leaves the sentinel untouched: no glow.
-            if(mainpass && rpgvwep && rpgvwep[0] && rpg::vwep_has_pvpglow(rpgvwep))
+            if(mainpass && !gathering && rpgvwep && rpgvwep[0] && rpg::vwep_has_pvpglow(rpgvwep))
             {
                 d->pvpglowpos = vec(-1, -1, -1);
                 a[ai++] = modelattach("tag_tip", &d->pvpglowpos);
@@ -1208,6 +1247,33 @@ namespace game
                     nat[nai++] = modelattach("tag_tip", &npcglowpos[ni]);
                 }
                 rendermodel(NULL, nd->model, (nmoving ? (ANIM_WALK|ANIM_LOOP) : (rpg_talkingnpc() == ni ? ((ANIM_TALK|ANIM_LOOP)|((ANIM_IDLE|ANIM_LOOP)<<ANIM_SECONDARY)) : (ANIM_IDLE|ANIM_LOOP))), vec(nx, ny, nz), nyaw, 0, MDL_CULL_VFC|MDL_CULL_DIST|MDL_CULL_OCCLUDED|MDL_LIGHT, NULL, nai ? nat : NULL);
+            }
+            // Mining veins (Dec 29, protocol 290): static data like
+            // the NPCs above, model per kind at its map position.
+            // Only the server's rotating ACTIVE subset renders in
+            // play (gathering.h: inactive nodes are hidden, which is
+            // also the depleted look -- a worked-out vein leaves the
+            // world until it rotates back). An active node at zero
+            // charges (the beat before the server rotates it out)
+            // renders translucent so it never promises ore it does
+            // not have. Edit mode shows every placed node, inactive
+            // ones translucent + labelled, for placement work. Both
+            // passes, like NPCs, so veins cast/receive shadows.
+            for(int gi = 0; gi < rpg_gather_nodecount(); gi++)
+            {
+                int gid; float gx, gy, gz, gyaw;
+                if(!rpg_gather_nodeinfo(gi, gid, gx, gy, gz, gyaw)) continue;
+                if(editmode && !layerspawners) continue; // Spawners layer off: hide in edit mode, like NPCs
+                bool gactive = rpg_gather_nodeactive(gi);
+                if(!gactive && !editmode) continue;
+                if(editmode && layerspawners && mainpass)
+                {
+                    defformatstring(glabel)("%s #%d [%s]", rpg_gather_nodename(gi), gid, gactive ? "active" : "inactive");
+                    particle_textcopy(vec(gx, gy, gz + 44), glabel, PART_TEXT, 1, gactive ? 0x35FF66 : 0x888888, 3.5f);
+                }
+                float gtrans = !gactive ? 0.35f : (rpg_gather_nodecharges(gi) == 0 ? 0.35f : 1.0f);
+                rendermodel(NULL, rpg_gather_nodemodel(gi), ANIM_IDLE, vec(gx, gy, gz), gyaw, 0,
+                    MDL_CULL_VFC|MDL_CULL_DIST|MDL_CULL_OCCLUDED|MDL_LIGHT, NULL, NULL, 0, 0, gtrans);
             }
             // Step 4: spawn-point markers. A spawn point whose mob is dead or
             // not yet spawned has no visible model; mark it in edit mode so
