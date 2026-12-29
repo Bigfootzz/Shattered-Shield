@@ -1,3 +1,7 @@
+Shattered Shield v0.1.225-test is out!
+New battleground scoreboard: Victory/Defeat header, Wolf and Raven tables with real kills, deaths, assists, damage, objectives and Embers earned, and a Leave button at the end of the match. Oswald font across the game, Riverbend spawn fix, smithy props in town, and .224 playtest bug fixes (countdown crash, join flow, swim deformation).
+Download the big zip only. The small patch zip is for the launcher auto-update.
+
 Shattered Shield v0.1.224-test is out!
 Load times cut from about a minute to single-digit seconds: spawn-minimum loading, priority background model streaming, and software texture compression. Swimming for all races and classes, battleground bots cast full kits and play objectives in every mode, KOTH banner point names fixed, Out of Range toast, and leveling pacing fixes.
 Download the big zip only. The small patch zip is for the launcher auto-update.
