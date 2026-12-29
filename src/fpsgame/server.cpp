@@ -1159,6 +1159,7 @@ namespace server
         string members[RPG_PARTY_MAX];  // includes leader
         int nmembers;
         string invites[RPG_PARTY_MAX];  // pending invitee names
+        int inviteexpires[RPG_PARTY_MAX]; // totalmillis expiry per invite slot
         int ninvites;
     };
     static vector<rpg_party> rpg_parties;
@@ -1183,8 +1184,25 @@ namespace server
         n--;
         return true;
     }
+    // Remove one party invite, keeping the expiry array in step.
+    static bool rpg_party_invitedel(rpg_party *p, const char *name)
+    {
+        int idx = rpg_pslot_find(p->invites, p->ninvites, name);
+        if(idx < 0) return false;
+        for(int k = idx; k < p->ninvites - 1; k++)
+        {
+            copystring(p->invites[k], p->invites[k+1]);
+            p->inviteexpires[k] = p->inviteexpires[k+1];
+        }
+        p->ninvites--;
+        return true;
+    }
     // --- clan system v1: in-memory invites (membership persists in rpg.db) ---
-    struct rpg_claninvite { int clan_id; string target; string inviter; };
+    // Dec 29 (Ed): group and clan invites expire after 2 minutes so
+    // a prompt window never hangs forever; expiry toasts both sides
+    // and syncs the window clear (rpg_invite_tick).
+    #define RPG_INVITE_TTL_MS 120000
+    struct rpg_claninvite { int clan_id; string target; string inviter; int expires; };
     static vector<rpg_claninvite> rpg_claninvites;
     static void rpg_syncclan(clientinfo *cq)
     {
@@ -7094,13 +7112,46 @@ namespace server
             if(m && m != except) rpg_qmsg(m, line);
         }
     }
+    // Clan invite prompt sync (Dec 29, Ed): the pending clan invite
+    // rides N_RPG_PARTY as a "claninvite" line (inviter, clan name,
+    // tag; empty inviter = no pending invite, window clears), so
+    // the client window needs no new packet or protocol bump. Sent
+    // standalone on invite/accept/decline/expire/disband and
+    // appended to every party sync, so a reconnect or map change
+    // re-syncs the window from server truth.
+    static void rpg_claninvite_line(clientinfo *cq, char *out, int outlen)
+    {
+        loopv(rpg_claninvites) if(!strcmp(rpg_claninvites[i].target, cq->name))
+        {
+            string cname, ctag;
+            rpg::clan_info(rpg_claninvites[i].clan_id, cname, ctag, NULL);
+            snprintf(out, outlen, "claninvite\x1f%s\x1f%s\x1f%s",
+                rpg_claninvites[i].inviter, cname, ctag);
+            return;
+        }
+        snprintf(out, outlen, "claninvite\x1f");
+    }
+    static void rpg_claninvite_sync(clientinfo *cq)
+    {
+        if(!cq) return;
+        char payload[512];
+        rpg_claninvite_line(cq, payload, sizeof(payload));
+        sendf(cq->clientnum, 1, "ris", N_RPG_PARTY, payload);
+    }
     // Party frames sync (Dec 16, Ed): push the roster the left-side
     // HUD frames draw. One payload per recipient: header line, then
     // a line per member with live hp/mana. A pending invitee with no
-    // party gets the invite header so the client can prompt.
+    // party gets the invite header so the client can prompt. The
+    // claninvite line is always appended (Dec 29).
     static void rpg_party_sync(clientinfo *cq)
     {
         if(!cq) return;
+        // Dec 29: a full roster payload overflows a 260-char string
+        // (truncated mid-line server-side, packet desync on the
+        // client's 260-char read). Build in 2048 like the parser.
+        char payload[2048];
+        char clanline[512];
+        rpg_claninvite_line(cq, clanline, sizeof(clanline));
         rpg_party *p = rpg_findparty(cq->name);
         if(!p)
         {
@@ -7109,16 +7160,16 @@ namespace server
                 rpg_party &ip = rpg_parties[i];
                 if(rpg_pslot_find(ip.invites, ip.ninvites, cq->name) >= 0)
                 {
-                    defformatstring(payload)("invite\x1f%s", ip.leader);
+                    snprintf(payload, sizeof(payload), "invite\x1f%s\n%s", ip.leader, clanline);
                     sendf(cq->clientnum, 1, "ris", N_RPG_PARTY, payload);
                     return;
                 }
             }
-            sendf(cq->clientnum, 1, "ris", N_RPG_PARTY, "");
+            snprintf(payload, sizeof(payload), "none\n%s", clanline);
+            sendf(cq->clientnum, 1, "ris", N_RPG_PARTY, payload);
             return;
         }
-        string payload;
-        formatstring(payload)("party\x1f%d\x1f%s", p->id, p->leader);
+        snprintf(payload, sizeof(payload), "party\x1f%d\x1f%s", p->id, p->leader);
         loopi(p->nmembers)
         {
             clientinfo *m = rpg_findclient(p->members[i]);
@@ -7133,6 +7184,8 @@ namespace server
                 hp, maxhp, mana, maxmana, level, modeldir, m ? 1 : 0);
             concatstring(payload, line, sizeof(payload));
         }
+        concatstring(payload, "\n", sizeof(payload));
+        concatstring(payload, clanline, sizeof(payload));
         sendf(cq->clientnum, 1, "ris", N_RPG_PARTY, payload);
     }
     static void rpg_party_syncall(rpg_party *p)
@@ -7154,6 +7207,54 @@ namespace server
         loopv(rpg_parties) if(rpg_parties[i].id == pid) { rpg_parties.remove(i); break; }
         clientinfo *l = rpg_findclient(leader);
         if(l) rpg_party_sync(l);
+    }
+    // Invite expiry (Dec 29, Ed): pending group/clan invites live
+    // RPG_INVITE_TTL_MS. On expiry the prompt window clears on the
+    // invitee (sync) and both sides get a toast, so nobody is left
+    // staring at a dead Accept button or waiting on a ghost invite.
+    // Throttled to 1s; no-op when nothing is pending.
+    static void rpg_invite_tick()
+    {
+        static int lastcheck = 0;
+        if(totalmillis - lastcheck < 1000) return;
+        lastcheck = totalmillis;
+        loopvrev(rpg_claninvites) if(totalmillis >= rpg_claninvites[i].expires)
+        {
+            string target, inviter;
+            copystring(target, rpg_claninvites[i].target);
+            copystring(inviter, rpg_claninvites[i].inviter);
+            rpg_claninvites.remove(i);
+            clientinfo *t = rpg_findclient(target);
+            if(t)
+            {
+                defformatstring(m)("Clan invite from %s expired.", inviter);
+                rpg_qtoast(t, false, m);
+                rpg_claninvite_sync(t);
+            }
+            clientinfo *inv = rpg_findclient(inviter);
+            if(inv) { defformatstring(m)("Your clan invite to %s expired.", target); rpg_qtoast(inv, false, m); }
+        }
+        loopvrev(rpg_parties)
+        {
+            rpg_party &p = rpg_parties[i];
+            for(int k = p.ninvites - 1; k >= 0; k--) if(totalmillis >= p.inviteexpires[k])
+            {
+                string target, leader;
+                copystring(target, p.invites[k]);
+                copystring(leader, p.leader);
+                rpg_party_invitedel(&p, target);
+                clientinfo *t = rpg_findclient(target);
+                if(t)
+                {
+                    defformatstring(m)("Group invite from %s expired.", leader);
+                    rpg_qtoast(t, false, m);
+                    rpg_party_sync(t);
+                }
+                clientinfo *l = rpg_findclient(leader);
+                if(l) { defformatstring(m)("Your group invite to %s expired.", target); rpg_qtoast(l, false, m); }
+            }
+            if(p.nmembers <= 1 && p.ninvites <= 0) rpg_party_prune(&rpg_parties[i]);
+        }
     }
     static void rpg_party_roster(clientinfo *cq)
     {
@@ -7264,12 +7365,13 @@ namespace server
             }
             if(p->nmembers >= RPG_PARTY_MAX) { rpg_qtoast(cq, false, "Party is full (5)."); return true; }
             if(rpg_pslot_find(p->invites, p->ninvites, t->name) >= 0) { rpg_qtoast(cq, false, "Invite already pending."); return true; }
-            rpg_pslot_add(p->invites, p->ninvites, t->name);
+            if(!rpg_pslot_add(p->invites, p->ninvites, t->name)) { rpg_qtoast(cq, false, "Too many group invites pending."); return true; }
+            p->inviteexpires[p->ninvites - 1] = totalmillis + RPG_INVITE_TTL_MS;
             // Dec 29: party actions logged NOTHING, so the journal
             // could not show the invite that hung both clients.
             conoutf("rpg: party invite: '%s' -> '%s' (party #%d, %d member(s))", cq->name, t->name, p->id, p->nmembers);
-            defformatstring(m)("Party invite sent to %s.", t->name); rpg_qtoast(cq, true, m);
-            defformatstring(im)("%s invites you to Party #%d. (/paccept or /pdecline)", cq->name, p->id);
+            defformatstring(m)("Group invite sent to %s.", t->name); rpg_qtoast(cq, true, m);
+            defformatstring(im)("%s invites you to a group.", cq->name);
             rpg_qtoast(t, true, im);
             rpg_party_syncall(p);
             rpg_party_sync(t);
@@ -7278,19 +7380,25 @@ namespace server
         // ---- /paccept ----
         if(!strcmp(cmd, "/paccept"))
         {
-            if(rpg_findparty(cq->name)) { rpg_qtoast(cq, false, "You are already in a party."); return true; }
+            if(rpg_findparty(cq->name))
+            {
+                loopv(rpg_parties) rpg_party_invitedel(&rpg_parties[i], cq->name);
+                rpg_party_sync(cq);
+                rpg_qtoast(cq, false, "You are already in a party.");
+                return true;
+            }
             loopv(rpg_parties)
             {
                 rpg_party &p = rpg_parties[i];
                 if(rpg_pslot_find(p.invites, p.ninvites, cq->name) >= 0)
                 {
-                    rpg_pslot_del(p.invites, p.ninvites, cq->name);
-                    if(p.nmembers >= RPG_PARTY_MAX) { rpg_qtoast(cq, false, "That party is full."); return true; }
+                    rpg_party_invitedel(&p, cq->name);
+                    if(p.nmembers >= RPG_PARTY_MAX) { rpg_party_sync(cq); rpg_qtoast(cq, false, "That party is full."); return true; }
                     rpg_pslot_add(p.members, p.nmembers, cq->name);
                     conoutf("rpg: party accept: '%s' joined party #%d (leader '%s', %d member(s))", cq->name, p.id, p.leader, p.nmembers);
                     defformatstring(m)("%s joined Party #%d.", cq->name, p.id);
                     rpg_party_say(&p, m);
-                    { defformatstring(tm)("You joined Party #%d.", p.id); rpg_toast(cq, true, tm); }
+                    { defformatstring(tm)("You joined %s's group.", p.leader); rpg_toast(cq, true, tm); }
                     rpg_party_syncall(&p);
                     rpg_party_roster(cq);
                     return true;
@@ -7307,9 +7415,9 @@ namespace server
                 rpg_party &p = rpg_parties[i];
                 if(rpg_pslot_find(p.invites, p.ninvites, cq->name) >= 0)
                 {
-                    rpg_pslot_del(p.invites, p.ninvites, cq->name);
+                    rpg_party_invitedel(&p, cq->name);
                     conoutf("rpg: party decline: '%s' declined party #%d (leader '%s')", cq->name, p.id, p.leader);
-                    defformatstring(m)("%s declined your party invite.", cq->name);
+                    defformatstring(m)("%s declined your group invite.", cq->name);
                     clientinfo *l = rpg_findclient(p.leader);
                     if(l) rpg_qtoast(l, false, m);
                     rpg_qtoast(cq, true, "Invite declined.");
@@ -7444,6 +7552,9 @@ namespace server
             defformatstring(m)("Clan %s [%s] founded for 1 gold. You are the Leader.", cname, ctag);
             rpg_clanresult(cq, true, m);
             conoutf("rpg: clan #%d '%s' [%s] created by %s", id, cname, ctag, cq->name);
+            // Founding a clan voids any invite pending on the founder.
+            loopvrev(rpg_claninvites) if(!strcmp(rpg_claninvites[i].target, cq->name)) rpg_claninvites.remove(i);
+            rpg_claninvite_sync(cq);
             rpg_syncclan(cq);
             rpg_social_sync(cq, SOC_ROSTER, "");
             return true;
@@ -7458,24 +7569,39 @@ namespace server
             if(!rpg::clan_haspriv(cq->name, rpg::CLAN_PRIV_INVITE)) { rpg_qtoast(cq, false, "Your rank cannot invite."); return true; }
             clientinfo *t = rpg_findclient_ci(args);
             if(!t) { defformatstring(m)("No player named '%s' is online.", args); rpg_qtoast(cq, false, m); return true; }
+            if(t == cq) { rpg_qtoast(cq, false, "You can't invite yourself."); return true; }
+            if(rpg::isblocked(t->name, cq->name)) { rpg_qtoast(cq, false, "That player is not accepting your invites."); return true; }
             if(rpg::clan_of(t->name) != 0) { rpg_qtoast(cq, false, "They are already in a clan."); return true; }
             loopv(rpg_claninvites) if(rpg_claninvites[i].clan_id == id && !strcmp(rpg_claninvites[i].target, t->name)) { rpg_qtoast(cq, false, "Invite already pending."); return true; }
+            // One pending clan invite per player (Dec 29): a newer
+            // invite supersedes an older clan's, so the prompt
+            // window always shows the invite Accept will take.
+            loopvrev(rpg_claninvites) if(!strcmp(rpg_claninvites[i].target, t->name)) rpg_claninvites.remove(i);
             rpg_claninvite inv; inv.clan_id = id; copystring(inv.target, t->name); copystring(inv.inviter, cq->name);
+            inv.expires = totalmillis + RPG_INVITE_TTL_MS;
             rpg_claninvites.add(inv);
             string cname, ctag; rpg::clan_info(id, cname, ctag, NULL);
             defformatstring(m)("Clan invite sent to %s.", t->name); rpg_qtoast(cq, true, m);
-            defformatstring(im)("%s invites you to clan %s [%s]. (/clanaccept or /clandecline)", cq->name, cname, ctag);
+            defformatstring(im)("%s invites you to clan %s [%s].", cq->name, cname, ctag);
             rpg_qtoast(t, true, im);
+            rpg_claninvite_sync(t); // prompt window (Dec 29)
             return true;
         }
         // ---- /clanaccept ----
         if(!strcmp(cmd, "/clanaccept"))
         {
-            if(rpg::clan_of(cq->name) != 0) { rpg_qtoast(cq, false, "You are already in a clan."); return true; }
+            if(rpg::clan_of(cq->name) != 0)
+            {
+                loopvrev(rpg_claninvites) if(!strcmp(rpg_claninvites[i].target, cq->name)) rpg_claninvites.remove(i);
+                rpg_claninvite_sync(cq);
+                rpg_qtoast(cq, false, "You are already in a clan.");
+                return true;
+            }
             loopv(rpg_claninvites) if(!strcmp(rpg_claninvites[i].target, cq->name))
             {
                 int id = rpg_claninvites[i].clan_id;
                 rpg_claninvites.remove(i);
+                rpg_claninvite_sync(cq); // window clears on accept (Dec 29)
                 if(!rpg::clan_addmember(id, cq->name, rpg::CLAN_RANK_MEMBER)) { rpg_qtoast(cq, false, "Could not join (already in a clan?)."); return true; }
                 string cname, ctag; rpg::clan_info(id, cname, ctag, NULL);
                 rpg::clan_log(id, cq->name, "joined", ""); // .148 log
@@ -7495,6 +7621,7 @@ namespace server
             {
                 clientinfo *inv = rpg_findclient(rpg_claninvites[i].inviter);
                 rpg_claninvites.remove(i);
+                rpg_claninvite_sync(cq); // window clears on decline (Dec 29)
                 if(inv) { defformatstring(m)("%s declined your clan invite.", cq->name); rpg_qtoast(inv, false, m); }
                 rpg_qtoast(cq, true, "Invite declined.");
                 return true;
@@ -7581,8 +7708,14 @@ namespace server
             // notify online members first, then wipe
             char names[32][64]; int n = rpg::clan_memberlist(id, names, NULL, 32);
             loopi(n) { clientinfo *m = rpg_findclient(names[i]); if(m) { rpg_qtoast(m, false, "The clan has been disbanded."); rpg_syncclan(m); } }
-            // drop pending invites
-            loopvrev(rpg_claninvites) if(rpg_claninvites[i].clan_id == id) rpg_claninvites.remove(i);
+            // drop pending invites and clear their prompt windows
+            loopvrev(rpg_claninvites) if(rpg_claninvites[i].clan_id == id)
+            {
+                string target; copystring(target, rpg_claninvites[i].target);
+                rpg_claninvites.remove(i);
+                clientinfo *t = rpg_findclient(target);
+                if(t) { rpg_qtoast(t, false, "That clan has been disbanded."); rpg_claninvite_sync(t); }
+            }
             rpg::clan_disband(id);
             conoutf("rpg: clan '%s' disbanded by %s", cname, cq->name);
             return true;
@@ -9594,6 +9727,7 @@ namespace server
         sendf(cq->clientnum, 1, "ri2", N_RPG_EMBERS, rpg::getembers(cq->name));
         rpg_syncquest(cq); // quest chain v1: tracker + radar stay in sync
         rpg_syncclan(cq); // clan system v1: membership sync
+        rpg_party_sync(cq); // Dec 29: roster + pending group/clan invite windows resync on login/map enter
         // .148: message of the day on login (System tab, like other clan notices).
         {
             int cid = rpg::clan_of(cq->name);
@@ -10767,6 +10901,7 @@ namespace server
         // --- Battlegrounds (v0.1.40): queue + start-countdown tick ---
         bg_tick();
         rpg_patroltick(); // NPC patrol (Dec 16): town knight loop, talk-hold
+        rpg_invite_tick(); // group/clan invite expiry (Dec 29)
 #ifdef STANDALONE
         rpg_gm_tick(); // GM bridge: dedicated server only. Client embeds a local
                        // server; ticking there retries 127.0.0.1 on the player's
