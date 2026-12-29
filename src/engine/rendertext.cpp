@@ -114,7 +114,7 @@ bool setfont(const char *name)
     return true;
 }
 
-SVARFP(deffont, "digital", setfont(deffont));
+SVARFP(deffont, "oswald", setfont(deffont));
 
 ICOMMAND(enumfonts,"s",(char *last),{
     bool retnext = false;

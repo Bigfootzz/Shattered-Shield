@@ -22,20 +22,14 @@ namespace game
 
     static inline bool playersort(fpsent *&a, fpsent *&b)
     {
-        if(a->state==CS_SPECTATOR)
-        {
-            if(a->state==CS_SPECTATOR) return strcmp(a->name, a->name);
-            else return 1;
-        }
-        else if(a->state==CS_SPECTATOR) return -1;
-        if(m_ctf)
-        {
-            if(a->flags > a->flags) return -1;
-            if(a->flags < a->flags) return 1;
-        }
-        if(a->frags > a->frags) return -1;
-        if(a->frags < a->frags) return 1;
-        return strcmp(a->name, a->name);
+        if((a->state==CS_SPECTATOR) != (b->state==CS_SPECTATOR)) return b->state==CS_SPECTATOR;
+        // BG scoreboard order (Ed Dec 29): kills, then damage.
+        // vector::sort takes a less-than predicate, not strcmp-style.
+        if(a->frags != b->frags) return a->frags > b->frags;
+        if(a->totaldamage != b->totaldamage) return a->totaldamage > b->totaldamage;
+        if(a->assists != b->assists) return a->assists > b->assists;
+        if(a->objectives != b->objectives) return a->objectives > b->objectives;
+        return strcmp(a->name, b->name) < 0;
     }
 
     void getbestplayers(vector<fpsent *> &best)
@@ -129,12 +123,20 @@ namespace game
     // player's FPS playerclass is not their RPG archetype (4 FPS classes
     // vs 3 RPG classes, and bot FPS classes are assigned independently).
     // Empty archetype (no character row, or an empty stored archetype)
-    // falls back to the FPS class name, so non-RPG games are unchanged.
+    // falls back to the class derived from the replicated playermodel
+    // dir (Dec 29, Ed: bot rows showed the FPS Defense/Stealth/
+    // Offense/Medic names). chararchetype() reads the LOCAL DB, which
+    // has no row for remote players or BG bots, while playermodel is
+    // broadcast (N_INITAI/N_RPG_APPEAR) and bot models are set to
+    // match their server archetype (warrior_male_dwarf/ranger_male/
+    // wizard_male), so every client derives the same Warrior/Ranger/
+    // Magi. FPS class name remains only when the model is unknown,
+    // so non-RPG games are unchanged.
     // Cached per name with a 5s refresh: renderscoreboard runs every
     // frame while open, and chararchetype() opens the character DB per
     // call, so an uncached lookup would hammer the DB at intermission.
     struct scorearch { std::string text; int when; };
-    static const char *scoreboard_classname(fpsent *o)
+    const char *scoreboardclassname(fpsent *o)
     {
         static std::map<std::string, scorearch> cache;
         std::map<std::string, scorearch>::iterator it = cache.find(o->name);
@@ -143,6 +145,12 @@ namespace game
             string arch;
             const char *shown = game::getplayerclassinfo(o).name;
             if(rpg::chararchetype(o->name, arch, sizeof(arch)) && arch[0]) shown = arch;
+            else
+            {
+                const playermodelinfo &mdl = getplayermodelinfo(o);
+                const char *frommodel = mdl.ffa ? rpg_classfrommodel(mdl.ffa) : NULL;
+                if(frommodel) shown = frommodel;
+            }
             scorearch entry; entry.text = shown; entry.when = lastmillis;
             if(it == cache.end()) it = cache.insert(std::make_pair(std::string(o->name), entry)).first;
             else it->second = entry;
@@ -154,7 +162,7 @@ namespace game
     // the intermission header. Mirrors the load-screen mapping in
     // client.cpp getbgloadinfo(); unknown maps fall back to the raw
     // map filename so the header never comes up blank.
-    static const char *bgmapdisplay()
+    const char *bgmapdisplayname()
     {
         const char *mname = getclientmap();
         if(!strcmp(mname, "ctf_twinkeeps_b1")) return "Twin Keeps";
@@ -163,11 +171,81 @@ namespace game
         return mname[0] ? mname : "[new map]";
     }
 
+
+    // Battleground scoreboard (Ed Dec 28 reference): modern Oswald
+    // panels, Victory/Defeat header, map/mode/time, Wolf/Raven tables.
+    // Available per-player stats today: kills (frags), CTF flag
+    // captures (flags), class. Assists/damage/healing/objective captures
+    // are NOT tracked/replicated server-side yet, so those columns are
+    // omitted rather than invented (flagged for a server-stats lane).
+    // Rewards: Embers bank server-side with no client match-total sync,
+    // so no rewards panel is shown rather than guessing a number.
+    static void renderbgscoreboard(g3d_gui &g)
+    {
+        int numgroups = groupplayers();
+        int wolfscore = cmode ? cmode->getteamscore(TEAM_0) : 0;
+        int ravenscore = cmode ? cmode->getteamscore(TEAM_1) : 0;
+        bool wolf = isteam(player1->team, TEAM_0);
+        const char *mode = m_ctf ? "CAPTURE THE FLAG" : m_koth ? "KING OF THE HILL" : "TEAM FREE-FOR-ALL";
+        if(intermission)
+        {
+            const char *result = wolfscore == ravenscore ? "DRAW" :
+                ((wolfscore > ravenscore) == wolf ? "VICTORY" : "DEFEAT");
+            g.title(result, wolfscore == ravenscore ? 0xF3F6FA : ((wolfscore > ravenscore) == wolf ? 0x7AB2FF : 0xFF8A93));
+        }
+        else g.title(mode, 0xF3F6FA);
+        int secs = max(maplimit - lastmillis, 0) / 1000;
+        if(intermission) g.textfcenter("%s  |  %s  |  %d:%02d", 0xA4B0C2, NULL, bgmapdisplayname(), mode, secs/60, secs%60);
+        else g.textfcenter("%s  |  %d:%02d", 0xA4B0C2, NULL, bgmapdisplayname(), secs/60, secs%60);
+        g.separator();
+        g.pushlist(); // parity: team panels vertical, columns horizontal, cells vertical
+        loopk(numgroups)
+        {
+            scoregroup &sg = *groups[k];
+            if(!sg.team) continue;
+            bool iswolf = isteam(sg.team, TEAM_0);
+            g.pushlist(); // vertical team panel
+            g.background(iswolf ? 0x163A70 : 0x691922);
+            g.textf("%s   %d", 0xF3F6FA, NULL, iswolf ? "WOLF" : "RAVEN", iswolf ? wolfscore : ravenscore);
+            g.pushlist(); // horizontal columns
+            // CLASS column
+            g.pushlist(); g.strut(7); g.text("CLASS", 0xA4B0C2);
+            loopv(sg.players) { fpsent *o = sg.players[i]; if(o==player1) { g.pushlist(); g.background(0x3A4456); } g.textf("%s", 0xA4B0C2, NULL, scoreboardclassname(o)); if(o==player1) g.poplist(); }
+            g.poplist();
+            g.space(1);
+            // NAME column
+            g.pushlist(); g.strut(14); g.text("NAME", 0xA4B0C2);
+            loopv(sg.players) { fpsent *o = sg.players[i]; if(o==player1) { g.pushlist(); g.background(0x3A4456); } g.textf(o==player1 ? "> %s" : "%s", o==player1 ? 0xFFB060 : (o->state==CS_DEAD ? 0x606060 : 0xF3F6FA), NULL, o->name); if(o==player1) g.poplist(); }
+            g.poplist();
+            g.space(1);
+            // K column
+            g.pushlist(); g.strut(4); g.text("K", 0xA4B0C2);
+            loopv(sg.players) { fpsent *o = sg.players[i]; if(o==player1) { g.pushlist(); g.background(0x3A4456); } g.textf("%d", 0xF3F6FA, NULL, o->frags); if(o==player1) g.poplist(); }
+            g.poplist();
+            if(m_ctf)
+            {
+                g.space(1);
+                g.pushlist(); g.strut(8); g.text("CAPTURES", 0xA4B0C2);
+                loopv(sg.players) { fpsent *o = sg.players[i]; if(o==player1) { g.pushlist(); g.background(0x3A4456); } g.textf("%d", 0xF3F6FA, NULL, o->flags); if(o==player1) g.poplist(); }
+                g.poplist();
+            }
+            g.poplist(); // columns
+            g.poplist(); // team panel
+            g.space(1);
+        }
+        g.poplist();
+        if(intermission)
+        {
+            int bret = g.buttoncenter("Leave", 0xF3F6FA, "action");
+            if(bret & (G3D_UP|G3D_DOWN)) executestr("bgleave");
+        }
+    }
+
     void renderscoreboard(g3d_gui &g, bool firstpass)
     {
         // v0.1.24: clean digital font instead of the default blackletter face
         pushfont();
-        setfont("digital");
+        setfont("oswald");
         // Side padding inside the measured box (2 FONTW each side):
         // adjustscale() fits the measured width to the screen, and
         // with no engine skin margins in play (guimenuskindisabled()
@@ -180,6 +258,15 @@ namespace game
         g.pushlist();
         g.space(2);
         g.pushlist();
+        if(m_ctf || m_koth || m_tff)
+        {
+            renderbgscoreboard(g);
+            g.poplist();
+            g.space(2);
+            g.poplist();
+            popfont();
+            return;
+        }
         const ENetAddress *address = connectedpeer();
         if(showservinfo && address)
         {
@@ -192,11 +279,11 @@ namespace game
         // Battleground intermission (Ed, Nov 10): the header shows just
         // the map's real name, centered across the top — not the mode,
         // not the map filename, not the word "intermission". The pretty
-        // name comes from bgmapdisplay() below (Twin Keeps / Riverbend /
+        // name comes from bgmapdisplayname() below (Twin Keeps / Riverbend /
         // Crater Battlefield). Other scoreboards keep the old header.
         if(intermission && (m_ctf || m_koth || m_tff))
         {
-            g.text(bgmapdisplay(), 0xFFFF80);
+            g.text(bgmapdisplayname(), 0xFFFF80);
         }
         else
         {
@@ -332,7 +419,7 @@ namespace game
                         //g.textf("<none>", 0xFFFFDD, NULL, 10); //TODO: clantag
                         if (m_classes)
                         {
-                            g.textf("%s", 0xFFFFDD, NULL, scoreboard_classname(o));
+                            g.textf("%s", 0xFFFFDD, NULL, scoreboardclassname(o));
                         }
                     gtextscale *= 1.5;
                 g.poplist();
@@ -444,14 +531,18 @@ namespace game
 
         void gui(g3d_gui &g, bool firstpass)
         {
-            g.start(menustart, 0.03f, NULL, false);
+            g.start(menustart, 0.03f, NULL, intermission && (m_ctf || m_koth || m_tff));
             renderscoreboard(g, firstpass);
             g.end();
         }
 
         void render()
         {
-            if(showing) g3d_addgui(this, menupos, (scoreboard2d ? GUI_FORCE_2D : GUI_2D | GUI_FOLLOW) | GUI_BOTTOM);
+            // BG modes: the scoreboard is the custom full-screen 2D
+            // overlay in fps.cpp (drawbgscoreboard2d, Ed Dec 28
+            // reference layout over dimmed loadscreen art, default
+            // HUD hidden). The g3d board stays for non-BG modes.
+            if(showing && !(m_ctf || m_koth || m_tff)) g3d_addgui(this, menupos, (scoreboard2d ? GUI_FORCE_2D : GUI_2D | GUI_FOLLOW) | GUI_BOTTOM);
         }
 
     } scoreboard;
@@ -537,6 +628,8 @@ namespace game
         scoreboard.render();
         deathwindow.render();
     }
+
+    bool bgscoreboardopen() { return scoreboard.showing && (m_ctf || m_koth || m_tff); }
 
     VARFN(scoreboard, showscoreboard, 0, 0, 1, scoreboard.show(showscoreboard!=0));
 

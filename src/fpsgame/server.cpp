@@ -94,6 +94,9 @@ namespace server
     VAR(bg_bot_teamsize, 1, 10, 10);      // players per team a full game targets (10v10 standard, Ed Nov 6)
     static bool bg_match_active = false; // a match is running
     static std::map<std::string, int> bg_pending; // pending Embers per character name; declared here because changemap() clears it (defined here, used below)
+    static std::map<std::string, int> bg_match_embers; // scoreboard: real Embers earned this match (pending kills + win), survives banking
+    static int bg_stats_lastsync = 0;
+    static void bg_stats_sync(bool force = false); // protocol 288 scoreboard lines, defined with bg_result_add
     // Step E (Dec 8): match results for the master. On an instance the
     // Embers are NOT banked locally: the instance's rpg.db is a stale
     // copy of the world's, and the instance must never write RPG world
@@ -249,6 +252,8 @@ namespace server
         int lastshot;
         projectilestate<32> rockets, grenades;//, flames;
         int frags, flags, deaths, teamkills, shotdamage, damage;
+        int assists, objectives; // BG scoreboard (protocol 288)
+        int recentdamager[16]; int recentdamagems[16]; // assist window: enemy damagers this life
         int lasttimeplayed, timeplayed;
         float effectiveness;
         int lastburnpain, burnmillis;
@@ -278,6 +283,8 @@ namespace server
             timeplayed = 0;
             effectiveness = 0;
             frags = flags = deaths = teamkills = shotdamage = damage = 0;
+            assists = objectives = 0;
+            loopi(16) { recentdamager[i] = -1; recentdamagems[i] = 0; }
 
             lastdeath = 0;
 
@@ -298,6 +305,7 @@ namespace server
             lastshot = 0;
             onfire = false;
             fireattacker = NULL; // MMO hardening (Nov 27): never carry a stale attacker across a respawn
+            loopi(16) { recentdamager[i] = -1; recentdamagems[i] = 0; }
         }
 
         void reassign()
@@ -313,6 +321,7 @@ namespace server
         uint ip;
         string name;
         int maxhealth, frags, flags, deaths, teamkills, shotdamage, damage;
+        int assists, objectives;
         int timeplayed;
         float effectiveness;
         int infectedType;
@@ -326,6 +335,8 @@ namespace server
             teamkills = gs.teamkills;
             shotdamage = gs.shotdamage;
             damage = gs.damage;
+            assists = gs.assists;
+            objectives = gs.objectives;
             timeplayed = gs.timeplayed;
             effectiveness = gs.effectiveness;
             infectedType = gs.infectedType;
@@ -341,6 +352,8 @@ namespace server
             gs.teamkills = teamkills;
             gs.shotdamage = shotdamage;
             gs.damage = damage;
+            gs.assists = assists;
+            gs.objectives = objectives;
             gs.timeplayed = timeplayed;
             gs.effectiveness = effectiveness;
             gs.infectedType = infectedType;
@@ -695,6 +708,7 @@ namespace server
         bg_points_reset(0, smapname);
         bg_deletebots();
         bg_pending.clear();
+        bg_match_embers.clear();
         bg_winner = 0;
         bg_pending_winner = 0;
         bg_hold_ms[0] = bg_hold_ms[1] = 0;
@@ -3577,6 +3591,7 @@ namespace server
             // there, and disconnected players' entries are forfeited
             // either way (banking applies only to connected players).
             bg_pending.clear();
+            bg_match_embers.clear();
             // Step E: a map change away from a battleground drops any
             // unreported match result (same forfeiture as pending
             // Embers above). The normal path reports first (Lua polls
@@ -3871,6 +3886,29 @@ namespace server
     // pending master result (instance) instead of banking locally.
     // Accumulates across kill earnings (bg_pending_bank) and the win
     // bonus (bg_grantwin); the team/won flags come from the latest call.
+    // BG scoreboard (protocol 288): broadcast every player's real
+    // match line. Objectives: CTF flag captures (state.flags) or
+    // KOTH/TFF point captures credited at completion. Embers are
+    // this match's earned total, never the banked balance.
+    static void bg_stats_sync(bool force)
+    {
+        if(!(m_ctf || m_koth || m_tff)) return;
+        if(!force && totalmillis - bg_stats_lastsync < 1000) return;
+        bg_stats_lastsync = totalmillis;
+        loopv(clients)
+        {
+            clientinfo *ci = clients[i];
+            if(!ci || !ci->name[0] || ci->state.state == CS_SPECTATOR) continue;
+            if(ci->state.ai.type != ai::AI_TYPE_NONE && ci->state.ai.type != ai::AI_TYPE_BOT) continue;
+            int objectives = m_ctf ? ci->state.flags : ci->state.objectives;
+            int embers = 0;
+            std::map<std::string, int>::iterator it = bg_match_embers.find(ci->name);
+            if(it != bg_match_embers.end()) embers = it->second;
+            sendf(-1, 1, "ri7", N_BG_STATS, ci->clientnum, ci->state.frags, ci->state.deaths,
+                  ci->state.assists, ci->state.damage, objectives, embers);
+        }
+    }
+
     static void bg_result_add(const char *name, int team, int embers, bool won)
     {
         loopv(bg_match_results)
@@ -3940,6 +3978,7 @@ namespace server
             if(!ci || ci->state.ai.type != ai::AI_TYPE_NONE) continue; // bots bank nothing
             if(ctfteamflag(ci->team) != winnerteam) continue; // winning team only
             if(!ci->name[0]) continue;
+            bg_match_embers[ci->name] += 100;
             if(bg_isinstance())
             {
                 // Step E: do NOT bank into this instance's rpg.db (a
@@ -4043,6 +4082,7 @@ namespace server
                 }
                 if(rpg::connected()) bg_pending_bank();
                 if(rpg::connected()) bg_grantwin(winner);
+                bg_stats_sync(true); // final real lines incl. win Embers for the scoreboard
                 if(bg_isinstance())
                 {
                     // Step E: the match result is ready for the master.
@@ -4484,6 +4524,24 @@ namespace server
         if(envdamage) ts.health = min(ts.health - damage, ts.maxhealth);
         else ts.dodamage(damage);
         if (damage>0 && target!=actor && !isteam(target->team, actor->team)) actor->state.damage += damage;
+        // BG assists: remember enemy damagers this life (10s window);
+        // on death everyone except the killer earns an assist.
+        if(damage>0 && actor && target!=actor && (m_ctf || m_koth || m_tff) &&
+           !isteam(target->team, actor->team) &&
+           (actor->state.ai.type == ai::AI_TYPE_NONE || actor->state.ai.type == ai::AI_TYPE_BOT) &&
+           (target->state.ai.type == ai::AI_TYPE_NONE || target->state.ai.type == ai::AI_TYPE_BOT))
+        {
+            int slot = -1, oldest = 0;
+            loopi(16)
+            {
+                if(target->state.recentdamager[i] == actor->clientnum) { slot = i; break; }
+                if(target->state.recentdamager[i] < 0) { slot = i; break; }
+                if(target->state.recentdamagems[i] < target->state.recentdamagems[oldest]) oldest = i;
+            }
+            if(slot < 0) slot = oldest;
+            target->state.recentdamager[slot] = actor->clientnum;
+            target->state.recentdamagems[slot] = totalmillis;
+        }
         // Diagnostic (v0.1.65): bracket the N_DAMAGE broadcast — prime suspect for the .64b crash (stale bot slot in the all-clients send).
         conoutf("rpg: dodamage: pre-ndamage, target '%s' (cn %d), actor cn %d", target->name, target->clientnum, actor->clientnum);
         fflush(stdout);
@@ -4686,6 +4744,7 @@ namespace server
                 // sync here, so the shop shows banked Embers only and
                 // pending never inflates the spendable balance.
                 bg_pending[actor->name] += 10;
+                bg_match_embers[actor->name] += 10;
                 rpg_qmsg(actor, "+10 Embers (pending — banked at scoreboard).");
                 conoutf("rpg: battleground kill: +10 Embers pending to '%s' (victim '%s')", actor->name, target->name);
             }
@@ -4751,6 +4810,17 @@ namespace server
                         }
                     }
                     rpg_syncquest(actor);
+                }
+            }
+            if((m_ctf || m_koth || m_tff) && actor && actor != target && !isteam(actor->team, target->team))
+            {
+                loopi(16)
+                {
+                    int cn = target->state.recentdamager[i];
+                    if(cn < 0 || cn == actor->clientnum) continue;
+                    if(totalmillis - target->state.recentdamagems[i] > 10000) continue;
+                    clientinfo *helper = getinfo(cn);
+                    if(helper && !isteam(helper->team, target->team)) helper->state.assists++;
                 }
             }
             target->state.deaths++;
@@ -5172,6 +5242,18 @@ namespace server
     // follow-up work, not faked here. Teams are left for autoteam()
     // at the match changemap, which balances every client by rank.
     static const char *bg_botnames[] = { "Aldric", "Brenna", "Cedric", "Delia", "Edric", "Fenna", "Gareth", "Helene", "Ivo", "Janna", "Kellan", "Lira" };
+    static void bg_deleteonebot(int cn)
+    {
+        clientinfo *bi = getinfo(cn);
+        if(bi)
+        {
+            string botname;
+            copystring(botname, bi->name);
+            aiman::deleteai(bi);
+            if(rpg::connected()) rpg::chardelete(botname);
+        }
+        bg_bots.removeobj(cn);
+    }
     static void bg_deletebots()
     {
         // Queue-end cleanup (test-fixes follow-up, Nov 3, Ed: bot rows
@@ -5181,18 +5263,43 @@ namespace server
         // deleted here was created by this fill, never a real character.
         // Legacy rows from before this guard stay (hidden by the select
         // filter); removing them is a separate one-time step.
-        loopvrev(bg_bots)
+        while(!bg_bots.empty()) bg_deleteonebot(bg_bots[0]);
+    }
+    static int bg_humancount()
+    {
+        int humans = 0;
+        loopv(clients) if(clients[i] && clients[i]->connectionState == CONNECTION_STATE_CONNECTED && clients[i]->state.ai.type == ai::AI_TYPE_NONE && clients[i]->state.state != CS_SPECTATOR) humans++;
+        return humans;
+    }
+    // Join flow (Ed, Dec 28 .224): bots fill as soon as the first
+    // redirected human connects, while that human is still loading, so
+    // the load lands in a populated battleground. A queue member who
+    // arrives after the fill therefore makes the roster exceed the
+    // 10v10 capacity; trim the excess bot from the larger team so the
+    // match stays at capacity and balanced instead of growing a side.
+    static void bg_trimexcessbots()
+    {
+        while(!bg_bots.empty() && bg_humancount() + bg_bots.length() > bg_bot_teamsize*2)
         {
-            clientinfo *bi = getinfo(bg_bots[i]);
-            if(bi)
+            int teamcount[2] = { 0, 0 };
+            loopv(clients)
             {
-                string botname;
-                copystring(botname, bi->name);
-                aiman::deleteai(bi);
-                if(rpg::connected()) rpg::chardelete(botname);
+                clientinfo *ci = clients[i];
+                if(!ci || ci->state.state == CS_SPECTATOR) continue;
+                if(isteam(ci->team, TEAM_0)) teamcount[0]++;
+                else if(isteam(ci->team, TEAM_1)) teamcount[1]++;
             }
+            const char *bigteam = teamcount[0] >= teamcount[1] ? TEAM_0 : TEAM_1;
+            int pick = -1;
+            loopvrev(bg_bots)
+            {
+                clientinfo *bi = getinfo(bg_bots[i]);
+                if(bi && isteam(bi->team, bigteam)) { pick = bg_bots[i]; break; }
+            }
+            if(pick < 0) pick = bg_bots.last();
+            conoutf("bg: trimming excess bot cn %d (late human join, roster over capacity)", pick);
+            bg_deleteonebot(pick);
         }
-        bg_bots.shrink(0);
     }
     static void bg_fillbots()
     {
@@ -5347,6 +5454,62 @@ namespace server
             conoutf("bg: bot '%s' assigned to team '%s'", bi->name, bi->team);
         }
         aiman::balanceteams();
+    }
+
+    // Activate a match on the map/mode already loaded on this
+    // instance: clean result state, bot fill, team balance, point
+    // reset and a fresh match clock. Shared by the load-into-countdown
+    // join (fill runs while the first human is still loading) and the
+    // changemap fallback (fill runs at load completion). The caller
+    // decides when the countdown itself starts.
+    static void bg_activate_match()
+    {
+        bg_match_active = true;
+        // Step E: a new match starts clean. Any result from the
+        // previous match was reported to the master by Lua during the
+        // scoreboard (and cleared there); if it was not reported
+        // (master down), it is dropped here rather than leaking its
+        // Embers into this match's result.
+        bg_match_results.shrink(0);
+        bg_match_winner = 0;
+        bg_match_score1 = 0;
+        bg_match_score2 = 0;
+        bg_match_ended_at = 0;
+        bg_match_results_ready = false;
+        bg_pending.clear();
+        bg_match_embers.clear();
+        loopv(clients) if(clients[i])
+        {
+            gamestate &gs = clients[i]->state;
+            gs.frags = gs.flags = gs.deaths = gs.teamkills = gs.shotdamage = gs.damage = 0;
+            gs.assists = gs.objectives = 0;
+            loopj(16) { gs.recentdamager[j] = -1; gs.recentdamagems[j] = 0; }
+        }
+        if(!bg_botfilled) { bg_botfilled = true; bg_fillbots(); }
+        bg_assignbotteams();
+        bg_trimexcessbots();
+        bg_points_reset(gamemode, smapname);
+        gamemillis = 0;
+        gamelimit = (m_overtime ? 15 : 10)*60000;
+        interm = 0;
+        nextexceeded = 0;
+        // No N_TIMEUP here: the client clock runs from receipt, so
+        // sending it at activation would burn load+countdown time off
+        // the HUD timer. bg_tick sends it when the countdown ends
+        // and play actually starts (gamemillis is frozen until then).
+    }
+    static void bg_start_countdown()
+    {
+        // Chips read 0 through the countdown (Dec 28, Scout a153061):
+        // wipe any point state accrued before the freeze above could
+        // apply and force-sync the clean state, so no stale progress
+        // survives into the countdown display.
+        if(m_koth || m_tff) bg_points_reset(gamemode, smapname);
+        bg_start_active = true;
+        bg_start_until = totalmillis + 10000;
+        pausegame(true);
+        sendf(-1, 1, "ri2", N_BG_START, 10);
+        conoutf("bg: match countdown started on %s mode %d (%d humans, %d bots)", smapname, gamemode, bg_humancount(), bg_bots.length());
     }
 
     // Battleground bot hold (BG cluster, Nov 3): fillbots drop bots onto
@@ -5582,6 +5745,21 @@ namespace server
     static void bg_points_tick()
     {
         if(!bg_match_active || bg_npoints <= 0) return;
+        // Countdown freeze (Dec 28, Scout 752172e + a153061 Riverbend):
+        // bots spawn on/near Farm and Quarry and accrued capture
+        // progress before the match started (Farm 60 / Quarry 65 on
+        // the chips at "MATCH STARTS IN 3"), which then wiped when
+        // they moved off after start. The a153061 freeze gated only
+        // bg_start_active, but the accrual window is earlier: the
+        // in-place join activates the match (bg_match_active, bots
+        // filled on the points) while the human is still loading,
+        // and bg_start_countdown only runs once everyone has loaded
+        // (a153061 server log: activate 15:39:05, countdown
+        // 15:39:10 — 5s of accrual, replayed to the loading client
+        // as queued syncs during the countdown display). Freeze for
+        // the whole starting phase too; keep lastms fresh so the
+        // first live tick does not fast-forward a frozen-sized dt.
+        if(bg_start_active || bg_match_starting) { bg_points_lastms = totalmillis; return; }
         int n = 0;
         const bg_pointdef *defs = bg_pointdefs(gamemode, n);
         if(!defs || n != bg_npoints) return;
@@ -5604,6 +5782,7 @@ namespace server
             const bg_pointdef &def = defs[i];
             bg_pointstate &pt = bg_points[i];
             int present[3] = { 0, 0, 0 };
+            clientinfo *presenters[64]; int npresenters = 0;
             loopvj(clients)
             {
                 clientinfo *ci = clients[j];
@@ -5614,6 +5793,7 @@ namespace server
                 if(delta.x*delta.x + delta.y*delta.y > def.radius*def.radius) continue;
                 if(delta.z < -48 || delta.z > 48) continue;
                 present[team]++;
+                if(npresenters < 64) presenters[npresenters++] = ci;
             }
             if(present[1] > 0 && present[2] == 0)
             {
@@ -5626,6 +5806,7 @@ namespace server
                         if(pt.owner == 0)
                         {
                             pt.owner = 1; pt.capteam = 0; pt.capms = 0; pt.earnms = 0;
+                            for(int q = 0; q < npresenters; q++) if(ctfteamflag(presenters[q]->team) == 1) presenters[q]->state.objectives++;
                             sendservmsgf("Wolf captures the %s!", def.name);
                             conoutf("bg: Wolf captures %s (mode %d)", def.name, gamemode);
                         }
@@ -5657,6 +5838,7 @@ namespace server
                         if(pt.owner == 0)
                         {
                             pt.owner = 2; pt.capteam = 0; pt.capms = 0; pt.earnms = 0;
+                            for(int q = 0; q < npresenters; q++) if(ctfteamflag(presenters[q]->team) == 2) presenters[q]->state.objectives++;
                             sendservmsgf("Raven captures the %s!", def.name);
                             conoutf("bg: Raven captures %s (mode %d)", def.name, gamemode);
                         }
@@ -6080,29 +6262,42 @@ namespace server
         }
         // Battleground instances (Step D): instance match start. The
         // instance arms when its Lua module sees the master list it as
-        // queueing. Once armed, the match starts when the redirected
-        // players arrive: the first human connect starts a 15s grace
-        // window (late joiners trickle in), then the match starts with
-        // whoever is here and bots fill the rest. The changemap reuses
-        // the whole existing load-completion path (bot fill, 10s
-        // countdown, N_BG_START); the only new piece is setting
-        // bg_match_starting before it. No humans within 240s of arming
-        // = an expired assignment (the reservation is made when the
-        // queue forms, so the arm must outlive the 45s countdown plus
-        // redirect travel; a dissolved queue releases explicitly).
+        // queueing, and preloads/resets the assigned map/mode while
+        // empty (below). Join flow (Ed, Dec 28 .224): the redirected
+        // player must load INTO the countdown with the bots already
+        // there -- no alone period on the map, then a refresh
+        // (changemap) that respawns everyone before the counter. So
+        // when the first human connects to an instance already on the
+        // assigned map, the match activates in place at once: bots
+        // fill while that human is still loading (their INITAI/spawn
+        // messages queue ahead of the countdown on the reliable
+        // channel), the game pauses, and the 10s countdown starts as
+        // soon as every connected human has loaded. Late queue
+        // members load into the same paused countdown (finishConnect
+        // sends them the remaining seconds + point state) and
+        // bg_trimexcessbots keeps the roster at capacity. Only when
+        // the assigned map is NOT loaded yet (retype race: a human
+        // beat the preload) does the old changemap path run, and it
+        // runs immediately instead of after a 15s alone grace. No
+        // humans within 240s of arming = an expired assignment (the
+        // reservation is made when the queue forms, so the arm must
+        // outlive the 45s countdown plus redirect travel; a dissolved
+        // queue releases explicitly).
         if(bg_isinstance() && bg_redirect_armed)
         {
             if(!bg_redirect_arm_time) { bg_redirect_arm_time = totalmillis; bg_assign_loaded = false; }
-            int humans = 0;
-            loopv(clients) if(clients[i] && clients[i]->connectionState == CONNECTION_STATE_CONNECTED && clients[i]->state.ai.type == ai::AI_TYPE_NONE && clients[i]->state.state != CS_SPECTATOR) humans++;
-            // Load balancing: preload the assigned mode/map while the
-            // queue countdown runs, so a retyped pool instance is on
-            // the right battleground before anyone is redirected.
-            // Only with nobody connected: arriving players must not be
-            // bounced through a reload (the match-start changemap
-            // below loads the assigned map for them anyway).
-            if(!bg_assign_loaded && humans <= 0 && bg_isbgmode(bg_assign_mode) && bg_assign_map[0] &&
-               (bg_assign_mode != gamemode || strcmp(bg_assign_map, smapname)))
+            int humans = bg_humancount();
+            bool assigned = bg_isbgmode(bg_assign_mode) && bg_assign_map[0];
+            bool onassigned = assigned && bg_assign_mode == gamemode && !strcmp(bg_assign_map, smapname);
+            // Preload/reset the assigned mode/map while the queue
+            // countdown runs and nobody is connected. This runs once
+            // per arm even when the instance is already on the
+            // assigned map: the empty changemap is what clears the
+            // previous match's flag/item/score state, which the
+            // in-place start below deliberately does not redo in front
+            // of a loading player. Arriving players are never bounced
+            // through it (humans > 0 skips it).
+            if(!bg_assign_loaded && humans <= 0 && assigned)
             {
                 bg_assign_loaded = true;
                 conoutf("bg: loading assigned battleground %s mode %d", (const char *)bg_assign_map, bg_assign_mode);
@@ -6110,31 +6305,59 @@ namespace server
             }
             if(humans <= 0)
             {
+                if(!bg_match_active) bg_redirect_first_seen = 0;
                 if(totalmillis >= bg_redirect_arm_time + 240000)
                 {
                     bg_redirect_armed = 0;
                     bg_redirect_arm_time = 0;
+                    bg_redirect_first_seen = 0;
                     bg_assign_mode = 0;
                     DELETEA(bg_assign_map); bg_assign_map = newstring("");
                     conoutf("bg: redirect assignment expired, no players arrived");
                 }
             }
-            else
+            else if(onassigned && bg_assign_loaded)
             {
                 if(!bg_redirect_first_seen) bg_redirect_first_seen = totalmillis;
-                if(totalmillis >= bg_redirect_first_seen + 15000)
+                if(!bg_match_active)
+                {
+                    bg_match_starting = true; // Lua: starting, not expired
+                    bg_botfilled = false; // fresh fill for this match
+                    conoutf("bg: starting match in place on %s (%d players arrived, no reload)", smapname, humans);
+                    bg_activate_match(); // bots fill while the human loads
+                    pausegame(true); // hold everyone until the countdown
+                }
+                bool allloaded = true;
+                loopv(clients) if(clients[i] && clients[i]->connectionState == CONNECTION_STATE_CONNECTED && clients[i]->state.ai.type == ai::AI_TYPE_NONE && clients[i]->state.state != CS_SPECTATOR && !clients[i]->maploaded) allloaded = false;
+                // 60s backstop: a stuck load must not hold the match
+                // (and the filled bots) forever; that player loads
+                // into the running match when their load finishes.
+                if(bg_match_starting && (allloaded || totalmillis >= bg_redirect_first_seen + 60000))
                 {
                     bg_redirect_armed = 0;
                     bg_redirect_arm_time = 0;
                     bg_redirect_first_seen = 0;
-                    bg_match_starting = true;
-                    bg_botfilled = false; // fresh fill for this match (runs at load completion)
-                    conoutf("bg: starting match on instance (%d players arrived)", humans);
-                    if(bg_isbgmode(bg_assign_mode) && bg_assign_map[0]) changemap(bg_assign_map, bg_assign_mode);
-                    else changemap(smapname, gamemode);
+                    bg_match_starting = false;
                     bg_assign_mode = 0;
                     DELETEA(bg_assign_map); bg_assign_map = newstring("");
+                    bg_start_countdown();
                 }
+            }
+            else
+            {
+                // Assigned map not loaded yet: changemap now (no alone
+                // grace). waitingForMapLoad completion fills the bots
+                // and starts the countdown, as before.
+                bg_redirect_armed = 0;
+                bg_redirect_arm_time = 0;
+                bg_redirect_first_seen = 0;
+                bg_match_starting = true;
+                bg_botfilled = false;
+                conoutf("bg: starting match on instance (%d players arrived, assigned map not preloaded)", humans);
+                if(assigned) changemap(bg_assign_map, bg_assign_mode);
+                else changemap(smapname, gamemode);
+                bg_assign_mode = 0;
+                DELETEA(bg_assign_map); bg_assign_map = newstring("");
             }
         }
         else if(bg_isinstance())
@@ -6145,15 +6368,20 @@ namespace server
             bg_redirect_arm_time = 0;
             bg_redirect_first_seen = 0;
         }
+        // Late joiners after the fill: keep the roster at capacity.
+        if(bg_isinstance() && bg_match_active) bg_trimexcessbots();
         if(bg_start_active && totalmillis >= bg_start_until)
         {
             bg_start_active = false;
             pausegame(false);
+            if(m_timed && smapname[0]) sendf(-1, 1, "ri2", N_TIMEUP, max((gamelimit - gamemillis)/1000, 1));
+            conoutf("bg: match started on %s mode %d", smapname, gamemode);
         }
         // KOTH/TFF points tick only while a match is live: same gate
         // as the kill reward and bot casting (game time only — not the
         // 10s start countdown, not the 30s scoreboard window).
-        if(bg_match_active && !bg_start_active && interm <= 0 && (m_koth || m_tff)) bg_points_tick();
+        if(bg_match_active && !bg_start_active && !bg_match_starting && interm <= 0 && (m_koth || m_tff)) bg_points_tick();
+        if(bg_match_active && (m_ctf || m_koth || m_tff)) bg_stats_sync();
     }
 
     // --- dialogue sessions ---
@@ -10649,37 +10877,16 @@ namespace server
                 if(bg_match_starting)
                 {
                     bg_match_starting = false;
-                    if(bg_isbgmode(gamemode) && rpg::mapactive(smapname))
+                    if(bg_isbgmode(gamemode) && rpg::mapactive(smapname) && !bg_match_active)
                     {
-                        bg_match_active = true;
-                        // Step E: a new match starts clean. Any result
-                        // from the previous match was reported to the
-                        // master by Lua during the scoreboard (and
-                        // cleared there); if it was not reported (master
-                        // down), it is dropped here rather than leaking
-                        // its Embers into this match's result.
-                        bg_match_results.shrink(0);
-                        bg_match_winner = 0;
-                        bg_match_score1 = 0;
-                        bg_match_score2 = 0;
-                        bg_match_ended_at = 0;
-                        bg_match_results_ready = false;
-                        // Bots fill in the battleground, not the RPG world
-                        // (Ed, Nov 8): the old queue-end fill created bots
-                        // on rpg_01 and carried them over via resetai(),
-                        // which held the load black into the countdown.
-                        // Now the map loads bot-free and the fill runs
-                        // here, after load completes and before the
-                        // countdown, so bots fill whatever spots are
-                        // missing (want = 10v10 - humans) on the BG map
-                        // itself, where addai() assigns proper teams.
-                        if(!bg_botfilled) { bg_botfilled = true; bg_fillbots(); }
-                        bg_assignbotteams();
-                        bg_points_reset(gamemode, smapname);
-                        bg_start_active = true;
-                        bg_start_until = totalmillis + 10000;
-                        pausegame(true);
-                        sendf(-1, 1, "ri2", N_BG_START, 10);
+                        // Changemap fallback only (assigned map was not
+                        // preloaded): bots fill here, at load
+                        // completion, on the BG map itself where
+                        // addai() assigns proper teams. The normal
+                        // join activates in place in bg_tick instead,
+                        // with the bots already present during load.
+                        bg_activate_match();
+                        bg_start_countdown();
                     }
                 }
             }
@@ -11248,6 +11455,23 @@ namespace server
                 const char *apath = rpg::equippedattach(other->name, aslots[j]);
                 sendf(ci->clientnum, 1, "riiis", N_RPG_ARMOR, other->clientnum, aslots[j], apath ? apath : "");
             }
+        }
+
+        // Join flow (Ed, Dec 28 .224): a queue member who arrives
+        // after the in-place activation loads into the paused
+        // countdown with the bots already present (welcome snapshot).
+        // Send the remaining countdown and force a point sync so
+        // their HUD/banner state is correct from the first frame;
+        // without this they saw no counter and no point chips until
+        // the match went live.
+        if(bg_isinstance() && bg_match_active)
+        {
+            if(bg_start_active)
+            {
+                int secs = max(1, (bg_start_until - totalmillis + 999)/1000);
+                sendf(ci->clientnum, 1, "ri2", N_BG_START, secs);
+            }
+            if(m_koth || m_tff) bg_points_sync(true);
         }
 
         #ifdef SERVER
