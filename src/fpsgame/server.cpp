@@ -510,13 +510,15 @@ namespace server
             envlastpos = vec(0, 0, 0);
             envlastposms = 0;
             // BG map auto-sync: hold spawning on a battleground map
-            // until the client's bundle hash matches (or the 15s
-            // pre-hash deadline passes - never held forever). A
-            // different battleground map resets the push attempts.
+            // until the client's bundle hash matches (or the 60s
+            // pre-hash deadline passes - never held forever; 60s
+            // because a battleground map load itself can take most
+            // of a minute, Scout Dec 29). A different battleground
+            // map resets the push attempts.
             if(rpg::bgmap(smapname))
             {
                 if(strcmp(bgsyncmap, smapname)) { bgsyncattempts = 0; bgsyncretryat = 0; bgsyncgaveup = false; }
-                bgsyncholduntil = bgsyncgaveup ? 0 : totalmillis + 15000;
+                bgsyncholduntil = bgsyncgaveup ? 0 : totalmillis + 60000;
                 bgsyncholdmsg = 0;
             }
             else { bgsyncholduntil = 0; bgsyncretryat = 0; }
