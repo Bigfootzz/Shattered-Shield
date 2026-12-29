@@ -790,14 +790,30 @@ namespace rpg
     }
 
     // ---------- loot rolling ----------
-    static int rolltable(const std::vector<std::pair<int, int> > &t)
+    // Dec 29 (Ed: "no loot dropping from imps and puglins"): the VPS
+    // journal showed drops firing (imp 5 items/9 kills, puglin 1/3,
+    // coins every kill), but a no-drop roll logged NOTHING, so a
+    // chance miss was indistinguishable from a broken table. Every
+    // roll now logs table, roll, total weight and outcome; rates
+    // unchanged (imp 64/100, puglin 52/100 in data/rpg/loot.cfg).
+    static int rolltable(const char *tablename, const std::vector<std::pair<int, int> > &t)
     {
         int roll = std::rand() % 100;
+        int total = 0;
+        for(size_t i = 0; i < t.size(); i++) total += t[i].second;
+        int rest = roll;
         for(size_t i = 0; i < t.size(); i++)
         {
-            if(roll < t[i].second) return t[i].first;
-            roll -= t[i].second;
+            if(rest < t[i].second)
+            {
+                conoutf("rpg: loot roll table '%s' roll %d/100 (weights %d) -> %s",
+                        tablename, roll, total, item(t[i].first).name);
+                return t[i].first;
+            }
+            rest -= t[i].second;
         }
+        conoutf("rpg: loot roll table '%s' roll %d/100 (weights %d) -> no drop",
+                tablename, roll, total);
         return -1;
     }
 
@@ -808,18 +824,28 @@ namespace rpg
             if(typekey && typekey[0])
             {
                 auto it = dataloot.find(typekey);
-                if(it != dataloot.end()) return rolltable(it->second);
+                if(it != dataloot.end()) return rolltable(typekey, it->second);
             }
             auto d = dataloot.find("default");
-            if(d != dataloot.end()) return rolltable(d->second);
+            if(d != dataloot.end()) return rolltable("default", d->second);
         }
         // compiled-in global table (pre-content-layer behavior)
         int roll = std::rand() % 100;
+        int total = 0;
+        for(size_t i = 0; i < sizeof(FALLBACK_LOOT)/sizeof(FALLBACK_LOOT[0]); i++) total += FALLBACK_LOOT[i].weight;
+        int rest = roll;
         for(size_t i = 0; i < sizeof(FALLBACK_LOOT)/sizeof(FALLBACK_LOOT[0]); i++)
         {
-            if(roll < FALLBACK_LOOT[i].weight) return finditem(FALLBACK_LOOT[i].id);
-            roll -= FALLBACK_LOOT[i].weight;
+            if(rest < FALLBACK_LOOT[i].weight)
+            {
+                int loot = finditem(FALLBACK_LOOT[i].id);
+                conoutf("rpg: loot roll table 'fallback' roll %d/100 (weights %d) -> %s",
+                        roll, total, loot >= 0 ? item(loot).name : FALLBACK_LOOT[i].id);
+                return loot;
+            }
+            rest -= FALLBACK_LOOT[i].weight;
         }
+        conoutf("rpg: loot roll table 'fallback' roll %d/100 (weights %d) -> no drop", roll, total);
         return -1;
     }
 

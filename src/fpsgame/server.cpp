@@ -7265,6 +7265,9 @@ namespace server
             if(p->nmembers >= RPG_PARTY_MAX) { rpg_qtoast(cq, false, "Party is full (5)."); return true; }
             if(rpg_pslot_find(p->invites, p->ninvites, t->name) >= 0) { rpg_qtoast(cq, false, "Invite already pending."); return true; }
             rpg_pslot_add(p->invites, p->ninvites, t->name);
+            // Dec 29: party actions logged NOTHING, so the journal
+            // could not show the invite that hung both clients.
+            conoutf("rpg: party invite: '%s' -> '%s' (party #%d, %d member(s))", cq->name, t->name, p->id, p->nmembers);
             defformatstring(m)("Party invite sent to %s.", t->name); rpg_qtoast(cq, true, m);
             defformatstring(im)("%s invites you to Party #%d. (/paccept or /pdecline)", cq->name, p->id);
             rpg_qtoast(t, true, im);
@@ -7284,6 +7287,7 @@ namespace server
                     rpg_pslot_del(p.invites, p.ninvites, cq->name);
                     if(p.nmembers >= RPG_PARTY_MAX) { rpg_qtoast(cq, false, "That party is full."); return true; }
                     rpg_pslot_add(p.members, p.nmembers, cq->name);
+                    conoutf("rpg: party accept: '%s' joined party #%d (leader '%s', %d member(s))", cq->name, p.id, p.leader, p.nmembers);
                     defformatstring(m)("%s joined Party #%d.", cq->name, p.id);
                     rpg_party_say(&p, m);
                     { defformatstring(tm)("You joined Party #%d.", p.id); rpg_toast(cq, true, tm); }
@@ -7304,6 +7308,7 @@ namespace server
                 if(rpg_pslot_find(p.invites, p.ninvites, cq->name) >= 0)
                 {
                     rpg_pslot_del(p.invites, p.ninvites, cq->name);
+                    conoutf("rpg: party decline: '%s' declined party #%d (leader '%s')", cq->name, p.id, p.leader);
                     defformatstring(m)("%s declined your party invite.", cq->name);
                     clientinfo *l = rpg_findclient(p.leader);
                     if(l) rpg_qtoast(l, false, m);
