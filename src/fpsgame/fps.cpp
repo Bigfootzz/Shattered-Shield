@@ -6271,6 +6271,161 @@ namespace game
         cleargui(1);
     });
 
+    // Battleground scoreboard overlay (Ed Dec 28, reference layout):
+    // full-screen replacement for the default HUD while the BG
+    // scoreboard is open (Tab mid-match or intermission auto-show).
+    // Dimmed loadscreen art behind, large Victory/Defeat header top
+    // left, map/mode/time top right, two stacked team tables with
+    // banner medallion + ribbon, own row highlighted amber, Leave
+    // bottom right at intermission. Modern Oswald, no gold/ornate
+    // copy. Stats shown are only what replicates today: kills and
+    // CTF captures (+ class). Assists/damage/objective captures and
+    // match-earned Ember are not synced client-side, so no healing,
+    // rewards, or Ember line is invented (server-stats lane flag).
+    static void bgscoreboardleaverect(float X, float V, float &bx, float &by, float &bw, float &bh)
+    {
+        bw = 0.14f*X; bh = 0.055f*V; bx = X - bw - 0.06f*X; by = V - bh - 0.06f*V;
+    }
+    bool bgscoreboardleaveclick()
+    {
+        if(!bgscoreboardopen() || !intermission) return false;
+        float mx = 0, my = 0; rpg::cursorget(mx, my);
+        int ww = 0, hh = 0;
+        if(screen) SDL_GetWindowSize(screen, &ww, &hh);
+        if(!ww || !hh) return false;
+        float V = hudvirtualheight(hh), X = ww*V/hh;
+        float bx, by, bw, bh; bgscoreboardleaverect(X, V, bx, by, bw, bh);
+        float vx = mx*V/hh, vy = my*V/hh;
+        if(vx < bx || vx > bx+bw || vy < by || vy > by+bh) return false;
+        executestr("bgleave");
+        return true;
+    }
+    static void drawbgscoreboard2d(int w, int h)
+    {
+        float V = hudvirtualheight(h), X = w*V/h;
+        // Dimmed loadscreen art backdrop + dark veil for readability.
+        glBindTexture(GL_TEXTURE_2D, rpg_loadtex("packages/ui/rpg/menu/loadscreen.png")->id);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glColor4f(0.30f, 0.30f, 0.34f, 1.0f);
+        drawquad(0, 0, X, V, 0, 0, 1, 1, false, false);
+        glColor4f(1, 1, 1, 1);
+        rpg_solidquad(0, 0, X, V, 0.02f, 0.03f, 0.05f, 0.58f);
+
+        int numgroups = groupplayers();
+        int wolfscore = cmode ? cmode->getteamscore(TEAM_0) : 0;
+        int ravenscore = cmode ? cmode->getteamscore(TEAM_1) : 0;
+        bool wolf = isteam(player1->team, TEAM_0);
+        const char *mode = m_ctf ? "CAPTURE THE FLAG" : m_koth ? "KING OF THE HILL" : "TEAM FREE-FOR-ALL";
+        int secs = intermission ? 0 : max(maplimit - lastmillis, 0) / 1000;
+
+        // Header: result (intermission) or mode (Tab), large, top left
+        // with a simple crossed-diamond emblem (no copied art).
+        const char *result = !intermission ? mode :
+            wolfscore == ravenscore ? "DRAW" : ((wolfscore > ravenscore) == wolf ? "VICTORY" : "DEFEAT");
+        int hr = 243, hg = 246, hb = 250;
+        if(intermission && wolfscore != ravenscore)
+        {
+            if((wolfscore > ravenscore) == wolf) { hr = 122; hg = 178; hb = 255; }
+            else { hr = 255; hg = 138; hb = 147; }
+        }
+        float hx = 0.10f*X, hy = 0.045f*V;
+        // emblem: crossed swords from the existing sword icon
+        // (mirrored pair), like the reference header crest.
+        glBindTexture(GL_TEXTURE_2D, rpg_loadtex("packages/ui/rpg/hud/scoreboard_crossed_swords.png")->id);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glColor4f(1, 1, 1, 1);
+        drawquad(hx-0.016f*X, hy-0.012f*V, 0.078f*X, 0.078f*X, 0, 0, 1, 1, false, false);
+        pushfont(); setfont("oswald_bold"); settextscale(2.3f);
+        draw_textx(result, hx+0.045f*X, hy+0.105f*V, hr, hg, hb, 255, TEXT_UPWARD|TEXT_SHADOW);
+        settextscale(1.f); popfont();
+        rpg_solidquad(hx+0.045f*X, hy+0.115f*V, 0.34f*X, 3, 0.85f, 0.45f, 0.12f, 0.8f);
+
+        // Map / mode / time, top right (reference placement).
+        pushfont(); setfont("oswald_bold"); settextscale(0.95f);
+        draw_textx(bgmapdisplayname(), X-0.06f*X, 0.075f*V, 243, 246, 250, 255, TEXT_RIGHT_UP|TEXT_SHADOW);
+        settextscale(0.7f);
+        if(intermission) draw_textx(mode, X-0.06f*X, 0.125f*V, 164, 176, 194, 255, TEXT_RIGHT_UP|TEXT_SHADOW);
+        settextscale(0.85f);
+        draw_textx("%d:%02d", X-0.06f*X, 0.185f*V, 243, 246, 250, 255, TEXT_RIGHT_UP|TEXT_SHADOW, -1, -1, secs/60, secs%60);
+        settextscale(1.f); popfont();
+
+        // Stacked team tables, left of center like the reference.
+        float tx = 0.115f*X, tw = 0.60f*X, ty = 0.215f*V;
+        int totalrows = 0;
+        loopk(numgroups) if(groups[k]->team) totalrows += groups[k]->players.length();
+        float avail = 0.70f*V;
+        float rowh = totalrows > 0 ? min(0.040f*V, (avail - 2*0.052f*V - 0.03f*V)/totalrows) : 0.040f*V;
+        if(rowh < 0.018f*V) rowh = 0.018f*V;
+        float textscale = rowh/(0.040f*V)*0.62f;
+        loopk(numgroups)
+        {
+            scoregroup &sg = *groups[k];
+            if(!sg.team) continue;
+            bool iswolf = isteam(sg.team, TEAM_0);
+            float fr = iswolf ? 0.09f : 0.41f, fg = iswolf ? 0.23f : 0.10f, fb = iswolf ? 0.44f : 0.13f;
+            float ar = iswolf ? 0.17f : 0.88f, ag = iswolf ? 0.50f : 0.24f, ab = iswolf ? 1.0f : 0.29f;
+            float headh = 0.052f*V;
+            // ribbon + medallion at the table's left edge
+            rpg_solidquad(tx-0.032f*X, ty+headh*0.7f, 0.020f*X, headh + sg.players.length()*rowh*0.55f, ar*0.75f, ag*0.75f, ab*0.75f, 0.9f);
+            float tabletop = ty;
+            // team header bar: name, team score, column labels
+            rpg_solidquad(tx, ty, tw, headh, fr, fg, fb, 0.94f);
+            rpg_solidquad(tx, ty, tw, 3, ar, ag, ab, 1.0f);
+            pushfont(); setfont("oswald_bold"); settextscale(0.78f);
+            draw_textx(iswolf ? "Wolf" : "Raven", tx+0.018f*X, ty+headh-0.010f*V, 243, 246, 250, 255, TEXT_UPWARD);
+            if(m_koth) draw_textx("%d:%02d", tx+0.20f*X, ty+headh-0.010f*V, 243, 246, 250, 255, TEXT_UPWARD, -1, -1, (iswolf?wolfscore:ravenscore)/60, (iswolf?wolfscore:ravenscore)%60);
+            else draw_textx("%d", tx+0.20f*X, ty+headh-0.010f*V, 243, 246, 250, 255, TEXT_UPWARD, -1, -1, iswolf ? wolfscore : ravenscore);
+            settextscale(0.55f);
+            draw_textx("K", tx+tw*(m_ctf ? 0.80f : 0.90f), ty+headh-0.012f*V, 200, 208, 220, 255, TEXT_CENTER_UP);
+            if(m_ctf) draw_textx("CAPTURES", tx+tw*0.93f, ty+headh-0.012f*V, 200, 208, 220, 255, TEXT_CENTER_UP);
+            settextscale(1.f); popfont();
+            ty += headh;
+            loopv(sg.players)
+            {
+                fpsent *o = sg.players[i];
+                bool own = o == player1;
+                if(own) rpg_solidquad(tx, ty, tw, rowh, 0.72f, 0.48f, 0.16f, 0.92f);
+                else rpg_solidquad(tx, ty, tw, rowh, fr, fg, fb, (i%2) ? 0.94f : 0.98f);
+                pushfont(); setfont("oswald"); settextscale(textscale*0.82f);
+                draw_textx(scoreboardclassname(o), tx+0.018f*X, ty+rowh-0.006f*V, own?255:205, own?240:214, own?220:228, 255, TEXT_UPWARD);
+                settextscale(textscale);
+                int nr = own ? 255 : (o->state==CS_DEAD ? 130 : 243);
+                draw_textx(o->name, tx+0.115f*X, ty+rowh-0.006f*V, nr, nr, nr, 255, TEXT_UPWARD);
+                setfont("oswald_bold");
+                draw_textx("%d", tx+tw*(m_ctf ? 0.80f : 0.90f), ty+rowh-0.006f*V, 243, 246, 250, 255, TEXT_CENTER_UP, -1, -1, o->frags);
+                if(m_ctf) draw_textx("%d", tx+tw*0.93f, ty+rowh-0.006f*V, 243, 246, 250, 255, TEXT_CENTER_UP, -1, -1, o->flags);
+                settextscale(1.f); popfont();
+                ty += rowh;
+            }
+            // medallion overlapping the table corner (reference):
+            // steel ring, faction disc, team initial.
+            glBindTexture(GL_TEXTURE_2D, rpg_loadtex("packages/ui/rpg/hud/scoreboard_medallion.png")->id);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            glColor4f(0.62f, 0.66f, 0.72f, 1.0f);
+            drawquad(tx-0.052f*X, tabletop-0.020f*V, 0.064f*X, 0.064f*X, 0, 0, 1, 1, false, false);
+            glColor4f(ar, ag, ab, 1.0f);
+            drawquad(tx-0.048f*X, tabletop-0.020f*V+0.004f*X, 0.056f*X, 0.056f*X, 0, 0, 1, 1, false, false);
+            glColor4f(1, 1, 1, 1);
+            pushfont(); setfont("oswald_bold"); settextscale(0.85f);
+            draw_textx(iswolf ? "W" : "R", tx-0.020f*X, tabletop+0.048f*V, 255, 255, 255, 255, TEXT_CENTER_UP|TEXT_SHADOW);
+            settextscale(1.f); popfont();
+            ty += 0.03f*V;
+        }
+
+        if(intermission)
+        {
+            float bx, by, bw, bh; bgscoreboardleaverect(X, V, bx, by, bw, bh);
+            float mx = 0, my = 0; rpg::cursorget(mx, my);
+            float vx = mx*V/h, vy = my*V/h;
+            bool hover = vx >= bx && vx <= bx+bw && vy >= by && vy <= by+bh;
+            rpg_solidquad(bx, by, bw, bh, hover?0.62f:0.45f, 0.10f, 0.12f, 0.96f);
+            rpg_solidquad(bx, by, bw, 3, 0.88f, 0.24f, 0.29f, 1.0f);
+            pushfont(); setfont("oswald_bold"); settextscale(0.85f);
+            draw_textx("Leave", bx+bw/2, by+bh-0.012f*V, 255, 255, 255, 255, TEXT_CENTER_UP);
+            settextscale(1.f); popfont();
+        }
+    }
+
     void gameplayhud(int w, int h)
     {
         fpsent *d = hudplayer();
@@ -6283,6 +6438,18 @@ namespace game
 
         glPushMatrix();
         glScalef(h/hudvirtualheight(h), h/hudvirtualheight(h), 1);
+
+        // BG scoreboard open: it replaces the default HUD entirely
+        // (banners, radar, hotbar, chat, target, party, mode HUD all
+        // hidden behind it, Ed Dec 28). Cursor still draws so the
+        // intermission Leave button is aimable.
+        if(bgscoreboardopen())
+        {
+            drawbgscoreboard2d(w, h);
+            drawrpgcursor(w, h);
+            glPopMatrix();
+            return;
+        }
 
         if(player1->state==CS_SPECTATOR)
         {

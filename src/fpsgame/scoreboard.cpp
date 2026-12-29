@@ -134,7 +134,7 @@ namespace game
     // frame while open, and chararchetype() opens the character DB per
     // call, so an uncached lookup would hammer the DB at intermission.
     struct scorearch { std::string text; int when; };
-    static const char *scoreboard_classname(fpsent *o)
+    const char *scoreboardclassname(fpsent *o)
     {
         static std::map<std::string, scorearch> cache;
         std::map<std::string, scorearch>::iterator it = cache.find(o->name);
@@ -154,7 +154,7 @@ namespace game
     // the intermission header. Mirrors the load-screen mapping in
     // client.cpp getbgloadinfo(); unknown maps fall back to the raw
     // map filename so the header never comes up blank.
-    static const char *bgmapdisplay()
+    const char *bgmapdisplayname()
     {
         const char *mname = getclientmap();
         if(!strcmp(mname, "ctf_twinkeeps_b1")) return "Twin Keeps";
@@ -187,8 +187,8 @@ namespace game
         }
         else g.title(mode, 0xF3F6FA);
         int secs = max(maplimit - lastmillis, 0) / 1000;
-        if(intermission) g.textfcenter("%s  |  %s  |  %d:%02d", 0xA4B0C2, NULL, bgmapdisplay(), mode, secs/60, secs%60);
-        else g.textfcenter("%s  |  %d:%02d", 0xA4B0C2, NULL, bgmapdisplay(), secs/60, secs%60);
+        if(intermission) g.textfcenter("%s  |  %s  |  %d:%02d", 0xA4B0C2, NULL, bgmapdisplayname(), mode, secs/60, secs%60);
+        else g.textfcenter("%s  |  %d:%02d", 0xA4B0C2, NULL, bgmapdisplayname(), secs/60, secs%60);
         g.separator();
         g.pushlist(); // parity: team panels vertical, columns horizontal, cells vertical
         loopk(numgroups)
@@ -202,7 +202,7 @@ namespace game
             g.pushlist(); // horizontal columns
             // CLASS column
             g.pushlist(); g.strut(7); g.text("CLASS", 0xA4B0C2);
-            loopv(sg.players) { fpsent *o = sg.players[i]; if(o==player1) { g.pushlist(); g.background(0x3A4456); } g.textf("%s", 0xA4B0C2, NULL, scoreboard_classname(o)); if(o==player1) g.poplist(); }
+            loopv(sg.players) { fpsent *o = sg.players[i]; if(o==player1) { g.pushlist(); g.background(0x3A4456); } g.textf("%s", 0xA4B0C2, NULL, scoreboardclassname(o)); if(o==player1) g.poplist(); }
             g.poplist();
             g.space(1);
             // NAME column
@@ -271,11 +271,11 @@ namespace game
         // Battleground intermission (Ed, Nov 10): the header shows just
         // the map's real name, centered across the top — not the mode,
         // not the map filename, not the word "intermission". The pretty
-        // name comes from bgmapdisplay() below (Twin Keeps / Riverbend /
+        // name comes from bgmapdisplayname() below (Twin Keeps / Riverbend /
         // Crater Battlefield). Other scoreboards keep the old header.
         if(intermission && (m_ctf || m_koth || m_tff))
         {
-            g.text(bgmapdisplay(), 0xFFFF80);
+            g.text(bgmapdisplayname(), 0xFFFF80);
         }
         else
         {
@@ -411,7 +411,7 @@ namespace game
                         //g.textf("<none>", 0xFFFFDD, NULL, 10); //TODO: clantag
                         if (m_classes)
                         {
-                            g.textf("%s", 0xFFFFDD, NULL, scoreboard_classname(o));
+                            g.textf("%s", 0xFFFFDD, NULL, scoreboardclassname(o));
                         }
                     gtextscale *= 1.5;
                 g.poplist();
@@ -530,7 +530,11 @@ namespace game
 
         void render()
         {
-            if(showing) g3d_addgui(this, menupos, (scoreboard2d ? GUI_FORCE_2D : GUI_2D | GUI_FOLLOW) | GUI_BOTTOM);
+            // BG modes: the scoreboard is the custom full-screen 2D
+            // overlay in fps.cpp (drawbgscoreboard2d, Ed Dec 28
+            // reference layout over dimmed loadscreen art, default
+            // HUD hidden). The g3d board stays for non-BG modes.
+            if(showing && !(m_ctf || m_koth || m_tff)) g3d_addgui(this, menupos, (scoreboard2d ? GUI_FORCE_2D : GUI_2D | GUI_FOLLOW) | GUI_BOTTOM);
         }
 
     } scoreboard;
@@ -616,6 +620,8 @@ namespace game
         scoreboard.render();
         deathwindow.render();
     }
+
+    bool bgscoreboardopen() { return scoreboard.showing && (m_ctf || m_koth || m_tff); }
 
     VARFN(scoreboard, showscoreboard, 0, 0, 1, scoreboard.show(showscoreboard!=0));
 

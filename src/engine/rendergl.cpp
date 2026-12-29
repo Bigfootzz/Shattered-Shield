@@ -2719,7 +2719,7 @@ void drawcrosshair(int w, int h)
     // (over the character's head). Hide it there; the GUI cursor path
     // (windowhit) and first-person are untouched.
     if(!windowhit && isthirdperson()) return;
-    if(!windowhit && (hidehud || mainmenu || cameracap || game::isinfected())) return; //(hidehud || player->state==CS_SPECTATOR || player->state==CS_DEAD)) return;
+    if(!windowhit && (hidehud || mainmenu || cameracap || game::isinfected() || game::bgscoreboardopen())) return; // BG scoreboard overlay replaces the HUD incl. crosshair (Ed Dec 28) //(hidehud || player->state==CS_SPECTATOR || player->state==CS_DEAD)) return;
 
     float r = 1, g = 1, b = 1, f = 1, cx = 0.5f, cy = 0.5f, chsize;
     int index = game::selectcrosshair(r, g, b, f);
@@ -3052,7 +3052,7 @@ void gl_drawhud(int w, int h)
 
     abovehud -= rendercommand(FONTH/2, abovehud - FONTH/2, conw-FONTH);
     extern int fullconsole;
-    if(!hidehud || fullconsole) renderconsole(conw, conh, abovehud - FONTH/2);
+    if((!hidehud && !game::bgscoreboardopen()) || fullconsole) renderconsole(conw, conh, abovehud - FONTH/2); // BG scoreboard replaces HUD incl. console lines (Ed Dec 28)
 
     glPopMatrix();
 
