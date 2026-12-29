@@ -11,6 +11,7 @@
 #include "rpg/items.h"
 #include "rpg/crafting.h"
 #include "auth.h"
+#include "bgmapsync.h" // BG map auto-sync bundle (protocol 289, Dec 29)
 
 // rendergl.cpp ground-truth camera basis (global scope)
 extern vec camdir, camright, camup;
@@ -58,6 +59,18 @@ namespace game
     static int reqid = 0;
 
     bool senditemstoserver = false, sendcrc = false; // after a map change, since server doesn't have map data
+    // BG map auto-sync (protocol 289, Dec 29): after loading a
+    // battleground map, report the local map bundle hash next to
+    // N_MAPCRC; the server pushes the correct bundle on mismatch.
+    bool sendbgsync = false;
+    string bgsyncmap = "";
+    // Last bundle applied this session: a duplicate push of the same
+    // hash for the same map is ignored (no reload loop).
+    string bgsync_appliedmap = "";
+    uint bgsync_appliedhash = 0;
+    // Set right before the post-sync changemapserv() so its same-map
+    // restart shortcut does not skip reloading the corrected files.
+    bool bgsync_forcereload = false;
     int lastping = 0;
 
     bool remote = false, demoplayback = false, gamepaused = false;
@@ -3758,12 +3771,18 @@ namespace game
         // skip load_world entirely and just reset match state via
         // startmap() (respawn + entity reset, the same tail
         // load_world runs) and startgame() below.
-        bool samemap = name && name[0] && clientmap[0] && !strcmp(name, clientmap) && mode == gamemode && !editmode;
+        bool samemap = name && name[0] && clientmap[0] && !strcmp(name, clientmap) && mode == gamemode && !editmode && !bgsync_forcereload;
+        bgsync_forcereload = false;
         gamemode = mode;
         nextmode = mode;
         if(editmode) toggleedit();
         if(m_demo) { entities::resetspawns(); return; }
         copystring(incomingmapname, name ? name : "");
+        // BG map auto-sync: report our bundle hash for this map once
+        // loaded (sendmessages, next to N_MAPCRC). Set even if the
+        // load then fails (missing .ogz -> emptymap), so a client
+        // missing the map entirely still gets pushed the bundle.
+        if(name && rpg::bgmap(name)) { sendbgsync = true; copystring(bgsyncmap, name); }
         // Battlegrounds load screen (Oct 31): arm the dedicated screen for
         // this load only when it is a battleground match changemap (mode 7
         // into Twin Keeps), or any non-edit load of Riverbend or Crater
@@ -4668,6 +4687,30 @@ namespace game
             sendstring(mname, p);
             putint(p, mname[0] ? getmapcrc() : 0);
             conoutf("Server requests map integrity check.");
+        }
+        if(sendbgsync)
+        {
+            sendbgsync = false;
+            if(multiplayer(false) && rpg::bgmap(bgsyncmap) && !strcmp(bgsyncmap, getclientmap()))
+            {
+                uint hash = 0;
+                std::string err;
+                if(!bgmapsync::localhash(bgsyncmap, hash, err))
+                {
+                    // Report hash 0: the server treats it as a
+                    // mismatch and pushes the bundle, instead of the
+                    // spawn hold waiting on a report that never comes.
+                    conoutf(CON_ERROR, "bgmapsync: cannot hash local %s bundle: %s, reporting hash 0",
+                            bgsyncmap, err.c_str());
+                    hash = 0;
+                }
+                p.reliable();
+                putint(p, N_BG_MAPSYNC);
+                putint(p, 0); // subtype 0: bundle hash report
+                sendstring(bgsyncmap, p);
+                putint(p, (int)hash);
+                conoutf("bgmapsync: sent bundle hash %08x for %s", hash, bgsyncmap);
+            }
         }
         if(senditemstoserver)
         {
@@ -6671,6 +6714,106 @@ namespace game
                 break;
             }
 
+            case N_BG_MAPSYNC: // BG map auto-sync (protocol 289): subtype 1 = server bundle push
+            {
+                int subtype = getint(p);
+                if(subtype != 1) return;
+                string mapname;
+                getstring(mapname, p, MAXSTRLEN);
+                uint serverhash = uint(getint(p));
+                ucharbuf b = p.subbuf(p.remaining());
+                if(!rpg::bgmap(mapname) || strcmp(mapname, getclientmap()))
+                {
+                    conoutf(CON_ERROR, "bgmapsync: ignoring bundle for %s, current map is %s",
+                            mapname, getclientmap());
+                    break;
+                }
+                if(serverhash == bgsync_appliedhash && !strcmp(mapname, bgsync_appliedmap))
+                {
+                    conoutf("bgmapsync: bundle %08x for %s already applied, ignoring duplicate push",
+                            serverhash, mapname);
+                    break;
+                }
+                std::vector<bgmapsync::bundlefile> files;
+                std::string err;
+                if(!bgmapsync::parse(b.buf, b.maxlen, mapname, files, err))
+                {
+                    conoutf(CON_ERROR, "bgmapsync: rejected bundle for %s: %s", mapname, err.c_str());
+                    break;
+                }
+                if(bgmapsync::bundlehash(files) != serverhash)
+                {
+                    conoutf(CON_ERROR, "bgmapsync: bundle hash mismatch for %s (got %08x, header %08x), not applying",
+                            mapname, bgmapsync::bundlehash(files), serverhash);
+                    break;
+                }
+                // Verified in memory before touching disk. Write every
+                // file to a temp sibling first, then rename over the
+                // target, so a failure never leaves a half bundle.
+                conoutf("bgmapsync: updating %s from server (%d files, hash %08x)",
+                        mapname, (int)files.size(), serverhash);
+                rpg_shownotice("Updating battleground map from server...");
+                std::vector<std::string> tmps;
+                bool ok = true;
+                for(size_t i = 0; i < files.size() && ok; i++)
+                {
+                    std::string tmp = files[i].relpath + ".bgsync-tmp";
+                    stream *f = openrawfile(tmp.c_str(), "wb");
+                    if(!f) ok = false;
+                    else
+                    {
+                        if(!files[i].data.empty() &&
+                           f->write(&files[i].data[0], files[i].data.size()) != files[i].data.size())
+                            ok = false;
+                        delete f;
+                    }
+                    tmps.push_back(tmp);
+                    if(!ok) conoutf(CON_ERROR, "bgmapsync: cannot write %s", tmp.c_str());
+                }
+                for(size_t i = 0; ok && i < files.size(); i++)
+                {
+                    // findfile() returns a static buffer: copy at once.
+                    std::string src = findfile(tmps[i].c_str(), "rb");
+                    std::string dst = findfile(files[i].relpath.c_str(), "w");
+                    remove(dst.c_str()); // Windows rename() will not overwrite
+                    if(rename(src.c_str(), dst.c_str()))
+                    {
+                        conoutf(CON_ERROR, "bgmapsync: cannot install %s", files[i].relpath.c_str());
+                        ok = false;
+                    }
+                }
+                for(size_t i = 0; i < tmps.size(); i++)
+                    remove(std::string(findfile(tmps[i].c_str(), "rb")).c_str());
+                if(!ok)
+                {
+                    conoutf(CON_ERROR, "bgmapsync: update of %s failed, keeping current map files", mapname);
+                    break;
+                }
+                uint localhash = 0;
+                if(!bgmapsync::localhash(mapname, localhash, err) || localhash != serverhash)
+                {
+                    conoutf(CON_ERROR, "bgmapsync: %s on disk hashes %08x, expected %08x, not reloading",
+                            mapname, localhash, serverhash);
+                    break;
+                }
+                copystring(bgsync_appliedmap, mapname);
+                bgsync_appliedhash = serverhash;
+                conoutf("bgmapsync: %s updated and verified (%08x), reloading map", mapname, serverhash);
+                // Reload in place through the normal server map-change
+                // path. Preserve the Abbott-return prev map/mode, which
+                // changemapserv would otherwise overwrite with this
+                // battleground map. After the reload the client reports
+                // the now-matching hash and the server does nothing.
+                string prevmap;
+                copystring(prevmap, bgprevmap);
+                int prevmode = bgprevmode;
+                bgsync_forcereload = true;
+                changemapserv(mapname, gamemode);
+                copystring(bgprevmap, prevmap);
+                bgprevmode = prevmode;
+                break;
+            }
+
             case N_AUTH_SERVER_HELLO:
             {
                 if(connectionState != CONNECTION_STATE_SERVER_HELLO) return neterr("Unexpected N_AUTH_SERVER_HELLO");
@@ -6956,7 +7099,13 @@ namespace game
     
     void getmap()
     {
-        if(!m_edit) { conoutf(CON_ERROR, "\"getmap\" only works in coop edit mode"); return; }
+        // BG map auto-sync: /getmap in a battleground manually
+        // re-downloads the server map bundle (protocol 289).
+        if(!m_edit && !rpg::bgmap(getclientmap()))
+        {
+            conoutf(CON_ERROR, "\"getmap\" only works in coop edit mode or a battleground");
+            return;
+        }
         conoutf("getting map...");
         addmsg(N_GETMAP, "r");
     }

@@ -313,6 +313,20 @@ static bool installLooksStale(const std::string &gameDir, std::string &why)
         why = "tutorial";
         return true;
     }
+    // Battleground maps (Dec 29, Ed): a stamped-current install kept
+    // an old Riverbend while the world updated. The in-game BG map
+    // auto-sync (protocol 289) heals this at join; this sentinel
+    // heals it at launch via the full package too.
+    if (!fileContains(gameDir + "\\packages\\base\\koth_riverbend_b1.cfg", "terrainwaterdeep"))
+    {
+        why = "Riverbend battleground map";
+        return true;
+    }
+    if (!fileExists(gameDir + "\\packages\\base\\riverbend-polished-heightmap.png"))
+    {
+        why = "Riverbend terrain";
+        return true;
+    }
     return false;
 }
 

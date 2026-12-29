@@ -60,6 +60,25 @@ import re
 import sys
 import zipfile
 
+# Battleground map bundles (Dec 29, Ed): always force-include the BG
+# map files in every patch, even when unchanged since the previous
+# stage, so a skipped patch cannot leave a stale battleground map
+# behind a current version stamp. Same file list the in-game BG map
+# auto-sync pushes (src/fpsgame/bgmapsync.h). A stage missing one of
+# these fails the patch build loudly (missing_forced check below).
+DEFAULT_INCLUDE_FILES = [
+    "packages/base/ctf_twinkeeps_b1.ogz",
+    "packages/base/ctf_twinkeeps_b1.nav",
+    "packages/base/koth_riverbend_b1.ogz",
+    "packages/base/koth_riverbend_b1.cfg",
+    "packages/base/riverbend-polished-heightmap.png",
+    "packages/base/riverbend-hillside-rock.jpg",
+    "packages/base/riverbend-paths4-splat.png",
+    "packages/dg/floor_soil&grave3.jpg",
+    "packages/texturebase/kenney/loopix-grass.jpg",
+    "packages/base/tff_craterbattlefield_b1.ogz",
+]
+
 # Filenames (basename) that must never be in a patch.
 EXCLUDE_BASENAMES = {
     "rpg.db",
@@ -142,6 +161,9 @@ def main(argv):
     if len(positional) != 4:
         print(__doc__)
         return 2
+    for f in DEFAULT_INCLUDE_FILES:
+        if f not in include_files:
+            include_files.append(f)
 
     prev_stage, new_stage, new_version, out_zip = positional
 

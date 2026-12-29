@@ -902,6 +902,12 @@ enum
     // player's real match line (clientnum, kills, deaths, assists,
     // damage, objectives, match Embers earned). Appended last.
     N_BG_STATS,
+    // Battleground map auto-sync (protocol 289, Dec 29, Ed): one
+    // message both directions, subtype int. c->s subtype 0: mapname,
+    // bundle hash (sent after loading a battleground map). s->c
+    // subtype 1: channel-2 file packet, mapname, bundle hash, then
+    // the map bundle payload (see fpsgame/bgmapsync.h). Appended last.
+    N_BG_MAPSYNC,
     NUMSV
 };
 
@@ -966,6 +972,7 @@ static const int msgsizes[] =               // size inclusive message token, 0 f
     N_RPG_NPCPOS, 7,
     N_RPG_BREATH, 4,
     N_BG_STATS, 8,
+    N_BG_MAPSYNC, 0,
     -1
 };
 
@@ -984,7 +991,7 @@ static const int msgsizes[] =               // size inclusive message token, 0 f
 // rpg_autoconnect migrates a saved tailnet mastername to this default.
 #define RR_MASTER_HOST "135.126.196.208"
 
-#define PROTOCOL_VERSION 288            // bump when protocol changes (288: BG scoreboard N_BG_STATS real K/D/A/damage/objectives/Embers sync, Dec 29; 287: breath/drowning N_RPG_BREATH meter sync, Dec 26; 286: party chat CHAT_MSG_PARTY typed channel + Party tab, Dec 22; 285: NPC patrol N_RPG_NPCPOS live position, Dec 16; 284: party frames N_RPG_PARTY roster sync, Dec 16; 283: nameplate clan sync N_RPG_NAMEPLATE, Dec 13; 282: GM support N_RPG_GM ticket chat, Dec 12; 281: Chat Phase B typed N_RPG_CHAT + SOC_CLANRESULT clan-create result, Dec 12; 280: account login reusing N_RPG_LOGIN/LOGINOK/LOGINFAIL, online-only characters owned by acct:<user>, Dec 12; 279: quest pools + abandon — N_RPG_QUEST grew a pool int, N_RPG_QABANDON added, Dec 11; 278: battleground instances, Dec 8; an old client refuses a newer server at N_SERVINFO, and the dedicated server must be rebuilt for it)
+#define PROTOCOL_VERSION 289            // bump when protocol changes (289: BG map auto-sync N_BG_MAPSYNC bundle hash + server push, Dec 29; 288: BG scoreboard N_BG_STATS real K/D/A/damage/objectives/Embers sync, Dec 29; 287: breath/drowning N_RPG_BREATH meter sync, Dec 26; 286: party chat CHAT_MSG_PARTY typed channel + Party tab, Dec 22; 285: NPC patrol N_RPG_NPCPOS live position, Dec 16; 284: party frames N_RPG_PARTY roster sync, Dec 16; 283: nameplate clan sync N_RPG_NAMEPLATE, Dec 13; 282: GM support N_RPG_GM ticket chat, Dec 12; 281: Chat Phase B typed N_RPG_CHAT + SOC_CLANRESULT clan-create result, Dec 12; 280: account login reusing N_RPG_LOGIN/LOGINOK/LOGINFAIL, online-only characters owned by acct:<user>, Dec 12; 279: quest pools + abandon — N_RPG_QUEST grew a pool int, N_RPG_QABANDON added, Dec 11; 278: battleground instances, Dec 8; an old client refuses a newer server at N_SERVINFO, and the dedicated server must be rebuilt for it)
 #define DEMO_VERSION 1                  // bump when demo format changes
 #define DEMO_MAGIC "REVREV_DEMO"
 

@@ -13,6 +13,7 @@
 #include "rpg/crafting.h"
 #include "rpg/navmesh.h"
 #include "rpg/envdamage.h" // breath/drowning + fall damage tuning (Dec 26)
+#include "bgmapsync.h" // BG map auto-sync bundle (protocol 289, Dec 29)
 
 #ifdef SERVER
 #include "server/lua.h"
@@ -361,6 +362,7 @@ namespace server
     };
 
     extern int gamemillis, nextexceeded;
+    extern string smapname; // defined below; clientinfo::mapchange arms the BG map-sync spawn hold from it
 
     struct clientinfo
     {
@@ -395,6 +397,20 @@ namespace server
         int mapcrc; 
         bool warned, gameclip;
         ENetPacket *getdemo, *getmap, *clipboard;
+        // BG map auto-sync (protocol 289): bgsyncmap/attempts track
+        // pushes for the current battleground map (max 3, >=10s
+        // apart, retry timer in serverupdate); bgsyncholduntil is
+        // the spawn-hold deadline (0 = no hold) armed on mapchange
+        // to a battleground map and extended while a push is
+        // outstanding, always with a timeout fallback so a client
+        // is never held forever. Attempts deliberately survive a
+        // same-map match restart (mapchange) so a broken client
+        // cannot loop pushes by restarting.
+        string bgsyncmap;
+        int bgsyncattempts, bgsynclastpush, bgsyncretryat;
+        int bgsyncholduntil, bgsyncholdmsg;
+        bool bgsyncgaveup; // attempts exhausted for bgsyncmap: no more holds/pushes until manual /getmap or a different map
+        ENetPacket *bgsyncpacket;
         int lastclipboard, needclipboard;
         stream *clientCertificate;
         int maploaded;
@@ -413,7 +429,7 @@ namespace server
         vec envlastpos;
         int envlastposms;
         vector<AppliedWeaponEffect> effects;
-        clientinfo() : getdemo(NULL), getmap(NULL), clipboard(NULL), clientCertificate(NULL) { reset(); }
+        clientinfo() : getdemo(NULL), getmap(NULL), clipboard(NULL), bgsyncpacket(NULL), clientCertificate(NULL) { reset(); }
         ~clientinfo() { events.deletecontents(); cleanclipboard(); DELETEP(clientCertificate); }
 
         void addevent(gameevent *e)
@@ -493,6 +509,17 @@ namespace server
             envfallpeak = 0;
             envlastpos = vec(0, 0, 0);
             envlastposms = 0;
+            // BG map auto-sync: hold spawning on a battleground map
+            // until the client's bundle hash matches (or the 15s
+            // pre-hash deadline passes - never held forever). A
+            // different battleground map resets the push attempts.
+            if(rpg::bgmap(smapname))
+            {
+                if(strcmp(bgsyncmap, smapname)) { bgsyncattempts = 0; bgsyncretryat = 0; bgsyncgaveup = false; }
+                bgsyncholduntil = bgsyncgaveup ? 0 : totalmillis + 15000;
+                bgsyncholdmsg = 0;
+            }
+            else { bgsyncholduntil = 0; bgsyncretryat = 0; }
         }
 
         void reassign()
@@ -525,6 +552,10 @@ namespace server
             aireinit = 0;
             botgeneration = 0;
             needclipboard = 0;
+            bgsyncmap[0] = '\0';
+            bgsyncattempts = bgsynclastpush = bgsyncretryat = 0;
+            bgsyncholduntil = bgsyncholdmsg = 0;
+            bgsyncgaveup = false;
             DELETEP(clientCertificate);
             cleanclipboard();
             mapchange();
@@ -10690,8 +10721,11 @@ namespace server
         }
     }
 
+    void bgmapsync_tick(); // BG map auto-sync retry/hold timer, defined with bgmapsync_check below
+
     void serverupdate()
     {
+        bgmapsync_tick();
         // DIAGNOSTIC (v0.1.67, throttled Dec 26): same as ai.cpp -
         // bracket the server frame start/end. If the log ends with
         // "server update start" and no "server update done", the crash is
@@ -11059,6 +11093,185 @@ namespace server
     };
     VAR(modifiedmapspectator, 0, 0, 2);
 
+    static void freebgsync(ENetPacket *packet)
+    {
+        loopv(clients)
+        {
+            clientinfo *ci = clients[i];
+            if(ci->bgsyncpacket == packet) ci->bgsyncpacket = NULL;
+        }
+    }
+
+    // BG map auto-sync (protocol 289, Dec 29, Ed): the client reports
+    // its battleground map bundle hash after loading the map; on a
+    // mismatch (stale/missing map files from a skipped patch) push
+    // the server's exact bundle on channel 2 and let the client
+    // reload in place. Spawning is held while the hash is unknown
+    // or a push is outstanding, always with a timeout fallback and
+    // a player message. Max 3 pushes per client per map, >=10s
+    // apart (real retry timer in serverupdate); manual /getmap in
+    // a battleground forces a fresh push. Battleground maps only,
+    // connected human clients only. Every decision is logged loud:
+    // who, what map, both hashes.
+    static const int BGSYNC_MAXATTEMPTS = 3;
+    static const int BGSYNC_RETRYMS = 10000;
+    static const int BGSYNC_HOLDMS = 45000; // push outstanding hold cap
+
+    bool bgmapsync_syncing(clientinfo *ci)
+    {
+        return ci && ci->bgsyncholduntil && totalmillis < ci->bgsyncholduntil &&
+               rpg::bgmap(smapname) && !ci->local && ci->state.ai.type == ai::AI_TYPE_NONE;
+    }
+
+    // Push the server bundle to one client. Returns false when the
+    // server bundle itself is broken (logged loud, hold released so
+    // the player is not stuck for a server-side problem).
+    bool bgmapsync_push(clientinfo *ci)
+    {
+        std::vector<bgmapsync::bundlefile> files;
+        std::string err;
+        if(!bgmapsync::collect(smapname, files, err))
+        {
+            conoutf(CON_ERROR, "bgmapsync: cannot build server bundle for %s: %s", smapname, err.c_str());
+            ci->bgsyncholduntil = 0;
+            return false;
+        }
+        for(size_t i = 0; i < files.size(); i++) if(!files[i].present)
+        {
+            conoutf(CON_ERROR, "bgmapsync: server bundle for %s is missing %s, not pushing",
+                    smapname, files[i].relpath.c_str());
+            ci->bgsyncholduntil = 0;
+            return false;
+        }
+        uint serverhash = bgmapsync::bundlehash(files);
+        std::vector<uchar> payload;
+        bgmapsync::serialize(files, payload);
+        bgmapsync::memstream ms(payload);
+        ENetPacket *packet = sendfile(ci->clientnum, 2, &ms, "riisi",
+                                      N_BG_MAPSYNC, 1, smapname, (int)serverhash);
+        if(!packet)
+        {
+            conoutf(CON_ERROR, "bgmapsync: sendfile to %s (%i) failed for %s",
+                    colorname(ci), ci->clientnum, smapname);
+            return false;
+        }
+        packet->freeCallback = freebgsync;
+        ci->bgsyncpacket = packet;
+        copystring(ci->bgsyncmap, smapname);
+        ci->bgsyncattempts++;
+        ci->bgsynclastpush = totalmillis ? totalmillis : 1;
+        ci->bgsyncretryat = 0;
+        // Hold spawning while the download + reload runs, capped so
+        // a client that never reports back still spawns eventually.
+        ci->bgsyncholduntil = totalmillis + BGSYNC_HOLDMS;
+        conoutf("bgmapsync: pushing %s bundle to %s (%i): attempt %d/%d, %d files, %d bytes, hash %08x",
+                smapname, colorname(ci), ci->clientnum,
+                ci->bgsyncattempts, BGSYNC_MAXATTEMPTS,
+                (int)files.size(), (int)payload.size(), serverhash);
+        sendf(ci->clientnum, 1, "ris", N_SERVMSG, "Updating battleground map from server...");
+        return true;
+    }
+
+    void bgmapsync_check(clientinfo *ci, const char *map, uint clienthash)
+    {
+        if(!ci || !map || !rpg::bgmap(map)) return;
+        if(ci->local || ci->state.ai.type != ai::AI_TYPE_NONE) return;
+        if(strcmp(map, smapname))
+        {
+            conoutf("bgmapsync: %s (%i) reported %s but server map is %s, ignoring",
+                    colorname(ci), ci->clientnum, map, smapname);
+            return;
+        }
+        std::vector<bgmapsync::bundlefile> files;
+        std::string err;
+        if(!bgmapsync::collect(smapname, files, err))
+        {
+            conoutf(CON_ERROR, "bgmapsync: cannot build server bundle for %s: %s", smapname, err.c_str());
+            ci->bgsyncholduntil = 0;
+            return;
+        }
+        for(size_t i = 0; i < files.size(); i++) if(!files[i].present)
+        {
+            conoutf(CON_ERROR, "bgmapsync: server bundle for %s is missing %s, not pushing",
+                    smapname, files[i].relpath.c_str());
+            ci->bgsyncholduntil = 0;
+            return;
+        }
+        uint serverhash = bgmapsync::bundlehash(files);
+        conoutf("bgmapsync: %s (%i) map %s client hash %08x server hash %08x",
+                colorname(ci), ci->clientnum, smapname, clienthash, serverhash);
+        if(clienthash == serverhash)
+        {
+            ci->bgsyncholduntil = 0;
+            ci->bgsyncretryat = 0;
+            ci->bgsyncattempts = 0;
+            ci->bgsyncgaveup = false;
+            return;
+        }
+        // Mismatch (client hash 0 = client could not hash its files).
+        if(strcmp(ci->bgsyncmap, smapname)) { ci->bgsyncattempts = 0; ci->bgsyncgaveup = false; }
+        if(ci->bgsyncgaveup || ci->bgsyncattempts >= BGSYNC_MAXATTEMPTS)
+        {
+            if(!ci->bgsyncgaveup)
+            {
+                ci->bgsyncgaveup = true;
+                conoutf(CON_ERROR, "bgmapsync: %s (%i) still mismatched on %s after %d pushes, giving up",
+                        colorname(ci), ci->clientnum, smapname, ci->bgsyncattempts);
+                sendf(ci->clientnum, 1, "ris", N_SERVMSG,
+                      "Battleground map update failed. You can still play; try /getmap to retry the download.");
+            }
+            ci->bgsyncholduntil = 0;
+            ci->bgsyncretryat = 0;
+            return;
+        }
+        if(ci->bgsyncpacket)
+        {
+            conoutf("bgmapsync: %s (%i) bundle push already in flight", colorname(ci), ci->clientnum);
+            return;
+        }
+        int since = totalmillis - ci->bgsynclastpush;
+        if(ci->bgsynclastpush && since < BGSYNC_RETRYMS)
+        {
+            ci->bgsyncretryat = ci->bgsynclastpush + BGSYNC_RETRYMS;
+            ci->bgsyncholduntil = max(ci->bgsyncholduntil, ci->bgsyncretryat + BGSYNC_HOLDMS);
+            conoutf("bgmapsync: %s (%i) retry for %s scheduled in %dms (attempt %d/%d)",
+                    colorname(ci), ci->clientnum, smapname,
+                    ci->bgsyncretryat - totalmillis, ci->bgsyncattempts + 1, BGSYNC_MAXATTEMPTS);
+            return;
+        }
+        bgmapsync_push(ci);
+    }
+
+    // Retry timer + hold expiry, ticked from serverupdate.
+    void bgmapsync_tick()
+    {
+        if(!rpg::bgmap(smapname)) return;
+        loopv(clients)
+        {
+            clientinfo *ci = clients[i];
+            if(ci->local || ci->state.ai.type != ai::AI_TYPE_NONE) continue;
+            if(ci->bgsyncretryat && totalmillis >= ci->bgsyncretryat)
+            {
+                ci->bgsyncretryat = 0;
+                if(!ci->bgsyncgaveup && ci->bgsyncattempts < BGSYNC_MAXATTEMPTS &&
+                   !strcmp(ci->bgsyncmap, smapname) && !ci->bgsyncpacket)
+                {
+                    conoutf("bgmapsync: retry timer firing for %s (%i) on %s",
+                            colorname(ci), ci->clientnum, smapname);
+                    bgmapsync_push(ci);
+                }
+            }
+            if(ci->bgsyncholduntil && totalmillis >= ci->bgsyncholduntil)
+            {
+                ci->bgsyncholduntil = 0;
+                conoutf("bgmapsync: spawn hold timed out for %s (%i) on %s, releasing",
+                        colorname(ci), ci->clientnum, smapname);
+                sendf(ci->clientnum, 1, "ris", N_SERVMSG,
+                      "Battleground map check timed out; spawning with your current map. Try /getmap to download the server map.");
+            }
+        }
+    }
+
     void checkmaps(int req = -1)
     {
         if(m_edit || !smapname[0]) return;
@@ -11069,6 +11282,7 @@ namespace server
         {
             clientinfo *ci = clients[i];
             if(ci->state.state==CS_SPECTATOR || ci->state.ai.type != ai::AI_TYPE_NONE) continue;
+            if(bgmapsync_syncing(ci)) continue; // map bundle sync in flight: not a modified-map case
             total++;
             if(!ci->clientmap[0])
             {
@@ -11089,7 +11303,7 @@ namespace server
         loopv(clients)
         {
             clientinfo *ci = clients[i];
-            if(ci->state.state==CS_SPECTATOR || ci->state.ai.type != ai::AI_TYPE_NONE || ci->clientmap[0] || ci->mapcrc >= 0 || (req < 0 && ci->warned)) continue;
+            if(ci->state.state==CS_SPECTATOR || ci->state.ai.type != ai::AI_TYPE_NONE || ci->clientmap[0] || ci->mapcrc >= 0 || (req < 0 && ci->warned) || bgmapsync_syncing(ci)) continue;
             formatstring(msg)("%s has modified map \"%s\"", colorname(ci), smapname);
             sendf(req, 1, "ris", N_SERVMSG, msg);
             if(req < 0) ci->warned = true;
@@ -11100,7 +11314,7 @@ namespace server
             if(i || info.matches <= crcs[i+1].matches) loopvj(clients)
             {
                 clientinfo *ci = clients[j];
-                if(ci->state.state==CS_SPECTATOR || ci->state.ai.type != ai::AI_TYPE_NONE || !ci->clientmap[0] || ci->mapcrc != info.crc || (req < 0 && ci->warned)) continue;
+                if(ci->state.state==CS_SPECTATOR || ci->state.ai.type != ai::AI_TYPE_NONE || !ci->clientmap[0] || ci->mapcrc != info.crc || (req < 0 && ci->warned) || bgmapsync_syncing(ci)) continue;
                 formatstring(msg)("%s has modified map \"%s\"", colorname(ci), smapname);
                 sendf(req, 1, "ris", N_SERVMSG, msg);
                 if(req < 0) ci->warned = true;
@@ -11109,7 +11323,7 @@ namespace server
         if(req < 0 && modifiedmapspectator && (mcrc || modifiedmapspectator > 1)) loopv(clients)
         {
             clientinfo *ci = clients[i];
-            if(!ci->local && ci->warned && ci->state.state != CS_SPECTATOR) forcespectator(ci);
+            if(!ci->local && ci->warned && ci->state.state != CS_SPECTATOR && !bgmapsync_syncing(ci)) forcespectator(ci);
         }
     }
 
@@ -12305,11 +12519,35 @@ namespace server
                 checkmaps(sender);
                 break;
 
+            case N_BG_MAPSYNC: // BG map auto-sync (protocol 289): subtype 0 = client bundle hash report
+            {
+                int subtype = getint(p);
+                if(subtype != 0 || chan != 1) return; // subtype 1 is server->client only
+                getstring(text, p);
+                uint clienthash = uint(getint(p));
+                if(ci) bgmapsync_check(ci, text, clienthash);
+                break;
+            }
+
             case N_TRYSPAWN:
             {
                 int pc = getint(p),
                     pm = getint(p);
                 if(!ci || !cq || cq->state.state!=CS_DEAD || cq->state.lastspawn>=0 || (smode && !smode->canspawn(cq))) break;
+                // BG map auto-sync spawn hold: while the client's map
+                // bundle hash is unknown or a push is outstanding,
+                // spawning waits (timeout fallback in bgmapsync_tick
+                // releases with a player message, never forever).
+                if(cq == ci && bgmapsync_syncing(ci))
+                {
+                    if(totalmillis - ci->bgsyncholdmsg >= 5000)
+                    {
+                        ci->bgsyncholdmsg = totalmillis;
+                        sendf(ci->clientnum, 1, "ris", N_SERVMSG,
+                              "Updating battleground map from server, spawning when it matches...");
+                    }
+                    break;
+                }
                 // KOTH 5s respawn is server-authoritative (Ed, Dec 25):
                 // an early spawn request (modified client, raced click)
                 // waits out deadflush instead of flushing past death.
@@ -13064,7 +13302,18 @@ namespace server
             }
 
             case N_GETMAP:
-                if(!mapdata) sendf(sender, 1, "ris", N_SERVMSG, "no map to send");
+                if(rpg::bgmap(smapname) && ci && !ci->local && ci->state.ai.type == ai::AI_TYPE_NONE)
+                {
+                    // Manual BG map download (/getmap): fresh attempt
+                    // budget, immediate push, spawn hold re-armed.
+                    conoutf("bgmapsync: %s (%i) manual /getmap on %s", colorname(ci), ci->clientnum, smapname);
+                    ci->bgsyncattempts = 0;
+                    ci->bgsyncgaveup = false;
+                    ci->bgsyncretryat = 0;
+                    if(ci->bgsyncpacket) sendf(sender, 1, "ris", N_SERVMSG, "already sending map");
+                    else bgmapsync_push(ci);
+                }
+                else if(!mapdata) sendf(sender, 1, "ris", N_SERVMSG, "no map to send");
                 else if(ci->getmap) sendf(sender, 1, "ris", N_SERVMSG, "already sending map");
                 else
                 {
