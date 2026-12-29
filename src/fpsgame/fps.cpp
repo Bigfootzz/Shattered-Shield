@@ -983,7 +983,11 @@ namespace game
             }
         }
         if(player1->clientnum>=0) c2sinfo();   // do this last, to reduce the effective frame lag
-        if(intermission && !shownvotes && (totalmillis-lastinterm) > 10000) { showscores(false); showgui("votesetup"); shownvotes = true; }
+        // Battlegrounds (Ed Dec 29): no stock vote screen at +10s. The
+        // server returns everyone at the 30s intermission end, so the
+        // vote GUI only hijacked the scoreboard (and its Leave button)
+        // for the last 20s. BG scoreboard stays up the full intermission.
+        if(intermission && !shownvotes && (totalmillis-lastinterm) > 10000 && !(m_ctf || m_koth || m_tff)) { showscores(false); showgui("votesetup"); shownvotes = true; }
         else if(!intermission) { if (shownvotes) { cleargui(); } shownvotes = false; }
     }
 
@@ -6504,7 +6508,14 @@ namespace game
         // (banners, radar, hotbar, chat, target, party, mode HUD all
         // hidden behind it, Ed Dec 28). Cursor still draws so the
         // intermission Leave button is aimable.
-        if(bgscoreboardopen())
+        // Leave confirm (Ed Dec 29): menus render in g3d_render()
+        // BEFORE the HUD pass, so the opaque scoreboard painted over
+        // the bgleaveconfirm dialog (and the GUI cursor) -- clicking
+        // Leave appeared to do nothing until the vote screen closed
+        // the scoreboard 10s later. While any 2D GUI is open the
+        // scoreboard yields; it returns when the dialog closes
+        // (STAY), exactly like menus over the normal HUD.
+        if(bgscoreboardopen() && !g3d_gui2dopen())
         {
             drawbgscoreboard2d(w, h);
             drawrpgcursor(w, h);
