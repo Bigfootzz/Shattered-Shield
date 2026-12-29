@@ -6288,7 +6288,12 @@ namespace game
     // rewards, or Ember line is invented (server-stats lane flag).
     static void bgscoreboardleaverect(float X, float V, float &bx, float &by, float &bw, float &bh)
     {
-        bw = 0.14f*X; bh = 0.055f*V; bx = X - bw - 0.06f*X; by = V - bh - 0.06f*V;
+        // Content column is capped by height (see drawbgscoreboard2d):
+        // Leave right-aligns with the tables at any aspect instead of
+        // drifting to the far corner on ultrawide / off the table edge
+        // on narrow screens.
+        float cw = min(0.82f*X, 1.50f*V), left = (X-cw)/2;
+        bw = min(0.14f*X, 0.25f*V); bh = 0.055f*V; bx = left+cw-bw; by = V - bh - 0.045f*V;
     }
     bool bgscoreboardleaveclick()
     {
@@ -6334,6 +6339,21 @@ namespace game
     static void drawbgscoreboard2d(int w, int h)
     {
         float V = hudvirtualheight(h), X = w*V/h;
+        // Fit scaling (Ed Dec 29 photo, 1920-ish: tables bunched, class
+        // text tiny, board did not fit): the geometry below is in
+        // fractions of V/X, but font glyphs are absolute virtual units
+        // (Oswald 64 tall at textscale 1, designed against V=1800).
+        // hudvirtualheight is 1800/hudscalefactor -- 2531 at untouched
+        // 1080p, 3600 at hudscale 50 -- so unscaled text shrank to
+        // 1800/V of its intended size relative to the rows while the
+        // tables kept their screen fractions. S restores the design
+        // proportion at every resolution and hudscale: this is a
+        // full-screen board, so it must not follow the HUD scale.
+        // Content width is likewise capped by height (cw) so X-based
+        // sizes (emblem, banners, table width) cannot grow into the
+        // tables on wide aspects or squeeze them on narrow ones.
+        float S = V/1800.0f;
+        float cw = min(0.82f*X, 1.50f*V), left = (X-cw)/2, rx = left+cw;
         // Dimmed loadscreen art backdrop + veil (Ed Dec 28/29 reference).
         bgdrawtex("packages/ui/rpg/menu/loadscreen.png", 0, 0, X, V, 0.42f, 0.42f, 0.46f, 1.0f);
         rpg_solidquad(0, 0, X, V, 0.02f, 0.03f, 0.05f, 0.50f);
@@ -6356,25 +6376,30 @@ namespace game
             if((wolfscore > ravenscore) == wolf) { hr = 122; hg = 178; hb = 255; }
             else { hr = 255; hg = 138; hb = 147; }
         }
-        float hx = 0.055f*X, hy = 0.020f*V;
-        bgdrawtex("packages/ui/rpg/hud/scoreboard_crossed_swords.png", hx, hy, 0.105f*X, 0.105f*X);
-        pushfont(); setfont("oswald_bold"); settextscale(intermission ? 3.1f : 1.65f);
-        draw_textx(result, hx+0.115f*X, hy+0.135f*V, hr, hg, hb, 255, TEXT_UPWARD|TEXT_SHADOW);
-        settextscale(1.0f);
-        draw_textx("%d:%02d", 0.665f*X, 0.132f*V, 243, 246, 250, 255, TEXT_RIGHT_UP|TEXT_SHADOW, -1, -1, secs/60, secs%60);
+        float hx = left, hy = 0.020f*V;
+        float emblem = min(0.105f*X, 0.160f*V); // bottom stays above the tables (ty=0.19V)
+        bgdrawtex("packages/ui/rpg/hud/scoreboard_crossed_swords.png", hx, hy, emblem, emblem);
+        pushfont(); setfont("oswald_bold"); settextscale((intermission ? 3.1f : 1.65f)*S);
+        draw_textx(result, hx+emblem+0.020f*V, hy+0.135f*V, hr, hg, hb, 255, TEXT_UPWARD|TEXT_SHADOW);
+        settextscale(1.0f*S);
+        // Clock sits between the result word and the map block, both
+        // anchored to the capped content column: no overlap at 4:3
+        // (result ends ~0.61V, clock text right edge rx-0.475V) or wide.
+        float clockicon = 0.060f*V, clockx = rx-0.460f*V;
+        draw_textx("%d:%02d", clockx-0.015f*V, 0.132f*V, 243, 246, 250, 255, TEXT_RIGHT_UP|TEXT_SHADOW, -1, -1, secs/60, secs%60);
         popfont();
-        bgdrawtex("packages/ui/rpg/hud/scoreboard_icon_clock.png", 0.672f*X, 0.082f*V, 0.034f*X, 0.034f*X);
-        rpg_solidquad(hx+0.115f*X, 0.152f*V, 0.42f*X, 3, 0.85f, 0.45f, 0.12f, 0.85f);
+        bgdrawtex("packages/ui/rpg/hud/scoreboard_icon_clock.png", clockx, 0.075f*V, clockicon, clockicon);
+        rpg_solidquad(hx+emblem+0.020f*V, 0.152f*V, 0.42f*cw, 3*S, 0.85f, 0.45f, 0.12f, 0.85f);
 
         // Map / mode stacked top-right with divider lines.
-        float rx = X-0.045f*X;
-        rpg_solidquad(rx-0.19f*X, 0.035f*V, 0.19f*X, 2, 0.85f, 0.65f, 0.35f, 0.8f);
-        pushfont(); setfont("oswald_bold"); settextscale(1.05f);
+        float mapw = min(0.19f*X, 0.34f*V);
+        rpg_solidquad(rx-mapw, 0.035f*V, mapw, 2*S, 0.85f, 0.65f, 0.35f, 0.8f);
+        pushfont(); setfont("oswald_bold"); settextscale(1.05f*S);
         draw_textx(bgmapdisplayname(), rx, 0.095f*V, 243, 246, 250, 255, TEXT_RIGHT_UP|TEXT_SHADOW);
-        settextscale(0.78f);
+        settextscale(0.78f*S);
         draw_textx(mode, rx, 0.140f*V, 205, 214, 228, 255, TEXT_RIGHT_UP|TEXT_SHADOW);
         settextscale(1.f); popfont();
-        rpg_solidquad(rx-0.19f*X, 0.152f*V, 0.19f*X, 2, 0.85f, 0.65f, 0.35f, 0.8f);
+        rpg_solidquad(rx-mapw, 0.152f*V, mapw, 2*S, 0.85f, 0.65f, 0.35f, 0.8f);
 
         // Stacked Wolf/Raven tables. Columns (Ed, minus healing):
         // kills, deaths, assists, damage, objectives.
@@ -6386,13 +6411,20 @@ namespace game
             "packages/ui/rpg/hud/scoreboard_icon_damage.png",
             "packages/ui/rpg/hud/scoreboard_icon_objectives.png"
         };
-        float tx = 0.115f*X, tw = 0.705f*X, ty = 0.190f*V;
+        float banw = 0.105f*cw;
+        float tx = left+banw+0.010f*V, tw = cw-banw-0.010f*V, ty = 0.190f*V;
         int totalrows = 0;
         loopk(numgroups) if(groups[k]->team) totalrows += groups[k]->players.length();
-        float avail = 0.665f*V;
-        float rowh = totalrows > 0 ? min(0.042f*V, (avail - 2*0.055f*V - 0.025f*V)/totalrows) : 0.042f*V;
-        if(rowh < 0.019f*V) rowh = 0.019f*V;
-        float textscale = rowh/(0.042f*V)*0.66f;
+        // Tables end by 0.83V whatever the roster: Ember line below
+        // them, Leave bottom at 0.955V, nothing off-screen. Rows
+        // stretch (cap 0.052V) to fill the band on small rosters
+        // instead of bunching at the top, and shrink without a floor
+        // on huge ones -- the old 0.019V floor overflowed the Ember
+        // line and Leave button past ~28 rows.
+        float avail = 0.640f*V;
+        float headh = 0.055f*V;
+        float rowh = totalrows > 0 ? min(0.052f*V, (avail - 2*headh - 0.025f*V)/totalrows) : 0.052f*V;
+        float textscale = min(rowh/(0.042f*V)*0.66f, 0.82f)*S;
         // Wolf above Raven regardless of score order.
         for(int order = 0; order < 2; order++)
         {
@@ -6403,15 +6435,14 @@ namespace game
             bool iswolf = !order;
             float fr = iswolf ? 0.055f : 0.34f, fg = iswolf ? 0.16f : 0.055f, fb = iswolf ? 0.36f : 0.09f;
             float ar = iswolf ? 0.17f : 0.88f, ag = iswolf ? 0.50f : 0.24f, ab = iswolf ? 1.0f : 0.29f;
-            float headh = 0.055f*V;
             float tabletop = ty;
             // Header bar: team, score, icon columns.
             rpg_solidquad(tx, ty, tw, headh, fr*0.72f, fg*0.72f, fb*0.72f, 0.96f);
-            rpg_solidquad(tx, ty, tw, 3, ar, ag, ab, 1.0f);
-            pushfont(); setfont("oswald_bold"); settextscale(0.92f);
-            draw_textx(iswolf ? "Wolf" : "Raven", tx+0.018f*X, ty+headh-0.011f*V, 243, 246, 250, 255, TEXT_UPWARD);
-            if(m_koth) draw_textx("%d:%02d", tx+0.205f*X, ty+headh-0.011f*V, 243, 246, 250, 255, TEXT_UPWARD, -1, -1, (iswolf?wolfscore:ravenscore)/60, (iswolf?wolfscore:ravenscore)%60);
-            else draw_textx("%d", tx+0.205f*X, ty+headh-0.011f*V, 243, 246, 250, 255, TEXT_UPWARD, -1, -1, iswolf ? wolfscore : ravenscore);
+            rpg_solidquad(tx, ty, tw, 3*S, ar, ag, ab, 1.0f);
+            pushfont(); setfont("oswald_bold"); settextscale(0.92f*S);
+            draw_textx(iswolf ? "Wolf" : "Raven", tx+0.026f*tw, ty+headh-0.011f*V, 243, 246, 250, 255, TEXT_UPWARD);
+            if(m_koth) draw_textx("%d:%02d", tx+0.290f*tw, ty+headh-0.011f*V, 243, 246, 250, 255, TEXT_UPWARD, -1, -1, (iswolf?wolfscore:ravenscore)/60, (iswolf?wolfscore:ravenscore)%60);
+            else draw_textx("%d", tx+0.290f*tw, ty+headh-0.011f*V, 243, 246, 250, 255, TEXT_UPWARD, -1, -1, iswolf ? wolfscore : ravenscore);
             settextscale(1.f); popfont();
             loopi(5)
             {
@@ -6426,7 +6457,7 @@ namespace game
                 float shade = (i%2) ? 1.28f : 0.82f;
                 if(own) rpg_solidquad(tx, ty, tw, rowh, 0.78f, 0.52f, 0.17f, 0.94f);
                 else rpg_solidquad(tx, ty, tw, rowh, min(fr*shade,1.0f), min(fg*shade,1.0f), min(fb*shade,1.0f), (i%2) ? 0.88f : 0.94f);
-                loopj(5) rpg_solidquad(tx+tw*(colx[j]-0.055f), ty, 1, rowh, 0, 0, 0, 0.18f);
+                loopj(5) rpg_solidquad(tx+tw*(colx[j]-0.055f), ty, max(1.0f, S), rowh, 0, 0, 0, 0.18f);
                 const char *cls = scoreboardclassname(o);
                 float icons = rowh*0.74f;
                 {
@@ -6439,13 +6470,17 @@ namespace game
                     glBindTexture(GL_TEXTURE_2D, classicons[iconidx]->id);
                     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
                     glColor4f(1, 1, 1, 1);
-                    drawquad(tx+0.014f*X, ty+(rowh-icons)/2, icons, icons, 0, 0, 1, 1, false, false);
+                    drawquad(tx+0.020f*tw, ty+(rowh-icons)/2, icons, icons, 0, 0, 1, 1, false, false);
                 }
-                pushfont(); setfont("oswald"); settextscale(textscale*0.78f);
-                draw_textx(cls, tx+0.048f*X, ty+rowh-0.007f*V, own?255:198, own?240:208, own?220:222, 255, TEXT_UPWARD);
+                // Class text at 0.90 of name size (was 0.78 of an
+                // already-shrunk scale: ~14px at 1080p, Ed's tiny
+                // class column). Warrior at this size ends before
+                // the name column at 4:3 and 16:9 alike.
+                pushfont(); setfont("oswald"); settextscale(textscale*0.90f);
+                draw_textx(cls, tx+0.068f*tw, ty+rowh-0.007f*V, own?255:198, own?240:208, own?220:222, 255, TEXT_UPWARD);
                 settextscale(textscale);
                 int nr = own ? 255 : (o->state==CS_DEAD ? 145 : 243);
-                draw_textx(o->name, tx+0.132f*X, ty+rowh-0.007f*V, nr, nr, nr, 255, TEXT_UPWARD);
+                draw_textx(o->name, tx+0.187f*tw, ty+rowh-0.007f*V, nr, nr, nr, 255, TEXT_UPWARD);
                 setfont("oswald_bold");
                 int vals[5] = { o->frags, o->deaths, o->assists, o->totaldamage, o->objectives };
                 loopj(5)
@@ -6462,9 +6497,9 @@ namespace game
             // the left of the table. Drawn cropped to the logo
             // portion (top 62% of the 512x1024 banner; the rest is
             // empty cloth) at native aspect, undistorted.
-            float banw = 0.088f*X, banh = banw*1.24f;
-            float banx = tx-banw-0.004f*X, bany = tabletop-headh*0.22f;
-            rpg_solidquad(banx+3, bany+3, banw, banh, 0, 0, 0, 0.45f);
+            float banh = banw*1.24f;
+            float banx = left, bany = tabletop-headh*0.22f;
+            rpg_solidquad(banx+3*S, bany+3*S, banw, banh, 0, 0, 0, 0.45f);
             bgdrawtex(iswolf ? "packages/models/gamemodels/capturebanner/wolf/banner.png"
                              : "packages/models/gamemodels/capturebanner/raven/banner.png",
                       banx, bany, banw, banh, 1, 1, 1, 1, 0.62f);
@@ -6472,9 +6507,9 @@ namespace game
         }
 
         // One earned-Ember line, real synced match total only.
-        bgdrawtex("packages/ui/rpg/hud/scoreboard_icon_ember.png", tx, ty+0.002f*V, 0.030f*X, 0.030f*X);
-        pushfont(); setfont("oswald_bold"); settextscale(0.82f);
-        draw_textx("+%d Embers earned", tx+0.038f*X, ty+0.045f*V, 255, 196, 96, 255, TEXT_UPWARD|TEXT_SHADOW, -1, -1, player1->bgembers);
+        bgdrawtex("packages/ui/rpg/hud/scoreboard_icon_ember.png", tx, ty+0.002f*V, 0.052f*V, 0.052f*V);
+        pushfont(); setfont("oswald_bold"); settextscale(0.82f*S);
+        draw_textx("+%d Embers earned", tx+0.062f*V, ty+0.045f*V, 255, 196, 96, 255, TEXT_UPWARD|TEXT_SHADOW, -1, -1, player1->bgembers);
         settextscale(1.f); popfont();
 
         if(intermission)
@@ -6484,8 +6519,8 @@ namespace game
             float vx = mx*V/h, vy = my*V/h;
             bool hover = vx >= bx && vx <= bx+bw && vy >= by && vy <= by+bh;
             rpg_solidquad(bx, by, bw, bh, hover?0.66f:0.50f, 0.09f, 0.11f, 0.97f);
-            rpg_solidquad(bx, by, bw, 3, 0.95f, 0.30f, 0.34f, 1.0f);
-            pushfont(); setfont("oswald_bold"); settextscale(0.95f);
+            rpg_solidquad(bx, by, bw, 3*S, 0.95f, 0.30f, 0.34f, 1.0f);
+            pushfont(); setfont("oswald_bold"); settextscale(0.95f*S);
             draw_textx("Leave", bx+bw/2, by+bh-0.013f*V, 255, 255, 255, 255, TEXT_CENTER_UP);
             settextscale(1.f); popfont();
         }

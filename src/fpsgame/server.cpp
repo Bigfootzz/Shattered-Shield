@@ -3904,7 +3904,13 @@ namespace server
             int embers = 0;
             std::map<std::string, int>::iterator it = bg_match_embers.find(ci->name);
             if(it != bg_match_embers.end()) embers = it->second;
-            sendf(-1, 1, "ri7", N_BG_STATS, ci->clientnum, ci->state.frags, ci->state.deaths,
+            // ri8, not ri7 (Ed Dec 29: won KOTH, objectives 3, Ember
+            // line +0): the digit is the TOTAL int count including the
+            // message token (msgsizes N_BG_STATS = 8), so ri7 silently
+            // dropped the last vararg -- the Embers -- and the client
+            // read 0 at packet end. Every earlier field landed, which
+            // is why kills/objectives looked right.
+            sendf(-1, 1, "ri8", N_BG_STATS, ci->clientnum, ci->state.frags, ci->state.deaths,
                   ci->state.assists, ci->state.damage, objectives, embers);
         }
     }
@@ -4080,8 +4086,16 @@ namespace server
                     else if(winner == 2) sendservmsgf("%s team wins the battleground!", bg_teamname(2));
                     else sendservmsg("The battleground ends in a draw!");
                 }
-                if(rpg::connected()) bg_pending_bank();
-                if(rpg::connected()) bg_grantwin(winner);
+                // No rpg::connected() gate here (Dec 29): on a BG
+                // instance the grant only RECORDS the result for the
+                // master to bank, and the scoreboard total must show
+                // even if this instance's local DB failed to open.
+                // Gating on connected() skipped the +100 entirely in
+                // that case -- no record, no bank, +0 line. The
+                // non-instance bank path still fails safe inside
+                // addembers (returns -1, logged) when the DB is down.
+                bg_pending_bank();
+                bg_grantwin(winner);
                 bg_stats_sync(true); // final real lines incl. win Embers for the scoreboard
                 if(bg_isinstance())
                 {
