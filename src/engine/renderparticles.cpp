@@ -503,12 +503,22 @@ struct textrenderer : listrenderer
         };
         glMultMatrixf(billboardmatrix);
 
+        // Dec 29 (Ed: nameplates washed out vs grass/buildings):
+        // particle text (nameplates, floating combat text) draws in
+        // Oswald Bold -- the in-game font, not the Cinzel menu font
+        // it inherited -- with a full black outline (8 offsets) so
+        // coloured text keeps contrast over sky, grass and pale
+        // walls. Width is measured in the same font it draws in.
+        pushfont(); setfont("oswald_bold");
         float xoff = -text_width(p->text)/2;
         float yoff = 0;
         if((type&0xFF)==PT_TEXTUP) { xoff += detrnd((size_t)p, 100)-50; yoff -= detrnd((size_t)p, 101); }
         glTranslatef(xoff, yoff, 50);
 
+        static const int outline[8][2] = { {-3,0}, {3,0}, {0,-3}, {0,3}, {-2,-2}, {2,-2}, {-2,2}, {2,2} };
+        loopi(8) draw_text(p->text, outline[i][0], outline[i][1], 0, 0, 0, blend);
         draw_text(p->text, 0, 0, color[0], color[1], color[2], blend);
+        popfont();
 
         glPopMatrix();
     }

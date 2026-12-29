@@ -6415,8 +6415,14 @@ namespace game
             }
             case N_RPG_PARTY: // party frames roster sync (Dec 16)
             {
-                string payload;
-                getstring(payload, p);
+                // Dec 29: a full 5-member roster payload runs well
+                // past a 260-char `string`; getstring stops early on
+                // overflow WITHOUT consuming the rest of the packet,
+                // desyncing every following message. Read into the
+                // same 2048 buffer the server builds in and the
+                // parser copies into.
+                char payload[2048];
+                getstring(payload, p, sizeof(payload));
                 game::rpg_partysync(payload);
                 break;
             }

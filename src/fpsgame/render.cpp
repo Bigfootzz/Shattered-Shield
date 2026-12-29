@@ -34,18 +34,27 @@ namespace game
     // Persisted via VARP (config.cfg), default on.
     VARP(rpgnameplates, 0, 1, 1);
 
-    // One nameplate (Dec 14, Ed): WoW-style, much smaller and with
-    // the lines tight together -- name above, <clan> under it, both
-    // in the same color. Blue for everyone in the RPG world and for
-    // your own battleground team; red only for the battleground
-    // opposition. clan "" = name only.
-    static void rpg_drawnameplate(fpsent *d, const char *name, const char *clan, int namecolor)
+    // One nameplate (Dec 14, Ed): WoW-style, lines tight together --
+    // name above, <clan> under it. Blue for everyone in the RPG
+    // world and for your own battleground team; red only for the
+    // battleground opposition. clan "" = name only.
+    // Dec 29 (Ed: name + clan hard to read, washed out against
+    // grass/buildings): the old plate was pale blue (0x6496FF) with
+    // no outline at size 1.4/1.2, so it vanished over sky, grass
+    // and pale walls. Now: saturated colors, a gold clan line that
+    // separates from the name and from green/blue backdrops, larger
+    // text, a black outline drawn by the particle text renderer
+    // (renderparticles.cpp, Oswald Bold), and distance compensation
+    // so the plate stays readable out to the particle-text range
+    // instead of shrinking away past 45u.
+    static void rpg_drawnameplate(fpsent *d, const char *name, const char *clan, int namecolor, int fade = 1)
     {
         if(!rpgnameplates) return;
         bool opposition = rpg::bgmap(getclientmap()) && d != player1 &&
             d->team[0] && player1->team[0] && strcmp(d->team, player1->team);
-        int color = opposition ? 0xFF4B19 :
-            (rpg::mapactive(getclientmap()) ? 0x6496FF : namecolor);
+        int color = opposition ? 0xFF3B1F :
+            (rpg::mapactive(getclientmap()) ? 0x2E9BFF : namecolor);
+        int clancolor = opposition ? 0xFF8A70 : 0xFFCE54;
         vec pos = d->abovehead();
         // Dec 27: when camera collision pulls the lens inside/near the
         // player the fixed-size plate filled the screen (huge SCOUTLVL).
@@ -53,15 +62,40 @@ namespace game
         // smoothly inside 45u so a near plate never dominates.
         float camd = camera1 ? camera1->o.dist(pos) : 999.0f;
         if(camd < 14.0f) return;
-        float pscale = clamp(camd/45.0f, 0.35f, 1.0f);
+        // Near: shrink as before. Far: grow with sqrt(distance) so
+        // screen size falls off gently (full compensation would make
+        // distant plates huge and overlapping); capped at 1.8x.
+        float pscale = camd <= 45.0f ? clamp(camd/45.0f, 0.35f, 1.0f)
+                                     : min(sqrtf(camd/45.0f), 1.8f);
         if(clan && clan[0])
         {
             defformatstring(clanline)("<%s>", clan);
-            particle_textcopy(vec(pos).add(vec(0, 0, -1.2f)), name, PART_TEXT, 1, color, 1.4f*pscale);
-            particle_textcopy(vec(pos).add(vec(0, 0, -2.6f)), clanline, PART_TEXT, 1, color, 1.2f*pscale);
+            particle_textcopy(vec(pos).add(vec(0, 0, -0.6f)), name, PART_TEXT, fade, color, 1.9f*pscale);
+            particle_textcopy(vec(pos).add(vec(0, 0, -2.5f)), clanline, PART_TEXT, fade, clancolor, 1.55f*pscale);
         }
-        else particle_textcopy(vec(pos).add(vec(0, 0, -2.2f)), name, PART_TEXT, 1, color, 1.4f*pscale); // Fortress Scout: plate read tiny/high on wall ahead; larger + closer to head
+        else particle_textcopy(vec(pos).add(vec(0, 0, -1.8f)), name, PART_TEXT, fade, color, 1.9f*pscale); // Fortress Scout: plate read tiny/high on wall ahead; larger + closer to head
     }
+
+    // TEST-ONLY (Dec 29): sample plates at 40/80/120u in front of
+    // the camera so the readability proof can screenshot name+clan
+    // against whatever backdrop the fixture map gives, through the
+    // real draw path (colors, sizes, distance compensation).
+    ICOMMAND(rpgtestnameplate, "", (),
+    {
+        if(!camera1) return;
+        vec dir; vecfromyawpitch(camera1->yaw, 0, 1, 0, dir);
+        vec right; vecfromyawpitch(camera1->yaw + 90, 0, 1, 0, right);
+        float dists[3]; dists[0] = 40.0f; dists[1] = 80.0f; dists[2] = 120.0f;
+        loopi(3)
+        {
+            fpsent fake;
+            fake.o = vec(camera1->o).add(vec(dir).mul(dists[i])).add(vec(right).mul((i - 1)*22.0f));
+            fake.o.z = camera1->o.z - 6.0f;
+            fake.team[0] = '\0';
+            rpg_drawnameplate(&fake, "WILDWIND77", "Broken Shield", 0x2E9BFF, 30000);
+        }
+        conoutf("rpgtestnameplate: plates at 40/80/120u");
+    });
 
     vector<fpsent *> ragdolls;
 

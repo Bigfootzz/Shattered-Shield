@@ -3199,6 +3199,18 @@ namespace game
     static string rpg_party_invitefrom = "";
     static float rpg_party_accept_rect[4] = {-1,-1,-1,-1};
     static float rpg_party_decline_rect[4] = {-1,-1,-1,-1};
+    // Clan invite prompt (Dec 29, Ed): mirrors the group prompt. The
+    // server rides the pending invite on N_RPG_PARTY as a
+    // "claninvite\x1f<inviter>\x1f<clan name>\x1f<tag>" line (empty
+    // inviter = cleared), so no protocol bump; clan state is
+    // independent of the roster and a roster-only sync never clears
+    // it. Server clears it on accept/decline/expire/disband and
+    // re-syncs it with every party sync (reconnect self-heals).
+    static string rpg_clan_invitefrom = "";
+    static string rpg_clan_inviteclan = "";
+    static string rpg_clan_invitetag = "";
+    static float rpg_clan_accept_rect[4] = {-1,-1,-1,-1};
+    static float rpg_clan_decline_rect[4] = {-1,-1,-1,-1};
     static float rpg_party_frame_rect[5][4];
     // Right-click player menu (Dec 16, Ed, WoW style): Whisper /
     // Group Invite / Clan Invite / Cancel for one named player,
@@ -3260,9 +3272,25 @@ namespace game
 
     void rpg_partysync(const char *payload)
     {
-        rpg_party_n = 0;
-        rpg_party_invitefrom[0] = '\0';
-        if(!payload || !payload[0]) return;
+        if(!payload || !payload[0])
+        {
+            rpg_party_n = 0;
+            rpg_party_invitefrom[0] = '\0';
+            return;
+        }
+        // A payload carrying roster state (party/invite/none line)
+        // resets the roster; a claninvite-only payload must not wipe
+        // the party frames, and a roster payload without a claninvite
+        // line must not clear a pending clan prompt. The server
+        // appends the claninvite line to every party sync, so in
+        // practice both always arrive together and stay authoritative.
+        bool hasroster = !strncmp(payload, "party\x1f", 6) || !strncmp(payload, "invite\x1f", 7) ||
+            !strncmp(payload, "none", 4) || strstr(payload, "\nparty\x1f") || strstr(payload, "\ninvite\x1f");
+        if(hasroster)
+        {
+            rpg_party_n = 0;
+            rpg_party_invitefrom[0] = '\0';
+        }
         // lines split on \n, fields on \x1f (social sync precedent)
         char buf[2048]; copystring(buf, payload, sizeof(buf));
         // manual split (strtok_r is not portable to the Windows build)
@@ -3278,8 +3306,15 @@ namespace game
                 if(sep) { *sep = '\0'; tok = sep + 1; } else tok = NULL;
             }
             if(nf >= 2 && !strcmp(f[0], "invite")) { copystring(rpg_party_invitefrom, f[1]); continue; }
-            if(nf >= 1 && !strcmp(f[0], "party")) continue;
-            if(nf >= 9 && rpg_party_n < 5)
+            if(nf >= 1 && !strcmp(f[0], "claninvite"))
+            {
+                copystring(rpg_clan_invitefrom, nf >= 2 ? f[1] : "");
+                copystring(rpg_clan_inviteclan, nf >= 3 ? f[2] : "");
+                copystring(rpg_clan_invitetag, nf >= 4 ? f[3] : "");
+                continue;
+            }
+            if(nf >= 1 && (!strcmp(f[0], "party") || !strcmp(f[0], "none"))) continue;
+            if(hasroster && nf >= 9 && rpg_party_n < 5)
             {
                 rpg_partymember &m = rpg_party_members[rpg_party_n++];
                 copystring(m.name, f[0]);
@@ -3302,6 +3337,7 @@ namespace game
         conoutf("rpgtestparty: %d members", rpg_party_n);
     });
     ICOMMAND(rpgtestpartyinvite, "", (), { rpg_partysync("invite\x1f" "Abby"); });
+    ICOMMAND(rpgtestclaninvite, "", (), { rpg_partysync("claninvite\x1f" "Abby\x1f" "Broken Shield\x1f" "BRKN"); });
     ICOMMAND(rpgtestplayermenu, "s", (char *n), { rpg_playermenuopen(n && n[0] ? n : "Abby", 920, 600); });
     ICOMMAND(rpgtesttargetplayer, "s", (char *n), { copystring(rpg_testtarget_name, n && n[0] ? n : "Abby"); });
 
@@ -3338,6 +3374,12 @@ namespace game
         if(rpg_party_decline_rect[0] >= 0 && vx >= rpg_party_decline_rect[0] && vx < rpg_party_decline_rect[2] &&
            vy >= rpg_party_decline_rect[1] && vy < rpg_party_decline_rect[3])
         { execute("rpgsocialcmd /pdecline"); return true; }
+        if(rpg_clan_accept_rect[0] >= 0 && vx >= rpg_clan_accept_rect[0] && vx < rpg_clan_accept_rect[2] &&
+           vy >= rpg_clan_accept_rect[1] && vy < rpg_clan_accept_rect[3])
+        { execute("rpgsocialcmd /clanaccept"); return true; }
+        if(rpg_clan_decline_rect[0] >= 0 && vx >= rpg_clan_decline_rect[0] && vx < rpg_clan_decline_rect[2] &&
+           vy >= rpg_clan_decline_rect[1] && vy < rpg_clan_decline_rect[3])
+        { execute("rpgsocialcmd /clandecline"); return true; }
         return false;
     }
 
@@ -3363,33 +3405,71 @@ namespace game
         return modeldir;
     }
 
+    // One invite prompt window (Dec 29, Ed): who invited you, what
+    // to, Accept (burnt orange main) / Decline. Shared by the group
+    // and clan prompts so they read identically; returns the window
+    // height so a second pending prompt stacks below the first.
+    static float rpg_drawinvitewindow(float X, float by, const char *line1, const char *line2,
+                                     float *acceptrect, float *declinerect)
+    {
+        float bw = 1120, bh = line2 && line2[0] ? 372 : 300, bx = X/2 - bw/2;
+        rpg_solidquad(bx - 2, by - 2, bw + 4, bh + 4, 0.45f, 0.38f, 0.22f, 0.95f);
+        rpg_solidquad(bx, by, bw, bh, 0.05f, 0.05f, 0.08f, 0.92f);
+        // Shrink long names/clan names to fit the window instead of
+        // bleeding past its edges (32-char clan names at 64px).
+        {
+            float save = gtextscale;
+            float baseh = (curfont && curfont->scale > 0) ? float(curfont->scale) : 59.0f;
+            settextscale(68.0f/baseh);
+            float w1 = text_widthf(line1);
+            settextscale(save);
+            rpg_hudtextshadow(line1, X/2, by + 76, w1 > bw - 64 ? 68.0f*(bw - 64)/w1 : 68.0f);
+            if(line2 && line2[0])
+            {
+                settextscale(64.0f/baseh);
+                float w2 = text_widthf(line2);
+                settextscale(save);
+                rpg_hudtextshadow(line2, X/2, by + 152, w2 > bw - 64 ? 64.0f*(bw - 64)/w2 : 64.0f);
+            }
+        }
+        float btnw = 380, btnh = 104, btny = by + bh - btnh - 36;
+        float ax = X/2 - btnw - 28, dx = X/2 + 28;
+        rpg_solidquad(ax, btny, btnw, btnh, 0.62f, 0.30f, 0.08f, 1.0f); // burnt orange main action
+        rpg_solidquad(dx, btny, btnw, btnh, 0.16f, 0.16f, 0.20f, 1.0f);
+        rpg_hudtextshadow("Accept", ax + btnw/2, btny + btnh/2, 64);
+        rpg_hudtextshadow("Decline", dx + btnw/2, btny + btnh/2, 64);
+        acceptrect[0] = ax; acceptrect[1] = btny;
+        acceptrect[2] = ax + btnw; acceptrect[3] = btny + btnh;
+        declinerect[0] = dx; declinerect[1] = btny;
+        declinerect[2] = dx + btnw; declinerect[3] = btny + btnh;
+        return bh;
+    }
+
     void drawrpgparty(fpsent *d, int w, int h)
     {
-        loopi(4) rpg_party_accept_rect[i] = rpg_party_decline_rect[i] = -1;
+        loopi(4) rpg_party_accept_rect[i] = rpg_party_decline_rect[i] = rpg_clan_accept_rect[i] = rpg_clan_decline_rect[i] = -1;
         loopi(5) loopj(4) rpg_party_frame_rect[i][j] = -1;
         loopi(4) loopj(4) rpg_menu_rect[i][j] = -1;
         { extern int rpg_testforce; if(!rpg_testforce && !rpg::mapactive(getclientmap())) return;
           if(d->state == CS_SPECTATOR && !rpg_testforce) return; } // frames stay up while dead (WoW)
         float X = w*hudvirtualheight(h)/h;
         pushfont(); setfont("oswald");
-        // Pending invite prompt: centered under the target area.
+        // Pending invite prompts: centered under the target area.
+        // Group first, clan below it when both are pending (Dec 29).
+        float invitey = 380;
         if(rpg_party_invitefrom[0])
         {
-            float bw = 1120, bh = 300, bx = X/2 - bw/2, by = 380;
-            rpg_solidquad(bx - 2, by - 2, bw + 4, bh + 4, 0.45f, 0.38f, 0.22f, 0.95f);
-            rpg_solidquad(bx, by, bw, bh, 0.05f, 0.05f, 0.08f, 0.92f);
             defformatstring(line)("%s invites you to a group.", rpg_party_invitefrom);
-            rpg_hudtextshadow(line, X/2, by + 76, 68);
-            float btnw = 380, btnh = 104, btny = by + bh - btnh - 36;
-            float ax = X/2 - btnw - 28, dx = X/2 + 28;
-            rpg_solidquad(ax, btny, btnw, btnh, 0.62f, 0.30f, 0.08f, 1.0f); // burnt orange main action
-            rpg_solidquad(dx, btny, btnw, btnh, 0.16f, 0.16f, 0.20f, 1.0f);
-            rpg_hudtextshadow("Accept", ax + btnw/2, btny + btnh/2, 64);
-            rpg_hudtextshadow("Decline", dx + btnw/2, btny + btnh/2, 64);
-            rpg_party_accept_rect[0] = ax; rpg_party_accept_rect[1] = btny;
-            rpg_party_accept_rect[2] = ax + btnw; rpg_party_accept_rect[3] = btny + btnh;
-            rpg_party_decline_rect[0] = dx; rpg_party_decline_rect[1] = btny;
-            rpg_party_decline_rect[2] = dx + btnw; rpg_party_decline_rect[3] = btny + btnh;
+            invitey += rpg_drawinvitewindow(X, invitey, line, NULL,
+                                            rpg_party_accept_rect, rpg_party_decline_rect) + 24;
+        }
+        if(rpg_clan_invitefrom[0])
+        {
+            defformatstring(line)("%s invites you to join a clan:", rpg_clan_invitefrom);
+            defformatstring(clanline)("%s%s%s%s", rpg_clan_inviteclan[0] ? rpg_clan_inviteclan : "a clan",
+                rpg_clan_invitetag[0] ? " [" : "", rpg_clan_invitetag, rpg_clan_invitetag[0] ? "]" : "");
+            invitey += rpg_drawinvitewindow(X, invitey, line, clanline,
+                                            rpg_clan_accept_rect, rpg_clan_decline_rect) + 24;
         }
         // Member frames down the left side (Ed's reference layout).
         float fx = 48, fy = 420, fw = 760, fh = 184, gap = 28; // dropped Dec 16 so system alerts/console stay readable above
@@ -4754,40 +4834,92 @@ namespace game
     // rpg_shownotice (N_RPG_NOTICE handler + craft-failure results in
     // client.cpp). Drawn from the HUD pass, so it shows while shop/craft
     // windows are open; y 192 sits above the centered shop window.
-    static string rpg_noticestr;
-    static int rpg_noticetime = 0;
-    static bool rpg_noticeok = false; // Dec 15: purchase success = yellow, failures stay red
+    // Toast stack (Dec 29, Ed: clan/group invite toasts must be
+    // seen): up to 3 notices stacked under the target area, each on
+    // a dark plate so yellow/red text reads over grass, sky and
+    // buildings. The old single slot faded linearly from the first
+    // frame over 3s (half-gone at 1.5s) and a second toast silently
+    // replaced the first -- an invite toast behind a purchase line
+    // was simply never seen. Now each toast holds full strength,
+    // fades only in its last 700ms of 5s, and pushes older ones up
+    // the stack instead of overwriting them. Identical repeats
+    // refresh their slot instead of stacking duplicates.
+    struct rpg_notice { string text; int time; bool ok; };
+    static rpg_notice rpg_notices[3];
+    static int rpg_nnotices = 0;
     void rpg_shownotice(const char *str)
     {
         if(!str || !str[0]) return;
         // Server success lines carry the \f2 (yellow) chat code;
         // strip it for the HUD and draw yellow instead of red.
-        rpg_noticeok = str[0] == '\f' && str[1] == '2';
-        copystring(rpg_noticestr, rpg_noticeok ? str + 2 : str, sizeof(rpg_noticestr));
-        rpg_noticetime = lastmillis;
+        bool ok = str[0] == '\f' && str[1] == '2';
+        const char *text = ok ? str + 2 : str;
+        loopi(rpg_nnotices) if(!strcmp(rpg_notices[i].text, text))
+        {
+            rpg_notices[i].time = lastmillis;
+            rpg_notices[i].ok = ok;
+            return;
+        }
+        if(rpg_nnotices >= 3)
+        {
+            loopi(2) rpg_notices[i] = rpg_notices[i+1];
+            rpg_nnotices = 2;
+        }
+        copystring(rpg_notices[rpg_nnotices].text, text, sizeof(rpg_notices[0].text));
+        rpg_notices[rpg_nnotices].time = lastmillis;
+        rpg_notices[rpg_nnotices].ok = ok;
+        rpg_nnotices++;
     }
+    // TEST-ONLY: stack sample toasts for the proof fixture.
+    ICOMMAND(rpgtestnotice, "", (),
+    {
+        rpg_shownotice("\f2Abby invites you to a group.");
+        rpg_shownotice("\f2Abby invites you to clan Broken Shield [BRKN].");
+    });
     void drawrpgnotice(int w, int h)
     {
-        if(!rpg_noticestr[0] || !rpg_noticetime) return;
-        int elapsed = lastmillis - rpg_noticetime;
-        if(elapsed < 0 || elapsed >= 3000) { if(elapsed >= 3000) rpg_noticestr[0] = '\0'; return; }
+        // expire old toasts (5s life)
+        for(int i = 0; i < rpg_nnotices; )
+        {
+            if(lastmillis - rpg_notices[i].time >= 5000)
+            {
+                for(int k = i; k < rpg_nnotices - 1; k++) rpg_notices[k] = rpg_notices[k+1];
+                rpg_nnotices--;
+            }
+            else i++;
+        }
+        if(!rpg_nnotices) return;
         float X = w*hudvirtualheight(h)/h;
-        float pxh = 48.0f; // large within reason: bigger than the 40 target name
+        float pxh = 52.0f; // large within reason: bigger than the 40 target name
         pushfont(); setfont("oswald"); // digital has the full charset; digit_white is digits-only
         float save = gtextscale;
         float baseh = (curfont && curfont->scale > 0) ? float(curfont->scale) : 59.0f;
-        settextscale(pxh/baseh);
-        float wpx = text_widthf(rpg_noticestr);
-        // Social toasts run longer than purchase lines; shrink to fit
-        // the screen instead of bleeding off both edges.
-        if(wpx > X - 40) { settextscale(pxh/baseh * (X - 40)/wpx); wpx = text_widthf(rpg_noticestr); }
-        int alpha = int(255*(1.0f - float(elapsed)/3000.0f));
         // Dec 28: in a battleground the mode banner + point chips +
         // capture bar occupy y10..226 and the target frame moves to
         // y250..298 (drawrpgtarget), so the notice centre drops to 340
         // instead of sitting over the Farm chip plate at 192.
         float ny = ((m_ctf || m_koth || m_tff) && !intermission) ? 340.0f : 192.0f;
-        draw_text(rpg_noticestr, int(X/2 - wpx/2), int(ny - pxh/2), 255, rpg_noticeok ? 220 : 0, 0, alpha, TEXT_SHADOW, -1, -1);
+        loopi(rpg_nnotices)
+        {
+            rpg_notice &nt = rpg_notices[i];
+            int elapsed = lastmillis - nt.time;
+            if(elapsed < 0) elapsed = 0;
+            // hold full strength, fade only the last 700ms
+            int alpha = elapsed > 4300 ? int(255*(5000 - elapsed)/700.0f) : 255;
+            if(alpha < 0) alpha = 0;
+            if(alpha > 255) alpha = 255;
+            settextscale(pxh/baseh);
+            float wpx = text_widthf(nt.text);
+            // Social toasts run longer than purchase lines; shrink to
+            // fit the screen instead of bleeding off both edges.
+            float effpxh = pxh;
+            if(wpx > X - 120) { effpxh = pxh*(X - 120)/wpx; settextscale(effpxh/baseh); wpx = text_widthf(nt.text); }
+            float cy = ny + i*68.0f;
+            // dark plate behind the text: contrast over any backdrop
+            rpg_solidquad(X/2 - wpx/2 - 28, cy - effpxh/2 - 12, wpx + 56, effpxh + 24,
+                          0.03f, 0.03f, 0.05f, 0.78f*alpha/255.0f);
+            draw_text(nt.text, int(X/2 - wpx/2), int(cy - effpxh/2), 255, nt.ok ? 220 : 64, nt.ok ? 0 : 48, alpha, TEXT_SHADOW, -1, -1);
+        }
         settextscale(save);
         popfont();
     }
