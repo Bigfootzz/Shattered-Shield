@@ -19,9 +19,13 @@
 
 namespace rpg
 {
-    static questdef qdefs[16];
+    // Caps raised Dec 29 (elf blacksmith quests 15-17 = 17 quests, 8
+    // dialogues): 16/8 silently disabled ALL quest content on overflow.
+    // State is map/DB-row based and N_RPG_QUEST syncs per quest id, so
+    // raising these needs no protocol/DB change.
+    static questdef qdefs[32];
     static int nqdefs = 0;
-    static dlggraph qgraphs[8];
+    static dlggraph qgraphs[16];
     static int nqgraphs = 0;
 
     // ---- parse state (one load per process) ----

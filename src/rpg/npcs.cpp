@@ -49,6 +49,14 @@ namespace rpg
         // do not shift. Questgiver since Dec 29 (quest 14) + dialogue graph;
         // rpg_talk gates on dialogue presence, not type, except vendor).
         { "roland", "Ser Roland", "npcs/oga_knight", 1832.0f, 2088.0f, 2144.0f, 25.0f, "roland_main", "questgiver" },
+        // Elf blacksmith (Dec 29): appended LAST so existing fallback
+        // indices do not shift. Required here, not optional: quests
+        // 15-17 resolve giver "blacksmith" against this table when the
+        // NPC file is missing/invalid, and an unknown giver disables
+        // ALL quest content (same reason as the board row). Name
+        // "Faelar" is a PROPOSAL for Ed. No hammer in fallback (the
+        // roland row likewise omits his sword/shield).
+        { "blacksmith", "Faelar", "npcs/elf_blacksmith", 2472.0f, 2284.0f, 2084.0f, 90.0f, "blacksmith_main", "questgiver" },
     };
     static const int FALLBACK_COUNT = sizeof(FALLBACK_NPCS)/sizeof(FALLBACK_NPCS[0]);
 

@@ -1175,14 +1175,15 @@ namespace game
                 // over the giver in play (edit mode keeps its label
                 // above instead). Main pass only, so it never doubles
                 // in a shadow pass; particle_text distance-gates it
-                // like the nameplates. Humanoid feet are at nd->z and
-                // the edit label sits at z+70; the Call to Arms board's
+                // like the nameplates. Humanoid feet are at nd->z,
+                // rendered height ~16u, marker just over the head; the
+                // Call to Arms board's
                 // z is its model centre (npcs_rpg_01.cfg), so its
                 // marker sits just over the board top.
                 if(mainpass && !editmode)
                 {
                     const char *marker = rpg_npc_questmarker(ni, nd);
-                    if(marker) particle_text(vec(nx, ny, nz + (!strcmp(nd->id, "board") ? 16 : 70)), marker, PART_TEXT, 1, 0xFFD700, 3.5f);
+                    if(marker) particle_text(vec(nx, ny, nz + (!strcmp(nd->id, "board") ? 16 : 18)), marker, PART_TEXT, 1, 0xFFD700, 3.5f); // 18: rendered NPC height ~16u (raw IQM 62u / 4 in loader); +70 floated markers in ceilings (Dec 29 blacksmith proof)
                 }
                 if(!nd->model[0]) continue;
                 if(editmode && !layerspawners) continue; // Spawners layer off: hide the model in edit mode
