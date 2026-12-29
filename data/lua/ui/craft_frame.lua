@@ -64,10 +64,15 @@ local function mktext(parent, name, scale, color)
 end
 
 local function center(f, text, scale, y)
+    -- Fit bound is in panel FONTW (ui_frame.h SetFitWidth): cap at the
+    -- content column so a long result line scales down inside the
+    -- frame instead of running past it, and center by the FITTED
+    -- width (centering by the natural width would push a fitted
+    -- line left of center).
+    local w = math.min(UITextWidth(text, scale), COL_W)
     f:SetText(text)
-    f:SetFitWidth(UITextWidth(text, scale) / scale + 0.4)
-    UIContainer.centerText(panel, f, text, scale,
-        { y = y, width = PANEL_W })
+    f:SetFitWidth(COL_W)
+    place(f, panel, (PANEL_W - w) / 2, y)
 end
 
 local function mkbtn(parent, name, text, scale, fill, onclick)
@@ -270,8 +275,18 @@ function refresh_craft()
         show_craft_widgets(true)
         center(W.instr, "Pick a gear piece and a material.", 0.72, 4.15)
 
-        -- Slots centered as a pair with + between.
-        local slotW, gap = 3.6, 2.2
+        -- Slots centered as a pair with + between. The pair is spread
+        -- wide enough for the names under the icons: at the old 2.2
+        -- gap the slot centers sat 5.8 FONTW apart, so ore + ore
+        -- ("Copper Ore" measures 7.09 FONTW at 0.72 in Cinzel, 5.49
+        -- in Oswald) ran together across the + and the row emitter
+        -- logged a LuaCraftSlotName overlap-clamp. Centers are now
+        -- 10 FONTW apart and each name is fit-capped at 8.6 FONTW
+        -- (panel units, ui_frame.h SetFitWidth), so a longer gear
+        -- name scales down inside its own half instead of reaching
+        -- the + (0.43 FONTW clear each side at the cap) or its
+        -- neighbour. Placement centers by the fitted width.
+        local slotW, gap, nameW = 3.6, 6.4, 8.6
         local sx = (PANEL_W - (slotW * 2 + gap)) / 2
         for i = 0, 1 do
             local x = sx + i * (slotW + gap)
@@ -279,9 +294,9 @@ function refresh_craft()
                 or "packages/ui/rpg/slots/slot.png")
             place(W.slots[i], panel, x, 5.05)
             local name = C_Craft.GetSlotName(i) or "(empty)"
-            local nw = UITextWidth(name, 0.72)
+            local nw = math.min(UITextWidth(name, 0.72), nameW)
             W.slotNames[i]:SetText(name)
-            W.slotNames[i]:SetFitWidth(nw / 0.72 + 0.4)
+            W.slotNames[i]:SetFitWidth(nameW)
             place(W.slotNames[i], panel, x + (slotW - nw) / 2, 7.0)
         end
         place(W.plus, panel, sx + slotW + (gap - UITextWidth("+", 0.72)) / 2,

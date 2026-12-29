@@ -5210,7 +5210,10 @@ namespace server
                 int iid = rpg::finditem(item);
                 int have = rpg::itemcount(name, item);
                 if(have > amount) have = amount;
-                formatstring(out)("%dx %s (%d/%d)", amount, rpg::itemname(iid), have, amount);
+                // Plain name, like QOBJ_GATHER below: itemname() wraps
+                // the name in \fs rarity color codes, which garble in
+                // the Lua journal objective line.
+                formatstring(out)("%dx %s (%d/%d)", amount, iid >= 0 ? rpg::item(iid).name : item, have, amount);
             }
         }
         else if(qs->objtype == rpg::QOBJ_GATHER)
