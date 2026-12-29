@@ -4329,6 +4329,19 @@ namespace game
     // gamedisconnect: the disconnect in the middle is part of the flow.
     // It is cleared in the SERVINFO handler once the re-enter fires.
     static bool bgredirect_pending = false;
+    // Abbott return (Ed Dec 29: spawned at the starting point, not in
+    // front of Lady Abbott): the old inference read bgprevmode/
+    // bgprevmap, but the instance->world redirect disconnects with
+    // cleanup=true, which resets gamemode=INT_MAX and clientmap="",
+    // and changemapserv("rpg_01") then overwrote bgprev with those
+    // blanks before the spawn hook ran -- so the hook never fired on
+    // the instance path. This flag is set by the redirect handler
+    // itself (instance_id 0 = returning to the world), survives the
+    // disconnect and the rpg_01 map load like bgredirect_pending,
+    // and is consumed by the first rpg_01 spawn. It is cleared if a
+    // redirect instead takes us INTO a battleground (instance_id
+    // nonzero), so a stale flag can never teleport a later spawn.
+    static bool bgreturn_abbott = false;
 
     void gamedisconnect(bool cleanup)
     {
@@ -5209,8 +5222,9 @@ namespace game
                 // her (player yaw = Abbott yaw + 180, the /GPS rule),
                 // so she can be talked to immediately. Consumed on
                 // first use so later respawns use normal spawns.
-                if(s == player1 && (bgprevmode == 7 || bgprevmode == 17 || bgprevmode == 18) && (!strcmp(bgprevmap, "krpg") || !strcmp(bgprevmap, "ctf_twinkeeps_b1") || !strcmp(bgprevmap, "koth_riverbend_b1") || !strcmp(bgprevmap, "tff_craterbattlefield_b1")) && gamemode == 16 && !strcmp(getclientmap(), "rpg_01"))
+                if(s == player1 && (bgreturn_abbott || ((bgprevmode == 7 || bgprevmode == 17 || bgprevmode == 18) && (!strcmp(bgprevmap, "krpg") || !strcmp(bgprevmap, "ctf_twinkeeps_b1") || !strcmp(bgprevmap, "koth_riverbend_b1") || !strcmp(bgprevmap, "tff_craterbattlefield_b1")))) && gamemode == 16 && !strcmp(getclientmap(), "rpg_01"))
                 {
+                    bgreturn_abbott = false;
                     bgprevmap[0] = '\0'; bgprevmode = 0;
                     int ai = rpg::npcindexbyid("abbott");
                     const rpg::npcdef *nd = ai >= 0 ? rpg::npcat(ai) : NULL;
@@ -6049,6 +6063,11 @@ namespace game
                 string redir_ip; copystring(redir_ip, text);
                 bgqueue_until = 0; bgqueue_mode = 0;
                 bgredirect_pending = true;
+                // instance_id 0 = world server: this redirect is the
+                // match-end return, arm the Abbott spawn (above).
+                // Nonzero = into a battleground: disarm, so only a
+                // real return can trigger it.
+                bgreturn_abbott = (instance_id == 0);
                 conoutf("Redirecting to battleground server %s:%d (instance %d)...", redir_ip, port, instance_id);
                 disconnect();
                 localdisconnect();
