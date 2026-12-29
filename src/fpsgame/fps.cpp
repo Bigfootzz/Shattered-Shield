@@ -3277,9 +3277,16 @@ namespace game
                 char *sep = strchr(tok, '\x1f');
                 if(sep) { *sep = '\0'; tok = sep + 1; } else tok = NULL;
             }
-            if(nf >= 2 && !strcmp(f[0], "invite")) { copystring(rpg_party_invitefrom, f[1]); continue; }
-            if(nf >= 1 && !strcmp(f[0], "party")) continue;
-            if(nf >= 9 && rpg_party_n < 5)
+            // Dec 29 (Ed: group invite crashed BOTH clients): never
+            // `continue` here. The for loop has no increment, so a
+            // continue skipped the line advance below and re-parsed
+            // the "party" header forever -- the inviter hung on
+            // /pinvite (party sync) and the invitee hung on Accept
+            // (roster sync), 100% CPU until killed. Header/invite
+            // lines fall through to the unconditional advance.
+            if(nf >= 2 && !strcmp(f[0], "invite")) copystring(rpg_party_invitefrom, f[1]);
+            else if(nf >= 1 && !strcmp(f[0], "party")) { /* roster header: no state */ }
+            else if(nf >= 9 && rpg_party_n < 5)
             {
                 rpg_partymember &m = rpg_party_members[rpg_party_n++];
                 copystring(m.name, f[0]);
