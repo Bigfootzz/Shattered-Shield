@@ -1,3 +1,7 @@
+Shattered Shield v0.1.226-test is out!
+Menus back to Cinzel (in-game HUD stays Oswald), chat text larger, smithy interior dim with steady forge glow and no light spill, Ser Roland now sends new arrivals to report to Sir Edmund, new longsword for Warriors, and scoreboard fit/Embers fixes with return to Lady Abbott after battlegrounds.
+Download the big zip only. The small patch zip is for the launcher auto-update.
+
 Shattered Shield v0.1.225-test is out!
 New battleground scoreboard: Victory/Defeat header, Wolf and Raven tables with real kills, deaths, assists, damage, objectives and Embers earned, and a Leave button at the end of the match. Oswald font across the game, Riverbend spawn fix, smithy props in town, and .224 playtest bug fixes (countdown crash, join flow, swim deformation).
 Download the big zip only. The small patch zip is for the launcher auto-update.
