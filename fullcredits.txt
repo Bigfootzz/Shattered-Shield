@@ -1,3 +1,6 @@
+Model credits and licences are kept in this one file (Ed, Dec 29 2026).
+Per-model cfg files point here instead of carrying their own warnings.
+
 Models:
     A.W.O.L
     geartrooper a.k.a. John Siar: ironantknight@gmail.com
@@ -25,6 +28,61 @@ Models:
     (packages/models/oga/medieval_props; CC-BY 3.0, OpenGameArt,
     https://opengameart.org/content/medieval-props-textured)
 	
+    Art Hiraeth: "Elf Blacksmith" model and hammer
+    (packages/models/npcs/elf_blacksmith and
+    packages/models/npcs/attachments/hammer_01; Faelar the smith;
+    used with the author's verbal OK, confirmed by Ed Dec 29 2026;
+    idle/talk animation from Mesh2Motion, CC0)
+    zedvenom: asteroid rock used for the mining nodes
+    (packages/models/mining/node_copper, node_iron, node_rare;
+    author text said CC0 with credit asked; download page said
+    Royalty Free / no-AI; Ed confirmed Dec 29 2026 the models are
+    fine to use)
+    Levrints: pickaxe model
+    (packages/models/playermodels/vwep/pickaxe; listed Royalty
+    Free / no-AI; Ed confirmed Dec 29 2026 the models are fine
+    to use)
+    Geartrooper: vwep models (packages/models/playermodels/vwep;
+    CC-BY-NC 3.0, http://creativecommons.org/licenses/by-nc/3.0/legalcode;
+    contact Geartrooper for uses outside that licence)
+    Quaternius: Universal Animation Library 2, Modular Character
+    Outfits - Fantasy, and Universal Base Characters
+    (player models and animation; CC0)
+    Quaternius: Bestiary - Dungeon Monsters Kit (Imp; QAL v1.0)
+    Kenney: Castle Kit v2.0 (Twin Keeps fortress walls and gate
+    towers; CC0)
+    CGTrader Medieval House #6737900 and Medieval House and Wood
+    Cabin Pack #6434365 (Twin Keeps village houses; Royalty Free,
+    No-AI)
+
+    krpg interior models (packages/models/oga/, converted from
+    OpenGameArt downloads; CC-BY attribution where noted):
+    Vinrax: "Cart Rusted Prop" (cart; CC-BY 3.0)
+    AnyRPG: "Medieval Candles" (candle; CC0;
+    https://opengameart.org/content/medieval-candles)
+    mabaci: "3D Interior Home Assets" (vase; CC0;
+    https://opengameart.org/content/3d-interior-home-assets)
+    Rakshi Games: "Free Bag Pile" (sack; CC-BY 3.0;
+    https://opengameart.org/content/free-bag-pile)
+    mastahcez: "Treasure Chest" (chest; CC0;
+    https://opengameart.org/content/treasure-chest-3)
+    Keith at Fertile Soil Productions: "Modular Dungeon 2"
+    (firebowl; CC0)
+    pistachio: "Low Spec Fan Palm - Potted (2)" (smplant; CC0;
+    https://opengameart.org/content/low-spec-fan-palm-potted-2)
+    cgruslan: "Low Poly Medieval Chair" and "Low Poly Medieval
+    Table" (chair, table; CC0;
+    https://opengameart.org/content/low-poly-medieval-chair,
+    https://opengameart.org/content/low-poly-medieval-table)
+    Clint Bellanger: "Bed (low poly)" (bed; CC0;
+    https://lpc.opengameart.org/content/bed-low-poly) and
+    "Mine Cart Set" (minekart; CC-BY 3.0;
+    https://opengameart.org/content/mine-cart-set)
+    System G6 (aka Qoma): "Medieval Props Pack" (woodchop, fire;
+    CC0; https://opengameart.org/content/medieval-props-pack)
+    Snabisch: "Basic 3d Torch" (torch; CC0;
+    https://opengameart.org/content/basic-3d-torch)
+
 Textures:
    Snipergoth
    Chasester
