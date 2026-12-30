@@ -1,3 +1,7 @@
+Shattered Shield v0.1.227-test is out!
+Mining is in: shared copper veins around the world, a pickaxe from Faelar, smelt ore into bars at the town forge, and the elf blacksmith's crafting quest chain. Quests and dialogue are now fully dynamic with no quest limit, menus and HUD move to the new glass look, nameplates show your clan under your name, and battleground maps auto-sync from the server if yours is out of date.
+Download the big zip only. The small patch zip is for the launcher auto-update.
+
 Shattered Shield v0.1.226-test is out!
 Menus back to Cinzel (in-game HUD stays Oswald), chat text larger, smithy interior dim with steady forge glow and no light spill, Ser Roland now sends new arrivals to report to Sir Edmund, new longsword for Warriors, and scoreboard fit/Embers fixes with return to Lady Abbott after battlegrounds.
 Download the big zip only. The small patch zip is for the launcher auto-update.
