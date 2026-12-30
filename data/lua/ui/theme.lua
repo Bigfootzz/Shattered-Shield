@@ -23,7 +23,7 @@ UITheme = {
         secondary  = 0x14141C, -- secondary buttons: dark, same as panel
     },
     spacing = {
-        margin   = 4.0, -- content margin: steel interior inset is ~3.0 FONTW, so 4.0 leaves real padding inside the frame (Ed Dec 16)
+        margin   = 2.5, -- content margin: glass frame needs far less inset than steel plaque (Ed Dec 29 tighten)
         -- Header standard (Ed, Dec 16): EVERY window's title sits at
         -- titleY in the plaque and its X at the same y, right edge
         -- closeInset FONTW inside the panel's right edge -- one
@@ -31,7 +31,7 @@ UITheme = {
         -- use UITheme.header() instead of hand-placing title/X.
         titleY     = 0.65,
         titleScale = 1.2,
-        closeInset = 5.3, -- X right edge inside the plaque's right end (plaque dark ends ~4.95 FONTW from panel edge), never on the frame
+        closeInset = 1.5, -- X right edge inside the plaque's right end (plaque dark ends ~4.95 FONTW from panel edge), never on the frame
         closeScale = 0.85,
         -- Button standard (Ed, Dec 16): action buttons at 0.72,
         -- tabs at 0.8; nothing bigger inside a window.

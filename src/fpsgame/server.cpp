@@ -120,7 +120,7 @@ namespace server
     static void rpg_patroltick();  // NPC patrol (Dec 16): serverupdate() calls it
     static void rpg_env_loadmapwater(); // breath/fall (Dec 26): parse terrainwater from map cfg; loaditems() calls it
     static void rpg_env_tick();    // breath/drowning tick; serverupdate() calls it
-    // Gathering/mining (Dec 29, protocol 290): defined with the inventory
+    // Gathering/mining (Dec 29, protocol 291): defined with the inventory
     // ops below; changemap/cast/talk/disconnect hook these.
     static void rpg_gather_mapchange(const char *mapname);
     static void rpg_gather_stop(clientinfo *cq, int clientnum, const char *reason, bool notice);
@@ -1913,8 +1913,8 @@ namespace server
         int level = 0, xp = 0; rpg::getstats(cq->name, level, xp);
         char arch[64] = ""; rpg::chararchetype(cq->name, arch, sizeof(arch));
         string ctag; rpg::clan_tagof(cq->name, ctag);
-        rpg::questpoolentry qe[8];
-        int nq = rpg::questpool(cq->name, rpg::QUESTPOOL_ACTIVE, qe, 8);
+        std::vector<rpg::questpoolentry> qe(rpg::questdefcount());
+        int nq = qe.empty() ? 0 : rpg::questpool(cq->name, rpg::QUESTPOOL_ACTIVE, &qe[0], (int)qe.size());
         std::string quests = "[";
         loopi(nq) { char qb[96]; snprintf(qb, sizeof(qb), "%s{\"qid\":%d,\"stage\":%d,\"have\":%d,\"need\":%d}",
                      i ? "," : "", qe[i].qid, qe[i].stage, qe[i].have, qe[i].need); quests += qb; }
@@ -4074,8 +4074,8 @@ namespace server
             // counts while the quest is active, like kill quests.
             if(rpg::connected() && mode)
             {
-                int counted[8];
-                int ncounted = rpg::questonbgwin(ci->name, mode, counted, 8);
+                std::vector<int> counted(rpg::questdefcount());
+                int ncounted = counted.empty() ? 0 : rpg::questonbgwin(ci->name, mode, &counted[0], (int)counted.size());
                 if(ncounted > 0)
                 {
                     loopi(ncounted)
@@ -4088,7 +4088,9 @@ namespace server
                         else
                         {
                             const rpg::queststage *qs = rpg::queststageof(qqd, rpg::queststate(ci->name, counted[i]));
-                            if(qs && qs->objtype == rpg::QOBJ_BGWINALL)
+                            bool bgall = false;
+                            if(qs) loopj((int)qs->objectives.size()) if(qs->objectives[j].objtype == rpg::QOBJ_BGWINALL) bgall = true;
+                            if(bgall)
                             {
                                 defformatstring(qprog)("%s: %d/%d modes won.", qqd->name, have, need);
                                 rpg_qmsg(ci, qprog);
@@ -4680,8 +4682,8 @@ namespace server
                 // the killer; turn-in stays individual.
                 if(rpg::mapactive(smapname) && target)
                 {
-                    int counted[8];
-                    int ncounted = rpg::questonkill(actor->name, target->name, target->clientnum, true, counted, 8, target->botgeneration);
+                    std::vector<int> counted(rpg::questdefcount());
+                    int ncounted = counted.empty() ? 0 : rpg::questonkill(actor->name, target->name, target->clientnum, true, &counted[0], (int)counted.size(), target->botgeneration);
                     if(ncounted > 0)
                     {
                         loopi(ncounted)
@@ -4705,8 +4707,8 @@ namespace server
                         if(!strcmp(pp->members[i], actor->name)) continue;
                         clientinfo *m = rpg_findclient(pp->members[i]);
                         if(!m) continue; // offline: no live tracker to update
-                        int mcounted[8];
-                        int nmcounted = rpg::questonkill(m->name, target->name, target->clientnum, true, mcounted, 8, target->botgeneration);
+                        std::vector<int> mcounted(rpg::questdefcount());
+                        int nmcounted = mcounted.empty() ? 0 : rpg::questonkill(m->name, target->name, target->clientnum, true, &mcounted[0], (int)mcounted.size(), target->botgeneration);
                         if(nmcounted > 0)
                         {
                             conoutf("rpg: party credit: %s %d quest(s) (killer %s)", m->name, nmcounted, actor->name);
@@ -4868,8 +4870,8 @@ namespace server
                (target->state.ai.type == ai::AI_TYPE_NONE || target->state.ai.type == ai::AI_TYPE_BOT) &&
                !isteam(actor->team, target->team) && actor->name[0])
             {
-                int counted[8];
-                int ncounted = rpg::questonbgkill(actor->name, counted, 8);
+                std::vector<int> counted(rpg::questdefcount());
+                int ncounted = counted.empty() ? 0 : rpg::questonbgkill(actor->name, &counted[0], (int)counted.size());
                 if(ncounted > 0)
                 {
                     loopi(ncounted)
@@ -5168,7 +5170,8 @@ namespace server
         }
     }
 
-    // Objective display text for one quest (tracker + journal).
+    // Objective display text for one quest (tracker + journal):
+    // every objective of the stage, "; "-joined (multi-objective).
     static void rpg_questobjtext(const char *name, int qid, char *out, int outlen)
     {
         if(out && outlen > 0) out[0] = '\0';
@@ -5177,57 +5180,79 @@ namespace server
         int st = rpg::queststate(name, qid);
         const rpg::queststage *qs = rpg::queststageof(qd, st);
         if(!qs) return;
-        if(qs->objtype == rpg::QOBJ_KILL)
+        loopi((int)qs->objectives.size())
         {
+            const rpg::questobjective &ob = qs->objectives[i];
+            string part; part[0] = '\0'; // formatstring needs MAXSTRLEN
             int have = 0, need = 0;
             rpg::questprogress(name, qid, have, need);
-            formatstring(out)("%d/%d slain", have, need);
-        }
-        // Call to Arms tracker/journal text (Nov 1).
-        else if(qs->objtype == rpg::QOBJ_BGKILL)
-        {
-            int have = 0, need = 0;
-            rpg::questprogress(name, qid, have, need);
-            formatstring(out)("%d/%d enemies defeated", have, need);
-        }
-        else if(qs->objtype == rpg::QOBJ_BGWIN)
-        {
-            int have = 0, need = 0;
-            rpg::questprogress(name, qid, have, need);
-            formatstring(out)("%d/%d battleground wins", have, need);
-        }
-        else if(qs->objtype == rpg::QOBJ_BGWINALL)
-        {
-            int have = 0, need = 0;
-            rpg::questprogress(name, qid, have, need);
-            formatstring(out)("%d/%d modes won", have, need);
-        }
-        else if(qs->objtype == rpg::QOBJ_FETCH)
-        {
-            char item[64]; int amount = 0;
-            if(rpg::repeatableget(name, qid, item, sizeof(item), &amount))
+            switch(ob.objtype)
             {
-                int iid = rpg::finditem(item);
-                int have = rpg::itemcount(name, item);
-                if(have > amount) have = amount;
-                // Plain name, like QOBJ_GATHER below: itemname() wraps
-                // the name in \fs rarity color codes, which garble in
-                // the Lua journal objective line.
-                formatstring(out)("%dx %s (%d/%d)", amount, iid >= 0 ? rpg::item(iid).name : item, have, amount);
+                case rpg::QOBJ_KILL:
+                {
+                    int h = rpg::questkills(name, qid); if(h > ob.objcount) h = ob.objcount;
+                    formatstring(part)("%d/%d slain", h, ob.objcount);
+                    break;
+                }
+                case rpg::QOBJ_BGKILL:
+                {
+                    int h = rpg::questkills(name, qid); if(h > ob.objcount) h = ob.objcount;
+                    formatstring(part)("%d/%d enemies defeated", h, ob.objcount);
+                    break;
+                }
+                case rpg::QOBJ_BGWIN:
+                {
+                    int h = rpg::questkills(name, qid); if(h > ob.objcount) h = ob.objcount;
+                    formatstring(part)("%d/%d battleground wins", h, ob.objcount);
+                    break;
+                }
+                case rpg::QOBJ_BGWINALL:
+                    formatstring(part)("%d/%d modes won", have, need);
+                    break;
+                case rpg::QOBJ_COLLECT:
+                {
+                    int iid = rpg::finditem(ob.objarg);
+                    int h = rpg::itemcount(name, ob.objarg); if(h > ob.objcount) h = ob.objcount;
+                    string iname; copystring(iname, iid >= 0 ? rpg::item(iid).name : ob.objarg, sizeof(iname)); // plain: \f codes lose backslash in transit, journal showed "s 7...S"
+                    { char *r = iname, *w = iname; while(*r) { if(r[0] == '\x5c' && r[1] == 'f' && r[2]) r += 3; else *w++ = *r++; } *w = '\0'; }
+                    formatstring(part)("%s: %d/%d", iname, h, ob.objcount);
+                    break;
+                }
+                case rpg::QOBJ_FETCH:
+                {
+                    char item[64]; int amount = 0;
+                    if(rpg::repeatableget(name, qid, item, sizeof(item), &amount))
+                    {
+                        int iid = rpg::finditem(item);
+                        int h = rpg::itemcount(name, item);
+                        if(h > amount) h = amount;
+                        string iname; copystring(iname, iid >= 0 ? rpg::item(iid).name : item, sizeof(iname));
+                        { char *r = iname, *w = iname; while(*r) { if(r[0] == '\x5c' && r[1] == 'f' && r[2]) r += 3; else *w++ = *r++; } *w = '\0'; }
+                        formatstring(part)("%dx %s (%d/%d)", amount, iname, h, amount);
+                    }
+                    break;
+                }
+                case rpg::QOBJ_GATHER:
+                {
+                    int iid = rpg::finditem(ob.objarg);
+                    int h = rpg::questkills(name, qid); if(h > ob.objcount) h = ob.objcount;
+                    // Plain name: itemname() wraps \fs rarity color codes,
+                    // which garble in the Lua journal objective line.
+                    formatstring(part)("%d/%d %s gathered", h, ob.objcount, iid >= 0 ? rpg::item(iid).name : ob.objarg);
+                    break;
+                }
+                case rpg::QOBJ_TALK:
+                {
+                    int ni = rpg::npcindexbyid(ob.objarg);
+                    const rpg::npcdef *nd = ni >= 0 ? rpg::npcat(ni) : NULL;
+                    formatstring(part)("Talk to %s", nd ? nd->name : ob.objarg);
+                    break;
+                }
+                default: break;
             }
-        }
-        else if(qs->objtype == rpg::QOBJ_GATHER)
-        {
-            int have = 0, need = 0;
-            rpg::questprogress(name, qid, have, need);
-            int iid = rpg::finditem(qs->objarg);
-            formatstring(out)("%d/%d %s gathered", have, need, iid >= 0 ? rpg::item(iid).name : qs->objarg); // plain name: Lua journal cannot parse \fs color codes
-        }
-        else if(qs->objtype == rpg::QOBJ_TALK)
-        {
-            int ni = rpg::npcindexbyid(qs->objarg);
-            const rpg::npcdef *nd = ni >= 0 ? rpg::npcat(ni) : NULL;
-            formatstring(out)("Talk to %s", nd ? nd->name : qs->objarg);
+            if(!part[0]) continue;
+            if(out[0]) strncat(out, "; ", outlen - strlen(out) - 1);
+            strncat(out, part, outlen - strlen(out) - 1);
         }
     }
 
@@ -5275,6 +5300,75 @@ namespace server
         }
         else rpg_qmsg(cq, "That quest cannot be abandoned.");
         rpg_syncquest(cq);
+    }
+
+    // Quest sharing (Dec 29 audit, WoW-style): an active quest can be
+    // shared with party members who are eligible (structured level/
+    // prerequisite/cooldown gates, not active/completed). The target
+    // gets a toast and accepts or declines (/qaccept, /qdecline, or
+    // the journal Share button sends the share). Pending shares are
+    // session state only, like party invites; expiry 120s.
+    struct rpg_qsharepending { string sharer; int qid; int expires; };
+    static std::map<std::string, rpg_qsharepending> rpg_qshares; // by target name
+    static void rpg_questshare(clientinfo *cq, int action, int qid)
+    {
+        if(!rpg::connected() || !cq || !cq->name[0]) return;
+        if(cq->state.ai.type != ai::AI_TYPE_NONE) return;
+        if(!rpg::mapactive(smapname)) return;
+        if(action == 1 || action == 2) // accept / decline a pending share
+        {
+            std::map<std::string, rpg_qsharepending>::iterator it = rpg_qshares.find(cq->name);
+            if(it == rpg_qshares.end() || totalmillis > it->second.expires)
+            { rpg_qshares.erase(cq->name); rpg_qmsg(cq, "No quest share is waiting."); return; }
+            int sqid = it->second.qid;
+            string sharer; copystring(sharer, it->second.sharer, sizeof(sharer));
+            rpg_qshares.erase(it);
+            const rpg::questdef *qd = rpg::questdefbyid(sqid);
+            clientinfo *from = rpg_findclient(sharer);
+            if(action == 2)
+            {
+                defformatstring(m)("You declined %s.", qd ? qd->name : "the quest");
+                rpg_qmsg(cq, m);
+                if(from) { defformatstring(m2)("%s declined %s.", cq->name, qd ? qd->name : "the quest"); rpg_qmsg(from, m2); }
+                return;
+            }
+            if(!qd || !rpg::questeligible(cq->name, sqid))
+            { rpg_qmsg(cq, "You cannot take that quest right now."); return; }
+            rpg::questsetstage(cq->name, sqid, 1);
+            // Rolled fetch quests roll on accept, same as dialogue.
+            const rpg::queststage *qs = rpg::queststageof(qd, 1);
+            if(qs) loopi((int)qs->objectives.size())
+                if(qs->objectives[i].objtype == rpg::QOBJ_FETCH) rpg::repeatableroll(cq->name, sqid);
+            defformatstring(m)("Quest accepted: %s", qd->name);
+            rpg_qtoast(cq, true, m);
+            if(from) { defformatstring(m2)("%s accepted %s.", cq->name, qd->name); rpg_qmsg(from, m2); }
+            rpg_syncquest(cq);
+            return;
+        }
+        // action 0: share qid with eligible party members
+        const rpg::questdef *qd = rpg::questdefbyid(qid);
+        if(!qd) return;
+        int st = rpg::queststate(cq->name, qid);
+        if(st <= 0 || st == qd->finalstage)
+        { rpg_qmsg(cq, "You can only share a quest you are on."); return; }
+        rpg_party *party = rpg_findparty(cq->name);
+        if(!party) { rpg_qmsg(cq, "You are not in a party."); return; }
+        int sent = 0;
+        loopi(party->nmembers)
+        {
+            if(!strcmp(party->members[i], cq->name)) continue;
+            clientinfo *m = rpg_findclient(party->members[i]);
+            if(!m || !rpg::questeligible(m->name, qid)) continue;
+            rpg_qsharepending pend;
+            copystring(pend.sharer, cq->name, sizeof(pend.sharer));
+            pend.qid = qid; pend.expires = totalmillis + 120000;
+            rpg_qshares[std::string(m->name)] = pend;
+            defformatstring(msg)("%s wants to share quest: %s. Type /qaccept to accept, /qdecline to decline.", cq->name, qd->name);
+            rpg_qtoast(m, true, msg);
+            sent++;
+        }
+        if(sent > 0) { defformatstring(m)("Shared %s with %d party member(s).", qd->name, sent); rpg_qmsg(cq, m); }
+        else rpg_qmsg(cq, "No party member can take that quest right now.");
     }
 
     // Bundle (Oct 28): HUD buff display sync. Clear marker first, then one
@@ -6476,8 +6570,7 @@ namespace server
         int clientnum;      // -1 = free slot
         int npcid;
         int nodeidx;        // node index in the npc's graph
-        int sentresp[4];    // resp indices (into the node) shown as buttons
-        int nsentresp;
+        std::vector<int> sentresp; // resp indices (into the node) shown as buttons
     };
     static const int MAXTALKSESSIONS = 32;
     static rpg_talksession rpg_talks[MAXTALKSESSIONS];
@@ -6500,7 +6593,10 @@ namespace server
         rpg_talksession *t = rpg_findtalk(cq->clientnum);
         if(t) t->clientnum = -1;
         // nodeid -1 = close the panel
-        sendf(cq->clientnum, 1, "riississss", N_RPG_DIALOG, -1, "", "", 0, "", "", "", "");
+        packetbuf p(MAXTRANS, ENET_PACKET_FLAG_RELIABLE);
+        putint(p, N_RPG_DIALOG); putint(p, -1);
+        sendstring("", p); sendstring("", p); putint(p, 0);
+        sendpacket(cq->clientnum, 1, p.finalize());
     }
 
     // Send one dialogue node to the client (filters responses by condition).
@@ -6512,7 +6608,7 @@ namespace server
         // character has not finished loading (empty name) is refused
         // instead of running condition/DB lookups for nobody.
         if(!cq || !g || !cq->name[0]) return;
-        if(g->nnodes < 0 || g->nnodes > 48 || nodeidx < 0 || nodeidx >= g->nnodes) return;
+        if(nodeidx < 0 || nodeidx >= (int)g->nodes.size()) return;
         rpg_talksinit();
         rpg_talksession *t = rpg_findtalk(cq->clientnum);
         if(!t)
@@ -6522,53 +6618,50 @@ namespace server
             t->clientnum = cq->clientnum;
         }
         const rpg::dlgnode &nd = g->nodes[nodeidx];
-        if(nd.nsay < 0 || nd.nsay > 6 || nd.nresp < 0 || nd.nresp > 4)
-        {
-            diaglog("rpg: dlgdiag: senddialog REFUSED bad counts graph '%s' node %d nsay %d nresp %d",
-                    g->name, nodeidx, nd.nsay, nd.nresp);
-            t->clientnum = -1;
-            return;
-        }
         t->npcid = npcid;
         t->nodeidx = nodeidx;
-        t->nsentresp = 0;
+        t->sentresp.clear();
         // Bounded copies: never trust a fixed array to be terminated.
         char graphname[64], nodeid[64];
         copystring(graphname, g->name, sizeof(graphname));
         copystring(nodeid, nd.id, sizeof(nodeid));
         diaglog("rpg: dlgdiag: senddialog graph '%s' node %d '%s' npcid %d player '%s'",
                 graphname, nodeidx, nodeid, npcid, cq->name);
-        // join say lines with $var substitution
-        char text[1024]; text[0] = '\0';
-        loopi(nd.nsay)
+        // join say lines with $var substitution (dynamic: no say cap;
+        // text grows with the node instead of truncating at 1024)
+        std::string text;
+        loopi((int)nd.say.size())
         {
-            char say[256], sub[512];
-            copystring(say, nd.say[i], sizeof(say));
-            rpg::questtextsubst(cq->name, nd.quest, say, sub, sizeof(sub));
-            if(i > 0) concatstring(text, "\n", sizeof(text));
-            concatstring(text, sub, sizeof(text));
+            char sub[512];
+            rpg::questtextsubst(cq->name, nd.quest, nd.say[i].c_str(), sub, sizeof(sub));
+            if(i > 0) text += "\n";
+            text += sub;
         }
-        diaglog("rpg: dlgdiag: senddialog node '%s' text '%s'", nodeid, text);
-        // response buttons: only those whose conditions all hold
-        char r0[160] = "", r1[160] = "", r2[160] = "", r3[160] = "";
-        char *rs[4] = { r0, r1, r2, r3 };
-        loopi(nd.nresp)
+        diaglog("rpg: dlgdiag: senddialog node '%s' text '%s'", nodeid, text.c_str());
+        // response buttons: only those whose conditions all hold.
+        // Dec 29 (Ed: no quest limit): ALL of them ship. The wire went
+        // variable-length (protocol 291): nodeid, npcname, text, nresp,
+        // then nresp strings - the old fixed 4-response format silently
+        // dropped every button past the fourth.
+        std::vector<std::string> rs;
+        loopi((int)nd.resp.size())
         {
             const rpg::dlgresponse &r = nd.resp[i];
-            if(r.ncond < 0 || r.ncond > 2) continue;
             bool ok = true;
-            loopj(r.ncond) if(!rpg::dlgcondmet(cq->name, r.cond[j])) { ok = false; break; }
+            loopj((int)r.cond.size()) if(!rpg::dlgcondmet(cq->name, r.cond[j])) { ok = false; break; }
             if(!ok) continue;
-            if(t->nsentresp >= 4) break;
-            t->sentresp[t->nsentresp] = i;
-            copystring(rs[t->nsentresp], r.text, 160);
-            t->nsentresp++;
+            t->sentresp.push_back(i);
+            rs.push_back(std::string(r.text));
         }
         const rpg::npcdef *npc = rpg::npcat(npcid);
         char npcname[64]; npcname[0] = '\0';
         if(npc) copystring(npcname, npc->name, sizeof(npcname));
-        sendf(cq->clientnum, 1, "riississss", N_RPG_DIALOG, nodeidx,
-              npcname, text, t->nsentresp, r0, r1, r2, r3);
+        packetbuf p(MAXTRANS, ENET_PACKET_FLAG_RELIABLE);
+        putint(p, N_RPG_DIALOG); putint(p, nodeidx);
+        sendstring(npcname, p); sendstring(text.c_str(), p);
+        putint(p, (int)rs.size());
+        loopi((int)rs.size()) sendstring(rs[i].c_str(), p);
+        sendpacket(cq->clientnum, 1, p.finalize());
     }
 
     // Execute one dialogue action server-side. xp_granted accumulates givexp
@@ -6580,27 +6673,33 @@ namespace server
         switch(a.verb)
         {
             case rpg::ACT_SETSTAGE:
+            {
+                const rpg::questdef *qd = rpg::questdefbyid(a.qid);
+                int oldst = rpg::queststate(name, a.qid);
                 rpg::questsetstage(name, a.qid, a.n);
+                if(qd && oldst == 0 && a.n > 0 && a.n < qd->finalstage)
+                { defformatstring(m)("Quest accepted: %s", qd->name); rpg_qtoast(cq, true, m); }
                 return true;
+            }
             case rpg::ACT_COMPLETEQUEST:
             {
                 const rpg::questdef *qd = rpg::questdefbyid(a.qid);
                 if(!qd) return false;
                 int st = rpg::queststate(name, a.qid);
                 if(st <= 0 || st == qd->finalstage) return false; // no double turn-in
-                // Re-validate the objective server-side (belt and suspenders:
-                // the turn-in node's when-clauses already required objready).
-                rpg::dlgcond orc;
-                memset(&orc, 0, sizeof(orc));
-                orc.verb = rpg::CND_OBJREADY; orc.qid = a.qid;
-                if(!rpg::dlgcondmet(name, orc)) return false;
+                // Objective readiness was validated in rpg_respond's
+                // preflight BEFORE any action mutated state. Do not
+                // re-validate here: collect turn-ins take the items
+                // first, so objready is false by design at this point
+                // (Dec 29 audit proof: Stock for the Forge consumed
+                // items/XP then failed completequest).
                 rpg::questsetstage(name, a.qid, qd->finalstage);
                 // Money-only quests grant 0 XP: omit the XP tail rather
                 // than printing a misleading "(+0 XP)". All existing
                 // turn-ins grant XP, so their messages are unchanged.
                 defformatstring(done)("Quest complete: %s", qd->name);
                 if(xp_granted > 0) formatstring(done)("Quest complete: %s (+%d XP)", qd->name, xp_granted);
-                rpg_qmsg(cq, done);
+                rpg_qtoast(cq, true, done);
                 rpg::events::emit(rpg::events::EV_QUEST_COMPLETED, name, qd->name, a.qid, xp_granted);
                 return true;
             }
@@ -6715,29 +6814,76 @@ namespace server
             return;
         }
         const rpg::dlggraph *g = rpg::questgraph(nd->dialogue);
-        if(!g || t->nodeidx < 0 || t->nodeidx >= g->nnodes) { rpg_closetalk(cq); return; }
+        if(!g || t->nodeidx < 0 || t->nodeidx >= (int)g->nodes.size()) { rpg_closetalk(cq); return; }
         if(idx < 0) { rpg_closetalk(cq); return; } // v0.1.8: client X button
-        if(idx >= t->nsentresp) return; // forged index
+        if(idx >= (int)t->sentresp.size()) return; // forged index
         const rpg::dlgnode &node = g->nodes[t->nodeidx];
-        if(node.nresp < 0 || node.nresp > 4) { rpg_closetalk(cq); return; }
         int respidx = t->sentresp[idx];
-        if(respidx < 0 || respidx >= node.nresp) return;
+        if(respidx < 0 || respidx >= (int)node.resp.size()) return;
         const rpg::dlgresponse &r = node.resp[respidx];
-        if(r.ncond < 0 || r.ncond > 2 || r.nact < 0 || r.nact > 6) { rpg_closetalk(cq); return; }
         // DIAGNOSTIC ONLY (v0.1.128, Maren crash): bracket the whole response
         // path so the last line before a crash names the step that died.
         diaglog("rpg: dlgdiag: respond player '%s' npc '%s' node '%s' resp %d '%s' nact %d goto '%s' close %d",
-                cq->name, nd->id, node.id, respidx, r.text, r.nact, r.gotonode, (int)r.close);
+                cq->name, nd->id, node.id, respidx, r.text, (int)r.act.size(), r.gotonode, (int)r.close);
         // re-check response conditions (they could have changed)
-        loopi(r.ncond) if(!rpg::dlgcondmet(cq->name, r.cond[i])) { rpg_closetalk(cq); return; }
+        loopi((int)r.cond.size()) if(!rpg::dlgcondmet(cq->name, r.cond[i])) { rpg_closetalk(cq); return; }
+        // Preflight (Dec 29 audit): every action that can fail is
+        // checked BEFORE any mutation, and the action run itself is
+        // one DB transaction. A turn-in can no longer half-grant
+        // (items taken but quest still active, xp without the item)
+        // on a failed action or a crash mid-sequence.
+        loopi((int)r.act.size())
+        {
+            const rpg::dlgaction &a = r.act[i];
+            bool ok = true;
+            switch(a.verb)
+            {
+                case rpg::ACT_TAKEITEM:
+                {
+                    char item[64]; copystring(item, a.item, sizeof(item));
+                    if(!strcmp(item, "rolled"))
+                    { int amount = 0; if(!rpg::repeatableget(cq->name, a.qid, item, sizeof(item), &amount)) ok = false; }
+                    if(ok && rpg::itemcount(cq->name, item) < a.count) ok = false;
+                    break;
+                }
+                case rpg::ACT_GIVEITEM:
+                    if(rpg::finditem(a.item) < 0 || a.count < 1) ok = false;
+                    break;
+                case rpg::ACT_COMPLETEQUEST:
+                {
+                    const rpg::questdef *qd = rpg::questdefbyid(a.qid);
+                    int st = rpg::queststate(cq->name, a.qid);
+                    if(!qd || st <= 0 || st == qd->finalstage || !rpg::questobjready(cq->name, a.qid)) ok = false;
+                    break;
+                }
+                case rpg::ACT_GIVEMONEY: if(a.n <= 0) ok = false; break;
+                case rpg::ACT_GIVEXP: if(a.n < 1) ok = false; break;
+                case rpg::ACT_GIVEFETCHXP:
+                {
+                    char item[64]; int amount = 0;
+                    if(!rpg::repeatableget(cq->name, a.qid, item, sizeof(item), &amount)) ok = false;
+                    break;
+                }
+                default: break;
+            }
+            if(!ok) { diaglog("rpg: dlgdiag: action %d preflight FAILED, closing talk", i); rpg_closetalk(cq); return; }
+        }
         int xp_granted = 0;
-        loopi(r.nact)
+        rpg::dbtxn_begin();
+        loopi((int)r.act.size())
         {
             diaglog("rpg: dlgdiag: action %d/%d verb %d qid %d item '%s' count %d n %d",
-                    i, r.nact, r.act[i].verb, r.act[i].qid, r.act[i].item, r.act[i].count, r.act[i].n);
-            if(!rpg_doaction(cq, r.act[i], xp_granted)) { diaglog("rpg: dlgdiag: action %d FAILED, closing talk", i); rpg_closetalk(cq); return; }
+                    i, (int)r.act.size(), r.act[i].verb, r.act[i].qid, r.act[i].item, r.act[i].count, r.act[i].n);
+            if(!rpg_doaction(cq, r.act[i], xp_granted))
+            {
+                diaglog("rpg: dlgdiag: action %d FAILED, rolling back, closing talk", i);
+                rpg::dbtxn_rollback();
+                rpg_closetalk(cq);
+                return;
+            }
             diaglog("rpg: dlgdiag: action %d done", i);
         }
+        rpg::dbtxn_commit();
         diaglog("rpg: dlgdiag: syncinv start");
         rpg_syncinv(cq); // refresh xp/inventory/level + quest tracker
         diaglog("rpg: dlgdiag: syncinv done");
@@ -6745,7 +6891,7 @@ namespace server
         if(r.gotonode[0])
         {
             int target = -1;
-            loopi(g->nnodes) if(!strcmp(g->nodes[i].id, r.gotonode)) { target = i; break; }
+            loopi((int)g->nodes.size()) if(!strcmp(g->nodes[i].id, r.gotonode)) { target = i; break; }
             if(target >= 0)
             {
                 // goto lands when the target's when-clauses hold (a
@@ -6754,7 +6900,7 @@ namespace server
                 // and errand_thanks, eating the letter quest offer);
                 // otherwise fall back to entry selection.
                 bool ok = true;
-                if(ok) loopi(g->nodes[target].nwhen)
+                if(ok) loopi((int)g->nodes[target].when.size())
                     if(!rpg::dlgcondmet(cq->name, g->nodes[target].when[i])) { ok = false; break; }
                 diaglog("rpg: dlgdiag: goto '%s' target %d when-ok %d", r.gotonode, target, (int)ok);
                 if(ok) { rpg_senddialog(cq, g, target, t->npcid); diaglog("rpg: dlgdiag: senddialog returned"); return; }
@@ -7362,6 +7508,16 @@ namespace server
         {
             if(!args[0]) { rpg_qmsg(cq, "Usage: /g <message>"); return true; }
             if(!rpg_clansay(cq, args)) rpg_qmsg(cq, "You are not in a clan. (/clancreate <name> <tag>)");
+            return true;
+        }
+        // ---- quest sharing (Dec 29 audit) ----
+        if(!strcmp(cmd, "/qaccept")) { rpg_questshare(cq, 1, 0); return true; }
+        if(!strcmp(cmd, "/qdecline")) { rpg_questshare(cq, 2, 0); return true; }
+        if(!strcmp(cmd, "/qshare"))
+        {
+            int qid = args[0] ? atoi(args) : 0;
+            if(qid <= 0) { rpg_qmsg(cq, "Usage: /qshare <quest id> (or the Share button in the quest log)"); return true; }
+            rpg_questshare(cq, 0, qid);
             return true;
         }
         // ---- /pinvite ----
@@ -9701,7 +9857,7 @@ namespace server
     // id / slot; every validation happens here. Equipment effects never leak
     // into FPS modes: the RPG map gate (rpg::mapactive) is checked on every op.
 
-    // --- RPG: gathering / mining (Dec 29, Ed-approved; protocol 290) ---
+    // --- RPG: gathering / mining (Dec 29, Ed-approved; protocol 291) ---
     // Shared world nodes with a rotating active subset. The server owns
     // node state, the swing channel, yields, skill XP and quest credit;
     // content (placements/kinds) is data/rpg/gather_<map>.cfg via
@@ -13433,6 +13589,13 @@ namespace server
                 if(cq) rpg_questabandon(cq, qid);
                 break;
             }
+            case N_RPG_QSHARE: // quest sharing (Dec 29 audit, protocol 291)
+            {
+                int action = getint(p);
+                int qid = getint(p);
+                if(cq) rpg_questshare(cq, action, qid);
+                break;
+            }
             case N_BG_CANCEL: // battlegrounds v0.1.41: leave the queue
             {
                 if(cq) bg_queue_cancel(cq);
@@ -13505,7 +13668,7 @@ namespace server
                 if(cq) rpg_sendrecipes(cq);
                 break;
             }
-            // Gathering/mining (protocol 290, Dec 29): nodeid only; the
+            // Gathering/mining (protocol 291, Dec 29): nodeid only; the
             // server validates range/tool/node state and owns the channel.
             case N_RPG_GATHER:
             {

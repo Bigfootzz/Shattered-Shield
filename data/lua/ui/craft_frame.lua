@@ -22,15 +22,15 @@
 -- action section over a scrolling Materials+Gear list, Recipes
 -- is a scrolling list of discovered recipes only.
 
-local PANEL_W = 44
-local MARGIN = 5.0 -- steel interior inset ~3.0 plus scroll clearance
+local PANEL_W = 41
+local MARGIN = 3.5 -- glass inset plus scroll clearance (was steel 5.0)
 local COL_W = PANEL_W - 2 * MARGIN -- 34
 local MAX_ROWS = 50   -- inventory is 48 fixed slots
 local MAX_RECIPES = 64
 local ROW_H = 0.95
-local LIST_Y = 11.8
+local LIST_Y = 11.2
 local LIST_H = 7.6
-local RECIPE_Y = 5.1
+local RECIPE_Y = 4.5
 local RECIPE_H = 11.4
 
 local panel = nil
@@ -121,7 +121,7 @@ local function build()
     local divider = CreateFrame("Rect", "LuaCraftDivider", panel)
     divider:SetSize(COL_W, 0.08)
     divider:SetFillColor(0x3A3A4A)
-    place(divider, panel, MARGIN, 3.85)
+    place(divider, panel, MARGIN, 3.25)
 
     -- Craft tab fixed section.
     W.instr = mktext(panel, "LuaCraftInstr", 0.72, UITheme.color.text)
@@ -262,9 +262,9 @@ function refresh_craft()
     local sw = UITextWidth("|", 0.8)
     local total = cw + 0.8 + sw + 0.8 + rw
     local tx = (PANEL_W - total) / 2
-    place(W.tabCraft, panel, tx, 2.95)
-    place(W.tabSep, panel, tx + cw + 0.8, 2.95)
-    place(W.tabRecipes, panel, tx + cw + 0.8 + sw + 0.8, 2.95)
+    place(W.tabCraft, panel, tx, 2.35)
+    place(W.tabSep, panel, tx + cw + 0.8, 2.35)
+    place(W.tabRecipes, panel, tx + cw + 0.8 + sw + 0.8, 2.35)
     W.tabCraft:SetColor(tab == 0 and UITheme.color.title
         or UITheme.color.white)
     W.tabRecipes:SetColor(tab == 1 and UITheme.color.title
@@ -273,7 +273,7 @@ function refresh_craft()
     if tab == 0 then
         show_recipe_widgets(false)
         show_craft_widgets(true)
-        center(W.instr, "Pick a gear piece and a material.", 0.72, 4.15)
+        center(W.instr, "Pick a gear piece and a material.", 0.72, 3.55)
 
         -- Slots centered as a pair with + between. The pair is spread
         -- wide enough for the names under the icons: at the old 2.2
@@ -291,35 +291,35 @@ function refresh_craft()
         for i = 0, 1 do
             local x = sx + i * (slotW + gap)
             W.slots[i]:SetTexture(C_Craft.GetSlotIcon(i)
-                or "packages/ui/rpg/slots/slot.png")
-            place(W.slots[i], panel, x, 5.05)
+                or "packages/ui/rpg/slots/slot_glass.png")
+            place(W.slots[i], panel, x, 4.45)
             local name = C_Craft.GetSlotName(i) or "(empty)"
             local nw = math.min(UITextWidth(name, 0.72), nameW)
             W.slotNames[i]:SetText(name)
             W.slotNames[i]:SetFitWidth(nameW)
-            place(W.slotNames[i], panel, x + (slotW - nw) / 2, 7.0)
+            place(W.slotNames[i], panel, x + (slotW - nw) / 2, 6.4)
         end
         place(W.plus, panel, sx + slotW + (gap - UITextWidth("+", 0.72)) / 2,
-            7.0)
+            6.4)
 
         center(W.hint,
             "Click a slot to clear it.",
-            0.72, 7.95)
+            0.72, 7.35)
         UIContainer.centerRow(panel, {
             { frame = W.craftBtn,
               w = UIContainer.buttonWidth("Craft", 0.72) },
-        }, { y = 8.85, spacing = 1.2, width = PANEL_W })
+        }, { y = 8.25, spacing = 1.2, width = PANEL_W })
 
         if C_Craft.GetResultHas() == 1 then
             local res = C_Craft.GetResult() or ""
-            center(W.result, res, 0.72, 10.05)
+            center(W.result, res, 0.72, 9.45)
             W.result:SetColor(C_Craft.GetResultOk() == 1
                 and UITheme.color.title or UITheme.color.muted)
             W.result:SetVisible(true)
         else
             W.result:SetVisible(false)
         end
-        center(W.failed, "Failed combinations cost nothing.", 0.72, 10.85)
+        center(W.failed, "Failed combinations cost nothing.", 0.72, 10.25)
 
         -- Materials (type 3) then Gear (type 1), inventory order.
         local ri, y = 0, 0
@@ -363,19 +363,19 @@ function refresh_craft()
             W.rows[i].name:SetVisible(false)
             W.rows[i].add:SetVisible(false)
         end
-        panel:SetSize(PANEL_W, LIST_Y + LIST_H + 1.9)
+        panel:SetSize(PANEL_W, LIST_Y + LIST_H + 1.3)
         record_event("refresh tab=0 rows", ri)
     else
         show_craft_widgets(false)
         show_recipe_widgets(true)
         W.recHead:SetText("Discovered recipes:")
-        place(W.recHead, panel, MARGIN, 4.15)
+        place(W.recHead, panel, MARGIN, 3.55)
         local rn = C_Craft.GetRecipeLines()
         if rn == 0 then
-            center(W.recEmpty, "No recipes discovered yet.", 0.72, 5.7)
+            center(W.recEmpty, "No recipes discovered yet.", 0.72, 5.1)
             W.recEmpty:SetVisible(true)
             W.recList:SetVisible(false)
-            panel:SetSize(PANEL_W, 8.7)
+            panel:SetSize(PANEL_W, 7.6)
         else
             W.recEmpty:SetVisible(false)
             local y = 0
@@ -393,7 +393,7 @@ function refresh_craft()
             end
             local listH = math.min(math.max(y, 2.0), RECIPE_H)
             W.recList:SetSize(COL_W, listH)
-            panel:SetSize(PANEL_W, RECIPE_Y + listH + 1.9)
+            panel:SetSize(PANEL_W, RECIPE_Y + listH + 1.3)
         end
         for i = rn + 1, MAX_RECIPES do
             W.recRows[i].line:SetVisible(false)

@@ -448,12 +448,25 @@ namespace rpg
                 "item TEXT NOT NULL,"
                 "PRIMARY KEY(name, slot))");
         // --- quest chain v1: per-character quest state (additive) ---
+        // Quest state (Dec 29 audit): one row per (character, quest),
+        // PK serves every per-character lookup; the quest index serves
+        // GM/support queries ("who is on quest N"). Definitions stay
+        // in versioned quests.cfg (both sides parse the same file, so
+        // client journal/markers need no definition sync); only state
+        // is DB. Timestamps are additive migrations below.
         execsql("CREATE TABLE IF NOT EXISTS rpg_quests("
                 "name TEXT NOT NULL,"
                 "quest INTEGER NOT NULL,"
                 "state INTEGER NOT NULL DEFAULT 0,"
                 "kills INTEGER NOT NULL DEFAULT 0,"
+                "accepted_at INTEGER NOT NULL DEFAULT 0,"
+                "completed_at INTEGER NOT NULL DEFAULT 0,"
+                "updated_at INTEGER NOT NULL DEFAULT 0,"
                 "PRIMARY KEY(name, quest))");
+        { char *err = NULL; sqlite3_exec(db, "ALTER TABLE rpg_quests ADD COLUMN accepted_at INTEGER NOT NULL DEFAULT 0", NULL, NULL, &err); sqlite3_free(err); }
+        { char *err = NULL; sqlite3_exec(db, "ALTER TABLE rpg_quests ADD COLUMN completed_at INTEGER NOT NULL DEFAULT 0", NULL, NULL, &err); sqlite3_free(err); }
+        { char *err = NULL; sqlite3_exec(db, "ALTER TABLE rpg_quests ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0", NULL, NULL, &err); sqlite3_free(err); }
+        execsql("CREATE INDEX IF NOT EXISTS idx_rpg_quests_quest ON rpg_quests(quest, state)");
         // --- Call to Arms (Nov 1): per-mode battleground wins, additive ---
         // One row per (character, mode) won while a BGWINALL quest is active.
         // No migration: CREATE TABLE IF NOT EXISTS is harmless on existing DBs.
@@ -1488,6 +1501,7 @@ namespace rpg
         else execsql("ROLLBACK");
     }
 
+    static const questobjective *stageobj(const queststage *qs, int type); // defined with quest persistence below
     bool additem(const char *name, const char *itemid, int count)
     {
         cachedchar *cc = findcached(name);
@@ -1514,7 +1528,17 @@ namespace rpg
         {
             const questdef *qd = questdefbyindex(i);
             const queststage *qs = queststageof(qd, queststate(name, qd->qid));
-            if(!qs || qs->objtype != QOBJ_FETCH) continue;
+            if(!qs) continue;
+            const questobjective *cob = stageobj(qs, QOBJ_COLLECT);
+            if(cob && !strcmp(cob->objarg, itemid))
+            {
+                int have = itemcount(name, itemid);
+                if(have > cob->objcount) have = cob->objcount;
+                events::emit(events::EV_QUEST_OBJECTIVE_UPDATED, name, qd->name,
+                             qd->qid, have, float(cob->objcount));
+                continue;
+            }
+            if(!stageobj(qs, QOBJ_FETCH)) continue;
             char rolled[64]; int amount = 0;
             if(!repeatableget(name, qd->qid, rolled, sizeof(rolled), &amount)) continue;
             if(strcmp(rolled, itemid)) continue;
@@ -2892,6 +2916,25 @@ namespace rpg
     // `state` is now a stage integer: 0 = never started, 1..N in progress,
     // finalstage = done. (The column keeps its v1 name; no migration needed.)
     void repeatablesetcooldown(const char *name, int qid); // fwd (defined below)
+    // First objective of a type in a stage (multi-objective stages).
+    static const questobjective *stageobj(const queststage *qs, int type)
+    {
+        if(!qs) return NULL;
+        loopi((int)qs->objectives.size()) if(qs->objectives[i].objtype == type) return &qs->objectives[i];
+        return NULL;
+    }
+    static bool questhasbgwinall(const questdef *qd)
+    {
+        loopi((int)qd->stages.size()) if(stageobj(&qd->stages[i], QOBJ_BGWINALL)) return true;
+        return false;
+    }
+    // Dialogue turn-in atomicity (Dec 29 audit): one response's
+    // actions run in a single transaction, so a crash or a failed
+    // action cannot half-grant a reward (items taken, xp missing,
+    // quest still active). Nested begins are no-ops via sqlite.
+    void dbtxn_begin()    { if(db) sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL); }
+    void dbtxn_commit()   { if(db) sqlite3_exec(db, "COMMIT", NULL, NULL, NULL); }
+    void dbtxn_rollback() { if(db) sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL); }
     bool repeatableget(const char *name, int qid, char *item, int itemlen, int *amount); // fwd
     static void questcacheload(const char *name)
     {
@@ -2918,7 +2961,8 @@ namespace rpg
         std::map<int, qrow>::iterator it = m.find(qid);
         if(it == m.end()) return;
         sqlite3_stmt *st = NULL;
-        if(sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO rpg_quests(name, quest, state, kills) VALUES(?1, ?2, ?3, ?4)", -1, &st, NULL) == SQLITE_OK)
+        if(sqlite3_prepare_v2(db, "INSERT INTO rpg_quests(name, quest, state, kills, updated_at) VALUES(?1, ?2, ?3, ?4, strftime('%s','now')) "
+                                   "ON CONFLICT(name, quest) DO UPDATE SET state=?3, kills=?4, updated_at=strftime('%s','now')", -1, &st, NULL) == SQLITE_OK)
         {
             sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
             sqlite3_bind_int(st, 2, qid);
@@ -2954,6 +2998,10 @@ namespace rpg
         qrow r; r.state = stage; r.kills = 0;
         questcache[std::string(name)][qid] = r;
         questsave(name, qid);
+        if(db && oldstage == 0 && stage > 0 && stage < qd->finalstage)
+            { char *err = NULL; defformatstring(sql)("UPDATE rpg_quests SET accepted_at=strftime('%%s','now') WHERE name='%s' AND quest=%d", name, qid); sqlite3_exec(db, sql, NULL, NULL, &err); sqlite3_free(err); }
+        if(db && stage == qd->finalstage)
+            { char *err = NULL; defformatstring(sql)("UPDATE rpg_quests SET completed_at=strftime('%%s','now') WHERE name='%s' AND quest=%d", name, qid); sqlite3_exec(db, sql, NULL, NULL, &err); sqlite3_free(err); }
         // Repeatable turn-in: setting the stage back to 0 stamps the cooldown.
         if(stage == 0 && qd->repeatsec > 0) repeatablesetcooldown(name, qid);
         // Call to Arms turn-in consumption: a BGWINALL quest reset to 0 drops
@@ -2962,11 +3010,7 @@ namespace rpg
         // returns 0/0 when the stage is 0 or finalstage.)
         if(stage == 0)
         {
-            loopi(qd->nstages) if(qd->stages[i].objtype == QOBJ_BGWINALL)
-            {
-                bgclearmodewins(name);
-                break;
-            }
+            if(questhasbgwinall(qd)) bgclearmodewins(name);
         }
         // Quest lifecycle events (Dec 11), beside EV_QUEST_COMPLETED:
         // 0 -> stage is the accept (every accept path funnels through
@@ -3035,12 +3079,18 @@ namespace rpg
         // Kill-like stages share the kills counter: monster kills (KILL),
         // battleground kills (BGKILL), battleground wins (BGWIN, count 1),
         // gathering yields (GATHER, Dec 29).
-        if(!qs || (qs->objtype != QOBJ_KILL && qs->objtype != QOBJ_BGKILL && qs->objtype != QOBJ_BGWIN && qs->objtype != QOBJ_GATHER)) return;
+        const questobjective *cob = NULL;
+        if(qs) loopi((int)qs->objectives.size())
+        {
+            int t = qs->objectives[i].objtype;
+            if(t == QOBJ_KILL || t == QOBJ_BGKILL || t == QOBJ_BGWIN || t == QOBJ_GATHER) cob = &qs->objectives[i];
+        }
+        if(!cob) return;
         it->second.kills += n;
-        if(qs->objcount > 0 && it->second.kills > qs->objcount) it->second.kills = qs->objcount; // Dec 27: no 6/5, 9/8 overcount
+        if(cob->objcount > 0 && it->second.kills > cob->objcount) it->second.kills = cob->objcount; // Dec 27: no 6/5, 9/8 overcount
         questsave(name, qid);
         events::emit(events::EV_QUEST_OBJECTIVE_UPDATED, name, qd->name,
-                     qid, it->second.kills, float(qs->objcount));
+                     qid, it->second.kills, float(cob->objcount));
     }
 
     bool questiscomplete(const char *name, int qid)
@@ -3052,25 +3102,36 @@ namespace rpg
 
     void questprogress(const char *name, int qid, int &have, int &need)
     {
+        // Aggregate have/need across the stage's objectives (each
+        // capped at its own need): the single pair the sync, tracker
+        // and journal display. Per-objective text is built separately.
         have = 0; need = 0;
         const questdef *qd = questdefbyid(qid);
         if(!qd) return;
         const queststage *qs = queststageof(qd, queststate(name, qid));
         if(!qs) return;
-        if(qs->objtype == QOBJ_KILL) { have = questkills(name, qid); need = qs->objcount; }
-        else if(qs->objtype == QOBJ_BGKILL) { have = questkills(name, qid); need = qs->objcount; }
-        else if(qs->objtype == QOBJ_BGWIN) { have = questkills(name, qid); need = qs->objcount; }
-        else if(qs->objtype == QOBJ_BGWINALL) { have = bgmodewincount(name); need = qs->objcount; }
-        else if(qs->objtype == QOBJ_GATHER) { have = questkills(name, qid); need = qs->objcount; }
-        else if(qs->objtype == QOBJ_FETCH)
+        loopi((int)qs->objectives.size())
         {
-            char item[64]; int amount = 0;
-            if(repeatableget(name, qid, item, sizeof(item), &amount))
+            const questobjective &ob = qs->objectives[i];
+            int h = 0, n = 0;
+            switch(ob.objtype)
             {
-                have = itemcount(name, item);
-                if(have > amount) have = amount;
-                need = amount;
+                case QOBJ_KILL: case QOBJ_BGKILL: case QOBJ_BGWIN: case QOBJ_GATHER:
+                    h = questkills(name, qid); n = ob.objcount; break;
+                case QOBJ_BGWINALL:
+                    h = bgmodewincount(name); n = ob.objcount; break;
+                case QOBJ_COLLECT:
+                    h = itemcount(name, ob.objarg); n = ob.objcount; break;
+                case QOBJ_FETCH:
+                {
+                    char item[64]; int amount = 0;
+                    if(repeatableget(name, qid, item, sizeof(item), &amount))
+                    { h = itemcount(name, item); n = amount; }
+                    break;
+                }
+                default: break; // talk/none: no counter
             }
+            if(n > 0) { if(h > n) h = n; have += h; need += n; }
         }
     }
 
@@ -3087,11 +3148,7 @@ namespace rpg
         qrow r; r.state = 0; r.kills = 0;
         questcache[std::string(name)][qid] = r;
         questsave(name, qid);
-        loopi(qd->nstages) if(qd->stages[i].objtype == QOBJ_BGWINALL)
-        {
-            bgclearmodewins(name);
-            break;
-        }
+        if(questhasbgwinall(qd)) bgclearmodewins(name);
         return true;
     }
 
@@ -3224,8 +3281,8 @@ namespace rpg
         const questdef *qd = questdefbyid(qid);
         // DIAGNOSTIC ONLY (v0.1.128, Maren crash): log the fetch roll.
         diaglog("rpg: dlgdiag: repeatableroll qid %d qd %s npool %d poolmin %d poolmax %d",
-                qid, qd ? "ok" : "NULL", qd ? qd->npool : -1, qd ? qd->poolmin : -1, qd ? qd->poolmax : -1);
-        if(!qd || qd->npool <= 0 || qd->poolmax < qd->poolmin) return false;
+                qid, qd ? "ok" : "NULL", qd ? (int)qd->pool.size() : -1, qd ? qd->poolmin : -1, qd ? qd->poolmax : -1);
+        if(!qd || qd->pool.empty() || qd->poolmax < qd->poolmin) return false;
         // Abandon + re-accept must not re-roll the fetch (Dec 11): a
         // roll that was never turned in (readyat still 0) is kept.
         // Turn-in stamps readyat via repeatablesetcooldown, so the
@@ -3237,7 +3294,7 @@ namespace rpg
                 return true;
         }
         rprow r;
-        copystring(r.item, qd->pool[rnd(qd->npool)], sizeof(r.item));
+        copystring(r.item, qd->pool[rnd((int)qd->pool.size())].data(), sizeof(r.item));
         r.amount = qd->poolmin + rnd(qd->poolmax - qd->poolmin + 1);
         r.readyat = 0;
         diaglog("rpg: dlgdiag: repeatableroll qid %d rolled '%s' x%d", qid, r.item, r.amount);
@@ -3282,15 +3339,16 @@ namespace rpg
         {
             const questdef *qd = questdefbyindex(i);
             const queststage *qs = queststageof(qd, queststate(name, qd->qid));
-            if(!qs || qs->objtype != QOBJ_KILL) continue;
+            const questobjective *ob = stageobj(qs, QOBJ_KILL);
+            if(!ob) continue;
             bool match = false;
-            if(!strcmp(qs->objarg, "any")) match = true;
-            else if(!strcmp(qs->objarg, "champion")) match = (targetclientnum == championcn() && (targetgeneration < 0 || targetgeneration == championgen()));
+            if(!strcmp(ob->objarg, "any")) match = true;
+            else if(!strcmp(ob->objarg, "champion")) match = (targetclientnum == championcn() && (targetgeneration < 0 || targetgeneration == championgen()));
             else if(victimclass && victimclass[0])
-                match = !strncmp(victimclass, qs->objarg, strlen(qs->objarg));
+                match = !strncmp(victimclass, ob->objarg, strlen(ob->objarg));
             if(!match) continue;
             questaddprogress(name, qd->qid, 1);
-            if(!strcmp(qs->objarg, "champion")) clearchampioncn(); // champion dead; stop tracking
+            if(!strcmp(ob->objarg, "champion")) clearchampioncn(); // champion dead; stop tracking
             if(n < maxcounted) counted[n] = qd->qid;
             n++;
         }
@@ -3312,7 +3370,7 @@ namespace rpg
         {
             const questdef *qd = questdefbyindex(i);
             const queststage *qs = queststageof(qd, queststate(name, qd->qid));
-            if(!qs || qs->objtype != QOBJ_BGKILL) continue;
+            if(!stageobj(qs, QOBJ_BGKILL)) continue;
             questaddprogress(name, qd->qid, 1);
             if(n < maxcounted) counted[n] = qd->qid;
             n++;
@@ -3330,15 +3388,17 @@ namespace rpg
             const questdef *qd = questdefbyindex(i);
             const queststage *qs = queststageof(qd, queststate(name, qd->qid));
             if(!qs) continue;
-            if(qs->objtype == QOBJ_BGWIN)
+            const questobjective *wob = stageobj(qs, QOBJ_BGWIN);
+            const questobjective *aob = stageobj(qs, QOBJ_BGWINALL);
+            if(wob)
             {
                 // "any" matches every mode; otherwise the won mode must match.
-                if(strcmp(qs->objarg, "any") && strcmp(qs->objarg, mode)) continue;
+                if(strcmp(wob->objarg, "any") && strcmp(wob->objarg, mode)) continue;
                 questaddprogress(name, qd->qid, 1);
                 if(n < maxcounted) counted[n] = qd->qid;
                 n++;
             }
-            else if(qs->objtype == QOBJ_BGWINALL)
+            else if(aob)
             {
                 // Only a NEW mode for this character counts as progress.
                 int before = bgmodewincount(name);
@@ -3347,7 +3407,7 @@ namespace rpg
                 {
                     events::emit(events::EV_QUEST_OBJECTIVE_UPDATED, name,
                                  qd->name, qd->qid, bgmodewincount(name),
-                                 float(qs->objcount));
+                                 float(aob->objcount));
                     if(n < maxcounted) counted[n] = qd->qid;
                     n++;
                 }
@@ -3372,8 +3432,9 @@ namespace rpg
         {
             const questdef *qd = questdefbyindex(i);
             const queststage *qs = queststageof(qd, queststate(name, qd->qid));
-            if(!qs || qs->objtype != QOBJ_GATHER) continue;
-            if(strcmp(qs->objarg, itemid)) continue;
+            const questobjective *gob = qs ? stageobj(qs, QOBJ_GATHER) : NULL;
+            if(!gob) continue;
+            if(strcmp(gob->objarg, itemid)) continue;
             questaddprogress(name, qd->qid, count);
             if(n < maxcounted) counted[n] = qd->qid;
             n++;
@@ -5579,14 +5640,15 @@ namespace rpg
             if(!qd) continue;
             if(it->second.state <= 0 || it->second.state == qd->finalstage) continue;
             const queststage *qs = queststageof(qd, it->second.state);
-            if(!qs || qs->objtype != QOBJ_KILL) continue;
-            if(!strcmp(qs->objarg, "any")) return true;
-            if(!strcmp(qs->objarg, "champion"))
+            const questobjective *ob = stageobj(qs, QOBJ_KILL);
+            if(!ob) continue;
+            if(!strcmp(ob->objarg, "any")) return true;
+            if(!strcmp(ob->objarg, "champion"))
             {
                 if(!strcmp(monname, CHAMPION_NAME)) return true;
                 continue;
             }
-            if(!strncmp(monname, qs->objarg, strlen(qs->objarg))) return true;
+            if(!strncmp(monname, ob->objarg, strlen(ob->objarg))) return true;
         }
         return false;
     }
@@ -5663,18 +5725,10 @@ namespace rpg
                 journalactive.push_back(qd->qid);
                 journalines.push_back(std::string(qd->name));
                 const queststage *qs = queststageof(qd, st);
-                char obj[192] = "";
+                string obj; obj[0] = '\0';
                 if(it->second.objtext[0]) copystring(obj, it->second.objtext, sizeof(obj));
-                else if(qs && qs->objtype == QOBJ_KILL)
-                    formatstring(obj)("%d/%d slain", it->second.kills, qs->objcount);
-                else if(qs && qs->objtype == QOBJ_BGKILL)
-                    formatstring(obj)("%d/%d enemies defeated", it->second.kills, it->second.need);
-                else if(qs && qs->objtype == QOBJ_BGWIN)
-                    formatstring(obj)("%d/%d battleground wins", it->second.kills, it->second.need);
-                else if(qs && qs->objtype == QOBJ_BGWINALL)
-                    formatstring(obj)("%d/%d modes won", it->second.kills, it->second.need);
-                else if(qs && qs->objtype == QOBJ_GATHER)
-                    formatstring(obj)("%d/%d gathered", it->second.kills, qs->objcount);
+                else if(qs && it->second.need > 0)
+                    formatstring(obj)("%d/%d", it->second.kills, it->second.need);
                 char desc[512];
                 formatstring(desc)("%s%s%s", qs ? qs->journal : "",
                     obj[0] ? " [" : "", obj[0] ? obj : "");
@@ -5702,8 +5756,8 @@ namespace rpg
         // Completed. Pool comes from the server sync cache; state
         // derives the pool when no sync has landed yet (local world
         // before first sync), so active/completed never vanish.
-        static const int poolorder[3] = { QUESTPOOL_ACTIVE, QUESTPOOL_AVAILABLE, QUESTPOOL_COMPLETED };
-        loopk(3)
+        static const int poolorder[4] = { QUESTPOOL_ACTIVE, QUESTPOOL_AVAILABLE, QUESTPOOL_LOCKED, QUESTPOOL_COMPLETED };
+        loopk(4)
         {
             loopi(nq)
             {
@@ -5723,28 +5777,57 @@ namespace rpg
                 row.have = it == clquests.end() ? 0 : it->second.kills;
                 row.need = it == clquests.end() ? 0 : it->second.need;
                 const queststage *qs = queststageof(qd, st > 0 ? st : 1);
-                if(row.need <= 0 && qs) row.need = qs->objcount;
+                row.level = qd->level;
+                if(row.need <= 0 && qs) loopj((int)qs->objectives.size()) row.need += qs->objectives[j].objcount;
                 copystring(row.name, qd->name, sizeof(row.name));
                 const npcdef *nd = qd->giver >= 0 ? npcat(qd->giver) : NULL;
                 if(nd) copystring(row.giver, nd->name, sizeof(row.giver));
                 if(pool == QUESTPOOL_ACTIVE)
                 {
-                    char obj[192] = "";
-                    if(it != clquests.end() && it->second.objtext[0]) copystring(obj, it->second.objtext, sizeof(obj));
-                    else if(qs && qs->objtype == QOBJ_KILL) formatstring(obj)("%d/%d slain", row.have, qs->objcount);
-                    else if(qs && qs->objtype == QOBJ_BGKILL) formatstring(obj)("%d/%d enemies defeated", row.have, row.need);
-                    else if(qs && qs->objtype == QOBJ_BGWIN) formatstring(obj)("%d/%d battleground wins", row.have, row.need);
-                    else if(qs && qs->objtype == QOBJ_BGWINALL) formatstring(obj)("%d/%d modes won", row.have, row.need);
-                    else if(qs && qs->objtype == QOBJ_GATHER) formatstring(obj)("%d/%d gathered", row.have, qs->objcount);
+                    string obj; obj[0] = '\0';
+                    if(it != clquests.end() && it->second.objtext[0])
+                    {
+                        copystring(obj, it->second.objtext, sizeof(obj));
+                        char *r = obj, *w = obj; while(*r) { if(r[0] == 0x5c && r[1] == 'f' && r[2]) r += 3; else *w++ = *r++; } *w = 0; // strip \f codes (Lua journal showed "s 7...s")
+                    }
+                    else if(qs && row.need > 0) formatstring(obj)("%d/%d", row.have, row.need);
                     formatstring(row.detail)("%s%s%s%s", qs ? qs->journal : "",
                         obj[0] ? " [" : "", obj, obj[0] ? "]" : "");
                 }
-                else if(pool == QUESTPOOL_AVAILABLE)
+                else if(pool == QUESTPOOL_AVAILABLE || pool == QUESTPOOL_LOCKED)
                 {
                     // First-stage journal line as the teaser; the
                     // giver rides the meta line, so no duplication.
+                    // Locked rows name the gate (level/prerequisites),
+                    // available rows preview the declared reward.
                     const queststage *first = queststageof(qd, 1);
                     copystring(row.detail, first ? first->journal : "", sizeof(row.detail));
+                    string tail; tail[0] = '\0';
+                    if(pool == QUESTPOOL_LOCKED)
+                    {
+                        formatstring(tail)(" [Requires level %d", qd->level);
+                        loopj((int)qd->requires.size())
+                        {
+                            const questdef *rq = questdefbyid(qd->requires[j]);
+                            if(rq && clientquestpool(rq->qid) != QUESTPOOL_COMPLETED)
+                            { string b; formatstring(b)("%s, %s", tail, rq->name); copystring(tail, b, sizeof(tail)); }
+                        }
+                        strcat(tail, "]");
+                    }
+                    else if(qd->rewardxp > 0 || qd->rewardcopper > 0 || qd->rewarditem[0])
+                    {
+                        formatstring(tail)(" [Reward:");
+                        if(qd->rewardxp > 0) { string b; formatstring(b)("%s %d XP", tail, qd->rewardxp); copystring(tail, b, sizeof(tail)); }
+                        if(qd->rewardcopper > 0) { string b; formatstring(b)("%s %d copper", tail, qd->rewardcopper); copystring(tail, b, sizeof(tail)); }
+                        if(qd->rewarditem[0]) { int iid = finditem(qd->rewarditem); string b;
+                            // item names carry \f color codes; strip for journal text
+                            string iname; copystring(iname, iid >= 0 ? item(iid).name : qd->rewarditem, sizeof(iname)); // plain name, no \f codes
+                            { char *r = iname, *w = iname; while(*r) { if(r[0] == '\x5c' && r[1] == 'f' && r[2]) r += 3; else *w++ = *r++; } *w = '\0'; }
+                            formatstring(b)("%s %dx %s", tail, qd->rewarditemcount, iname);
+                            copystring(tail, b, sizeof(tail)); }
+                        strcat(tail, "]");
+                    }
+                    if(tail[0]) strncat(row.detail, tail, sizeof(row.detail) - strlen(row.detail) - 1);
                 }
                 else
                     copystring(row.detail, qd->donetext, sizeof(row.detail));

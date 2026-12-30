@@ -20,7 +20,7 @@ namespace game
     VARP(ragdollmillis, 0, 10000, 300000);
     VARP(ragdollfade, 0, 1000, 300000);
     extern int playermodel;
-    // Mining client state (Dec 29, protocol 290; client.cpp).
+    // Mining client state (Dec 29, protocol 291; client.cpp).
     // Declared here rather than game.h (server lane owns that file
     // this round); definitions in client.cpp.
     int rpg_gather_nodecount();
@@ -72,18 +72,35 @@ namespace game
         // smoothly inside 45u so a near plate never dominates.
         float camd = camera1 ? camera1->o.dist(pos) : 999.0f;
         if(camd < 14.0f) return;
+        // Own plate (Dec 29 proof): at follow-cam distance it floated
+        // large and detached from the body (shoulder-cam framing puts
+        // the model off the entity origin the plate anchors to),
+        // overlapped other plates into garble, and showed through
+        // glass panels. Smaller/lower did not attach it, so the own
+        // plate is hidden; other players' plates are unchanged.
+        // Ed verdict pending on gold clan + own plate (Dec 29).
+        bool own = (d == player1);
+        if(own) return;
         // Near: shrink as before. Far: grow with sqrt(distance) so
         // screen size falls off gently (full compensation would make
-        // distant plates huge and overlapping); capped at 1.8x.
+        // distant plates huge and overlapping); capped at 1.6x.
         float pscale = camd <= 45.0f ? clamp(camd/45.0f, 0.35f, 1.0f)
-                                     : min(sqrtf(camd/45.0f), 1.8f);
+                                     : min(sqrtf(camd/45.0f), 1.6f);
+        if(own) pscale *= 0.65f;
+        float zoff = own ? -0.9f : 0.0f;
         if(clan && clan[0])
         {
+            // Clan directly under the name (Dec 29 proof: the old
+            // fixed 1.9u anchor gap left the clan line floating far
+            // below the name). Anchor gap scales with the glyphs:
+            // clan top sits just above the head, name one tight
+            // line above it at every distance.
             defformatstring(clanline)("<%s>", clan);
-            particle_textcopy(vec(pos).add(vec(0, 0, -0.6f)), name, PART_TEXT, fade, color, 1.9f*pscale);
-            particle_textcopy(vec(pos).add(vec(0, 0, -2.5f)), clanline, PART_TEXT, fade, clancolor, 1.55f*pscale);
+            float clanz = -2.6f + zoff;
+            particle_textcopy(vec(pos).add(vec(0, 0, clanz + 1.2f*pscale)), name, PART_TEXT, fade, color, 1.9f*pscale);
+            particle_textcopy(vec(pos).add(vec(0, 0, clanz)), clanline, PART_TEXT, fade, clancolor, 1.55f*pscale);
         }
-        else particle_textcopy(vec(pos).add(vec(0, 0, -1.8f)), name, PART_TEXT, fade, color, 1.9f*pscale); // Fortress Scout: plate read tiny/high on wall ahead; larger + closer to head
+        else particle_textcopy(vec(pos).add(vec(0, 0, -1.6f + zoff)), name, PART_TEXT, fade, color, 1.9f*pscale); // Fortress Scout: plate read tiny/high on wall ahead; larger + closer to head
     }
 
     // TEST-ONLY (Dec 29): sample plates at 40/80/120u in front of
@@ -615,7 +632,7 @@ namespace game
             hold = attack = ANIM_TAUNT;
             delay = 1000;
         }
-        // Mining swing (Dec 29, protocol 290): while N_RPG_GATHERACT
+        // Mining swing (Dec 29, protocol 291): while N_RPG_GATHERACT
         // says this client is channeling a vein, loop the 1H swing
         // (attack 1, the sword-swing clip on every combo model) at a
         // steady cadence for the whole channel, local and remote
@@ -1007,7 +1024,10 @@ namespace game
         if(!qd || st <= 0 || st == qd->finalstage) return false;
         const rpg::queststage *qs = rpg::queststageof(qd, st);
         if(!qs) return false;
-        if(qs->objtype == rpg::QOBJ_TALK) return true; // talking IS the turn-in (server objready)
+        bool alltalk = !qs->objectives.empty();
+        loopi((int)qs->objectives.size())
+            if(qs->objectives[i].objtype != rpg::QOBJ_TALK && qs->objectives[i].objtype != rpg::QOBJ_NONE) alltalk = false;
+        if(alltalk) return true; // talking IS the turn-in (server objready)
         // Kill/fetch/battleground progress rides the journal rows,
         // rebuilt on every N_RPG_QUEST sync (setclientquest).
         loopi(rpg::rpg_journal_rows())
@@ -1041,19 +1061,19 @@ namespace game
     {
         const rpg::dlggraph *g = rpg::questgraph(nd->dialogue);
         if(!g) return false; // vendors and ambient NPCs have no graph
-        loopi(g->nnodes)
+        loopi((int)g->nodes.size())
         {
             const rpg::dlgnode &node = g->nodes[i];
             bool ok = true;
-            loopj(node.nwhen) if(!rpg_marker_cond(node.when[j])) { ok = false; break; }
+            loopj((int)node.when.size()) if(!rpg_marker_cond(node.when[j])) { ok = false; break; }
             if(!ok) continue;
-            loopj(node.nresp)
+            loopj((int)node.resp.size())
             {
                 const rpg::dlgresponse &resp = node.resp[j];
                 bool rok = true;
-                loopk(resp.ncond) if(!rpg_marker_cond(resp.cond[k])) { rok = false; break; }
+                loopk((int)resp.cond.size()) if(!rpg_marker_cond(resp.cond[k])) { rok = false; break; }
                 if(!rok) continue;
-                loopk(resp.nact)
+                loopk((int)resp.act.size())
                 {
                     const rpg::dlgaction &act = resp.act[k];
                     if(act.qid <= 0) continue;
@@ -1067,15 +1087,34 @@ namespace game
         }
         return false;
     }
-    static const char *rpg_npc_questmarker(int ni, const rpg::npcdef *nd)
+    // Exposed for the minimap glyphs (fps.cpp). "?" turn-in ready,
+    // "!" available, "!" locked (grey at the draw site via pool).
+    const char *rpg_npc_questmarker(int ni, const rpg::npcdef *nd)
     {
         if(rpg_npc_turninready(nd)) return "?";
+        bool locked = false;
         loopi(rpg::questdefcount())
         {
             const rpg::questdef *qd = rpg::questdefbyindex(i);
-            if(qd && qd->giver == ni && rpg::clientquestpool(qd->qid) == rpg::QUESTPOOL_AVAILABLE) return "!";
+            if(!qd || qd->giver != ni) continue;
+            if(rpg::clientquestpool(qd->qid) == rpg::QUESTPOOL_AVAILABLE) return "!";
+            if(rpg::clientquestpool(qd->qid) == rpg::QUESTPOOL_LOCKED) locked = true;
         }
-        return NULL;
+        return locked ? "!" : NULL;
+    }
+    bool rpg_npc_questlocked(int ni)
+    {
+        loopi(rpg::questdefcount())
+        {
+            const rpg::questdef *qd = rpg::questdefbyindex(i);
+            if(qd && qd->giver == ni && rpg::clientquestpool(qd->qid) == rpg::QUESTPOOL_AVAILABLE) return false;
+        }
+        loopi(rpg::questdefcount())
+        {
+            const rpg::questdef *qd = rpg::questdefbyindex(i);
+            if(qd && qd->giver == ni && rpg::clientquestpool(qd->qid) == rpg::QUESTPOOL_LOCKED) return true;
+        }
+        return false;
     }
 
     void rendergame(bool mainpass)
@@ -1222,7 +1261,8 @@ namespace game
                 if(mainpass && !editmode)
                 {
                     const char *marker = rpg_npc_questmarker(ni, nd);
-                    if(marker) particle_text(vec(nx, ny, nz + (!strcmp(nd->id, "board") ? 16 : 18)), marker, PART_TEXT, 1, 0xFFD700, 3.5f); // 18: rendered NPC height ~16u (raw IQM 62u / 4 in loader); +70 floated markers in ceilings (Dec 29 blacksmith proof)
+                    if(marker) particle_text(vec(nx, ny, nz + (!strcmp(nd->id, "board") ? 16 : 18)), marker, PART_TEXT, 1,
+                        (marker[0] == '!' && rpg_npc_questlocked(ni)) ? 0x9A9A9A : 0xFFD700, 3.5f); // 18: rendered NPC height ~16u (raw IQM 62u / 4 in loader); +70 floated markers in ceilings (Dec 29 blacksmith proof)
                 }
                 if(!nd->model[0]) continue;
                 if(editmode && !layerspawners) continue; // Spawners layer off: hide the model in edit mode
@@ -1249,7 +1289,7 @@ namespace game
                 }
                 rendermodel(NULL, nd->model, (nmoving ? (ANIM_WALK|ANIM_LOOP) : (rpg_talkingnpc() == ni ? ((ANIM_TALK|ANIM_LOOP)|((ANIM_IDLE|ANIM_LOOP)<<ANIM_SECONDARY)) : (ANIM_IDLE|ANIM_LOOP))), vec(nx, ny, nz), nyaw, 0, MDL_CULL_VFC|MDL_CULL_DIST|MDL_CULL_OCCLUDED|MDL_LIGHT, NULL, nai ? nat : NULL);
             }
-            // Mining veins (Dec 29, protocol 290): static data like
+            // Mining veins (Dec 29, protocol 291): static data like
             // the NPCs above, model per kind at its map position.
             // Only the server's rotating ACTIVE subset renders in
             // play (gathering.h: inactive nodes are hidden, which is

@@ -27,8 +27,8 @@
 -- Refresh is a 250 ms signature check from OnUpdate, so a sync
 -- while open (rank privs after a toggle) rebuilds live.
 
-local PANEL_W, PANEL_H = 48, 22.4
-local MARGIN = 4.0 -- steel interior inset ~3.0, real padding inside frame
+local PANEL_W, PANEL_H = 45, 21.2
+local MARGIN = 2.5 -- glass inset (was steel 4.0; Ed Dec 29 tighten)
 local COL_W = PANEL_W - 2 * MARGIN -- 40
 local MAX_RANKS = 16
 local MAX_LOG = 64
@@ -144,11 +144,11 @@ local function mkpanel(name, title, onupdate)
     local divider = CreateFrame("Rect", name .. "Divider", panel)
     divider:SetSize(COL_W, 0.08)
     divider:SetFillColor(0x3A3A4A)
-    place(divider, panel, MARGIN, 3.0)
+    place(divider, panel, MARGIN, 2.4)
     local pane = CreateFrame("Rect", name .. "Pane", panel)
-    pane:SetSize(COL_W, PANEL_H - 5.5)
+    pane:SetSize(COL_W, PANEL_H - 4.3)
     pane:SetFillColor(UITheme.color.panel)
-    place(pane, panel, MARGIN, 3.15)
+    place(pane, panel, MARGIN, 2.7) -- >0.15 rowTol below divider
     return panel, pane
 end
 
@@ -243,7 +243,7 @@ function refresh_clancontrol()
     if sig == ctrlSig then return end
     ctrlSig = sig
 
-    local pane, paneH = C.pane, PANEL_H - 5.5
+    local pane, paneH = C.pane, PANEL_H - 4.3
     local backY = paneH - 1.1
     local addY = backY - 1.25
     -- Selected-rank block anchored above Add/Remove: rename row,
@@ -397,7 +397,7 @@ function refresh_claninfo()
     if sig == infoSig then return end
     infoSig = sig
 
-    local pane, paneH = I.pane, PANEL_H - 5.5
+    local pane, paneH = I.pane, PANEL_H - 4.3
     local backY = paneH - 1.1
     local y = 0.15
     I.motdLabel:SetVisible(true)

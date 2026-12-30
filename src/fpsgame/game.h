@@ -111,12 +111,15 @@ struct playermodelinfo
 struct fpsent;
 struct fpsstate;
 
+namespace rpg { struct npcdef; } // quest marker query (render.cpp)
 namespace game
 {
     extern const playermodelinfo &getplayermodelinfo(fpsstate *);
     extern const playerclassinfo &getplayerclassinfo(fpsstate *);
     extern const playermodelinfo *getplayermodelinfo(int n);
     extern const int NUMPLAYERMODELS;
+    const char *rpg_npc_questmarker(int ni, const rpg::npcdef *nd);
+    bool rpg_npc_questlocked(int ni);
     // Class from a model dir/path first '_' token (render.cpp):
     // "Ranger"/"Warrior"/"Magi" (wizard/sorceress -> Magi), NULL unknown.
     const char *rpg_classfrommodel(const char *path);
@@ -756,7 +759,7 @@ enum
     N_RPG_TALK,    // c->s: talk to an NPC (npc index); server replies with N_RPG_DIALOG
     N_RPG_QMSG,    // s->c: quest dialogue/event line for the System tab (string)
     N_RPG_QUEST,   // s->c: per-quest sync (qid, stage, progress, target, pool)
-    N_RPG_DIALOG,  // s->c: dialogue node (nodeid, npcname, text, nresp, 4 responses); nodeid -1 = close
+    N_RPG_DIALOG,  // s->c: dialogue node (nodeid, npcname, text, nresp, nresp responses - variable since protocol 291, was fixed 4); nodeid -1 = close
     N_RPG_RESPOND, // c->s: dialogue response button index
     N_RPG_QTEXT,   // s->c: quest objective display text (qid, text)
     // Shattered Shield clan system v1 (additive, Oct 19)
@@ -908,7 +911,7 @@ enum
     // subtype 1: channel-2 file packet, mapname, bundle hash, then
     // the map bundle payload (see fpsgame/bgmapsync.h). Appended last.
     N_BG_MAPSYNC,
-    // Gathering / mining (protocol 290, Dec 29, Ed): shared world nodes,
+    // Gathering / mining (protocol 291, Dec 29, Ed): shared world nodes,
     // rotating active subset, server-authoritative channel. Formats are
     // documented in src/rpg/gathering.h. Appended last so no existing
     // wire value moves.
@@ -916,6 +919,7 @@ enum
     N_RPG_GATHERNODE, // s->c: node state (nodeid, active, charges)
     N_RPG_GATHERACT,  // s->c: channel action (clientnum, nodeid, state, durationms, result)
     N_RPG_SKILL,      // s->c: skill sync to owner (skill, xp, level)
+    N_RPG_QSHARE, // c->s: quest sharing (action, qid) Dec 29 audit, protocol 291
     NUMSV
 };
 
@@ -985,6 +989,7 @@ static const int msgsizes[] =               // size inclusive message token, 0 f
     N_RPG_GATHERNODE, 4,
     N_RPG_GATHERACT, 6,
     N_RPG_SKILL, 4,
+    N_RPG_QSHARE, 3, // quest sharing (Dec 29 audit, protocol 291): action 0 share qid / 1 accept / 2 decline
     -1
 };
 
@@ -1003,7 +1008,7 @@ static const int msgsizes[] =               // size inclusive message token, 0 f
 // rpg_autoconnect migrates a saved tailnet mastername to this default.
 #define RR_MASTER_HOST "135.126.196.208"
 
-#define PROTOCOL_VERSION 290            // bump when protocol changes (290: gathering/mining N_RPG_GATHER/GATHERNODE/GATHERACT/SKILL, Dec 29; 289: BG map auto-sync N_BG_MAPSYNC bundle hash + server push, Dec 29; 288: BG scoreboard N_BG_STATS real K/D/A/damage/objectives/Embers sync, Dec 29; 287: breath/drowning N_RPG_BREATH meter sync, Dec 26; 286: party chat CHAT_MSG_PARTY typed channel + Party tab, Dec 22; 285: NPC patrol N_RPG_NPCPOS live position, Dec 16; 284: party frames N_RPG_PARTY roster sync, Dec 16; 283: nameplate clan sync N_RPG_NAMEPLATE, Dec 13; 282: GM support N_RPG_GM ticket chat, Dec 12; 281: Chat Phase B typed N_RPG_CHAT + SOC_CLANRESULT clan-create result, Dec 12; 280: account login reusing N_RPG_LOGIN/LOGINOK/LOGINFAIL, online-only characters owned by acct:<user>, Dec 12; 279: quest pools + abandon — N_RPG_QUEST grew a pool int, N_RPG_QABANDON added, Dec 11; 278: battleground instances, Dec 8; an old client refuses a newer server at N_SERVINFO, and the dedicated server must be rebuilt for it)
+#define PROTOCOL_VERSION 291            // bump when protocol changes (291: gathering/mining N_RPG_GATHER/GATHERNODE/GATHERACT/SKILL + quest/dialogue system fully dynamic, no quest limit - N_RPG_DIALOG responses variable-length + N_RPG_QSHARE quest sharing, Dec 29; 289: BG map auto-sync N_BG_MAPSYNC bundle hash + server push, Dec 29; 288: BG scoreboard N_BG_STATS real K/D/A/damage/objectives/Embers sync, Dec 29; 287: breath/drowning N_RPG_BREATH meter sync, Dec 26; 286: party chat CHAT_MSG_PARTY typed channel + Party tab, Dec 22; 285: NPC patrol N_RPG_NPCPOS live position, Dec 16; 284: party frames N_RPG_PARTY roster sync, Dec 16; 283: nameplate clan sync N_RPG_NAMEPLATE, Dec 13; 282: GM support N_RPG_GM ticket chat, Dec 12; 281: Chat Phase B typed N_RPG_CHAT + SOC_CLANRESULT clan-create result, Dec 12; 280: account login reusing N_RPG_LOGIN/LOGINOK/LOGINFAIL, online-only characters owned by acct:<user>, Dec 12; 279: quest pools + abandon — N_RPG_QUEST grew a pool int, N_RPG_QABANDON added, Dec 11; 278: battleground instances, Dec 8; an old client refuses a newer server at N_SERVINFO, and the dedicated server must be rebuilt for it)
 #define DEMO_VERSION 1                  // bump when demo format changes
 #define DEMO_MAGIC "REVREV_DEMO"
 

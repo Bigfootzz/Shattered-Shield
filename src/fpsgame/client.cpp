@@ -12,7 +12,7 @@
 #include "rpg/crafting.h"
 #include "auth.h"
 #include "bgmapsync.h" // BG map auto-sync bundle (protocol 289, Dec 29)
-// Mining/gathering (Dec 29, protocol 290): node table + loadgather
+// Mining/gathering (Dec 29, protocol 291): node table + loadgather
 // from the server lane's gathering.h (data/rpg/gather_<map>.cfg,
 // same pattern as loadnpcs). fps.cpp/render.cpp talk to the
 // rpg_gather_* helpers in this file instead of including it.
@@ -512,7 +512,7 @@ namespace game
         rpg_facetill = totalmillis + 1000;
     }
 
-    // --- RPG: mining/gathering client state (Dec 29, protocol 290) ---
+    // --- RPG: mining/gathering client state (Dec 29, protocol 291) ---
     // Node table, active/charges cache and skill cache live in
     // src/rpg/gathering.h (loadgather / gathersetnode / gatherstate /
     // gathersetskill); this block is the client presentation glue the
@@ -1772,14 +1772,15 @@ namespace game
     ICOMMAND(rpgopenshop, "", (), { if(identexists("rpgvendoropen")) execute("rpgvendoropen"); else showgui("rpgvendor"); });
     ICOMMAND(rpgcleartarget, "", (), rpg::cleartargeting());
     // --- quest engine v2: dialogue panel state (display only; the server owns the flow) ---
-    // The server sends node text + up to 4 response buttons (N_RPG_DIALOG);
+    // The server sends node text + response buttons (N_RPG_DIALOG,
+    // variable count since protocol 291 - no button cap);
     // the panel (data/menus/rpg.cfg) renders them; rpgrespond sends back the
     // button index (N_RPG_RESPOND). Nodeid -1 from the server closes the panel.
     static string rpg_dlg_npc;
     static std::vector<std::string> rpg_dlg_lines;
-    static string rpg_dlg_resps[4];
-    static std::vector<std::string> rpg_dlg_resp_lines[4]; // pre-wrapped lines per response (Notes 98/99)
-    static int rpg_dlg_nresp = 0;
+    static std::vector<std::string> rpg_dlg_resps;
+    static std::vector<std::vector<std::string> > rpg_dlg_resp_lines; // pre-wrapped lines per response (Notes 98/99)
+    static int rpg_dlg_nresp() { return (int)rpg_dlg_resps.size(); }
     static bool rpg_dlg_open = false;
     static int rpg_dlg_npcidx = -1; // dialogue anchor for walk-away auto-close (index into rpg::npcat)
     // word-wrap one paragraph (no newlines) onto lines of at most width
@@ -1819,7 +1820,7 @@ namespace game
         rpg_dlg_lines.clear();
         if(!text) return;
         const char *p = text;
-        char para[512];
+        char para[4096];
         while(*p)
         {
             const char *nl = strchr(p, '\n');
@@ -1848,7 +1849,7 @@ namespace game
         rpg_dlg_resp_lines[idx].clear();
         if(!text) return;
         const char *p = text;
-        char para[512];
+        char para[4096];
         while(*p)
         {
             const char *nl = strchr(p, '\n');
@@ -1872,17 +1873,17 @@ namespace game
     ICOMMAND(rpg_dlg_lines, "", (), intret((int)rpg_dlg_lines.size()));
     ICOMMAND(rpg_dlg_line, "i", (int *i),
         result(*i >= 0 && *i < (int)rpg_dlg_lines.size() ? rpg_dlg_lines[*i].c_str() : ""));
-    ICOMMAND(rpg_dlg_n, "", (), intret(rpg_dlg_nresp));
+    ICOMMAND(rpg_dlg_n, "", (), intret(rpg_dlg_nresp()));
     ICOMMAND(rpg_dlg_resp, "i", (int *i),
-        result(*i >= 0 && *i < rpg_dlg_nresp ? rpg_dlg_resps[*i] : ""));
+        result(*i >= 0 && *i < rpg_dlg_nresp() ? rpg_dlg_resps[*i].c_str() : ""));
     ICOMMAND(rpg_dlg_resp_lines, "i", (int *i),
-        intret(*i >= 0 && *i < rpg_dlg_nresp ? (int)rpg_dlg_resp_lines[*i].size() : 0));
+        intret(*i >= 0 && *i < rpg_dlg_nresp() ? (int)rpg_dlg_resp_lines[*i].size() : 0));
     ICOMMAND(rpg_dlg_resp_line, "ii", (int *i, int *j),
-        result(*i >= 0 && *i < rpg_dlg_nresp && *j >= 0 && *j < (int)rpg_dlg_resp_lines[*i].size() ? rpg_dlg_resp_lines[*i][*j].c_str() : ""));
+        result(*i >= 0 && *i < rpg_dlg_nresp() && *j >= 0 && *j < (int)rpg_dlg_resp_lines[*i].size() ? rpg_dlg_resp_lines[*i][*j].c_str() : ""));
     ICOMMAND(rpgdlgo, "", (), intret(rpg_dlg_open ? 1 : 0)); // 1 while the dialogue panel is open
     int rpg_talkingnpc() { return rpg_dlg_open ? rpg_dlg_npcidx : -1; } // Dec 16: talking anim while dialogue open
     static bool rpg_isdlgo() { return rpg_dlg_open; } // v0.1.42: click-path dialogue gate
-    ICOMMAND(rpgrespond, "i", (int *i), { if(!require_hardware_event("rpgrespond")) return; if(rpg_dlg_open && *i >= 0 && *i < rpg_dlg_nresp) addmsg(N_RPG_RESPOND, "ri", *i); });
+    ICOMMAND(rpgrespond, "i", (int *i), { if(!require_hardware_event("rpgrespond")) return; if(rpg_dlg_open && *i >= 0 && *i < rpg_dlg_nresp()) addmsg(N_RPG_RESPOND, "ri", *i); });
     // v0.1.8: close dialogue from the X button (sends a -1 response to end)
     ICOMMAND(rpg_closerdlg, "", (), { if(rpg_dlg_open) { addmsg(N_RPG_RESPOND, "ri", -1); rpg_dlg_open = false; cleargui(1); } });
     // J-key quest log: a derived view (no new table). rpgjournal rebuilds the
@@ -1898,7 +1899,7 @@ namespace game
         { const rpg::journalrow *r = rpg::rpg_journal_row(*i);
           int v = -1;
           if(r) switch(*f) { case 0: v = r->qid; break; case 1: v = r->pool; break;
-              case 2: v = r->stage; break; case 3: v = r->have; break; case 4: v = r->need; break; }
+              case 2: v = r->stage; break; case 3: v = r->have; break; case 4: v = r->need; break; case 5: v = r->level; break; }
           intret(v); });
     // field: 0 name, 1 giver, 2 detail
     ICOMMAND(rpg_journal_row_str, "ii", (int *i, int *f),
@@ -1919,6 +1920,10 @@ namespace game
     // hardware gate); the server validates and re-syncs.
     ICOMMAND(rpgquestpool, "i", (int *qid), intret(rpg::clientquestpool(*qid)));
     ICOMMAND(rpgquestabandon, "i", (int *qid), { addmsg(N_RPG_QABANDON, "ri", *qid); });
+    // Quest sharing (Dec 29 audit): journal Share button + accept/decline.
+    ICOMMAND(rpgquestshare, "i", (int *qid), { addmsg(N_RPG_QSHARE, "ri2", 0, *qid); });
+    ICOMMAND(rpgquestshareaccept, "", (), { addmsg(N_RPG_QSHARE, "ri2", 1, 0); });
+    ICOMMAND(rpgquestsharedecline, "", (), { addmsg(N_RPG_QSHARE, "ri2", 2, 0); });
     ICOMMAND(rpg_journal_active, "", (), intret(rpg::rpg_journal_active()));
     ICOMMAND(rpg_journal_active_qid, "i", (int *i), intret(rpg::rpg_journal_active_qid(*i)));
     ICOMMAND(rpg_journal_active_name, "i", (int *i),
@@ -3103,8 +3108,12 @@ namespace game
                 if(base) formatstring(p)("packages/ui/rpg/icons/cell_%s.png", base + 1);
                 if(!base || (!findfile(p, "e") && !fileexists(p, "r")))
                 {
-                    if(it.icon && it.icon[0] && (findfile(it.icon, "e") || fileexists(it.icon, "r"))) copystring(p, it.icon);
-                    else copystring(p, "packages/ui/rpg/slots/slot.png");
+                    // icon_empty.png is a solid-grey placeholder (shields
+                    // have no cell art yet): returning it drew a white
+                    // square in the Off Hand slot (Dec 29 proof). Treat
+                    // it as no icon and fall back to the glass slot.
+                    if(it.icon && it.icon[0] && !strstr(it.icon, "icon_empty") && (findfile(it.icon, "e") || fileexists(it.icon, "r"))) copystring(p, it.icon);
+                    else copystring(p, "packages/ui/rpg/slots/slot_glass.png");
                 }
             }
             result(p);
@@ -3314,13 +3323,17 @@ namespace game
                 if(base) formatstring(p)("packages/ui/rpg/icons/cell_%s.png", base + 1);
                 if(!base || (!findfile(p, "e") && !fileexists(p, "r")))
                 {
-                    if(it.icon && it.icon[0] && (findfile(it.icon, "e") || fileexists(it.icon, "r"))) copystring(p, it.icon);
-                    else copystring(p, "packages/ui/rpg/slots/slot.png");
+                    // icon_empty.png is a solid-grey placeholder (shields
+                    // have no cell art yet): returning it drew a white
+                    // square in the Off Hand slot (Dec 29 proof). Treat
+                    // it as no icon and fall back to the glass slot.
+                    if(it.icon && it.icon[0] && !strstr(it.icon, "icon_empty") && (findfile(it.icon, "e") || fileexists(it.icon, "r"))) copystring(p, it.icon);
+                    else copystring(p, "packages/ui/rpg/slots/slot_glass.png");
                 }
             }
             result(p);
         }
-        else result("packages/ui/rpg/slots/slot.png");
+        else result("packages/ui/rpg/slots/slot_glass.png");
     });
     ICOMMAND(rpginvstat, "i", (int *i), {
         rpg_refreshcl();
@@ -6546,19 +6559,32 @@ namespace game
             case N_RPG_DIALOG: // quest engine v2: dialogue node (display only)
             {
                 int nodeid = getint(p);
-                string npcname, text;
+                string npcname;
+                // Node text is unbounded now (any number of say lines);
+                // the old 260-char string silently truncated long nodes.
+                static char text[16384];
                 getstring(npcname, p);
-                getstring(text, p);
+                getstring(text, p, sizeof(text));
                 int nresp = getint(p);
-                string rs[4];
-                loopi(4) getstring(rs[i], p);
+                // protocol 291: exactly nresp response strings follow
+                // (was a fixed 4, silently dropping extra buttons).
+                // Negative/absurd counts are a corrupt packet, not a
+                // content limit: refuse the node rather than allocate.
+                std::vector<std::string> rs;
+                if(nresp >= 0 && nresp <= 4096)
+                {
+                    rs.reserve(nresp);
+                    loopi(nresp) { string r; getstring(r, p); rs.push_back(std::string(r)); }
+                }
+                else nresp = -1;
                 // DIAGNOSTIC ONLY (v0.1.128, Maren crash): log the node the client received.
                 diaglog("rpg: dlgdiag: client N_RPG_DIALOG nodeid %d npc '%s' nresp %d text '%s'", nodeid, npcname, nresp, text);
-                if(nodeid < 0)
+                if(nodeid < 0 || nresp < 0)
                 {
-                    // server closed the dialogue
+                    // server closed the dialogue (or corrupt node refused)
                     if(rpg_dlg_open) cleargui(1);
                     rpg_dlg_open = false;
+                    rpg_dlg_resps.clear(); rpg_dlg_resp_lines.clear();
                     rpg_dlg_npcidx = -1;
                 }
                 else
@@ -6573,8 +6599,9 @@ namespace game
                         if(nd && !strcmp(nd->name, npcname)) { rpg_dlg_npcidx = i; break; }
                     }
                     rpg_dlg_wrap(text);
-                    rpg_dlg_nresp = min(nresp, 4);
-                    loopi(rpg_dlg_nresp) { copystring(rpg_dlg_resps[i], rs[i]); rpg_dlg_wrap_resp(i, rs[i]); }
+                    rpg_dlg_resps = rs;
+                    rpg_dlg_resp_lines.assign(rs.size(), std::vector<std::string>());
+                    loopi((int)rs.size()) rpg_dlg_wrap_resp(i, rs[i].c_str());
                     rpg_dlg_open = true;
                     // Click-to-select ring (Nov 13): the dialogue's NPC
                     // gets the gold ring marker too, so F-talk with the
@@ -6710,19 +6737,19 @@ namespace game
                 rpg::npcsetlive(ni, nx, ny, nz, nyaw, nmoving != 0, false);
                 break;
             }
-            case N_RPG_GATHERNODE: // mining node state (Dec 29, protocol 290): node id, active, charges; full sync on join, then on change
+            case N_RPG_GATHERNODE: // mining node state (Dec 29, protocol 291): node id, active, charges; full sync on join, then on change
             {
                 int nodeid = getint(p), active = getint(p), charges = getint(p);
                 rpg_gather_nodesync(nodeid, active, charges);
                 break;
             }
-            case N_RPG_GATHERACT: // mining swing (Dec 29, protocol 290): clientnum, node id, state, duration ms, result
+            case N_RPG_GATHERACT: // mining swing (Dec 29, protocol 291): clientnum, node id, state, duration ms, result
             {
                 int cn = getint(p), nodeid = getint(p), state = getint(p), duration = getint(p), result = getint(p);
                 rpg_gather_act(cn, nodeid, state, duration, result);
                 break;
             }
-            case N_RPG_SKILL: // skill sync (Dec 29, protocol 290): skill id, xp, level (0 = Mining)
+            case N_RPG_SKILL: // skill sync (Dec 29, protocol 291): skill id, xp, level (0 = Mining)
             {
                 int skill = getint(p), xp = getint(p), level = getint(p);
                 rpg_gather_skill(skill, xp, level);

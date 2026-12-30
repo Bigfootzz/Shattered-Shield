@@ -20,12 +20,12 @@
 -- Panel height sizes to the measured row count, so Blasque's
 -- short list leaves no empty lower panel.
 
-local PANEL_W = 40
-local MARGIN = 4
+local PANEL_W = 37
+local MARGIN = 2.5 -- glass inset (was steel 4.0)
 local COL_W = PANEL_W - 2 * MARGIN -- 32
 local MAX_ROWS = 12
 local ROW_H = 1.02
-local LIST_Y = 6.9
+local LIST_Y = 6.2
 
 local panel = nil
 local W = {}
@@ -143,17 +143,17 @@ local function build()
     local divider = CreateFrame("Rect", "LuaShopDivider", panel)
     divider:SetSize(COL_W, 0.08)
     divider:SetFillColor(0x3A3A4A)
-    place(divider, panel, MARGIN, 4.0)
+    place(divider, panel, MARGIN, 3.3)
 
     W.coin = mktext(panel, "LuaShopCoin", 0.9, UITheme.color.text)
-    place(W.coin, panel, MARGIN, 4.3)
+    place(W.coin, panel, MARGIN, 3.6)
     local divider2 = CreateFrame("Rect", "LuaShopDivider2", panel)
     divider2:SetSize(COL_W, 0.08)
     divider2:SetFillColor(0x3A3A4A)
-    place(divider2, panel, MARGIN, 5.4)
+    place(divider2, panel, MARGIN, 4.7)
 
     W.buyHead = mktext(panel, "LuaShopBuyHead", 0.9, UITheme.color.text)
-    place(W.buyHead, panel, MARGIN, 5.7)
+    place(W.buyHead, panel, MARGIN, 5.0)
 
     W.rows = {}
     for i = 1, MAX_ROWS do
@@ -209,7 +209,7 @@ function refresh_shop()
         and "Shiny things for shiny coins!"
         or "Ember-forged gear for the arena."
     W.greeting:SetText(greeting)
-    center(W.greeting, greeting, 0.85, 3.0) -- below plaque diamond
+    center(W.greeting, greeting, 0.85, 2.3) -- below glass title
 
     W.coin:SetText(coin)
     W.coin:SetFitWidth(UITextWidth(coin, 0.9) / 0.9 + 0.4)
@@ -271,7 +271,7 @@ function refresh_shop()
         }, { y = footY, spacing = 1.2, width = PANEL_W })
         W.invBtn:SetVisible(false)
     end
-    panel:SetSize(PANEL_W, footY + 2.5) -- buttons clear the bottom border
+    panel:SetSize(PANEL_W, footY + 1.8) -- buttons clear glass bottom edge
 end
 
 local built = false

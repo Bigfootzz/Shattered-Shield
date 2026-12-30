@@ -45,7 +45,7 @@ namespace game
 
     fpsent *player1 = NULL;         // our client
     vector<fpsent *> players;       // other clients
-    // Mining client state (Dec 29, protocol 290; client.cpp): node
+    // Mining client state (Dec 29, protocol 291; client.cpp): node
     // sync/swing/skill cache + nearest-NPC-vs-vein decision, shared
     // with render.cpp. Declared here rather than game.h (server lane
     // owns that file this round); definitions in client.cpp.
@@ -3103,6 +3103,29 @@ namespace game
         glColor4f(1, 1, 1, 1);
     }
 
+    // Glass HUD plate: rounded corners and a hairline edge, built from solid quads.
+    static void rpg_plate(float x, float y, float w, float h, float a)
+    {
+        const int r = int(min(14.0f, min(w, h)/2));
+        const float edge = 2.0f, ea = 0.16f*min(1.0f, a*1.2f);
+        loopk(r)
+        {
+            float d = r - k - 0.5f, in = r - sqrtf(float(r*r) - d*d);
+            float ys[2] = { y + k, y + h - k - 1 };
+            loopj(2)
+            {
+                rpg_solidquad(x + in, ys[j], w - 2*in, 1, 0.055f, 0.067f, 0.086f, a);
+                rpg_solidquad(x + in, ys[j], edge, 1, 1, 1, 1, ea);
+                rpg_solidquad(x + w - in - edge, ys[j], edge, 1, 1, 1, 1, ea);
+            }
+        }
+        rpg_solidquad(x, y + r, w, h - 2*r, 0.055f, 0.067f, 0.086f, a);
+        rpg_solidquad(x, y + r, edge, h - 2*r, 1, 1, 1, ea);
+        rpg_solidquad(x + w - edge, y + r, edge, h - 2*r, 1, 1, 1, ea);
+        rpg_solidquad(x + r, y, w - 2*r, edge, 1, 1, 1, ea);
+        rpg_solidquad(x + r, y + h - edge, w - 2*r, edge, 1, 1, 1, ea);
+    }
+
     // HUD text containment (user fix, Oct 19): draw strip text at an explicit
     // pixel height sized to its section (health recess, slot, hint line) so
     // nothing crosses a section boundary. Sizes derive from the strip geometry,
@@ -3441,8 +3464,7 @@ namespace game
                                      float *acceptrect, float *declinerect)
     {
         float bw = 1120, bh = line2 && line2[0] ? 372 : 300, bx = X/2 - bw/2;
-        rpg_solidquad(bx - 2, by - 2, bw + 4, bh + 4, 0.45f, 0.38f, 0.22f, 0.95f);
-        rpg_solidquad(bx, by, bw, bh, 0.05f, 0.05f, 0.08f, 0.92f);
+        rpg_plate(bx, by, bw, bh, 0.92f);
         // Shrink long names/clan names to fit the window instead of
         // bleeding past its edges (32-char clan names at 64px).
         {
@@ -3509,8 +3531,7 @@ namespace game
             rpg_party_frame_rect[i][2] = fx + fw; rpg_party_frame_rect[i][3] = y + fh;
             float dim = m.online ? 1.0f : 0.45f;
             // plate + steel-ish border
-            rpg_solidquad(fx - 2, y - 2, fw + 4, fh + 4, 0.45f*dim, 0.48f*dim, 0.55f*dim, 0.95f);
-            rpg_solidquad(fx, y, fw, fh, 0.04f, 0.04f, 0.07f, 0.88f);
+            rpg_plate(fx, y, fw, fh, 0.82f*dim);
             // portrait (class art; top crop so the face shows in the square)
             float ps = fh - 32, px = fx + 16, py = y + 16;
             if(m.modeldir[0])
@@ -3562,8 +3583,7 @@ namespace game
             float mx = min(rpg_menu_x, X - mw - 12), my2 = min(rpg_menu_y, hudvirtualheight(h) - mh2 - 12);
             if(mx < 12) mx = 12;
             if(my2 < 12) my2 = 12;
-            rpg_solidquad(mx - 2, my2 - 2, mw + 4, mh2 + 4, 0.45f, 0.38f, 0.22f, 0.95f);
-            rpg_solidquad(mx, my2, mw, mh2, 0.05f, 0.05f, 0.08f, 0.94f);
+            rpg_plate(mx, my2, mw, mh2, 0.94f);
             rpg_hudtextfit(rpg_menu_target, int(mx + 32), int(my2 + 16), 60, mw - 64);
             loopi(4)
             {
@@ -4696,11 +4716,7 @@ namespace game
         // over the 3D scene). v0.1.8: drawn via rpg_solidquad (texture-backed
         // quad) instead of the bare-quad rpg_fillrect - the plate was not
         // visibly rendering for Ed. Kept the thin steel border.
-        rpg_solidquad(bx0, by0, bw, bh, 0.0f, 0.0f, 0.0f, 0.72f);
-        rpg_fillrect(bx0, by0, bw, 2, 0.45f, 0.47f, 0.52f, 0.9f);
-        rpg_fillrect(bx0, by1-2, bw, 2, 0.45f, 0.47f, 0.52f, 0.9f);
-        rpg_fillrect(bx0, by0, 2, bh, 0.45f, 0.47f, 0.52f, 0.9f);
-        rpg_fillrect(bx1-2, by0, 2, bh, 0.45f, 0.47f, 0.52f, 0.9f);
+        rpg_plate(bx0, by0, bw, bh, 0.72f);
 
         // tab bar: clickable with the free cursor (routed in rpg_doclick).
         // All five tabs (World/Clan/Party/Whisper/System) share ONE
@@ -4797,11 +4813,7 @@ namespace game
         {
             float fx0 = bx0 + 8, fx1 = bx1 - 8, fy1 = by1 - 8, fy0 = fy1 - 48.4f;
             // field fill + steel frame (v0.1.8: solidquad fill, same as panel)
-            rpg_solidquad(fx0, fy0, fx1-fx0, fy1-fy0, 0.0f, 0.0f, 0.0f, 0.85f);
-            rpg_fillrect(fx0, fy0, fx1-fx0, 2, 0.45f, 0.47f, 0.52f, 0.9f);
-            rpg_fillrect(fx0, fy1-2, fx1-fx0, 2, 0.45f, 0.47f, 0.52f, 0.9f);
-            rpg_fillrect(fx0, fy0, 2, fy1-fy0, 0.45f, 0.47f, 0.52f, 0.9f);
-            rpg_fillrect(fx1-2, fy0, 2, fy1-fy0, 0.45f, 0.47f, 0.52f, 0.9f);
+            rpg_plate(fx0, fy0, fx1-fx0, fy1-fy0, 0.88f);
             // prompt + buffer + caret, same idiom as the stock rendercommand
             const char *liveprompt = rpg_chatpromptlive(); // reflects Tab/tab-click switches while typing
             defformatstring(is)("%s %s", liveprompt, consoleinputbuf());
@@ -4944,8 +4956,7 @@ namespace game
             if(wpx > X - 120) { effpxh = pxh*(X - 120)/wpx; settextscale(effpxh/baseh); wpx = text_widthf(nt.text); }
             float cy = ny + i*68.0f;
             // dark plate behind the text: contrast over any backdrop
-            rpg_solidquad(X/2 - wpx/2 - 28, cy - effpxh/2 - 12, wpx + 56, effpxh + 24,
-                          0.03f, 0.03f, 0.05f, 0.78f*alpha/255.0f);
+            rpg_plate(X/2 - wpx/2 - 28, cy - effpxh/2 - 12, wpx + 56, effpxh + 24, 0.85f*alpha/255.0f);
             draw_text(nt.text, int(X/2 - wpx/2), int(cy - effpxh/2), 255, nt.ok ? 220 : 64, nt.ok ? 0 : 48, alpha, TEXT_SHADOW, -1, -1);
         }
         settextscale(save);
@@ -5000,7 +5011,7 @@ namespace game
                 mineprompt = true;
                 float vh = hudvirtualheight(h);
                 defformatstring(prompt)(mining ? "Mining %s... (F to stop)" : "Press F to mine %s", rpg_gather_nodename(nodeidx));
-                rpg_solidquad(cx - 300, vh - 362, 600, 96, 0.03f, 0.03f, 0.05f, 0.72f);
+                rpg_plate(cx - 300, vh - 362, 600, 96, 0.78f);
                 rpg_hudtextshadow(prompt, cx, vh - 330, 34.0f);
                 if(mining && durationms > 0)
                 {
@@ -5023,7 +5034,19 @@ namespace game
         {
             const rpg::npcdef *nd = rpg::npcat(npci);
             if(!nd) { rpg::selectnpc(-1); return; }
+            // Stale target bar (Dec 29 proof): dialogue auto-selects
+            // its NPC and the selection never cleared, so Faelar's bar
+            // stayed up across the map. Beyond the 60u tab/select
+            // range the selection is stale: clear it, draw nothing.
+            {
+                float nx = nd->x, ny = nd->y, nz = nd->z, nyaw = nd->yaw; bool nmoving = false;
+                rpg::npcpos(npci, nx, ny, nz, nyaw, nmoving);
+                float dx = player1 ? player1->o.x - nx : 0.0f;
+                float dy = player1 ? player1->o.y - ny : 0.0f;
+                if(dx*dx + dy*dy > 60.0f*60.0f) { rpg::selectnpc(-1); return; }
+            }
             float bw = 420.0f, bh = 20.0f, bx = cx - bw/2, by = 104.0f;
+            rpg_plate(cx - 260, by - 60, 520, bh + 74, 0.78f);
             rpg_solidquad(bx - 2, by - 2, bw + 4, bh + 4, 0.0f, 0.0f, 0.0f, 0.75f);
             rpg_solidquad(bx, by, bw, bh, 0.10f, 0.08f, 0.08f, 0.85f);
             rpg_solidquad(bx, by, bw, bh, 0.95f, 0.75f, 0.25f, 1.0f); // NPC gold, full
@@ -5059,6 +5082,7 @@ namespace game
             fr = 0.95f; fg = 0.75f; fb = 0.25f;   // NPC gold
             if(d->ai.type == ai::AI_TYPE_NONE) { fr = 0.35f; fg = 0.90f; fb = 0.40f; } // player green
         }
+        rpg_plate(cx - 260, by - 60, 520, bh + 74, 0.78f);
         rpg_solidquad(bx - 2, by - 2, bw + 4, bh + 4, 0.0f, 0.0f, 0.0f, 0.75f);
         rpg_solidquad(bx, by, bw, bh, 0.10f, 0.08f, 0.08f, 0.85f);
         if(hpf > 0) rpg_solidquad(bx, by, bw*hpf, bh, fr, fg, fb, 1.0f);
@@ -5206,7 +5230,7 @@ namespace game
         const float btn = 30.0f, btngap = 8.0f;
         float bxl = rx + rs - btn, bxr = rx + rs;
         float byt = ty0 - 10.0f, byb = byt + btn;
-        rpg_solidquad(bxl, byt, btn, btn, 0.0f, 0.0f, 0.0f, 0.72f);
+        rpg_plate(bxl, byt, btn, btn, 0.78f);
         rpg_chattextc(rpg_questcollapsed ? "+" : "-", bxl + btn/2, byt + btn/2, 26.0f, 1.0f, 1.0f, 1.0f);
         rpg_questcollapse_rect[0] = bxl; rpg_questcollapse_rect[1] = byt;
         rpg_questcollapse_rect[2] = bxr; rpg_questcollapse_rect[3] = byb;
@@ -5235,8 +5259,7 @@ namespace game
                 // plate behind both lines (right-aligned pair ending at rx+rs),
                 // sized from the wider line's TRUE extent plus padding
                 float platew = max(nmw, pgw);
-                rpg_solidquad(rx + rs - platew - 16.0f, ty - 10.0f, platew + 32.0f,
-                              plateh, 0.0f, 0.0f, 0.0f, 0.72f);
+                rpg_plate(rx + rs - platew - 16.0f, ty - 10.0f, platew + 32.0f, plateh, 0.78f);
                 rpg_chattext(qd->name, int(rx + rs - nmw), int(ty), 30.0f, 1.0f, 0.78f, 0.42f);
                 rpg_chattext(prog, int(rx + rs - pgw), int(ty + 38.0f), 26.0f, 1.0f, 1.0f, 1.0f);
             }
@@ -6026,6 +6049,29 @@ namespace game
         // NPCs: gold
         int n = rpg::npcmarkers(m, 64);
         loopi(n) { vec p(m[3*i], m[3*i+1], m[3*i+2]); rpg_drawmarker(d, x, y, s, p, msize, 1.0f, 0.80f, 0.25f); }
+        // Quest giver / turn-in glyphs on the minimap (Dec 29 audit,
+        // WoW-style): gold ! available, gold ? turn-in ready, grey !
+        // locked. Same marker query as the over-head marker.
+        loopi(rpg::npccount())
+        {
+            const rpg::npcdef *nd = rpg::npcat(i);
+            if(!nd) continue;
+            const char *marker = rpg_npc_questmarker(i, nd);
+            if(!marker) continue;
+            float scale = rpg_radarscale();
+            vec dir = d->o;
+            dir.sub(vec(nd->x, nd->y, nd->z)).div(scale);
+            dir.mul(rpg_radarzoom());
+            float dist = dir.magnitude2(), maxdist = 0.78f;
+            if(dist >= maxdist) dir.mul(maxdist/dist);
+            dir.rotate_around_z(-camera1->yaw*RAD);
+            float gx = x + s*0.5f*(1.0f + dir.x), gy = y + s*0.5f*(1.0f + dir.y);
+            bool locked = marker[0] == '!' && rpg_npc_questlocked(i);
+            if(locked) glColor4f(0.62f, 0.62f, 0.62f, 1.0f);
+            else glColor4f(1.0f, 0.84f, 0.0f, 1.0f);
+            rpg_hudtextc(marker, gx, gy, s*0.055f);
+            glColor4f(1, 1, 1, 1.0f);
+        }
         // active quest mobs: bright orange, larger than regular hostiles.
         // (When the quest system lands, quest mobs come out of the hostile pass.)
         n = rpg::questmobmarkers(m, 64);

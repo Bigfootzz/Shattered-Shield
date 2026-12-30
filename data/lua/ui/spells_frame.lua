@@ -104,7 +104,7 @@ end
 
 local function build_spells_panel()
     panel = CreateFrame("Frame", "LuaSpellsPanel", UIParent)
-    panel:SetSize(32, 18.6)
+    panel:SetSize(29, 17.4)
     panel:SetPoint("TOPLEFT", UIParent, "TOPLEFT", 0, 0)
     panel:SetStrata("medium")
     panel:SetFillColor(UITheme.color.panel)
@@ -118,7 +118,7 @@ local function build_spells_panel()
 
     list = CreateFrame("ScrollList", "LuaSpellsList", panel)
     list:SetSize(24, 13.8)
-    list:SetPoint("TOPLEFT", panel, "TOPLEFT", 4.0, 3.15) -- 4.0 margin inside steel frame
+    list:SetPoint("TOPLEFT", panel, "TOPLEFT", 2.5, 2.45) -- glass inset (was steel 4.0/3.15)
     list:SetStrata("medium")
     list:SetScript("OnScroll", function(self, value) record_event("scroll SpellsList", value) end)
 

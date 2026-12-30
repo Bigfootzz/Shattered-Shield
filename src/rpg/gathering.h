@@ -29,7 +29,7 @@
 // renders nodes (active ones), prompts, and asks to gather. Refusals
 // are always a plain notice to the player, never silent.
 //
-// ---- Wire protocol (protocol 290, appended before NUMSV) ----
+// ---- Wire protocol (protocol 291, appended before NUMSV) ----
 // N_RPG_GATHER     c->s: nodeid int. Ask to start mining that node.
 //                  Sending it again while channeling stops the channel
 //                  (F toggles). Server validates everything.

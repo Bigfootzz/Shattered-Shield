@@ -31,13 +31,13 @@
 -- Layout: panel 40 wide (inventory standard), slot cells 3.9 x 1.95 (the inventory
 -- tile, square in gui px), portrait centered between the columns.
 
-local PANEL_W = 40
-local PANEL_H = 22.4
-local MARGIN = 4.0 -- steel interior inset ~3.0, real padding inside frame
+local PANEL_W = 37
+local PANEL_H = 21.4
+local MARGIN = 2.5 -- glass inset (was steel 4.0; Ed Dec 29 tighten)
 local COL_W = PANEL_W - 2 * MARGIN -- 32
 local CELL_W, CELL_H = 3.5, 1.75 -- square in gui px: FONTW = FONTH/2
 local CELL_GAP = 0.25
-local EQUIP_Y = 3.95
+local EQUIP_Y = 3.25
 local EQUIP_H = 4 * CELL_H + 3 * CELL_GAP -- 7.75
 local BOTTOM_Y = EQUIP_Y + EQUIP_H + 0.3
 local STATS_Y = BOTTOM_Y + CELL_H + 0.75 -- below bottom labels
@@ -46,7 +46,7 @@ local STATS_Y = BOTTOM_Y + CELL_H + 0.75 -- below bottom labels
 -- The image emitter now lays out the exact rect (imagebox), so no
 -- drift compensation is needed or wanted (Ed Dec 16: icons were
 -- clipped by the right frame and off-center).
-local EQUIP_GAP = 3.0
+local EQUIP_GAP = 4.2 -- Ed Dec 29: slots pushed out a bit from portrait (was 3.0)
 local LEFT_X = (PANEL_W - (2 * CELL_W + 2 * EQUIP_GAP + EQUIP_H)) / 2
 local RIGHT_X = PANEL_W - LEFT_X - CELL_W
 
@@ -110,7 +110,7 @@ local function mkslot(parent, slot, x, y)
     local c = CreateFrame("Image", "LuaCharacterSlot_" .. slot, parent)
     c:SetSize(CELL_W, CELL_H)
     c:SetColor(0xFFFFFF)
-    c:SetBackgroundTexture("packages/ui/rpg/slots/slot.png")
+    c:SetBackgroundTexture("packages/ui/rpg/slots/slot_glass.png")
     place(c, parent, x, y)
     c:SetState("slot", slot)
     c:SetScript("OnClick", function(self)
@@ -194,10 +194,10 @@ local function build()
     W.portrait:SetColor(0xFFFFFF)
     place(W.portrait, panel, (PANEL_W - portraitW) / 2, EQUIP_Y)
 
-    local bottomW = 3 * CELL_W + 2 * 1.8
+    local bottomW = 3 * CELL_W + 2 * 2.6 -- spread with side columns (was 1.8)
     local bottomX = (PANEL_W - bottomW) / 2
     for i, entry in ipairs(BOTTOM_SLOTS) do
-        local x = bottomX + (i - 1) * (CELL_W + 1.8)
+        local x = bottomX + (i - 1) * (CELL_W + 2.6)
         mkslot(panel, entry.slot, x, BOTTOM_Y)
         local label = mktext(panel, "LuaCharacterLabel_" .. entry.slot,
             0.55, UITheme.color.muted)
@@ -316,7 +316,7 @@ function refresh_character()
         .. (class ~= "" and (" " .. class) or "")
         .. "   XP: " .. C_Character.GetXP()
     W.levelLine:SetText(levelLine)
-    center(W.levelLine, levelLine, 0.85, 2.85)
+    center(W.levelLine, levelLine, 0.85, 2.15)
 
     W.portrait:SetTexture("packages/ui/rpg/portraits/portrait_"
         .. (C_Character.GetModelDir() or "") .. ".png")
@@ -324,11 +324,11 @@ function refresh_character()
     for slot, c in pairs(W.slots) do
         if (C_Character.GetEqName(slot) or "(empty)") ~= "(empty)" then
             c:SetTexture(C_Character.GetEqCell(slot)
-                or "packages/ui/rpg/slots/slot.png")
+                or "packages/ui/rpg/slots/slot_glass.png")
         elseif slot == "offhand" then
             -- slotbg_offhand.png is fully transparent (no ghost
             -- art yet); the plain slot box is the empty off-hand.
-            c:SetTexture("packages/ui/rpg/slots/slot.png")
+            c:SetTexture("packages/ui/rpg/slots/slot_glass.png")
         else
             c:SetTexture("packages/ui/rpg/slots/slotbg_" .. slot .. ".png")
         end
@@ -396,14 +396,14 @@ function refresh_character()
         W.spellsBtn:SetVisible(true)
     end
 
-    local footY = PANEL_H - 2.35
+    local footY = PANEL_H - 1.75
     if tip then
         local detail = (SLOT_LABEL[tip] or tip) .. " | "
             .. (C_Character.GetEqStat(tip) or "")
         local value = C_Character.GetEqValue(tip)
         if value > 0 then detail = detail .. " | Value " .. value end
         W.tipIcon:SetTexture(C_Character.GetEqCell(tip)
-            or "packages/ui/rpg/slots/slot.png")
+            or "packages/ui/rpg/slots/slot_glass.png")
         place(W.tipIcon, panel, MARGIN + 0.2, footY - 0.235) -- centered on tipCol
         W.tipIcon:SetVisible(true)
         place(W.tipCol, panel, MARGIN + 2.8, footY - 0.32) -- bottom at interior edge

@@ -30,13 +30,13 @@
 -- nothing changed. The 15 s data heartbeat the CubeScript window had
 -- in client.cpp rides OnUpdate here (same six rpgsocialreq kinds).
 
-local PANEL_W, PANEL_H = 48, 22.4
-local MARGIN = 4.0 -- steel interior inset ~3.0, real padding inside frame
+local PANEL_W, PANEL_H = 45, 21.2
+local MARGIN = 2.5 -- glass inset (was steel 4.0; Ed Dec 29 tighten)
 local COL_W = PANEL_W - 2 * MARGIN -- 40
 -- WoW polish (Ed Dec 11, WoW Friends/Guild refs): tabs along the
 -- BOTTOM, actions pinned in a bottom bar, list takes the middle.
-local PANE_Y = 3.15 -- below steel title plaque + divider
-local TAB_Y = PANEL_H - 2.55 -- tabs end above 1.4-FONTH bottom border
+local PANE_Y = 2.7 -- >0.15 rowTol below divider or emitter groups pane beside divider -- below glass title + divider
+local TAB_Y = PANEL_H - 1.95 -- tabs clear glass bottom edge
 local PANE_H = TAB_Y - PANE_Y - 0.25
 local MAX_ROWS = 48
 local MAX_IGNORE = 3
@@ -246,7 +246,7 @@ local function build()
     local divider = CreateFrame("Rect", "LuaSocialDivider", panel)
     divider:SetSize(COL_W, 0.08)
     divider:SetFillColor(0x3A3A4A)
-    place(divider, panel, MARGIN, 3.0)
+    place(divider, panel, MARGIN, 2.4)
 
     for tab = 0, 2 do
         local pane = CreateFrame("Rect", "LuaSocialPane" .. tab, panel)

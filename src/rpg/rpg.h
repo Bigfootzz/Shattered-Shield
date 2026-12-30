@@ -6,6 +6,9 @@
 #pragma once
 
 #include <cstddef>
+#include <array>
+#include <string>
+#include <vector>
 #include "items.h"
 #include "gathering.h" // gathering nodes + skills (mining, Dec 29)
 
@@ -608,20 +611,32 @@ namespace rpg
     // fetch: buying/trading the item does not advance it, and the item
     // stays in the bag (turn-in dialogue may takeitem it if designed so).
     enum { QOBJ_NONE = 0, QOBJ_KILL, QOBJ_FETCH, QOBJ_TALK,
-           QOBJ_BGKILL, QOBJ_BGWIN, QOBJ_BGWINALL, QOBJ_GATHER };
+           QOBJ_BGKILL, QOBJ_BGWIN, QOBJ_BGWINALL, QOBJ_COLLECT, QOBJ_GATHER };
+    // One objective of a stage (Dec 29 WoW-style audit): a stage may
+    // carry several objectives (kill X and collect Y); objready needs
+    // every one. At most one counter objective (kill/bgkill/bgwin/
+    // bgwinall/gather) per stage, because progress persists in the single
+    // rpg_quests.kills counter; collect/fetch progress is derived
+    // from the bag, talk is its own turn-in. Validation enforces it.
+    struct questobjective
+    {
+        int objtype;          // QOBJ_*
+        char objarg[64];      // kill: monster class; collect/gather: item id;
+                              // fetch: unused (roll); talk: npc id;
+                              // bgwin: mode key ("any" or "ctf"/"koth"/"tff")
+        int objcount;
+    };
     struct queststage
     {
         int stage;            // stage number (>= 1)
-        int objtype;          // QOBJ_*
-        char objarg[64];      // kill: monster class ("any"/"champion"/"imp"...);
-                              // fetch: unused (roll from fetch pool); talk: npc id;
-                              // bgwin: mode key ("any" = any mode, else "ctf"/"koth"/"tff");
-                              // gather: item id ("copper_ore")
-        int objcount;         // kill/fetch/bgkill count; bgwinmodes = modes required
+        std::vector<questobjective> objectives;
         char journal[256];    // journal line for this stage
     };
     struct questdef
     {
+        questdef() : qid(0), giver(-1), finalstage(0), repeatsec(0), poolmin(0), poolmax(0),
+                     level(1), rewardxp(0), rewardcopper(0), rewarditemcount(0)
+        { key[0] = name[0] = donetext[0] = rewarditem[0] = 0; }
         int qid;              // permanent append-only id (1..3 Maren, 4 relay, 5 errand, 6 fetch, 9..11 Call to Arms)
         char key[64];         // "cull_the_imps"
         char name[96];        // "Cull the Imps"
@@ -629,10 +644,26 @@ namespace rpg
         int finalstage;       // terminal stage value
         int repeatsec;        // >0: repeatable template (fetch), cooldown seconds after turn-in
         char donetext[256];   // journal line on completion
-        int nstages;
-        queststage stages[8];
-        int npool;            // fetch pool item ids
-        char pool[8][64];
+        // Dec 29 (Ed: no quest limit, set up a good system): every
+        // quest/dialogue collection is a dynamic vector; counts are
+        // always derived from size(), never a parallel field that can
+        // desync, and no content count is capped anywhere in the chain
+        // (parse -> validate -> sync -> dialogue wire -> journal).
+        // Structured metadata (Dec 29 audit, WoW quest_template
+        // shape): level = quest level shown in the journal and the
+        // minimum character level to accept; requires = prerequisite
+        // quest ids that must be completed (chains); reward* = the
+        // turn-in reward shown before accepting. Dialogue actions
+        // still grant the reward (choice rewards stay dialogue);
+        // validation cross-checks a declared reward against the
+        // completing responses so the preview cannot lie.
+        int level;
+        std::vector<int> requires;
+        int rewardxp, rewardcopper;
+        char rewarditem[64];
+        int rewarditemcount;
+        std::vector<queststage> stages;
+        std::vector<std::array<char, 64> > pool; // fetch pool item ids
         int poolmin, poolmax; // roll amount range
     };
     // Dialogue condition/action vocabularies (closed - add to the enum AND
@@ -660,24 +691,27 @@ namespace rpg
     };
     struct dlgresponse
     {
+        dlgresponse() : close(false) { text[0] = gotonode[0] = 0; }
         char text[160];
-        int ncond; dlgcond cond[2];
-        int nact;  dlgaction act[6];
+        std::vector<dlgcond> cond;
+        std::vector<dlgaction> act;
         char gotonode[64];    // empty = none
         bool close;
     };
     struct dlgnode
     {
+        dlgnode() : quest(0) { id[0] = 0; }
         char id[64];
         int quest;            // qid for $var substitution (0 = none)
-        int nwhen; dlgcond when[4];
-        int nsay;  char say[6][256];
-        int nresp; dlgresponse resp[4];
+        std::vector<dlgcond> when;
+        std::vector<std::string> say;
+        std::vector<dlgresponse> resp;
     };
     struct dlggraph
     {
+        dlggraph() { name[0] = 0; }
         char name[64];
-        int nnodes; dlgnode nodes[48];
+        std::vector<dlgnode> nodes;
     };
     // Content API (both sides). loadquests() runs after NPCs load at map
     // change, retried until success; defs are read-only afterwards.
@@ -729,12 +763,23 @@ namespace rpg
     // N_RPG_QUEST sync so the client cache can answer marker/board
     // queries without evaluating conditions itself.
     enum { QUESTPOOL_NONE = 0, QUESTPOOL_AVAILABLE, QUESTPOOL_ACTIVE,
-           QUESTPOOL_COMPLETED };
+           QUESTPOOL_COMPLETED, QUESTPOOL_LOCKED }; // LOCKED: offer exists, level/prereq unmet (grey !)
     struct questpoolentry
     {
         int qid, pool, stage, have, need, giver; // giver = npc index
     };
     bool questavailable(const char *name, int qid);
+    // Structured gates only (level + prerequisite quests + repeatable
+    // cooldown + not active/completed): the sharing eligibility test.
+    bool questeligible(const char *name, int qid);
+    // Every objective of the current stage met (server authority).
+    bool questobjready(const char *name, int qid);
+    // Dialogue-action reward audit helper: true when some completing
+    // response grants at least the declared xp/copper/item.
+    bool questrewarddeclared(const questdef *qd);
+    // Atomic dialogue turn-in: wrap one response's actions so a crash
+    // or a failed action cannot half-grant a reward.
+    void dbtxn_begin(); void dbtxn_commit(); void dbtxn_rollback();
     int questpoolof(const char *name, int qid); // QUESTPOOL_*
     // Fill up to max entries of one pool, quest-definition order.
     // Returns how many were filled.
@@ -1019,7 +1064,7 @@ namespace rpg
     // from the server sync; definition order inside each pool).
     struct journalrow
     {
-        int qid, pool, stage, have, need; // pool = QUESTPOOL_*
+        int qid, pool, stage, have, need, level; // pool = QUESTPOOL_*
         char name[96];
         char giver[96];   // quest giver display name, "" when unknown
         char detail[320]; // stage journal / donetext / speak-with line

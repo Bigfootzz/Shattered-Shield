@@ -14,11 +14,12 @@
 -- change. The abandon confirm is a Lua pane in this panel (same
 -- wording as rpgabandonconfirm); Keep returns to the list.
 --
--- Quest log only (Ed, Dec 12): Active / Completed sections and
--- Abandon on active rows. Available quests are NOT listed and
--- cannot be accepted here; quests come only from quest givers
--- (the "!" marker over their head). Active rows whose objective
--- count is met carry the matching "?" prefix.
+-- Quest log (Ed, Dec 12; Dec 29 audit): Active / Available /
+-- Locked / Completed sections, Abandon + Share on active rows.
+-- Available and Locked quests are listed with level, giver, reward
+-- preview or gate, but cannot be accepted here; quests come only
+-- from quest givers (the "!" marker over their head, grey when
+-- locked). Active rows whose objective count is met carry "?".
 --
 -- Layout: panel 48 wide, content column 44 at a 2 FONTW margin,
 -- height sized to the measured content (capped, then the list
@@ -28,15 +29,15 @@
 -- quest sync while open (abandon result, progress tick) rebuilds
 -- live like the CubeScript window did.
 
-local PANEL_W = 48
-local MARGIN = 4.0 -- steel interior inset ~3.0, real padding inside frame
+local PANEL_W = 45
+local MARGIN = 2.5 -- glass inset (was steel 4.0; Ed Dec 29 tighten)
 local COL_W = PANEL_W - 2 * MARGIN -- 40
-local LIST_Y = 3.45
+local LIST_Y = 2.85
 local MAX_LIST_H = 15.0
-local MIN_PANEL_H = 10.5
+local MIN_PANEL_H = 9.3
 local MAX_LINES = 160
 local MAX_BTNS = 24
-local POOL_ACTIVE, POOL_AVAILABLE, POOL_COMPLETED = 2, 1, 3
+local POOL_ACTIVE, POOL_AVAILABLE, POOL_COMPLETED, POOL_LOCKED = 2, 1, 3, 4
 
 local panel = nil
 local W = {}
@@ -118,7 +119,7 @@ local function build()
     local divider = CreateFrame("Rect", "LuaJournalDivider", panel)
     divider:SetSize(COL_W, 0.08)
     divider:SetFillColor(0x3A3A4A)
-    place(divider, panel, MARGIN, 3.0)
+    place(divider, panel, MARGIN, 2.4)
 
     W.list = CreateFrame("ScrollList", "LuaJournalList", panel)
     W.list:SetSize(COL_W, 4)
@@ -127,6 +128,15 @@ local function build()
     W.lines = {}
     for i = 1, MAX_LINES do
         W.lines[i] = mktext(W.list, "LuaJournalLine" .. i, 0.62, UITheme.color.text)
+    end
+    W.sharebtns = {}
+    for i = 1, MAX_BTNS do
+        local b = mkbtn(W.list, "LuaJournalShareBtn" .. i, "Share", 0.72, nil,
+            function(self)
+                local qid = tonumber(self:GetState("qid", "0"))
+                if qid and qid > 0 then exec("rpgquestshare " .. qid) end
+            end)
+        W.sharebtns[i] = b
     end
     W.btns = {}
     for i = 1, MAX_BTNS do
@@ -171,13 +181,14 @@ local function signature()
         parts[#parts + 1] = C_Quests.GetRowInt(i, 2)
         parts[#parts + 1] = C_Quests.GetRowInt(i, 3)
         parts[#parts + 1] = C_Quests.GetRowInt(i, 4)
+        parts[#parts + 1] = C_Quests.GetRowInt(i, 5)
         parts[#parts + 1] = C_Quests.GetRowStr(i, 2)
     end
     return table.concat(parts, "\30")
 end
 
 local function set_panel_height(listH)
-    local h = math.max(MIN_PANEL_H, LIST_Y + listH + 1.9) -- bottom border clearance
+    local h = math.max(MIN_PANEL_H, LIST_Y + listH + 1.3) -- bottom border clearance
     panel:SetSize(PANEL_W, h)
     return h
 end
@@ -222,7 +233,7 @@ function refresh_journal()
     W.list:SetVisible(true)
 
     local rows = C_Quests.GetRows()
-    local counts = { [POOL_ACTIVE] = 0, [POOL_AVAILABLE] = 0, [POOL_COMPLETED] = 0 }
+    local counts = { [POOL_ACTIVE] = 0, [POOL_AVAILABLE] = 0, [POOL_COMPLETED] = 0, [POOL_LOCKED] = 0 }
     for i = 0, rows - 1 do
         local pool = C_Quests.GetRowInt(i, 1)
         if counts[pool] then counts[pool] = counts[pool] + 1 end
@@ -248,7 +259,7 @@ function refresh_journal()
         end
     end
 
-    if counts[POOL_ACTIVE] + counts[POOL_COMPLETED] == 0 then
+    if counts[POOL_ACTIVE] + counts[POOL_AVAILABLE] + counts[POOL_LOCKED] + counts[POOL_COMPLETED] == 0 then
         local t = "No quests yet."
         li = li + 1
         local f = W.lines[li]
@@ -265,6 +276,8 @@ function refresh_journal()
     else
         local sections = {
             { pool = POOL_ACTIVE, label = "Active Quests" },
+            { pool = POOL_AVAILABLE, label = "Available" },
+            { pool = POOL_LOCKED, label = "Locked" },
             { pool = POOL_COMPLETED, label = "Completed" },
         }
         for _, sec in ipairs(sections) do
@@ -280,17 +293,22 @@ function refresh_journal()
                         local have = C_Quests.GetRowInt(i, 3)
                         local need = C_Quests.GetRowInt(i, 4)
                         local name = C_Quests.GetRowStr(i, 0) or ""
+                        local qlevel = C_Quests.GetRowInt(i, 5)
+                        if qlevel and qlevel > 0 then name = "[" .. qlevel .. "] " .. name end
                         local giver = C_Quests.GetRowStr(i, 1) or ""
                         local detail = C_Quests.GetRowStr(i, 2) or ""
                         local nameColor = sec.pool == POOL_ACTIVE
-                            and UITheme.color.title or UITheme.color.faint
+                            and UITheme.color.title
+                            or (sec.pool == POOL_AVAILABLE and UITheme.color.text
+                                or UITheme.color.faint)
                         -- "?" mirrors the NPC turn-in marker when the
                         -- objective count is met (talk objectives
                         -- report need 0; see header note).
                         local ready = sec.pool == POOL_ACTIVE
                             and need > 0 and have >= need
                         local prefix = ready and "? "
-                            or (sec.pool == POOL_COMPLETED and "* " or "")
+                            or (sec.pool == POOL_COMPLETED and "* "
+                                or (sec.pool == POOL_AVAILABLE and "! " or ""))
                         local nameY = y
                         line(prefix .. name, 0.8, nameColor, 0.5)
                         if sec.pool == POOL_ACTIVE and bi < MAX_BTNS then
@@ -302,6 +320,12 @@ function refresh_journal()
                             local bw = UIContainer.buttonWidth("Abandon", 0.72)
                             place(b, W.list, COL_W - bw, nameY)
                             b:SetVisible(true)
+                            local sb = W.sharebtns[bi]
+                            sb:SetText("Share")
+                            sb:SetState("qid", tostring(qid))
+                            local sw = UIContainer.buttonWidth("Share", 0.72)
+                            place(sb, W.list, COL_W - bw - sw - 0.6, nameY)
+                            sb:SetVisible(true)
                         end
                         y = y + 0.12
                         local meta = {}
@@ -334,6 +358,7 @@ function refresh_journal()
 
     for i = li + 1, MAX_LINES do W.lines[i]:SetVisible(false) end
     for i = bi + 1, MAX_BTNS do W.btns[i]:SetVisible(false) end
+    for i = bi + 1, MAX_BTNS do W.sharebtns[i]:SetVisible(false) end
 
     local listH = math.min(math.max(y, 2.0), MAX_LIST_H)
     W.list:SetSize(COL_W, listH)

@@ -25,19 +25,19 @@
 -- Layout: panel 40 wide, content column 36 at a 2 FONTW margin,
 -- cells 3.9 x 1.95 (square in gui px), grid centered in the column.
 
-local PANEL_W = 40
-local PANEL_H = 22.4
-local MARGIN = 4.0 -- steel interior inset ~3.0, real padding inside frame
+local PANEL_W = 37
+local PANEL_H = 20.6
+local MARGIN = 2.5 -- glass inset (was steel 4.0; Ed Dec 29 tighten)
 local COL_W = PANEL_W - 2 * MARGIN -- 32
 local COLS, ROWS = 8, 6
 local CELL_W, CELL_H = 3.6, 1.8
 local GAP_X, GAP_Y = 0.25, 0.28
 local GRID_W = COLS * CELL_W + (COLS - 1) * GAP_X
 local GRID_X = MARGIN + (COL_W - GRID_W) / 2
-local GRID_Y = 4.05
+local GRID_Y = 3.35
 local GRID_H = ROWS * CELL_H + (ROWS - 1) * GAP_Y
 local DETAIL_Y = GRID_Y + GRID_H + 0.45
-local SLOT_TEX = "packages/ui/rpg/slots/slot.png"
+local SLOT_TEX = "packages/ui/rpg/slots/slot_glass.png"
 
 local panel = nil
 local W = {}
@@ -147,7 +147,7 @@ local function build()
     local divider = CreateFrame("Rect", "LuaInventoryDivider", panel)
     divider:SetSize(COL_W, 0.08)
     divider:SetFillColor(0x3A3A4A)
-    place(divider, panel, MARGIN, 3.85) -- below money line rect (3.05+0.7)
+    place(divider, panel, MARGIN, 3.15) -- below money line rect (2.35+0.7)
 
     W.cells = {}
     for i = 0, COLS * ROWS - 1 do
@@ -231,7 +231,7 @@ local function build()
     W.hint1:SetText(h1)
     W.hint2:SetText(h2)
     UIContainer.centerText(panel, W.hint1, h1, 0.62,
-        { y = PANEL_H - 2.3, width = PANEL_W })
+        { y = PANEL_H - 1.6, width = PANEL_W })
     -- hint2 is empty: a visible empty frame on hint1's row tripped
     -- the emitter overlap warning in every proof screenshot.
     W.hint2:SetVisible(false)
@@ -279,7 +279,7 @@ function refresh_inventory()
         .. " Embers: " .. C_Inventory.GetEmbers()
     W.money:SetText(money)
     UIContainer.centerText(panel, W.money, money, 0.7,
-        { y = 3.05, width = PANEL_W })
+        { y = 2.35, width = PANEL_W })
 
     local dragState = C_Inventory.GetDragState()
     local dragFrom = parse_action(C_Inventory.GetDragPress())

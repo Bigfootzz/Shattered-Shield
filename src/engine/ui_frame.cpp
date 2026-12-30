@@ -1514,7 +1514,15 @@ namespace ui_frame
             if(!s_openPanel) return;
             if(!s_panelTex) s_panelTex = textureload("packages/ui/rpg/windows/window_steel.png", 0, true, false);
             g.start(s_openTime, 0.03f);
-            if(s_panelTex && s_panelTex != notexture) g.backgroundtex(s_panelTex, 2.8f, 1.4f, 5.5f); // Lua panels: 9-slice steel frame; side slice holds plaque caps, interior inset ~3.0 FONTW, content margin 4.0
+            // Glass skin, trialled on the inventory only. Falls back to steel if the texture is missing.
+            static Texture *s_glassTex = NULL;
+            Texture *skin = s_panelTex;
+            if(!strcmp(s_openPanel->getName(), "LuaInventoryPanel"))
+            {
+                if(!s_glassTex) s_glassTex = textureload("packages/ui/rpg/windows/window_glass.png", 3, true, false);
+                if(s_glassTex && s_glassTex != notexture) skin = s_glassTex;
+            }
+            if(skin && skin != notexture) g.backgroundtex(skin, 2.8f, 1.4f, 5.5f); // 9-slice window frame
             emitRows(g, s_openPanel);
             g.end();
         }

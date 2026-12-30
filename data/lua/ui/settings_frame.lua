@@ -67,7 +67,7 @@ local function build_settings_panel()
     -- Height 22.8 (was 20): the SFX/Ambience rows (audio buses, Dec 11)
     -- pushed content past the old frame; Reset/Back sat mid-panel and
     -- Show FPS hid behind the hotbar. Row gaps tightened to match.
-    panel:SetSize(40, 26.4) -- +2 chat checkbox rows (Dec 22)
+    panel:SetSize(37, 25.0) -- glass tighten Dec 29 (was 40x26.4 steel)
     panel:SetPoint("TOPLEFT", UIParent, "TOPLEFT", 0, 0)
     panel:SetStrata("medium")
     panel:SetFillColor(0x14141C)
@@ -82,7 +82,7 @@ local function build_settings_panel()
     -- Left-aligned at the 1.0 margin (not centered): the rows below
     -- chain off this frame's BOTTOMLEFT with x=0, so they inherit the
     -- 1.0 left edge exactly instead of accumulating +1.0 per row.
-    count:SetPoint("TOPLEFT", panel, "TOPLEFT", 4.6, 2.95)
+    count:SetPoint("TOPLEFT", panel, "TOPLEFT", 3.1, 2.2)
     count:SetVisible(false) -- retained-state proof stays in state, not on screen (Ed Dec 16 review)
 
     -- Chain bookkeeping: every content row anchors TOPLEFT to the row
@@ -93,7 +93,7 @@ local function build_settings_panel()
     -- slider would shift every row below it 1.0 left); the running
     -- prev_x below keeps every row exactly on its target edge.
     local prev = count
-    local prev_x = 4.6
+    local prev_x = 3.1
     local function anchor_below(widget, target_x, yoff)
         widget:SetPoint("TOPLEFT", prev, "BOTTOMLEFT", target_x - prev_x, yoff)
         prev = widget
@@ -105,14 +105,14 @@ local function build_settings_panel()
         lab:SetText(label)
         lab:SetTextScale(0.72)
         lab:SetColor(0xDDDDDD)
-        anchor_below(lab, 4.6, 0.2)
+        anchor_below(lab, 3.1, 0.2)
         local box = CreateFrame("Rect", "LuaSettingsSliderBox_" .. var, panel)
         -- Track inset from both margins: the value label centers on
         -- the thumb, so at min/max it extends ~1.5 FONTW past the
         -- track ends -- a full-width track clipped 255 on the frame.
         box:SetSize(28, 1.0) -- height = slider layout height
         box:SetFillColor(0x14141C)
-        anchor_below(box, 6.0, 0.15)
+        anchor_below(box, 4.5, 0.15)
         local sl = CreateFrame("Slider", "LuaSettingsSlider_" .. var, box)
         sl:SetSize(28, 1.0)
         sl:SetPoint("TOPLEFT", box, "TOPLEFT", 0, 0)
@@ -121,7 +121,7 @@ local function build_settings_panel()
         sl:SetScale(scale)
         sl:SetColor(0xFFFFFF)
         -- Slider spans its inset box, inside the steel frame.
-        prev = box; prev_x = 6.0
+        prev = box; prev_x = 4.5
         sl:SetScript("OnValueChanged", function(self, value) record_event(var, value) end)
         return sl
     end
@@ -137,7 +137,7 @@ local function build_settings_panel()
     camhelp:SetText("0 Never, 1 Moving, 2 Always")
     camhelp:SetTextScale(0.72)
     camhelp:SetColor(0xAAAAAA)
-    anchor_below(camhelp, 4.6, 0.2)
+    anchor_below(camhelp, 3.1, 0.2)
     slider_row("Master volume", "soundvol", 0, 255, 1)
     slider_row("Music volume", "musicvol", 0, 255, 1)
     slider_row("SFX volume", "sfxvol", 0, 255, 1)
@@ -149,7 +149,7 @@ local function build_settings_panel()
         cb:SetTextScale(0.72)
         cb:SetColor(0xFFFFFF)
         cb:SetCVar(var)
-        anchor_below(cb, 4.6, 0.2)
+        anchor_below(cb, 3.1, 0.2)
         cb:SetScript("OnValueChanged", function(self, value) record_event(var, value) end)
         return cb
     end
