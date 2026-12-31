@@ -4026,12 +4026,7 @@ namespace game
                 // never rendered a visible box here (the same failure the
                 // BG-cluster CANCEL button hit Nov 3); rpg_solidquad
                 // (blank.png texture + drawquad) is the path that draws.
-                rpg_solidquad(tx, ty, tw, th, 0.05f, 0.05f, 0.08f, 0.92f);
-                // Border (top edge highlight)
-                rpg_solidquad(tx, ty, tw, 2*s, 0.4f, 0.4f, 0.5f, 1.0f);
-                rpg_solidquad(tx, ty + th - 2*s, tw, 2*s, 0.4f, 0.4f, 0.5f, 1.0f);
-                rpg_solidquad(tx, ty, 2*s, th, 0.4f, 0.4f, 0.5f, 1.0f);
-                rpg_solidquad(tx + tw - 2*s, ty, 2*s, th, 0.4f, 0.4f, 0.5f, 1.0f);
+                rpg_plate(tx, ty, tw, th, 0.94f);
                 // Text lines, fit-scaled to the box when over-long.
                 float ly = ty + tpad;
                 loopi(nlines)
@@ -6000,11 +5995,7 @@ namespace game
             // border appeared at all. Texture-backed rpg_solidquad (the chat
             // plate's method) renders, and it resets GL color to white, so
             // the text below draws at full brightness like the timers.
-            rpg_solidquad(tx, ty, tw, th, 0.08f, 0.08f, 0.12f, 0.95f);
-            rpg_solidquad(tx, ty, tw, 5.0f, 0.65f, 0.65f, 0.75f, 1.0f);
-            rpg_solidquad(tx, ty + th - 5.0f, tw, 5.0f, 0.65f, 0.65f, 0.75f, 1.0f);
-            rpg_solidquad(tx, ty, 5.0f, th, 0.65f, 0.65f, 0.75f, 1.0f);
-            rpg_solidquad(tx + tw - 5.0f, ty, 5.0f, th, 0.65f, 0.65f, 0.75f, 1.0f);
+            rpg_plate(tx, ty, tw, th, 0.95f);
             glColor4f(1, 1, 1, 1.0f); // rpg_hudtext inherits GL color
             rpg_hudtext(tstr, int(tx + tpad), int(ty + tpad), tpxh);
         }
@@ -6204,11 +6195,13 @@ namespace game
             float coff = 0.5f*hudvirtualheight(h)/h; // half a screen pixel each side
             rpg_hudtextc(tbuf, compx + 0.4992f*comp - coff, compy + 0.0862f*comp, cpxh);
             rpg_hudtextc(tbuf, compx + 0.4992f*comp + coff, compy + 0.0862f*comp, cpxh);
-            // GM support icon (Dec 12, Ed): next to the clock, left of the
-            // time inset. Below the minimap it hid behind the active
-            // quest tracker plates.
-            float supz = 0.09f*comp;
-            float supx = compx + 0.16f*comp, supy = compy + 0.015f*comp;
+            // GM support icon (Dec 12, Ed): nestled in the glass minimap
+            // band left of the clock (Dec 30: was floating outside the
+            // thinner band at 0.16/0.09; band top edge spans x
+            // 0.262-0.737 of the composite, so 0.285+0.07 sits inside it,
+            // clear of the clock text). Click rect = draw rect below.
+            float supz = 0.07f*comp;
+            float supx = compx + 0.285f*comp, supy = compy + 0.03f*comp;
             rpg_support_rect[0] = supx; rpg_support_rect[1] = supy;
             rpg_support_rect[2] = supx + supz; rpg_support_rect[3] = supy + supz;
             glBindTexture(GL_TEXTURE_2D, rpg_loadtex("packages/ui/rpg/hud/icon_support.png")->id);
@@ -6292,13 +6285,13 @@ namespace game
     // timer and score text keep their coordinates.
     static void drawbgfantasyband(float barx, float bary, float barw, float barh, float wingw)
     {
-        rpg_solidquad(barx, bary, barw, barh, 0.10f, 0.08f, 0.07f, 0.92f); // dark wood plate
-        rpg_solidquad(barx, bary, wingw, barh, colorteam[0][0], colorteam[0][1], colorteam[0][2], 0.85f); // Wolf wing
-        rpg_solidquad(barx+barw-wingw, bary, wingw, barh, colorteam[1][0], colorteam[1][1], colorteam[1][2], 0.85f); // Raven wing
-        rpg_solidquad(barx, bary, barw, 3, 0.95f, 0.75f, 0.25f, 1.0f); // gold trim, top
-        rpg_solidquad(barx, bary+barh-3, barw, 3, 0.95f, 0.75f, 0.25f, 1.0f); // gold trim, bottom
-        rpg_solidquad(barx+wingw-2, bary, 2, barh, 0.95f, 0.75f, 0.25f, 0.8f); // gold divider, left wing
-        rpg_solidquad(barx+barw-wingw, bary, 2, barh, 0.95f, 0.75f, 0.25f, 0.8f); // gold divider, right wing
+        rpg_plate(barx, bary, barw, barh, 0.86f);
+        loopk(2)
+        {
+            float wx = k ? barx+barw-wingw : barx+14;
+            rpg_solidquad(wx, bary+8, wingw-14, barh-16, colorteam[k][0], colorteam[k][1], colorteam[k][2], 0.22f); // team tint
+            rpg_solidquad(wx, bary+barh-8, wingw-14, 5, colorteam[k][0], colorteam[k][1], colorteam[k][2], 1.0f); // team accent
+        }
     }
 
     void drawctfbanners(fpsent *d, int w, int h)
@@ -6329,8 +6322,8 @@ namespace game
         else draw_textx("--:--", X/2.0f, bary+152, 255, 255, 255, 255, TEXT_CENTER_UP);
         settextscale(1.f); popfont();
         pushfont(); setfont("oswald_bold"); settextscale(1.2f);
-        draw_textx("%d", barx+wingw/2, bary+100, colorteam[0][0]*255.f, colorteam[0][1]*255.f, colorteam[0][2]*255.f, 255, TEXT_CENTER_UP, -1, -1, s1);
-        draw_textx("%d", barx+barw-wingw/2, bary+100, colorteam[1][0]*255.f, colorteam[1][1]*255.f, colorteam[1][2]*255.f, 255, TEXT_CENTER_UP, -1, -1, s2);
+        draw_textx("%d", barx+wingw/2, bary+100, 175, 205, 255, 255, TEXT_CENTER_UP|TEXT_SHADOW, -1, -1, s1); // brightened Wolf tint: colorteam blue on blue glass tint was low contrast (Ed Dec 30)
+        draw_textx("%d", barx+barw-wingw/2, bary+100, 255, 185, 185, 255, TEXT_CENTER_UP|TEXT_SHADOW, -1, -1, s2); // brightened Raven tint, as above
         settextscale(1.f); popfont();
         if(f1 >= 0 && f1 < 3)
         {
@@ -6387,13 +6380,13 @@ namespace game
         pushfont(); setfont("oswald_bold"); settextscale(1.2f);
         if(m_koth)
         {
-            draw_textx("%d:%02d", barx+wingw/2, bary+110, colorteam[0][0]*255.f, colorteam[0][1]*255.f, colorteam[0][2]*255.f, 255, TEXT_CENTER_UP, -1, -1, bg_team_score[0]/60, bg_team_score[0]%60);
-            draw_textx("%d:%02d", barx+barw-wingw/2, bary+110, colorteam[1][0]*255.f, colorteam[1][1]*255.f, colorteam[1][2]*255.f, 255, TEXT_CENTER_UP, -1, -1, bg_team_score[1]/60, bg_team_score[1]%60);
+            draw_textx("%d:%02d", barx+wingw/2, bary+110, 175, 205, 255, 255, TEXT_CENTER_UP|TEXT_SHADOW, -1, -1, bg_team_score[0]/60, bg_team_score[0]%60);
+            draw_textx("%d:%02d", barx+barw-wingw/2, bary+110, 255, 185, 185, 255, TEXT_CENTER_UP|TEXT_SHADOW, -1, -1, bg_team_score[1]/60, bg_team_score[1]%60);
         }
         else
         {
-            draw_textx("%d", barx+wingw/2, bary+110, colorteam[0][0]*255.f, colorteam[0][1]*255.f, colorteam[0][2]*255.f, 255, TEXT_CENTER_UP, -1, -1, bg_team_score[0]);
-            draw_textx("%d", barx+barw-wingw/2, bary+110, colorteam[1][0]*255.f, colorteam[1][1]*255.f, colorteam[1][2]*255.f, 255, TEXT_CENTER_UP, -1, -1, bg_team_score[1]);
+            draw_textx("%d", barx+wingw/2, bary+110, 175, 205, 255, 255, TEXT_CENTER_UP|TEXT_SHADOW, -1, -1, bg_team_score[0]);
+            draw_textx("%d", barx+barw-wingw/2, bary+110, 255, 185, 185, 255, TEXT_CENTER_UP|TEXT_SHADOW, -1, -1, bg_team_score[1]);
         }
         settextscale(1.f); popfont();
         // Point chips: one slot per live point, centred in its slot, each
@@ -6412,22 +6405,20 @@ namespace game
             {
                 float cx = barx + barw*(i+0.5f)/bg_npoints;
                 float chipw = min(barw/bg_npoints-32.0f, 400.0f);
-                rpg_solidquad(cx-chipw/2, chipy, chipw, chiph, 0.10f, 0.08f, 0.07f, 0.92f);
-                rpg_solidquad(cx-chipw/2, chipy, chipw, 3, 0.95f, 0.75f, 0.25f, 1.0f);
-                rpg_solidquad(cx-chipw/2, chipy+chiph-3, chipw, 3, 0.95f, 0.75f, 0.25f, 1.0f);
+                rpg_plate(cx-chipw/2, chipy, chipw, chiph, 0.86f);
             }
-            pushfont(); setfont("oswald_bold"); settextscale(0.55f);
+            pushfont(); setfont("oswald_bold"); settextscale(0.62f); // Dec 30 readability: 0.55 grey/team text on glass chips barely read at 1600x900
             loopi(bg_npoints)
             {
                 const bgpointinfo &pt = bg_points[i];
                 float cx = barx + barw*(i+0.5f)/bg_npoints;
-                int r = 220, g = 220, b = 220;
-                if(pt.owner == 1) { r = colorteam[0][0]*255.f; g = colorteam[0][1]*255.f; b = colorteam[0][2]*255.f; }
-                else if(pt.owner == 2) { r = colorteam[1][0]*255.f; g = colorteam[1][1]*255.f; b = colorteam[1][2]*255.f; }
+                int r = 255, g = 255, b = 255; // neutral chip: pure white (was 220 grey)
+                if(pt.owner == 1) { r = 175; g = 205; b = 255; } // brightened Wolf tint, matches score text
+                else if(pt.owner == 2) { r = 255; g = 185; b = 185; } // brightened Raven tint, matches score text
                 string chiptxt;
                 if(pt.capteam >= 1 && pt.capteam <= 2 && pt.capteam != pt.owner) formatstring(chiptxt)("%s %d%%", bg_point_name(i), pt.capprog/10);
                 else copystring(chiptxt, bg_point_name(i));
-                draw_textx(chiptxt, cx, chipy+chiph-8, r, g, b, 255, TEXT_CENTER_UP);
+                draw_textx(chiptxt, cx, chipy+chiph-6, r, g, b, 255, TEXT_CENTER_UP|TEXT_SHADOW);
             }
             settextscale(1.f); popfont();
             // Capture progress bars (Dec 25): under each point chip plate while assaulted.
@@ -6680,6 +6671,7 @@ namespace game
             float fr = iswolf ? 0.055f : 0.34f, fg = iswolf ? 0.16f : 0.055f, fb = iswolf ? 0.36f : 0.09f;
             float ar = iswolf ? 0.17f : 0.88f, ag = iswolf ? 0.50f : 0.24f, ab = iswolf ? 1.0f : 0.29f;
             float tabletop = ty;
+            rpg_plate(tx-10*S, ty-10*S, tw+20*S, headh + rowh*sg.players.length() + 20*S, 0.9f);
             // Header bar: team, score, icon columns.
             rpg_solidquad(tx, ty, tw, headh, fr*0.72f, fg*0.72f, fb*0.72f, 0.96f);
             rpg_solidquad(tx, ty, tw, 3*S, ar, ag, ab, 1.0f);

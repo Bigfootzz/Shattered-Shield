@@ -28,6 +28,9 @@ Models:
     (packages/models/oga/medieval_props; CC-BY 3.0, OpenGameArt,
     https://opengameart.org/content/medieval-props-textured)
 	
+    Shattered Shield team: blacksmith hanging sign model and
+    textures (packages/models/smithy/hanging_sign; original build
+    Dec 30 2026 to Ed's reference image; no third-party assets)
     Art Hiraeth: "Elf Blacksmith" model and hammer
     (packages/models/npcs/elf_blacksmith and
     packages/models/npcs/attachments/hammer_01; Faelar the smith;
