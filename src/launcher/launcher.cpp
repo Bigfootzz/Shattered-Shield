@@ -327,6 +327,33 @@ static bool installLooksStale(const std::string &gameDir, std::string &why)
         why = "Riverbend terrain";
         return true;
     }
+    // Mining/blacksmith assets (Dec 30, Ed .228 screenshot): an install
+    // stamped current without the .227 patch contents had items.cfg
+    // referencing bar/pickaxe icons and the pickaxe vwep that never
+    // arrived. Any one missing means intermediate data was skipped.
+    if (!fileExists(gameDir + "\\packages\\ui\\rpg\\icons\\icon_copper_bar.png") ||
+        !fileExists(gameDir + "\\packages\\ui\\rpg\\icons\\icon_pickaxe.png") ||
+        !fileExists(gameDir + "\\packages\\models\\playermodels\\vwep\\pickaxe\\iqm.cfg") ||
+        !fileExists(gameDir + "\\packages\\models\\smithy\\hanging_sign\\iqm.cfg"))
+    {
+        why = "mining/blacksmith assets";
+        return true;
+    }
+    // Glass UI skin (Dec 30, Ed .228): the glass menus shipped in .227
+    // as replaced contents under the old window texture names, plus the
+    // new window_glass/slot_glass textures and Lua frames referencing
+    // slot_glass. A stamped-current install that skipped .227 kept the
+    // old steel textures (every window steel, Social included) while
+    // forced data/ brought the tightened glass layouts. The new-name
+    // textures and the Lua reference only exist post-.227, so any one
+    // absent means the glass tree never arrived.
+    if (!fileExists(gameDir + "\\packages\\ui\\rpg\\windows\\window_glass.png") ||
+        !fileExists(gameDir + "\\packages\\ui\\rpg\\slots\\slot_glass.png") ||
+        !fileContains(gameDir + "\\data\\lua\\ui\\inventory_frame.lua", "slot_glass"))
+    {
+        why = "glass UI skin";
+        return true;
+    }
     return false;
 }
 

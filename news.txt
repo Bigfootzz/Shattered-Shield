@@ -1,3 +1,7 @@
+Shattered Shield v0.1.229-test is out!
+Fix-all update: the launcher patch now heals installs that skipped an earlier update, so missing mining icons, the pickaxe in hand, and the glass menus all arrive together. Windmill sails turn on the Tomas tower, furniture no longer blocks your path, grass stays out of doorways and windows, character portraits and inventory coin text are fixed, and missing prop textures are restored.
+Download the big zip only. The small patch zip is for the launcher auto-update.
+
 Shattered Shield v0.1.228-test is out!
 Battleground HUD and minimap move to the glass look with brighter score and point-chip text, town buildings are furnished with tuned lights and flames, and the blacksmith gets a hanging anvil sign, a correctly sized forge, and Faelar's hammer grip fixed.
 Download the big zip only. The small patch zip is for the launcher auto-update.

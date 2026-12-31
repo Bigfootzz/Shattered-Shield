@@ -787,7 +787,7 @@ struct gui : g3d_gui
                     glEnable(GL_TEXTURE_2D);
                     defaultshader->set();
                 }
-                if(!overlaytex) overlaytex = textureload("data/guioverlay.png", 3);
+                if(!overlaytex) overlaytex = textureload("data/gui/guioverlay.png", 3);
                 glColor3fv(light.v);
                 glBindTexture(GL_TEXTURE_2D, overlaytex->id);
                 rect_(xi, yi, xs, ys, 0);
@@ -852,7 +852,7 @@ struct gui : g3d_gui
                     glEnable(GL_TEXTURE_2D);
                     defaultshader->set();
                 }
-                if(!overlaytex) overlaytex = textureload("data/guioverlay.png", 3);
+                if(!overlaytex) overlaytex = textureload("data/gui/guioverlay.png", 3);
                 glColor3fv(light.v);
                 glBindTexture(GL_TEXTURE_2D, overlaytex->id);
                 rect_(xi, yi, xs, ys, 0);

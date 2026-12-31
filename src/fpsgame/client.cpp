@@ -372,7 +372,7 @@ namespace game
                     yaw = atan2f(-dir.x, dir.y)*180/PI;
                     pitch = asinf(dir.z/dir.magnitude())*180/PI;
                 }
-                rendermodel(NULL, "playermodels/projectiles/arrow", ANIM_IDLE, fx.pos, yaw, pitch, 0, NULL, NULL, 0, 0, 1.0f);
+                rendermodel(NULL, "playermodels/projectiles", ANIM_IDLE, fx.pos, yaw, pitch, 0, NULL, NULL, 0, 0, 1.0f);
             }
             else
             {
@@ -1085,7 +1085,7 @@ namespace game
             // Straight down (pitch -90); yaw spins the fletching so the
             // arrows do not all face the same way.
             float yaw = float(h % 360);
-            rendermodel(NULL, "playermodels/projectiles/arrow", ANIM_IDLE, vec(x, y, z), yaw, -90.0f, 0, NULL, NULL, 0, 0, 1.0f);
+            rendermodel(NULL, "playermodels/projectiles", ANIM_IDLE, vec(x, y, z), yaw, -90.0f, 0, NULL, NULL, 0, 0, 1.0f);
         }
     }
 
@@ -1630,7 +1630,7 @@ namespace game
     ICOMMAND(rpgtestmove, "i", (int *v), { if(player1) player1->move = *v; });
     // TEST-ONLY (harness): place the player at an exact position (radar proofs).
     ICOMMAND(rpgtestteleport, "fff", (float *x, float *y, float *z), { if(player1) { player1->o = vec(*x, *y, *z); player1->resetinterp(); player1->vel = vec(0, 0, 0); } });
-    ICOMMAND(rpgtestlook, "ff", (float *yaw, float *pitch), { if(player1) { player1->yaw = *yaw; player1->pitch = *pitch; } });
+    ICOMMAND(rpgtestlook, "ff", (float *yaw, float *pitch), { if(player1) { player1->yaw = *yaw; player1->pitch = *pitch; } if(camera1) { camera1->yaw = *yaw; camera1->pitch = *pitch; } }); // Dec 30: camera yaw drives player yaw in RPG mode; setting player only snapped back to spawn yaw
     static void rpg_testnpcpos(int *i) { float x = 0, y = 0, z = 0, yaw = 0; bool moving = false; rpg::npcpos(*i, x, y, z, yaw, moving); const rpg::npcdef *nd = rpg::npcat(*i); conoutf("rpgtestnpcpos: %d %s %.1f %.1f %.1f yaw %.1f moving %d", *i, nd ? nd->id : "?", x, y, z, yaw, moving ? 1 : 0); }
     ICOMMAND(rpgtestnpcpos, "i", (int *i), rpg_testnpcpos(i));
     ICOMMAND(rpgtesttalk, "i", (int *i), addmsg(N_RPG_TALK, "ri", *i));
@@ -2136,7 +2136,7 @@ namespace game
     // never reach SDL relative mode under Xvfb (measured: cursor frozen).
     // Exercises the real allowmouselook() gate: no-op in RPG play mode, live
     // in edit mode (the Oct 20 edit-camera proof).
-    ICOMMAND(rpgtestlook, "ii", (int *dx, int *dy), mousemove(*dx, *dy));
+    ICOMMAND(rpgtestmousemove, "ii", (int *dx, int *dy), mousemove(*dx, *dy)); // renamed Dec 30: duplicate rpgtestlook registration shadowed the absolute yaw/pitch harness command in shipped .228 (yaw stuck)
     ICOMMAND(rpgcursorpos, "", (),
     {
         float cx = 0; float cy = 0; rpg::cursorget(cx, cy);
@@ -3104,9 +3104,16 @@ namespace game
             formatstring(p)("packages/ui/rpg/icons/cell_%s.png", it.id);
             if(!findfile(p, "e") && !fileexists(p, "r"))
             {
+                // Strip _enh[_tN]/_tN tier suffixes: variant cell art is
+                // the base art (items.cfg), and cell_sel_* variants exist.
+                string stem; copystring(stem, it.id);
+                char *e = strstr(stem, "_enh"); if(e) *e = 0;
+                else { char *u = strrchr(stem, '_'); if(u && u[1]=='t' && u[2]>='1' && u[2]<='4' && !u[3]) *u = 0; }
+                formatstring(p)("packages/ui/rpg/icons/cell_%s.png", stem);
                 const char *base = strrchr(it.id, '_');
-                if(base) formatstring(p)("packages/ui/rpg/icons/cell_%s.png", base + 1);
-                if(!base || (!findfile(p, "e") && !fileexists(p, "r")))
+                if(findfile(p, "e") || fileexists(p, "r")) base = NULL;
+                else if(base) formatstring(p)("packages/ui/rpg/icons/cell_%s.png", base + 1);
+                if((!base && !findfile(p, "e") && !fileexists(p, "r")) || (base && !findfile(p, "e") && !fileexists(p, "r")))
                 {
                     // icon_empty.png is a solid-grey placeholder (shields
                     // have no cell art yet): returning it drew a white
@@ -3319,9 +3326,16 @@ namespace game
             formatstring(p)("packages/ui/rpg/icons/cell_%s.png", it.id);
             if(!findfile(p, "e") && !fileexists(p, "r"))
             {
+                // Strip _enh[_tN]/_tN tier suffixes: variant cell art is
+                // the base art (items.cfg), and cell_sel_* variants exist.
+                string stem; copystring(stem, it.id);
+                char *e = strstr(stem, "_enh"); if(e) *e = 0;
+                else { char *u = strrchr(stem, '_'); if(u && u[1]=='t' && u[2]>='1' && u[2]<='4' && !u[3]) *u = 0; }
+                formatstring(p)("packages/ui/rpg/icons/cell_%s.png", stem);
                 const char *base = strrchr(it.id, '_');
-                if(base) formatstring(p)("packages/ui/rpg/icons/cell_%s.png", base + 1);
-                if(!base || (!findfile(p, "e") && !fileexists(p, "r")))
+                if(findfile(p, "e") || fileexists(p, "r")) base = NULL;
+                else if(base) formatstring(p)("packages/ui/rpg/icons/cell_%s.png", base + 1);
+                if((!base && !findfile(p, "e") && !fileexists(p, "r")) || (base && !findfile(p, "e") && !fileexists(p, "r")))
                 {
                     // icon_empty.png is a solid-grey placeholder (shields
                     // have no cell art yet): returning it drew a white

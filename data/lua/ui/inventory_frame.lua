@@ -147,7 +147,7 @@ local function build()
     local divider = CreateFrame("Rect", "LuaInventoryDivider", panel)
     divider:SetSize(COL_W, 0.08)
     divider:SetFillColor(0x3A3A4A)
-    place(divider, panel, MARGIN, 3.15) -- below money line rect (2.35+0.7)
+    place(divider, panel, MARGIN, 3.22) -- below money line rect (2.15+1.0); was 3.15 striking through coin glyphs (Dec 30)
 
     W.cells = {}
     for i = 0, COLS * ROWS - 1 do
@@ -279,7 +279,7 @@ function refresh_inventory()
         .. " Embers: " .. C_Inventory.GetEmbers()
     W.money:SetText(money)
     UIContainer.centerText(panel, W.money, money, 0.7,
-        { y = 2.35, width = PANEL_W })
+        { y = 2.15, width = PANEL_W }) -- 2.35 put divider (3.15) through the coin glyphs; title bottom ~1.85
 
     local dragState = C_Inventory.GetDragState()
     local dragFrom = parse_action(C_Inventory.GetDragPress())

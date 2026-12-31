@@ -7,6 +7,14 @@ VARP(grassdist, 0, 256, 10000);
 FVARP(grasstaper, 0, 0.2, 1);
 FVARP(grassstep, 0.5, 2, 8);
 VARP(grassheight, 1, 4, 64);
+// Grass exclusion boxes (Dec 30, Ed: grass in windows/doorways).
+// Map cfg declares building footprints; grass tris centred inside
+// a box are skipped. grassexcludeclear first, then grassexclude
+// x1 y1 x2 y2 per building. No boxes = stock behaviour.
+static vector<vec4> grassexcludeboxes;
+ICOMMAND(grassexcludeclear, "", (), grassexcludeboxes.setsize(0));
+ICOMMAND(grassexclude, "ffff", (float *x1, float *y1, float *x2, float *y2), grassexcludeboxes.add(vec4(min(*x1,*x2), min(*y1,*y2), max(*x1,*x2), max(*y1,*y2))));
+static bool grassExcluded(const grasstri &g) { loopv(grassexcludeboxes) { const vec4 &b = grassexcludeboxes[i]; if(g.center.x>=b.x && g.center.y>=b.y && g.center.x<=b.z && g.center.y<=b.w) return true; } return false; }
 
 #define NUMGRASSWEDGES 8
 
@@ -254,6 +262,7 @@ static void gengrassquads(vtxarray *va)
     loopv(va->grasstris)
     {
         grasstri &g = va->grasstris[i];
+        if(grassExcluded(g)) continue;
             
         Slot &s = *lookupvslot(g.texture, false).slot;
         if(!s.grasstex) 
@@ -314,6 +323,7 @@ void generategrass()
         {
             const grasstri &g = tris[i];
             if(g.maxz < waterlevel) continue;
+            if(grassExcluded(g)) continue;
             gengrassquads(g, gtex);
         }
     }

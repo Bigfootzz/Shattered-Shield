@@ -318,8 +318,9 @@ function refresh_character()
     W.levelLine:SetText(levelLine)
     center(W.levelLine, levelLine, 0.85, 2.15)
 
-    W.portrait:SetTexture("packages/ui/rpg/portraits/portrait_"
-        .. (C_Character.GetModelDir() or "") .. ".png")
+    local stems = {ranger_male="human_ranger_male",ranger_female="human_ranger_female",ranger_male_elf="forest-elf_ranger_male",ranger_female_elf="forest-elf_ranger_female",ranger_male_dwarf="mountain-dwarf_ranger_male",ranger_female_dwarf="mountain-dwarf_ranger_female",warrior_male_dwarf="mountain-dwarf_warrior_male",warrior_female_dwarf="mountain-dwarf_warrior_female",warrior_male_elf="forest-elf_warrior_male",warrior_female_elf="forest-elf_warrior_female",warrior_male_human="human_warrior_male",warrior_female_human="human_warrior_female",wizard_male="forest-elf_magi_male",sorceress_female="forest-elf_magi_female",magi_male_dwarf="mountain-dwarf_magi_male",magi_female_dwarf="mountain-dwarf_magi_female",magi_male_human="human_magi_male",magi_female_human="human_magi_female"}
+    local dir = C_Character.GetModelDir() or ""
+    W.portrait:SetTexture("packages/ui/rpg/portraits/portrait_" .. (stems[dir] or dir) .. ".png")
 
     for slot, c in pairs(W.slots) do
         if (C_Character.GetEqName(slot) or "(empty)") ~= "(empty)" then

@@ -66,6 +66,27 @@ import zipfile
 # behind a current version stamp. Same file list the in-game BG map
 # auto-sync pushes (src/fpsgame/bgmapsync.h). A stage missing one of
 # these fails the patch build loudly (missing_forced check below).
+# Trees force-included in EVERY patch (Dec 30, Ed .228 screenshot): data/
+# is force-included, so a patch can ship items.cfg referencing icons/vweps
+# added in an earlier release; if that earlier patch was skipped, the
+# references arrive without the assets (copper/iron/silver bar + pickaxe
+# icons, pickaxe vwep). Force-including every tree that forced data can
+# reference makes each patch self-healing for skipped intermediates.
+DEFAULT_INCLUDE_PREFIXES = [
+    "data",
+    # Whole UI tree: icons, slots, tutorial, HUD/menu/cursors, portraits,
+    # and windows/ -- the glass skin shipped as REPLACED CONTENTS under
+    # the old names (window_steel.png 288206 -> 5047 bytes, window_dark_
+    # noframe.png 229395 -> 4966, plus new window_glass.png/slot_glass.png
+    # in .227), so a skipped .227 left every window old-steel on Ed's
+    # stamped-current .228 (Dec 30) even though the filenames existed.
+    "packages/ui",
+    "packages/models/playermodels/vwep",
+    "packages/models/npcs",
+    "packages/models/mining",
+    "packages/models/smithy",
+]
+
 DEFAULT_INCLUDE_FILES = [
     "packages/base/ctf_twinkeeps_b1.ogz",
     "packages/base/ctf_twinkeeps_b1.nav",
@@ -164,6 +185,9 @@ def main(argv):
     for f in DEFAULT_INCLUDE_FILES:
         if f not in include_files:
             include_files.append(f)
+    for p in DEFAULT_INCLUDE_PREFIXES:
+        if p not in include_prefixes:
+            include_prefixes.append(p)
 
     prev_stage, new_stage, new_version, out_zip = positional
 

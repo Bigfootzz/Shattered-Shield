@@ -901,7 +901,7 @@ static partrenderer *parts[] =
     new quadrenderer("<grey>data/particles/explosion/flame.png", PT_PART|PT_RND4|PT_GLARE|PT_EXPAND_FAST), // explosion flame
     new quadrenderer("<grey>data/particles/explosion/flame.png", PT_PART|PT_RND4|PT_EXPAND|PT_LERP), // explosion flame
     new quadrenderer("<grey>data/particles/explosion/flash.png", PT_PART|PT_RND4|PT_GLARE|PT_PULSE), // explosion flash
-    new quadrenderer("<grey>data/particles/explosion/sparks.png", PT_PART|PT_RND4|PT_GLARE|PT_EXPAND_FAST), // explosion sparks
+    new quadrenderer("<grey>data/particles/explosion/rsparks.png", PT_PART|PT_RND4|PT_GLARE|PT_EXPAND_FAST), // explosion sparks
     new taperenderer("<grey>data/particles/explosion/flare.png", PT_TAPE|PT_GLARE|PT_EXPAND), // explosion flare
     new quadrenderer("<grey>data/particles/explosion/rsparks.png", PT_PART|PT_RND4|PT_GLARE|PT_EXPAND_FAST), // explosion rsparks
     &shockwave, // explosion shockwave

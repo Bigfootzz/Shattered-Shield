@@ -54,6 +54,8 @@ Models:
     Quaternius: Bestiary - Dungeon Monsters Kit (Imp; QAL v1.0)
     Kenney: Castle Kit v2.0 (Twin Keeps fortress walls and gate
     towers; CC0)
+    Kenney: Fantasy Town Kit 2.0 (windmill sails on the Tomas
+    tower, rpg_01; CC0)
     CGTrader Medieval House #6737900 and Medieval House and Wood
     Cabin Pack #6434365 (Twin Keeps village houses; Royalty Free,
     No-AI)
