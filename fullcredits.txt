@@ -56,6 +56,12 @@ Models:
     towers; CC0)
     Kenney: Fantasy Town Kit 2.0 (windmill sails on the Tomas
     tower, rpg_01; CC0)
+    yd: kneeling knight statues (packages/models/church/knight;
+    CC0, via OpenGameArt, approved by Ed Dec 31 2026)
+    Sunken Choir chapel props (packages/models/dungeon pew, candle,
+    cross, table, rope; from the Sunken Choir dungeon set) and
+    in-house stained glass panel (packages/models/church/stained,
+    from the dungeon crypt_stained texture)
     CGTrader Medieval House #6737900 and Medieval House and Wood
     Cabin Pack #6434365 (Twin Keeps village houses; Royalty Free,
     No-AI)

@@ -1399,6 +1399,32 @@ void updatefpshistory(int millis)
     if(fpspos>=MAXFPSHISTORY) fpspos = 0;
 }
 
+// Perf log (Dec 31, Ed first-30s FPS): fpslog 1 prints one line per
+// wall second - frames, mean/max frame ms, hitch counts, deferred
+// preload queue left - so load-streaming cost is measured, not
+// guessed. Default off; printf+fflush once a second only.
+VAR(fpslog, 0, 0, 1);
+int loadwarmupframes = 0; // set by load_world, consumed below
+static void fpslogframe(int elapsed)
+{
+    static int windowstart = 0, frames = 0, total = 0, worst = 0, over33 = 0, over50 = 0, over100 = 0;
+    int now = SDL_GetTicks();
+    if(!windowstart) windowstart = now;
+    frames++; total += elapsed;
+    if(elapsed > worst) worst = elapsed;
+    if(elapsed > 33) over33++;
+    if(elapsed > 50) over50++;
+    if(elapsed > 100) over100++;
+    if(now - windowstart >= 1000)
+    {
+        printf("fpslog: t=%d frames=%d avg=%.1fms max=%dms >33=%d >50=%d >100=%d deferredleft=%d\n",
+               now, frames, frames ? total/(float)frames : 0.0f, worst, over33, over50, over100,
+               deferredpreloadleft());
+        fflush(stdout);
+        windowstart = now; frames = total = worst = over33 = over50 = over100 = 0;
+    }
+}
+
 void getfps(int &fps, int &bestdiff, int &worstdiff)
 {
     int total = fpshistory[MAXFPSHISTORY-1], best = total, worst = total;
@@ -1787,18 +1813,21 @@ int main(int argc, char **argv)
         menuprocess();
         tryedit();
 
+        int fpslog_t0 = fpslog ? SDL_GetTicks() : 0;
         uv_run(loop, UV_RUN_NOWAIT);
         if(lastmillis) game::updateworld();
+        int fpslog_t1 = fpslog ? SDL_GetTicks() : 0;
         // Deferred model preloads (Dec 27 load fix): warm other
         // classes'/sexes' armor+weapons in 4ms slices after spawn
         // instead of blocking the loading screen on them.
         pumpdeferredpreloads(4);
+        int fpslog_t2 = fpslog ? SDL_GetTicks() : 0;
 
         checksleep(lastmillis);
 
         serverslice(false, 0);
 
-        if(frames) updatefpshistory(elapsedtime);
+        if(frames) { updatefpshistory(elapsedtime); if(fpslog) fpslogframe(elapsedtime); }
         frames++;
 
         // miscellaneous general game effects
@@ -1809,9 +1838,28 @@ int main(int argc, char **argv)
         if(minimized) continue;
 
         inbetweenframes = false;
+        int fpslog_t3 = fpslog ? SDL_GetTicks() : 0;
+        // Warm-up draws (Dec 31 first-30s FPS): absorb first-use
+        // shader/FBO/texture costs behind the loading screen; the
+        // frame that swaps is the first smooth one. Game frames
+        // only - a menu frame would not warm the world path.
+        while(loadwarmupframes > 0 && !mainmenu)
+        {
+            gl_drawframe(scr_w, scr_h);
+            loadwarmupframes--;
+        }
         if(mainmenu) gl_drawmainmenu(scr_w, scr_h);
         else gl_drawframe(scr_w, scr_h);
+        int fpslog_t4 = fpslog ? SDL_GetTicks() : 0;
         swapbuffers();
+        if(fpslog && SDL_GetTicks() - fpslog_t0 > 100)
+        {
+            printf("fpslog: slowframe t=%d update=%dms pump=%dms misc=%dms draw=%dms swap=%dms deferredleft=%d\n",
+                   fpslog_t0, fpslog_t1 - fpslog_t0, fpslog_t2 - fpslog_t1,
+                   fpslog_t3 - fpslog_t2, fpslog_t4 - fpslog_t3,
+                   SDL_GetTicks() - fpslog_t4, deferredpreloadleft());
+            fflush(stdout);
+        }
         renderedframe = inbetweenframes = true;
     }
 

@@ -1447,6 +1447,27 @@ namespace ui_frame
             size_t j = i;
             while(j < kids.size() && fabsf(kids[j]->rectY() - rowY) <= rowTol)
             {
+                // A child stacked under an earlier row member (top
+                // edge offset, X ranges overlapping) is the NEXT
+                // row, not a row neighbour: the tolerance above
+                // exists for side-by-side frames with slightly
+                // different tops (title/close X), whose X ranges
+                // are disjoint. Merging a stacked child emitted it
+                // after the full width of the frame above it —
+                // the inventory divider (y 3.22, full column width)
+                // merged with grid row 1 (y 3.35, 0.13 FONTH
+                // below, inside rowTol) and shoved the whole row
+                // right of the panel (Ed, Dec 31). Same-top
+                // overlaps keep the old clamped behaviour.
+                if(fabsf(kids[j]->rectY() - rowY) > 0.5f)
+                {
+                    bool xoverlap = false;
+                    for(size_t k = i; k < j; k++)
+                        if(kids[j]->rectX() < kids[k]->rectX() + kids[k]->rectW() &&
+                           kids[k]->rectX() < kids[j]->rectX() + kids[j]->rectW())
+                        { xoverlap = true; break; }
+                    if(xoverlap) break;
+                }
                 rowH = std::max(rowH, kids[j]->rectH());
                 j++;
             }

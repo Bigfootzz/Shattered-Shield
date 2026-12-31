@@ -1289,6 +1289,9 @@ bool load_world(const char *mname, const char *cname)        // still supports a
     RPGPROF("game preload (queue)");
     loadprogressstage(0.35f, 0.53f);   // player/NPC/monster/armor models
     flushpreloadedmodels();
+    // Bodies + monsters flush here too (Dec 31 first-30s FPS):
+    // their deferred slices were the worst post-spawn freezes.
+    flushdeferredpreloads(2);
     RPGPROF("model decode + GPU upload");
 
     loadprogressstage(0.88f, 0.03f);   // map sounds
@@ -1310,6 +1313,13 @@ bool load_world(const char *mname, const char *cname)        // still supports a
     startmap(cname ? cname : mname);
     RPGPROF("startmap (incl drawminimap)");
     loadprogressdone();
+    // Warm-up draws owed (Dec 31 first-30s FPS): the first two
+    // presented frames after spawn measured 1.3s + 1.6s on the game
+    // PC - first-use shader compiles, postfx FBOs, HUD textures,
+    // world-geometry shader variants. The main loop draws these
+    // frames without swapping, so the cost lands behind the
+    // loading screen instead of in the player's first seconds.
+    loadwarmupframes = 2;
 
 #undef RPGPROF
     return true;

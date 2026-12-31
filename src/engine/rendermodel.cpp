@@ -528,6 +528,10 @@ namespace
 
     int deferredworker(void *data)
     {
+        // Dec 31 (Ed first-30s FPS): decode/BC is background warming,
+        // never worth stealing a core from the frame. Below-normal
+        // priority lets main/render preempt workers on small CPUs.
+        SDL_SetThreadPriority(SDL_THREAD_PRIORITY_LOW);
         int slot = (int)(intptr_t)data;
         for(;;)
         {
@@ -688,11 +692,36 @@ void stopdeferredpreloads(const char *reason)
     fflush(stdout);
 }
 
+int deferredpreloadleft() { return deferredpreloadmodels.length(); }
+
+// Pump cost accounting (Dec 31, Ed first-30s FPS): every work-slice
+// phase is timed; the drain line reports phase count, summed and
+// worst main-thread ms, and hitch counts, so streaming cost after
+// spawn is a number instead of an impression.
+static int deferredpumpstart = 0, deferredphases = 0, deferredphasems = 0,
+           deferredphasemax = 0, deferredphase16 = 0, deferredphase50 = 0;
+static void deferredrecordphase(int took)
+{
+    deferredphases++; deferredphasems += took;
+    if(took > deferredphasemax) deferredphasemax = took;
+    if(took >= 16) deferredphase16++;
+    if(took >= 50) deferredphase50++;
+}
+static void deferredreportdrained()
+{
+    printf("Init: [load] deferred preloads drained: %d phases, %dms main-thread total, max phase %dms, >=16ms %d, >=50ms %d, drain wall %dms\n",
+           deferredphases, deferredphasems, deferredphasemax, deferredphase16, deferredphase50,
+           deferredpumpstart ? SDL_GetTicks() - deferredpumpstart : 0);
+    fflush(stdout);
+    deferredpumpstart = deferredphases = deferredphasems = deferredphasemax = deferredphase16 = deferredphase50 = 0;
+}
+
 void pumpdeferredpreloads(int budgetms)
 {
     if(deferredpreloadmodels.empty()) return;
     startdeferredworker();
     int t0 = SDL_GetTicks();
+    if(!deferredpumpstart) deferredpumpstart = t0;
     setcrumb(deferredcrumb, "deferred: pump, %d models queued", deferredpreloadmodels.length());
 
     // Merge worker results on the main thread (staged map is
@@ -733,8 +762,7 @@ void pumpdeferredpreloads(int budgetms)
     {
         enddeferredstagedtextures();
         deferredstagedkeys.clear();
-        printf("Init: [load] deferred preloads drained\n");
-        fflush(stdout);
+        deferredreportdrained();
         return;
     }
 
@@ -790,6 +818,18 @@ void pumpdeferredpreloads(int budgetms)
     // hitch; first-sight rendering remains the correctness path.
     // Only a dead worker pool falls back to synchronous loading.
     bool didwork = false;
+    // Pacing (Dec 31, Ed first-30s FPS): low-priority insurance
+    // models (prio <= 1, other class/sex armor + weapons) are
+    // indivisible 5-220ms main-thread slices; running one every
+    // frame the decode gate opens halved FPS for the whole drain
+    // (measured: 438 phases, 3.2-4.3s main-thread, drain wall
+    // ~11-13s, seconds at 11-28 frames). Space low-priority phases
+    // at least 120ms apart so spikes are isolated frames, not a
+    // sustained rate cut. High priority (>= 2) is never paced here;
+    // it flushes on the loading screen (flushdeferredpreloads) and
+    // any remainder loads promptly. Raw prio classifies pacing so
+    // aging cannot promote insurance work past the pacer.
+    static int lastlowphase = 0;
     while(!deferredpreloadmodels.empty())
     {
         if(didwork && SDL_GetTicks() - t0 >= budgetms) break;
@@ -805,6 +845,8 @@ void pumpdeferredpreloads(int budgetms)
         }
         if(best < 0) break;
         deferreditem &it = deferredpreloadmodels[best];
+        if(it.prio <= 1 && lastlowphase && t0 - lastlowphase < 120) break;
+        if(it.prio <= 1) lastlowphase = t0;
         int pt0 = SDL_GetTicks();
         if(!it.loaded)
         {
@@ -820,6 +862,7 @@ void pumpdeferredpreloads(int budgetms)
             it2.m = m;
             it2.loaded = true;
             int took = SDL_GetTicks() - pt0;
+            deferredrecordphase(took);
             if(took >= 50)
             {
                 printf("Init: [load] deferred model '%s' load took %dms (%d left)\n",
@@ -838,6 +881,7 @@ void pumpdeferredpreloads(int budgetms)
             setcrumb(deferredcrumb, "deferred: preloadmeshes %s (%d queued)", it.name, deferredpreloadmodels.length());
             if(it.m) it.m->preloadmeshes();
             int took = SDL_GetTicks() - pt0;
+            deferredrecordphase(took);
             if(took >= 50)
             {
                 printf("Init: [load] deferred model '%s' meshes took %dms (%d left)\n",
@@ -854,8 +898,7 @@ void pumpdeferredpreloads(int budgetms)
         enddeferredstagedtextures();
         deferredstagedkeys.clear();
         setcrumb(deferredcrumb, "deferred: drained");
-        printf("Init: [load] deferred preloads drained\n");
-        fflush(stdout);
+        deferredreportdrained();
     }
 }
 
@@ -922,18 +965,31 @@ namespace
         keys.push_back(std::string(prefix ? prefix : "") + path(buf));
     }
 
-    // Plain-text scan of one model's iqm.cfg for skin/bumpmap textures.
+    // Plain-text scan of one model's cfg files for skin/bumpmap textures.
     // Deliberately NOT cfg execution: no command interpreter, no globals,
     // no GL. Masks are skipped on purpose: setskin always passes
     // "<stub>", which texturedata answers without decoding, so there is
     // nothing to pre-decode for them.
     void scancfgtextures(const char *modelname, std::vector<std::string> &keys)
     {
-        string cfgpath;
-        formatstring(cfgpath)("packages/models/%s/iqm.cfg", modelname);
+        // Dec 31 (Ed first-30s FPS): scan EVERY model cfg type, not
+        // just iqm.cfg. All animmodel types register the same
+        // setskin/setbumpmap/setdir commands under their type prefix
+        // (iqmskin, smdskin, md3skin, ...), so the token rules below
+        // are identical. The iqm-only scan was blind to SMD/MD3
+        // monsters: zombie1/zombie2 (smd.cfg, two 1024 TGA skins)
+        // decoded + BC-compressed on the main thread in their pump
+        // slice - the worst deferred spikes in Dec 29 PC logs
+        // (595-911ms single frames). Scanning a cfg the loader does
+        // not use only over-stages textures, freed unused at drain.
+        static const char *cfgtypes[] = { "iqm", "smd", "md3", "md5", "obj", "gltf" };
         string dir0; formatstring(dir0)("packages/models/%s", modelname);
+        loopi(sizeof(cfgtypes)/sizeof(cfgtypes[0]))
+        {
+        string cfgpath;
+        formatstring(cfgpath)("packages/models/%s/%s.cfg", modelname, cfgtypes[i]);
         std::ifstream f(cfgpath);
-        if(!f) return; // no cfg (non-IQM, default parts): main thread loads as today
+        if(!f) continue; // no cfg of this type (default parts): main thread loads as today
         std::string line; std::string dir = dir0;
         while(std::getline(f, line))
         {
@@ -941,7 +997,15 @@ namespace
             if(p == std::string::npos) continue;
             size_t e = line.find_first_of(" \t\r", p);
             std::string cmd = line.substr(p, e == std::string::npos ? std::string::npos : e - p);
-            if(cmd != "iqmskin" && cmd != "iqmbumpmap" && cmd != "iqmdir") continue;
+            // <type>skin / <type>bumpmap / <type>dir for any type.
+            std::string suffix;
+            loopj(sizeof(cfgtypes)/sizeof(cfgtypes[0]))
+            {
+                size_t plen = strlen(cfgtypes[j]);
+                if(cmd.size() > plen && !cmd.compare(0, plen, cfgtypes[j]))
+                { suffix = cmd.substr(plen); break; }
+            }
+            if(suffix != "skin" && suffix != "bumpmap" && suffix != "dir") continue;
             std::vector<std::string> tok;
             size_t i = e;
             while(i != std::string::npos)
@@ -952,7 +1016,7 @@ namespace
                 tok.push_back(line.substr(i, j == std::string::npos ? std::string::npos : j - i));
                 i = j;
             }
-            if(cmd == "iqmdir")
+            if(suffix == "dir")
             {
                 // Combo models point iqmdir at the race dir; their skins
                 // resolve there, not in the combo dir (Dec 19 load fix:
@@ -965,15 +1029,16 @@ namespace
                     dir = std::string("packages/models/") + d;
                 }
             }
-            else if(cmd == "iqmskin")
+            else if(suffix == "skin")
             {
                 if(tok.size() >= 2) addcfgkey(keys, dir.c_str(), tok[1].c_str());
             }
-            else // iqmbumpmap: <mesh> <normal> <skin>
+            else // <type>bumpmap: <mesh> <normal> <skin>
             {
                 if(tok.size() >= 2) addcfgkey(keys, dir.c_str(), tok[1].c_str(), "<noff>");
                 if(tok.size() >= 3) addcfgkey(keys, dir.c_str(), tok[2].c_str(), "<noff>");
             }
+        }
         }
     }
 
@@ -1091,6 +1156,56 @@ void flushpreloadedmodels(bool msg)
     preloadmodels.deletearrays();
     loadprogress = 0;
     printf("Init: [load] flushpreloadedmodels %d models %dms\n", flush_n, SDL_GetTicks() - flush_t0); fflush(stdout);
+}
+
+// Flush the high-priority deferred queue during the loading screen
+// (Dec 31, Ed first-30s FPS): bodies + monsters (prio >= 2) are the
+// models first sight actually needs, and their indivisible
+// loadmodel slices were the worst post-spawn spikes measured on the
+// game PC (ranger_male_elf 388-404ms, zombie1 486-773ms, other
+// bodies 70-110ms, all inside single frames). Loading them here
+// costs ~1-2s of loading screen with parallel texture pre-decode,
+// instead of guaranteed freezes in the first seconds of play.
+// Low-priority insurance (other class/sex armor + weapons) stays
+// deferred and paced in pumpdeferredpreloads. Safe while workers
+// run (map reload): workers only decode files; a flushed model's
+// staged pixels are freed unused at drain.
+void flushdeferredpreloads(int minprio)
+{
+    vector<uint> seqs;
+    vector<const char *> names;
+    loopv(deferredpreloadmodels)
+    {
+        deferreditem &it = deferredpreloadmodels[i];
+        if(it.prio >= minprio && !it.loaded && !mdllookup.access(it.name))
+        { seqs.add(it.seq); names.add(it.name); }
+    }
+    if(names.empty()) return;
+    int t0 = SDL_GetTicks();
+    if(preloadthreads != 1)
+    {
+        std::vector<std::string> keys;
+        loopv(names) scancfgtextures(names[i], keys);
+        predecodetextures(keys);
+    }
+    loopv(names)
+    {
+        setcrumb(deferredcrumb, "flushdeferred: loadmodel %s (%d/%d)", names[i], i + 1, names.length());
+        model *m = loadmodel(names[i], -1, false);
+        if(m) m->preloadmeshes();
+    }
+    endstagedtextures();
+    for(int i = deferredpreloadmodels.length() - 1; i >= 0; i--)
+    {
+        if(seqs.find(deferredpreloadmodels[i].seq) >= 0)
+        {
+            delete[] deferredpreloadmodels[i].name;
+            deferredpreloadmodels.remove(i);
+        }
+    }
+    printf("Init: [load] flushdeferredpreloads prio>=%d: %d models %dms (%d left deferred)\n",
+           minprio, names.length(), SDL_GetTicks() - t0, deferredpreloadmodels.length());
+    fflush(stdout);
 }
 
 void preloadusedmapmodels(bool msg, bool bih)

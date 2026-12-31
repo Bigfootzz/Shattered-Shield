@@ -2189,8 +2189,10 @@ void gl_drawzombieframe(float &a, float &b)
     a += (0.5f+zombiescale*0.5f)*sinf(lastmillis/2000.0);
     b += (0.5f+zombiescale*0.5f)*sinf(lastmillis/2000.0+PI)*0.05f;
 }
+extern int fpslog; // main.cpp perf log (Dec 31 first-30s FPS)
 static void gl_drawframe_real(int w, int h)
 {
+    int fpslog_d0 = fpslog ? SDL_GetTicks() : 0;
     defaultshader->set();
 
     updatedynlights();
@@ -2247,6 +2249,7 @@ static void gl_drawframe_real(int w, int h)
     }
 
     visiblecubes();
+    int fpslog_d1 = fpslog ? SDL_GetTicks() : 0;
 
     if(shadowmap && !hasFBO) rendershadowmap();
 
@@ -2259,6 +2262,7 @@ static void gl_drawframe_real(int w, int h)
     // MMO editor layer: hide world geometry in edit mode
     if(!editmode || layergeometry) rendergeom(causticspass);
     renderterrainheightfield(); // heightfield terrain layer (terrain.h)
+    int fpslog_d2 = fpslog ? SDL_GetTicks() : 0;
 
     extern int outline;
     if(!wireframe && editmode && outline) renderoutline();
@@ -2266,6 +2270,7 @@ static void gl_drawframe_real(int w, int h)
     queryreflections();
 
     generategrass();
+    int fpslog_d3 = fpslog ? SDL_GetTicks() : 0;
 
     if(!limitsky()) drawskybox(farplane, false);
 
@@ -2276,6 +2281,7 @@ static void gl_drawframe_real(int w, int h)
 
     rendermapmodels();
     rendergame(true);
+    int fpslog_d4 = fpslog ? SDL_GetTicks() : 0;
     if(!isthirdperson())
     {
         project(curavatarfov, aspect, farplane, false, false, false, avatardepth);
@@ -2299,6 +2305,7 @@ static void gl_drawframe_real(int w, int h)
 
     rendermaterials();
     renderalphageom();
+    int fpslog_d5 = fpslog ? SDL_GetTicks() : 0;
 
     if(wireframe && editmode) glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
 
@@ -2325,7 +2332,16 @@ static void gl_drawframe_real(int w, int h)
     glDisable(GL_TEXTURE_2D);
     notextureshader->set();
 
+    int fpslog_d6 = fpslog ? SDL_GetTicks() : 0;
     gl_drawhud(w, h);
+    if(fpslog && SDL_GetTicks() - fpslog_d0 > 100)
+    {
+        printf("fpslog: slowdraw t=%d setup+visible=%dms geom+terrain=%dms grassgen=%dms models+game=%dms water+grass+alpha=%dms particles+postfx=%dms hud=%dms\n",
+               fpslog_d0, fpslog_d1 - fpslog_d0, fpslog_d2 - fpslog_d1, fpslog_d3 - fpslog_d2,
+               fpslog_d4 - fpslog_d3, fpslog_d5 - fpslog_d4, fpslog_d6 - fpslog_d5,
+               SDL_GetTicks() - fpslog_d6);
+        fflush(stdout);
+    }
 
     renderedgame = false;
 }
