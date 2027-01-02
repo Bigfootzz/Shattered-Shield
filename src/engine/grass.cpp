@@ -213,9 +213,14 @@ static void gengrassquads(grassgroup *&group, const grasswedge &w, const grasstr
               // .232 deterministic per-quad jitter (cell centre + step):
               // breaks the 8u rectangle read at splat/exclude boundaries.
               jitter = fract(sinf(g.center.x*12.9898f + g.center.y*78.233f + dist*0.913f)*43758.5453f),
-              height = grassheight * heightscale * fade * (0.35f+0.65f*density) * (0.75f+0.5f*jitter);
+              height = grassheight * heightscale * fade * (0.6f+0.4f*density) * (0.75f+0.5f*jitter); // run45: gentler density-height coupling
         if(density < 1.0f && fract(jitter*7.31f) > density) { group->numquads--; continue; } // thin, don't just shrink
-        bvec4 color(grasscolor, uchar(fade*grassalpha*density*255));
+        // run45: alpha must NOT scale with density. The autograss
+        // gradient alpha maxes ~0.2 and grasstest is 0.08, so density
+        // in alpha discarded every blade below density ~0.4 -- the
+        // hard dark-triangle boundary on hillsides. Thinning above
+        // already controls density; alpha is fade only.
+        bvec4 color(grasscolor, uchar(fade*grassalpha*255));
 
         #define GRASSVERT(n, tcv, modify) { \
             grassvert &gv = grassverts.add(); \
@@ -547,24 +552,6 @@ void rendergrass()
         glDrawArrays(GL_QUADS, g.offset, 4*g.numquads);
 #endif
         xtravertsva += 4*g.numquads;
-#ifdef SS_DEFERRED_RENDERER
-        static int grasslog = 0;
-        if(grasslog < 6)
-        {
-            grasslog++;
-            GLint fbo = -1, vp[4] = {0,0,0,0}, df = 0;
-            glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fbo);
-            glGetIntegerv(GL_VIEWPORT, vp);
-            glGetIntegerv(GL_DEPTH_FUNC, &df);
-            GLint db[4] = {0,0,0,0}, prog = 0, cmask[4] = {0,0,0,0};
-            loopi(4) glGetIntegerv(GL_DRAW_BUFFER0+i, &db[i]);
-            glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
-            glGetIntegerv(GL_COLOR_WRITEMASK, cmask);
-            conoutf("grassdraw: fbo %d vp %d %d %d %d depthfunc 0x%x glerror 0x%x offset %d quads %d tex %d stencil %d scissor %d drawbufs 0x%x 0x%x 0x%x 0x%x prog %d cmask %d%d%d%d depthmask %d blend %d",
-                fbo, vp[0], vp[1], vp[2], vp[3], df, glGetError(), g.offset, g.numquads, g.tex, glIsEnabled(GL_STENCIL_TEST), glIsEnabled(GL_SCISSOR_TEST),
-                db[0], db[1], db[2], db[3], prog, cmask[0], cmask[1], cmask[2], cmask[3], glIsEnabled(GL_DEPTH_WRITEMASK), glIsEnabled(GL_BLEND));
-        }
-#endif
     }
 
 #ifdef SS_DEFERRED_RENDERER

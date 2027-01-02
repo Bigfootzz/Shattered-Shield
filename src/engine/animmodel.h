@@ -342,6 +342,16 @@ struct animmodel : model
             if(renderpath==R_FIXEDFUNCTION) setuptmus(as, m!=notexture);
             else
             {
+#ifdef SS_DEFERRED_RENDERER
+                // .232 fix (run44 head-only NPCs): model shader writes
+                // G-buffer where gcolor.a is spec scale, not diffuse
+                // alpha. Legacy GL_ALPHA_TEST tested spec (0 with
+                // mdlspec -1) and discarded alpha-skin fragments
+                // (bartender/monk body+hair); GL_BLEND blended by
+                // that spec alpha. Cutout now discards in shader on
+                // diffuse.a via this uniform; legacy state off below.
+                GLOBALPARAMF(alphatest, ((s->type&Texture::ALPHA) ? alphatest : 0.0f));
+#endif
                 setshaderparams(b, as, m!=notexture);
                 setshader(b, as, m!=notexture);
             }
@@ -359,6 +369,14 @@ struct animmodel : model
                 glBindTexture(GL_TEXTURE_2D, n->id);
                 lastnormalmap = n;
             }
+#ifdef SS_DEFERRED_RENDERER
+            if(s->type&Texture::ALPHA && transparent>=1)
+            {
+                if(enablealphatest) { glDisable(GL_ALPHA_TEST); enablealphatest = false; }
+                if(enablealphablend) { glDisable(GL_BLEND); enablealphablend = false; }
+            }
+            else
+#endif
             if(s->type&Texture::ALPHA)
             {
                 if(alphablend)

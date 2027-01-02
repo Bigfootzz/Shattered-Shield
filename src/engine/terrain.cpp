@@ -209,6 +209,36 @@ namespace
         terrain.grasstris.shrink(0);
         if(!terrain.texgrass || terrain.verts.empty()) return;
         int gw = terrain.gw, gh = terrain.gh;
+        // run45: density field first, blurred 3x3 twice, so splat
+        // boundaries feather over ~3 cells instead of jumping
+        // 0->1 between adjacent 8u cells (dark grass triangles).
+        vector<float> dens; dens.setsize((gw-1)*(gh-1)); loopi(dens.length()) dens[i] = 0;
+        loop(y, gh-1) loop(x, gw-1)
+        {
+            const Terrain::Vert &a = terrain.verts[y*gw+x];
+            const Terrain::Vert &b = terrain.verts[y*gw+x+1];
+            const Terrain::Vert &c = terrain.verts[(y+1)*gw+x];
+            const Terrain::Vert &d = terrain.verts[(y+1)*gw+x+1];
+            float weight = 1.0f-(a.wu+b.wu+c.wu+d.wu)/4-(a.wv+b.wv+c.wv+d.wv)/4;
+            vec n; n.cross(vec(b.pos).sub(a.pos), vec(c.pos).sub(a.pos));
+            float slopef = n.magnitude() > 0 ? smooth01((n.z/n.magnitude()-0.7f)/0.24f) : 0;
+            dens[y*(gw-1)+x] = smooth01((weight-0.2f)/0.65f) * slopef;
+        }
+        loop(pass, 2)
+        {
+            vector<float> src = dens;
+            loop(y, gh-1) loop(x, gw-1)
+            {
+                float sum = 0; int cnt = 0;
+                loop(dy, 3) loop(dx, 3)
+                {
+                    int nx = x+dx-1, ny = y+dy-1;
+                    if(nx < 0 || ny < 0 || nx >= gw-1 || ny >= gh-1) continue;
+                    sum += src[ny*(gw-1)+nx]; cnt++;
+                }
+                dens[y*(gw-1)+x] = sum/cnt;
+            }
+        }
         loop(y, gh-1) loop(x, gw-1)
         {
             const Terrain::Vert &a = terrain.verts[y*gw+x];
@@ -222,13 +252,13 @@ namespace
             // ramps with grass weight and slope; grass.cpp thins/scales
             // quads by it with per-quad jitter.
             float weight = 1.0f-dirt-rock;
-            if(weight < 0.35f) continue;
+            if(weight < 0.2f) continue; // run45 wider ramp
             grasstri &g = terrain.grasstris.add();
             g.v[0] = a.pos; g.v[1] = b.pos; g.v[2] = d.pos; g.v[3] = c.pos;
             g.numv = 4;
             g.surface.toplane(g.v[0], g.v[1], g.v[2]);
-            float slopef = smooth01((g.surface.z-0.78f)/0.14f);
-            g.density = smooth01((weight-0.35f)/0.45f) * slopef;
+            float slopef = smooth01((g.surface.z-0.7f)/0.24f); // run45 wider slope ramp
+            g.density = dens[y*(gw-1)+x]; // run45 blurred field (slopef/weight above kept for cell skip)
             if(g.density < 0.03f) { terrain.grasstris.pop(); continue; }
             g.minz = min(min(a.pos.z, b.pos.z), min(c.pos.z, d.pos.z));
             g.maxz = max(max(a.pos.z, b.pos.z), max(c.pos.z, d.pos.z));

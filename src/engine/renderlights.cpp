@@ -1437,8 +1437,9 @@ VARFP(rhtaps, 0, 20, 32, cleanupradiancehints());
 VAR(rhdyntex, 0, 0, 1);
 VAR(rhdynmm, 0, 0, 1);
 VARFR(gidist, 0, 384, 1024, { clearradiancehintscache(); cleardeferredlightshaders(); if(!gidist) cleanupradiancehints(); });
-FVARFR(giscale, 0, 1.5f, 1e3f, { cleardeferredlightshaders(); if(!giscale) cleanupradiancehints(); });
-FVARR(giaoscale, 0, 2, 1e3f); // .232: less GI ambient lift indoors
+FVARFR(giscale, 0, 1.0f, 1e3f, // run45: RH bounce wash down
+ { cleardeferredlightshaders(); if(!giscale) cleanupradiancehints(); });
+FVARR(giaoscale, 0, 1, 1e3f); // run45: 2 still washed indoors; RH ambient half
 VARFP(gi, 0, 1, 1, { cleardeferredlightshaders(); cleanupradiancehints(); });
 
 VAR(debugrsm, 0, 0, 2);
