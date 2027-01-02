@@ -135,6 +135,11 @@ enum
     ANIM_WALK, ANIM_RUN,
     // NPC talking idle (Dec 16, Ed): appended, client-side only.
     ANIM_TALK,
+    // Mining/gather swing (Dec 31, Ed): appended, client-side only.
+    // Attack slots are class clips (Ranger bow release, Magi spell
+    // cast, Warrior sword), so gathering needs its own slot mapped
+    // to each race/sex sword-swing clip in the combo anims.cfg.
+    ANIM_GATHER,
     NUMANIMS
 };
 
@@ -151,7 +156,8 @@ static const char * const animnames[] =
     "vwep idle", "vwep shoot", "shield", "powerup",
     "mapmodel", "trigger",
     "walk", "run",
-    "talk"
+    "talk",
+    "gather"
 };
 
 #define ANIM_ALL         0x7F

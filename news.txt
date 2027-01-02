@@ -1,3 +1,7 @@
+Shattered Shield v0.1.230-test is out!
+The timber building on the hill above town is now a chapel: pews, altar with cross and candles, stained glass, kneeling knights, the Bell Keeper by the altar and a crazy old villager outside. Mining now swings the pickaxe properly in your right hand for every class, the inventory grid sits inside its panel again, and the first seconds after loading are smooth instead of hitching while models stream in.
+Download the big zip only. The small patch zip is for the launcher auto-update.
+
 Shattered Shield v0.1.229-test is out!
 Fix-all update: the launcher patch now heals installs that skipped an earlier update, so missing mining icons, the pickaxe in hand, and the glass menus all arrive together. Windmill sails turn on the Tomas tower, furniture no longer blocks your path, grass stays out of doorways and windows, character portraits and inventory coin text are fixed, and missing prop textures are restored.
 Download the big zip only. The small patch zip is for the launcher auto-update.

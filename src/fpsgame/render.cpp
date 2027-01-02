@@ -632,15 +632,22 @@ namespace game
             hold = attack = ANIM_TAUNT;
             delay = 1000;
         }
-        // Mining swing (Dec 29, protocol 291): while N_RPG_GATHERACT
-        // says this client is channeling a vein, loop the 1H swing
-        // (attack 1, the sword-swing clip on every combo model) at a
-        // steady cadence for the whole channel, local and remote
-        // alike. lastaction is re-based each frame to the current
-        // swing's start so renderclient's attack window never lapses
-        // into hold/idle between swings. The pickaxe vwep override
-        // below keys off the same flag and restores itself the frame
-        // the channel ends (server end act or local expiry) -- the
+        // Mining swing (Dec 29, protocol 291; fixed Dec 31, Ed
+        // playtest): while N_RPG_GATHERACT says this client is
+        // channeling a vein, loop the 1H swing at a steady cadence
+        // for the whole channel, local and remote alike. This must
+        // NOT use ANIM_ATTACK1: attack slots are class clips (Ranger
+        // attack 1 = bow release, Magi attack 1 = spell cast, only
+        // Warrior attack 1 is a sword swing), so a mining Ranger or
+        // Magi held the pickaxe across the body with no swing.
+        // ANIM_GATHER is mapped in every combo anims.cfg to that
+        // race/sex sword-swing clip, speed-sized to fill the 850ms
+        // cadence so it never clamps frozen between swings.
+        // lastaction is re-based each frame to the current swing's
+        // start so renderclient's attack window never lapses into
+        // hold/idle between swings. The pickaxe vwep override below
+        // keys off the same flag and restores itself the frame the
+        // channel ends (server end act or local expiry) -- the
         // equipped-weapon cache (rpg::vwepfor) is never touched.
         int gatherstart = 0, gatherdur = 0, gathernode = -1;
         bool gathering = d->state==CS_ALIVE && !intermission && rpg::mapactive(getclientmap()) &&
@@ -648,7 +655,7 @@ namespace game
         if(gathering)
         {
             static const int GATHER_SWINGMS = 850;
-            attack = ANIM_ATTACK1;
+            attack = ANIM_GATHER;
             delay = GATHER_SWINGMS;
             lastaction = lastmillis - ((lastmillis - gatherstart) % GATHER_SWINGMS);
             showpain = 0;
@@ -685,13 +692,16 @@ namespace game
                 vanim = ANIM_VWEP_SHOOT;
                 vtime = lastaction;
             }
-            // Mining (Dec 29): the pickaxe replaces the equipped
-            // weapon for the channel only. Its path deliberately
-            // carries no /sword/ /mace/ /bow/ /staff/ substring, so
-            // the tag choice below lands it on tag_mainhand (right
-            // hand, keyframed grip) like a plain 1H tool. Restore is
-            // automatic: gathering goes false at channel end and the
-            // equipped rpgvwep path takes over again next frame.
+            // Mining (Dec 29; tag fixed Dec 31, Ed playtest): the
+            // pickaxe replaces the equipped weapon for the channel
+            // only. The pickaxe model is built in the sword vwep
+            // frame (grip at origin, head/tip +Y -- see its iqm.cfg),
+            // so it must ride tag_swordhand like a sword; the tag
+            // choice below forces that while gathering. Landing it
+            // on tag_mainhand (the old path-substring result) held
+            // it horizontally across the body. Restore is automatic:
+            // gathering goes false at channel end and the equipped
+            // rpgvwep path takes over again next frame.
             // RPG vwep (computed above) overrides the model default; falls back to model/gun vwep.
             const char *vweppath = gathering ? "playermodels/vwep/pickaxe" :
                 rpgvwep && rpgvwep[0] ? rpgvwep : (mdl.vwep ? mdl.vwep : vweps[
@@ -721,11 +731,16 @@ namespace game
                 // Dwarf idle blade-down axes, attack clips preserve
                 // the swing; Dwarf has no such tag and falls back
                 // to tag_mainhand = its keyframed tag_weapon).
-                const char *wanttag = strstr(vweppath, "/bow/") ? "tag_bowhand" :
+                const char *wanttag = gathering ? "tag_swordhand" :
+                                      strstr(vweppath, "/bow/") ? "tag_bowhand" :
                                       strstr(vweppath, "/staff/") ? "tag_staffhand" :
                                       (strstr(vweppath, "/sword/") || strstr(vweppath, "/mace/")) ? "tag_swordhand" : "tag_mainhand";
                 model *bodymdl = mdlname ? loadmodel(mdlname) : NULL;
                 if(bodymdl && bodymdl->hastag(wanttag)) weapontag = wanttag;
+                // Dwarf combos define no tag_swordhand: their
+                // tag_mainhand aliases the keyframed tag_weapon the
+                // sword clips animate, so the pickaxe swings there.
+                else if(gathering && bodymdl && bodymdl->hastag("tag_mainhand")) weapontag = "tag_mainhand";
             }
             a[ai++] = modelattach(weapontag, vweppath, vanim, vtime);
             // PvP glow readout: MUST come after the tag_weapon attach above.

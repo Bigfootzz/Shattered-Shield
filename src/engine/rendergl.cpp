@@ -3155,7 +3155,7 @@ static time_t walltime = 0;
 
 VARP(showfps, 0, 1, 1);
 VARP(showfpsrange, 0, 0, 1);
-VAR(fpslog, 0, 0, 1); // Jan 1 renderer proof: log fps line/sec to stdout
+extern int fpslog; // main.cpp owns fpslog var (Dec 31 FPS); renderer logs fps line/sec
 VAR(showeditstats, 0, 0, 1);
 VAR(statrate, 1, 200, 1000);
 

@@ -1282,6 +1282,8 @@ bool load_world(const char *mname, const char *cname)        // still supports a
     RPGPROF("game preload (queue)");
     loadprogressstage(0.35f, 0.53f);   // player/NPC/monster/armor models
     flushpreloadedmodels();
+    // Bodies + monsters flush here too (Dec 31 first-30s FPS)
+    flushdeferredpreloads(2);
     RPGPROF("model decode + GPU upload");
 
     loadprogressstage(0.88f, 0.03f);   // map sounds
@@ -1303,6 +1305,7 @@ bool load_world(const char *mname, const char *cname)        // still supports a
     startmap(cname ? cname : mname);
     RPGPROF("startmap (incl drawminimap)");
     loadprogressdone();
+    loadwarmupframes = 2; // warm-up draws behind loading screen (Dec 31 FPS)
 
 #undef RPGPROF
     return true;

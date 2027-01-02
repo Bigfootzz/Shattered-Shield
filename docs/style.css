@@ -304,6 +304,14 @@ a {
   margin-bottom: 0.75rem;
 }
 
+.race-img {
+  width: 100%;
+  height: auto;
+  display: block;
+  border-radius: var(--radius);
+  margin-bottom: 0.75rem;
+}
+
 .class-icon-img {
   width: 64px;
   height: 64px;

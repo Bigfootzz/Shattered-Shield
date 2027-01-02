@@ -512,6 +512,7 @@ extern model *loadmodel(const char *name, int i = -1, bool msg = false);
 extern void preloadmodel(const char *name);
 extern void preloadmodeldeferred(const char *name, int prio = 0);
 extern void pumpdeferredpreloads(int budgetms);
+extern int deferredpreloadleft();
 extern void stopdeferredpreloads(const char *reason);
 // Worker-safe texture pre-decode (texture.cpp): resolve the staged
 // key to a loose file on the main thread, decode that path on a
@@ -522,6 +523,7 @@ extern bool predecodetexturefile(ImageData &d, const char *filepath, int *compre
 extern void addstagedtexturedeferred(const char *key, ImageData *img, int compress);
 extern void enddeferredstagedtextures();
 extern void flushpreloadedmodels(bool msg = true);
+extern void flushdeferredpreloads(int minprio);
 
 // ragdoll
 

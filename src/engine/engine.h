@@ -817,6 +817,7 @@ extern float loadprogress;
 // so the bar only ever moves forward and the percent means "how much
 // of the load is done", not "how far through this one queue".
 extern void loadprogressbegin();
+extern int loadwarmupframes; // main.cpp: warm draws owed after load_world (Dec 31 FPS)
 extern void loadprogressstage(float base, float span);
 extern void loadprogressdone();
 extern void renderbackground(const char *caption = NULL, Texture *mapshot = NULL, Texture *bgshot = NULL, const char *mapname = NULL, const char *mapinfo = NULL, bool restore = false, bool force = false);
