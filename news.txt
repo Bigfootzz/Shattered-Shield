@@ -1,3 +1,7 @@
+Shattered Shield v0.1.233-test is out!
+Riverbend loads again: a grass fix in the last build crashed the game when entering Riverbend, and that is fixed, with all four stone bridges walked bank to bank in testing. The town and Riverbend navmeshes are rebuilt fresh against the current maps, so Edmund's patrol and battleground routing use current data.
+Download the big zip only. The small patch zip is for the launcher auto-update.
+
 Shattered Shield v0.1.232-test is out!
 Fix-all for the new renderer: spells are visible again (bolts, arrows, AoE rings as true 3D volumes that fill their ring), ammo boxes are gone from the world, grass feathers into paths and doorways instead of ending in rectangles, indoor shimmer is calmed, Elder Maren and Tomas stand at proper height, the pickaxe swings the right way up, and old shadow settings no longer error on load.
 Download the big zip only. The small patch zip is for the launcher auto-update.

@@ -212,7 +212,10 @@ namespace
         // run45: density field first, blurred 3x3 twice, so splat
         // boundaries feather over ~3 cells instead of jumping
         // 0->1 between adjacent 8u cells (dark grass triangles).
-        vector<float> dens; dens.setsize((gw-1)*(gh-1)); loopi(dens.length()) dens[i] = 0;
+        // NOTE: vector::setsize only shrinks (buf stays NULL on an empty
+        // vector); add() to actually allocate. setsize here crashed
+        // load_world on Riverbend, the only heightfield map (.232).
+        vector<float> dens; loopi((gw-1)*(gh-1)) dens.add(0.0f);
         loop(y, gh-1) loop(x, gw-1)
         {
             const Terrain::Vert &a = terrain.verts[y*gw+x];
