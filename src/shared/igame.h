@@ -24,6 +24,8 @@ namespace entities
 
 namespace game
 {
+    extern void rpg_drawaoe(); // .232 deferred FX stage
+    extern void rpg_drawprojectilearrows();
     extern void parseoptions(vector<const char *> &args);
 
     extern void gamedisconnect(bool cleanup);

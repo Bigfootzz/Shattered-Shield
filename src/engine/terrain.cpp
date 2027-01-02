@@ -217,12 +217,19 @@ namespace
             const Terrain::Vert &d = terrain.verts[(y+1)*gw+x+1];
             float dirt = (a.wu+b.wu+c.wu+d.wu)/4;
             float rock = (a.wv+b.wv+c.wv+d.wv)/4;
-            if(1.0f-dirt-rock < 0.55f) continue;
+            // .232 feather: was binary weight>=0.55 + slope>=0.86 per 8u
+            // cell = hard rectangles at splat boundaries. Density now
+            // ramps with grass weight and slope; grass.cpp thins/scales
+            // quads by it with per-quad jitter.
+            float weight = 1.0f-dirt-rock;
+            if(weight < 0.35f) continue;
             grasstri &g = terrain.grasstris.add();
             g.v[0] = a.pos; g.v[1] = b.pos; g.v[2] = d.pos; g.v[3] = c.pos;
             g.numv = 4;
             g.surface.toplane(g.v[0], g.v[1], g.v[2]);
-            if(g.surface.z < 0.86f) { terrain.grasstris.pop(); continue; } // steep: rock, no grass
+            float slopef = smooth01((g.surface.z-0.78f)/0.14f);
+            g.density = smooth01((weight-0.35f)/0.45f) * slopef;
+            if(g.density < 0.03f) { terrain.grasstris.pop(); continue; }
             g.minz = min(min(a.pos.z, b.pos.z), min(c.pos.z, d.pos.z));
             g.maxz = max(max(a.pos.z, b.pos.z), max(c.pos.z, d.pos.z));
             g.center = vec(a.pos).add(b.pos).add(c.pos).add(d.pos).div(4);

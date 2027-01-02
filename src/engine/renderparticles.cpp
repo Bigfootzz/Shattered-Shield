@@ -1024,7 +1024,14 @@ void renderparticles(bool mainpass)
     bool rendered = false;
     uint lastflags = PT_LERP, flagmask = PT_LERP|PT_MOD;
 
+#ifdef SS_DEFERRED_RENDERER
+    // .232: depthfxtex is never rendered in the deferred frame (legacy
+    // drawdepthfxtex has no deferred equivalent yet), so the soft fade
+    // sampled a stale/empty texture and killed spell particles. Hard
+    // particles until a gdepth-based soft fade lands.
+#else
     if(binddepthfxtex()) flagmask |= PT_SOFT;
+#endif
 
     loopi(sizeof(parts)/sizeof(parts[0]))
     {

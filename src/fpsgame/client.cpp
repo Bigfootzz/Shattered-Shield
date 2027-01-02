@@ -314,6 +314,18 @@ namespace game
         vec prev;    // last-frame pos, for the trail segment
     };
     static vector<rpg_projfx> rpg_projfxs;
+    // .232: arrows queue here at update time; the deferred FX stage
+    // submits them (rendermodel at update time drew outside any batch
+    // into a stale FBO -- invisible in .231).
+    struct rpg_arrowfx { vec pos; float yaw, pitch; };
+    static vector<rpg_arrowfx> rpg_arrowqueue;
+    void rpg_drawprojectilearrows()
+    {
+        loopv(rpg_arrowqueue)
+            rendermodel(NULL, "playermodels/projectiles", ANIM_IDLE, rpg_arrowqueue[i].pos,
+                        rpg_arrowqueue[i].yaw, rpg_arrowqueue[i].pitch, 0, NULL, NULL, 0, 0, 1.0f);
+        rpg_arrowqueue.setsize(0);
+    }
     static const float RPG_PROJFX_SPEED = 130.0f; // matches the server
 
     static fpsent *rpg_projmon(int cn)
@@ -341,6 +353,7 @@ namespace game
 
     static void updateprojectilefx()
     {
+        rpg_arrowqueue.setsize(0);
         if(rpg_projfxs.empty()) return;
         float dt = curtime/1000.0f;
         if(dt <= 0) return;
@@ -372,7 +385,7 @@ namespace game
                     yaw = atan2f(-dir.x, dir.y)*180/PI;
                     pitch = asinf(dir.z/dir.magnitude())*180/PI;
                 }
-                rendermodel(NULL, "playermodels/projectiles", ANIM_IDLE, fx.pos, yaw, pitch, 0, NULL, NULL, 0, 0, 1.0f);
+                rpg_arrowfx &aq = rpg_arrowqueue.add(); aq.pos = fx.pos; aq.yaw = yaw; aq.pitch = pitch; // .232 queue for FX stage
             }
             else
             {
@@ -952,9 +965,9 @@ namespace game
     {
         return 0.85f + 0.15f * sinf(lastmillis * hz * 2.0f * PI / 1000.0f);
     }
-    static void rpg_drawaodisc(const vec &center, float radius, const vec &col, const char *texname, uchar alpha, float pulsehz)
+    static void rpg_drawaodisc(const vec &center, float radius, const vec &col, const char *texname, uchar alpha, float pulsehz, float zheight = 40.0f)
     {
-        radius *= 0.8f; // Ed, Dec 11: rings 20% smaller than damage radius
+        // .232: radius exact (was 0.8x Dec 11); the ring IS the damage edge
         Texture *tex = textureload(texname, 0, true, false);
         if(!tex) return;
         // Ring grid: centre + 5 rings x 32 segments, each vertex at the
@@ -1040,6 +1053,48 @@ namespace game
         n = 0;
         rpg_aoeemitgrid(verts, n, grid, uv, 255, 255, 255, alpha, 1, RPG_AOE_RINGS);
         glDrawArrays(GL_TRIANGLES, 0, n);
+        // (d) .232 true 3D volume (Ed spell rule: reads from side camera,
+        // fills its ring, stays inside it): cylinder shell at exactly
+        // radius + top cap, height = aoedef.zheight, alpha fading with
+        // height, fresnel-ish rim brightening (view-angle), animated
+        // noise bands rising. Additive, depth-write off (already), no
+        // culling so the far shell reads through the near one.
+        {
+            float height = max(zheight, 4.0f);
+            glDisable(GL_CULL_FACE);
+            foggednotextureshader->set();
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+            glBegin(GL_QUADS);
+            loopj(RPG_AOE_SEG)
+            {
+                int j2 = (j + 1) % RPG_AOE_SEG;
+                const vec &b1 = grid[RPG_AOE_RINGS][j];
+                const vec &b2 = grid[RPG_AOE_RINGS][j2];
+                float ang = float(j) / RPG_AOE_SEG * 2.0f * PI;
+                vec out(cosf(ang), sinf(ang), 0);
+                vec tocam(camera1->o); tocam.sub(b1); tocam.z = 0;
+                float fres = tocam.magnitude() > 0.01f ? 1.0f - fabsf(out.dot(vec(tocam).normalize())) : 0.5f;
+                float noise = 0.75f + 0.25f * sinf(ang * 6.0f - lastmillis * 0.004f);
+                uchar a0 = (uchar)(90.0f * pulse * noise * (0.35f + 0.65f * fres));
+                uchar a1 = 0; // fade to nothing at zheight
+                glColor4ub(cr, cg, cb, a0); glVertex3f(b1.x, b1.y, b1.z);
+                glColor4ub(cr, cg, cb, a0); glVertex3f(b2.x, b2.y, b2.z);
+                glColor4ub(cr, cg, cb, a1); glVertex3f(b2.x, b2.y, b2.z + height);
+                glColor4ub(cr, cg, cb, a1); glVertex3f(b1.x, b1.y, b1.z + height);
+            }
+            glEnd();
+            // Top cap at zheight, very faint, same radius.
+            glBegin(GL_TRIANGLE_FAN);
+            glColor4ub(cr, cg, cb, (uchar)(26.0f * pulse));
+            glVertex3f(grid[0][0].x, grid[0][0].y, grid[0][0].z + height);
+            loopj(RPG_AOE_SEG + 1)
+            {
+                const vec &b = grid[RPG_AOE_RINGS][j % RPG_AOE_SEG];
+                glVertex3f(b.x, b.y, b.z + height);
+            }
+            glEnd();
+            glEnable(GL_CULL_FACE);
+        }
         glDisableClientState(GL_VERTEX_ARRAY);
         glDisableClientState(GL_TEXTURE_COORD_ARRAY);
         glDisableClientState(GL_COLOR_ARRAY);
@@ -1103,7 +1158,7 @@ namespace game
             const rpg::aoedef *ae = rpg::abilityaoe(rpg_placing);
             vec col; int part; const char *tex;
             rpg_aoetheme(rpg_placing, col, part, tex);
-            rpg_drawaodisc(rpg_placepos, ae ? ae->radius : ab.range, col, tex, 220, 3.0f);
+            rpg_drawaodisc(rpg_placepos, ae ? ae->radius : ab.range, col, tex, 220, 3.0f, ae ? ae->zheight : 40.0f);
         }
         loopv(rpg_aoefxs)
         {
@@ -1112,7 +1167,7 @@ namespace game
             if(!ae) continue;
             vec col; int part; const char *tex;
             rpg_aoetheme(fx.ability, col, part, tex);
-            rpg_drawaodisc(fx.pos, ae->radius, col, tex, fx.landed ? 255 : 200, 2.0f);
+            rpg_drawaodisc(fx.pos, ae->radius, col, tex, fx.landed ? 255 : 200, 2.0f, ae->zheight);
             if(fx.ability == 14) rpg_drawvolleyarrows(fx); // Volley: arrows rain into the ring
         }
     }
@@ -1161,6 +1216,12 @@ namespace game
                 float ry = fx.pos.y + ae->radius*sinf(ang);
                 vec p(rx, ry, rpg_groundz(rx, ry, fx.pos.z) + 2.0f);
                 particle_splash(PART_GLOW, 3, 60, p, part, 2.5f, 4, -20);
+                // .232: motes rising through the disc interior (volume read)
+                float ia = float(rand()%360) * PI / 180.0f;
+                float ir = ae->radius * sqrtf(float(rand()%100)/100.0f);
+                vec ip(fx.pos.x + ir*cosf(ia), fx.pos.y + ir*sinf(ia), 0);
+                ip.z = rpg_groundz(ip.x, ip.y, fx.pos.z) + 2.0f;
+                particle_splash(PART_GLOW, 2, 60, ip, part, 2.0f, 4, -20);
             }
         }
     }

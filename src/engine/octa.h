@@ -88,6 +88,7 @@ struct grasstri
     float radius;
     float minz, maxz;
     ushort texture, lmid;
+    float density; // .232 feather 0..1 (terrain splat/slope); octree = 1
 };
 
 struct occludequery

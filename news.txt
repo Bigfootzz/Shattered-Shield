@@ -1,3 +1,7 @@
+Shattered Shield v0.1.232-test is out!
+Fix-all for the new renderer: spells are visible again (bolts, arrows, AoE rings as true 3D volumes that fill their ring), ammo boxes are gone from the world, grass feathers into paths and doorways instead of ending in rectangles, indoor shimmer is calmed, Elder Maren and Tomas stand at proper height, the pickaxe swings the right way up, and old shadow settings no longer error on load.
+Download the big zip only. The small patch zip is for the launcher auto-update.
+
 Shattered Shield v0.1.231-test is out!
 Real-time lighting and shadows are in: the world is now lit live by the sun and by torches, lamps and spell light, with real shadows from buildings, trees, players and monsters, sharper water, and quality settings that scale to your PC. Riverbend, the town and the chapel all keep their designed layout under the new light.
 Download the big zip only. The small patch zip is for the launcher auto-update.

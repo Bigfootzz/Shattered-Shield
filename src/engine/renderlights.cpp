@@ -208,10 +208,10 @@ void cleanupao()
 VARFP(ao, 0, 1, 1, { cleanupao(); cleardeferredlightshaders(); });
 FVARR(aoradius, 0, 5, 256);
 FVAR(aocutoff, 0, 2.0f, 1e3f);
-FVARR(aodark, 1e-3f, 11.0f, 1e3f);
+FVARR(aodark, 1e-3f, 8.0f, 1e3f); // .232: softer AO contrast (indoor CRT grain)
 FVARR(aosharp, 1e-3f, 1, 1e3f);
 FVAR(aoprefilterdepth, 0, 1, 1e3);
-FVARR(aomin, 0, 0.25f, 1);
+FVARR(aomin, 0, 0.35f, 1); // .232: lift AO floor
 VARFR(aosun, 0, 1, 1, cleardeferredlightshaders());
 FVARR(aosunmin, 0, 0.5f, 1);
 VARP(aoblur, 0, 4, 7);
@@ -226,9 +226,9 @@ VARF(aonoise, 0, 5, 8, cleanupao());
 VARFP(aobilateral, 0, 2, 10, cleanupao());
 FVARP(aobilateralsigma, 0, 0.5f, 1e3f);
 FVARP(aobilateraldepth, 0, 4, 1e3f);
-VARFP(aobilateralupscale, 0, 0, 1, cleanupao());
+VARFP(aobilateralupscale, 0, 1, 1, cleanupao()); // .232: bilateral upscale default kills half-res AO noise tile
 VARF(aopackdepth, 0, 1, 1, cleanupao());
-VARFP(aotaps, 1, 4, 12, cleanupao()); // 4 taps: measured AO 1.7->1.4ms class saving with bilateral 2 (run20ab AOCHEAP), look near-identical at half res
+VARFP(aotaps, 1, 6, 12, cleanupao()); // .232: 6 taps (was 4) to break up indoor AO noise; bilateral upscale on
 VARF(aoderivnormal, 0, 0, 1, cleanupao());
 VAR(debugao, 0, 0, 1);
 
@@ -1438,7 +1438,7 @@ VAR(rhdyntex, 0, 0, 1);
 VAR(rhdynmm, 0, 0, 1);
 VARFR(gidist, 0, 384, 1024, { clearradiancehintscache(); cleardeferredlightshaders(); if(!gidist) cleanupradiancehints(); });
 FVARFR(giscale, 0, 1.5f, 1e3f, { cleardeferredlightshaders(); if(!giscale) cleanupradiancehints(); });
-FVARR(giaoscale, 0, 3, 1e3f);
+FVARR(giaoscale, 0, 2, 1e3f); // .232: less GI ambient lift indoors
 VARFP(gi, 0, 1, 1, { cleardeferredlightshaders(); cleanupradiancehints(); });
 
 VAR(debugrsm, 0, 0, 2);
@@ -1712,6 +1712,24 @@ VARF(csmsplits, 1, 3, CSM_MAXSPLITS, { cleardeferredlightshaders(); clearshadowc
 // at Riverbend island; 0.5 balances cascade fit for SS view ranges.
 FVARF(csmsplitweight, 0.20f, 0.5f, 0.95f, clearcsmcache());
 VARF(csmshadowmap, 0, 1, 1, cleardeferredlightshaders());
+// .232 compat stubs: pre-.231 persistent vars deleted with shadowmap.cpp/
+// lightmap.cpp. Non-persistent on purpose: a saved config.cfg line parses
+// without "unknown variable", and the next writecfg drops it (self-healing).
+// They drive nothing; live controls are csmshadowmap/smsize/smfilter.
+VAR(shadowmap, 0, 0, 1);
+VAR(shadowmapsize, 7, 9, 11);
+VAR(shadowmapradius, 64, 96, 256);
+VAR(ffshadowmapdist, 128, 1024, 4096);
+VAR(shadowmapdist, 128, 256, 512);
+VAR(fpshadowmap, 0, 0, 1);
+VAR(shadowmapprecision, 0, 0, 1);
+VAR(shadowmapintensity, 0, 40, 100);
+VAR(blurshadowmap, 0, 1, 3);
+VAR(blursmsigma, 1, 100, 200);
+VAR(shadowmapbias, 0, 5, 1024);
+VAR(shadowmappeelbias, 0, 20, 1024);
+VAR(dynlightents, 0, 1, 1);
+VAR(lightthreads, 0, 0, 16);
 // CSM split update rate (optimization lane A): split i re-renders every
 // csmrate<<i frames (tier1: 1/2/4), reusing the atlas depth and the
 // exact projection it was rendered with in between. The sun is static
@@ -4294,8 +4312,9 @@ static void applyssquality()
         { "bloomiter",    {   0,   0,   0 } },
         { "ao",           {   1,   1,   1 } },
         { "aoreduce",     {   2,   1,   0 } },
-        { "aotaps",       {   3,   4,   8 } },
+        { "aotaps",       {   3,   6,   8 } },
         { "aobilateral",  {   2,   2,   4 } },
+        { "aobilateralupscale", { 1, 1, 1 } },
         { "aoiter",       {   0,   0,   0 } },
         { "gi",           {   0,   1,   1 } },
         { "rhtaps",       {   8,  20,  28 } },
@@ -4310,7 +4329,7 @@ static void applyssquality()
         { "csmsplits",    {   2,   3,   4 } },
         { "csmrate",      {   2,   1,   0 } },
         { "fxaa",         {   0,   0,   0 } },
-        { "smaa",         {   0,   0,   1 } },
+        { "smaa",         {   0,   1,   1 } }, // .232: SMAA on tier1 (no AA read as CRT shimmer indoors)
         { "smaaquality",  {   2,   2,   2 } },
         { "tqaa",         {   0,   0,   0 } },
     };

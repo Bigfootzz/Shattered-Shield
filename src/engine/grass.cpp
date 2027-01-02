@@ -14,9 +14,26 @@ VARP(grassheight, 1, 4, 64);
 static vector<vec4> grassexcludeboxes;
 ICOMMAND(grassexcludeclear, "", (), grassexcludeboxes.setsize(0));
 ICOMMAND(grassexclude, "ffff", (float *x1, float *y1, float *x2, float *y2), grassexcludeboxes.add(vec4(min(*x1,*x2), min(*y1,*y2), max(*x1,*x2), max(*y1,*y2))));
-static bool grassExcluded(const grasstri &g) { loopv(grassexcludeboxes) { const vec4 &b = grassexcludeboxes[i]; if(g.center.x>=b.x && g.center.y>=b.y && g.center.x<=b.z && g.center.y<=b.w) return true; } return false; }
+// .232: falloff instead of hard rectangle edge: 0 inside a box,
+// ramping to 1 over 12u outside it.
+static float grassExcludeFactor(const grasstri &g)
+{
+    float f = 1.0f;
+    loopv(grassexcludeboxes)
+    {
+        const vec4 &b = grassexcludeboxes[i];
+        float dx = max(max(b.x-g.center.x, g.center.x-b.z), 0.0f);
+        float dy = max(max(b.y-g.center.y, g.center.y-b.w), 0.0f);
+        float d = sqrtf(dx*dx+dy*dy);
+        if(g.center.x>=b.x && g.center.y>=b.y && g.center.x<=b.z && g.center.y<=b.w) return 0.0f;
+        f = min(f, clamp(d/12.0f, 0.0f, 1.0f));
+    }
+    return f;
+}
+static bool grassExcluded(const grasstri &g) { return grassExcludeFactor(g) <= 0.0f; }
 
 #define NUMGRASSWEDGES 8
+static float fract(float x) { return x - floorf(x); } // .232 grass jitter
 
 static struct grasswedge
 {
@@ -79,7 +96,7 @@ FVARR(grassalpha, 0, 1, 1);
 FVARR(grasstest, 0, 0.08f, 1); // run37: SS autograss is <agrad:0,0.2><premul> (mean alpha ~0.3); upstream 0.6 discards nearly every blade. Alpha-test threshold calibrated vs .230 farm/spawn (see REPORT-run37-gate.md)
 #endif
  
-static void gengrassquads(grassgroup *&group, const grasswedge &w, const grasstri &g, Texture *tex, float heightscale = 1.0f)
+static void gengrassquads(grassgroup *&group, const grasswedge &w, const grasstri &g, Texture *tex, float heightscale = 1.0f, float densityscale = 1.0f)
 {
     float t = camera1->o.dot(w.dir);
     int tstep = int(ceil(t/grassstep));
@@ -192,8 +209,13 @@ static void gengrassquads(grassgroup *&group, const grasswedge &w, const grasstr
               lm1u = g.tcu.dot(p1), lm1v = g.tcv.dot(p1),
               lm2u = g.tcu.dot(p2), lm2v = g.tcv.dot(p2),
               fade = dist - t > taperdist ? (grassdist - (dist - t))*taperscale : 1,
-              height = grassheight * heightscale * fade; // run37: .230 height exactly (grassheight 4); run36 3x was compensating for blades not drawing at all
-        bvec4 color(grasscolor, uchar(fade*grassalpha*255));
+              density = clamp(g.density*densityscale, 0.0f, 1.0f),
+              // .232 deterministic per-quad jitter (cell centre + step):
+              // breaks the 8u rectangle read at splat/exclude boundaries.
+              jitter = fract(sinf(g.center.x*12.9898f + g.center.y*78.233f + dist*0.913f)*43758.5453f),
+              height = grassheight * heightscale * fade * (0.35f+0.65f*density) * (0.75f+0.5f*jitter);
+        if(density < 1.0f && fract(jitter*7.31f) > density) { group->numquads--; continue; } // thin, don't just shrink
+        bvec4 color(grasscolor, uchar(fade*grassalpha*density*255));
 
         #define GRASSVERT(n, tcv, modify) { \
             grassvert &gv = grassverts.add(); \
@@ -268,18 +290,20 @@ void parseGrassVars(const char *name, int &height, int &distance)
     }
 }
 
-static void gengrassquads(const grasstri &g, Texture *tex, float heightscale = 1.0f)
+static void gengrassquads(const grasstri &g, Texture *tex, float heightscale = 1.0f, int distcap = 0)
 {
     if(isfoggedsphere(g.radius, g.center)) return;
     float dist = g.center.dist(camera1->o);
-    if(dist - g.radius > grassdist) return;
+    if(dist - g.radius > (distcap > 0 ? min(grassdist, distcap) : grassdist)) return;
+    float densityscale = grassExcludeFactor(g);
+    if(densityscale <= 0.0f) return;
 
     grassgroup *group = NULL;
     loopi(NUMGRASSWEDGES)
     {
         grasswedge &w = grasswedges[i];
         if(w.bound1.dist(g.center) > g.radius || w.bound2.dist(g.center) > g.radius) continue;
-        gengrassquads(group, w, g, tex, heightscale);
+        gengrassquads(group, w, g, tex, heightscale, densityscale);
     }
     if(group) group->dist = dist;
 }
@@ -304,8 +328,8 @@ static void gengrassquads(vtxarray *va)
         parseGrassVars(s.autograss, height, distance);        
         
         distance = min(grassdist, distance);
-        
-        gengrassquads(g, s.grasstex);
+        // .232: parsed <grassheight>/<grassdist> were discarded; honour them.
+        gengrassquads(g, s.grasstex, grassheight > 0 ? float(height)/float(grassheight) : 1.0f, distance);
     }
 }
 
@@ -351,7 +375,7 @@ void generategrass()
             const grasstri &g = tris[i];
             if(g.maxz < waterlevel) continue;
             if(grassExcluded(g)) continue;
-            gengrassquads(g, gtex, 1.5f); // run37: alpha-test cuts agrad tip vs .230 blending; 1.5x (eff. height 6) matched .230 farm/spawn read in rb37i h6 A/B
+            gengrassquads(g, gtex, 1.25f); // .232 retune (was 1.5x eff. height 6): feather+jitter carry the read now, shorter blades
         }
     }
 

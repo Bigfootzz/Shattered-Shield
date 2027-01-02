@@ -208,6 +208,8 @@ void mdlscale(int *percent)
     float scale = 1.0f;
     if(*percent>0) scale = *percent/100.0f;
     loadingmodel->scale = scale;
+    loadingmodel->bbradius.x = -1; // .232: cached boundbox must not predate scale
+    loadingmodel->collideradius.x = -1;
 }
 
 COMMAND(mdlscale, "i");
@@ -216,6 +218,8 @@ void mdltrans(float *x, float *y, float *z)
 {
     checkmdl;
     loadingmodel->translate = vec(*x, *y, *z);
+    loadingmodel->bbradius.x = -1;
+    loadingmodel->collideradius.x = -1;
 }
 
 COMMAND(mdltrans, "fff");

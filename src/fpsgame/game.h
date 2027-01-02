@@ -281,7 +281,7 @@ const static GameMode gameModes[] =
     {13,    M_TEAM | M_INFECTION | M_JUGGERNAUT,                    "juggernaut",           "juggernaut",   NULL },
     {14,    M_SURVIVAL | M_ONETEAM | M_OVERTIME,                    "survival",             "survival",     NULL },
     {15,    M_NOITEMS | M_EFFICIENCY | M_CTF | M_HOLD | M_TEAM,     "efficiency hold",      "effichold",    NULL },
-    {16,    M_RPG,                                                "RPG",                  "rpg",          NULL },
+    {16,    M_RPG | M_NOITEMS,                                      "RPG",                  "rpg",          NULL }, // .232 no FPS pickups in RPG; BG 17/18 unchanged
     {17,    M_TEAM | M_KOTH,                                      "koth",                 "koth",         NULL },
     {18,    M_TEAM | M_TFF,                                       "tff",                  "tff",          NULL },
 };
@@ -1645,7 +1645,8 @@ namespace game
     extern void rpg_tutorial_maybe_show(const char *name); // spawn handler: open tutorial for a pending new character
     extern bool rpg_introsent();
     extern int rpg_talkingnpc(); // NPC index with open dialogue, -1 none (client.cpp); render plays ANIM_TALK
-    extern void rpg_drawaoe(); // Magi AoE (Nov 29): draw live AoE discs + the placing ring (client.cpp); called from render.cpp's RPG block
+    extern void rpg_drawaoe(); // .232: deferred FX stage (rendergl.cpp), true 3D volume
+    extern void rpg_drawprojectilearrows(); // .232: queued arrow models, FX stage
     extern void sendmapinfo();
     extern void stopdemo();
     extern void changemap(const char *name, int mode);

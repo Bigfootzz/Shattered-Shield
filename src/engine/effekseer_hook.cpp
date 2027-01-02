@@ -230,21 +230,28 @@ bool effekseer_is_playing(int handle)
 // is given via SetProjectionMatrix.
 void effekseer_update_depth_texture(const Effekseer::Matrix44 &projection)
 {
-    if(!g_device || scr_w <= 0 || scr_h <= 0) return;
+    // .232: deferred frame renders into hdrfbo at vieww x viewh, not the
+    // default framebuffer at scr_w x scr_h -- copying default-FB depth
+    // gave an empty/wrong-size texture and the soft fade killed effects.
+    extern GLuint hdrfbo, mshdrfbo;
+    extern int msaasamples;
+    int dw = vieww > 0 ? vieww : scr_w, dh = viewh > 0 ? viewh : scr_h;
+    if(!g_device || dw <= 0 || dh <= 0) return;
 
-    if(!g_depthTex || g_depthTexW != scr_w || g_depthTexH != scr_h)
+    if(!g_depthTex || g_depthTexW != dw || g_depthTexH != dh)
     {
         g_depthTexRef.Reset();
         if(g_depthTex) { glDeleteTextures(1, &g_depthTex); g_depthTex = 0; }
         glGenTextures(1, &g_depthTex);
         glBindTexture(GL_TEXTURE_2D, g_depthTex);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, scr_w, scr_h, 0, GL_DEPTH_COMPONENT, GL_FLOAT, NULL);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, dw, dh, 0, GL_DEPTH_COMPONENT, GL_FLOAT, NULL);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        g_depthTexW = scr_w;
-        g_depthTexH = scr_h;
+        g_depthTexW = dw;
+        g_depthTexH = dh;
+        conoutf("effekseer: soft depth %dx%d from %s", dw, dh, msaasamples ? "mshdrfbo" : "hdrfbo");
         g_depthTexRef = EffekseerRendererGL::CreateTexture(g_device, g_depthTex, false, nullptr);
         if(!g_depthTexRef) conoutf("effekseer: soft particles: CreateTexture failed");
     }
@@ -254,9 +261,16 @@ void effekseer_update_depth_texture(const Effekseer::Matrix44 &projection)
     // Copy the frame's depth buffer into the texture. The read
     // framebuffer is the default framebuffer here (main pass); the copy
     // reads its depth buffer as-is.
+    GLint prevread = 0, prevdraw = 0;
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prevread);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevdraw);
+    glBindFramebuffer_(GL_READ_FRAMEBUFFER, msaasamples ? mshdrfbo : hdrfbo);
+    // CopyTexSubImage2D with a depth internalformat reads the read-FBO depth buffer
     glBindTexture(GL_TEXTURE_2D, g_depthTex);
-    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, scr_w, scr_h);
+    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, dw, dh);
     glBindTexture(GL_TEXTURE_2D, 0);
+    glBindFramebuffer_(GL_READ_FRAMEBUFFER, (GLuint)prevread);
+    glBindFramebuffer_(GL_DRAW_FRAMEBUFFER, (GLuint)prevdraw);
 
     EffekseerRenderer::DepthReconstructionParameter param;
     param.DepthBufferScale = 1.0f;

@@ -781,6 +781,7 @@ void addgrasstri(int face, vertex *verts, int numv, ushort texture, ushort lmid)
 
     g.texture = texture;
     g.lmid = lmid;
+    g.density = 1.0f; // .232 octree autograss unfeathered
 }
 
 static inline void calctexgen(VSlot &vslot, int dim, vec4 &sgen, vec4 &tgen)

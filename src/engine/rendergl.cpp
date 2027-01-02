@@ -2521,11 +2521,40 @@ static void gl_drawframe_deferred(int w, int h)
 
     rendereditmaterials();
 
+    // .232 deferred FX stage: spell particles/AoE/arrows/Effekseer were
+    // never ported -- particles drew with whatever FBO/drawbuffer/stencil
+    // the transparent pass left, AoE discs drew into the G-buffer albedo
+    // during rendergame, arrows rendered at update time outside any batch.
+    // One stage, explicit state: HDR target, single draw buffer, full
+    // viewport, depth test on/write off (particles/AoE manage their own
+    // blend), no stencil/scissor, gle attribs released for client arrays.
+    {
+        extern GLuint hdrfbo, mshdrfbo;
+        glBindFramebuffer_(GL_FRAMEBUFFER, msaasamples ? mshdrfbo : hdrfbo);
+        glDrawBuffer(GL_COLOR_ATTACHMENT0);
+        glViewport(0, 0, vieww, viewh);
+        glDisable(GL_STENCIL_TEST);
+        glDisable(GL_SCISSOR_TEST);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(GL_LEQUAL);
+        glDepthMask(GL_FALSE);
+        glDisable(GL_CULL_FACE);
+        gle::disable();
+        glBindBuffer_(GL_ARRAY_BUFFER_ARB, 0);
+        glBindBuffer_(GL_ELEMENT_ARRAY_BUFFER_ARB, 0);
+        glActiveTexture_(GL_TEXTURE0_ARB);
+        glClientActiveTexture_(GL_TEXTURE0_ARB);
+    }
+    ssperf_begin("fx");
+    game::rpg_drawaoe(); // true 3D AoE volume + volley arrows (client.cpp)
+    game::rpg_drawprojectilearrows(); // queued arrow models (was update-time rendermodel)
     renderparticles(true);
-
 #ifdef WITH_EFFEKSEER
     effekseer_render_frame(fovy, aspect, farplane);
 #endif
+    ssperf_end();
+    glDepthMask(GL_TRUE);
 
     extern void drawsounds();
     drawsounds();
@@ -3392,7 +3421,7 @@ void gl_drawhud(int w, int h)
         // the client): it hides while the news ticker is showing, so
         // the two never overlap bottom-right. The green dot is a small
         // filled square (no circle glyph exists in the Cinzel font).
-        draw_textf("\fav0.1.231-test - Shattered Shield - Cube 3 engine", 10, conh-(FONTH*2));
+        draw_textf("\fav0.1.232-test - Shattered Shield - Cube 3 engine", 10, conh-(FONTH*2));
         if(!jsonNews::newsItems.length())
         {
             int ssw = 0, ssh = 0;
