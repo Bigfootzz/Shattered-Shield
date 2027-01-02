@@ -5,7 +5,7 @@ enum                            // hardcoded texture numbers
     DEFAULT_GEOM
 };
 
-#define MAPVERSION 33           // bump if map format changes, see worldio.cpp
+#define MAPVERSION 34           // v34: ET_LIGHT attr5 shadow/animation flags (fixent remaps v<=33); bump if map format changes, see worldio.cpp
 
 struct octaheader
 {

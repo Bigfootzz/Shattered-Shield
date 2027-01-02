@@ -289,8 +289,48 @@ struct animmodel : model
                 if(enableenvmap) disableenvmap();
                 if(enablelighting) { glDisable(GL_LIGHTING); enablelighting = false; }
                 if(enablerescale) { glDisable(hasRN ? GL_RESCALE_NORMAL_EXT : GL_NORMALIZE); enablerescale = false; }
-                if(shadowmapping) SETMODELSHADER(b, shadowmapcaster);
+                if(shadowmapping)
+                {
+                    // Deferred shadow/RSM caster: depth only through
+                    // modelmatrix (shadowmatrix * model-to-world, set
+                    // per part below), never camera ftransform().
+                    // Alpha-tested skins discard in alphashadowmodel.
+                    if(alphatest > 0 && tex->type&Texture::ALPHA)
+                    {
+                        glActiveTexture_(GL_TEXTURE0_ARB);
+                        glBindTexture(GL_TEXTURE_2D, tex->id);
+                        lasttex = tex;
+                        setenvparamf("texscroll", SHPARAM_VERTEX, 5, lastmillis/1000.0f, scrollu*lastmillis/1000.0f, scrollv*lastmillis/1000.0f);
+                        GLOBALPARAMF(alphatest, (alphatest));
+                        SETMODELSHADER(b, alphashadowmodel);
+                    }
+                    else SETMODELSHADER(b, shadowmodel);
+                }
                 else /*if(as->cur.anim&ANIM_SHADOW)*/ SETMODELSHADER(b, notexturemodel);
+                return;
+            }
+            if(shadowmapping == SM_REFLECT)
+            {
+                // RSM caster: skin is kept (renderbatchedmodel/rendermodel
+                // only add ANIM_NOSKIN above SM_REFLECT) so flux+normal
+                // come from rsmmodel through modelmatrix, whose
+                // shadowmatrix factor holds the RSM matrix in this pass.
+                if(enablealphatest) { glDisable(GL_ALPHA_TEST); enablealphatest = false; }
+                if(enablealphablend) { glDisable(GL_BLEND); enablealphablend = false; }
+                if(enableglow) disableglow();
+                if(enableenvmap) disableenvmap();
+                if(enablelighting) { glDisable(GL_LIGHTING); enablelighting = false; }
+                if(enablerescale) { glDisable(hasRN ? GL_RESCALE_NORMAL_EXT : GL_NORMALIZE); enablerescale = false; }
+                glActiveTexture_(GL_TEXTURE0_ARB);
+                glBindTexture(GL_TEXTURE_2D, tex->id);
+                lasttex = tex;
+                setenvparamf("texscroll", SHPARAM_VERTEX, 5, lastmillis/1000.0f, scrollu*lastmillis/1000.0f, scrollv*lastmillis/1000.0f);
+                if(alphatest > 0 && tex->type&Texture::ALPHA)
+                {
+                    GLOBALPARAMF(alphatest, (alphatest));
+                    SETMODELSHADER(b, rsmalphamodel);
+                }
+                else SETMODELSHADER(b, rsmmodel);
                 return;
             }
             Texture *s = bumpmapped() && unlittex ? unlittex : tex, 
@@ -913,14 +953,36 @@ struct animmodel : model
 
             if(!(anim&ANIM_NORENDER))
             {
+                if(shadowmapping)
+                {
+                    // Caster shaders project with modelmatrix, not
+                    // ftransform(): fixed-function matrices still hold
+                    // the camera transform in deferred shadow/RSM
+                    // passes. shadowmatrix is the CSM/spot/cube matrix,
+                    // or the RSM matrix during SM_REFLECT (renderlights
+                    // publishes it as rsmmatrix for world geometry).
+                    // Order mirrors the legacy stack below:
+                    // shadow * matrixstack * scale * translate.
+                    glmatrix modelmatrix;
+                    modelmatrix.mul(shadowmatrix, matrixstack[matrixpos]);
+                    if(model->scale!=1) modelmatrix.scale(model->scale);
+                    if(!translate.iszero()) modelmatrix.translate(translate);
+                    GLOBALPARAM(modelmatrix, modelmatrix);
+                    GLOBALPARAM(oworld, glmatrix3x3(matrixstack[matrixpos])); // RSM + G-buffer model shader
+                }
+                // oworld unconditional (Blocker 4): modelvertex writes
+                // world normals/bump basis from it; previously only the
+                // envmap texture-matrix load below carried the rotation,
+                // so non-envmapped models shaded object-space.
+                GLOBALPARAM(oworld, glmatrix3x3(matrixstack[matrixpos]));
                 glPushMatrix();
-                glMultMatrixf(matrixstack[matrixpos].v);
+                glMultMatrixf(matrixstack[matrixpos].a.v);
                 if(model->scale!=1) glScalef(model->scale, model->scale, model->scale);
                 if(!translate.iszero()) glTranslatef(translate.x, translate.y, translate.z);
                 if(renderpath!=R_FIXEDFUNCTION && envmaptmu>=0)
                 {
                     glMatrixMode(GL_TEXTURE);
-                    glLoadMatrixf(matrixstack[matrixpos].v);
+                    glLoadMatrixf(matrixstack[matrixpos].a.v);
                     glMatrixMode(GL_MODELVIEW);
                 }
             }
@@ -962,7 +1024,7 @@ struct animmodel : model
                     // the scaled matrix and land on the scaled tip.
                     if(link.scale!=1)
                     {
-                        float *mv = matrixstack[matrixpos].v;
+                        float *mv = matrixstack[matrixpos].a.v;
                         mv[0] *= link.scale; mv[1] *= link.scale; mv[2] *= link.scale;
                         mv[4] *= link.scale; mv[5] *= link.scale; mv[6] *= link.scale;
                         mv[8] *= link.scale; mv[9] *= link.scale; mv[10] *= link.scale;
@@ -1215,7 +1277,7 @@ struct animmodel : model
                 setuptmu(envmaptmu, "T , P @ Pa", hasTEX || hasTE4 ? "Ca * $1a" : "= Ca");
 
                 glMatrixMode(GL_TEXTURE);
-                glLoadMatrixf(envmatrix.v);
+                glLoadMatrixf(envmatrix.a.v);
                 glMatrixMode(GL_MODELVIEW);
                 glActiveTexture_(GL_TEXTURE0_ARB);
             }
@@ -1501,7 +1563,7 @@ struct animmodel : model
 
     static void disabletangents()
     {
-        glDisableVertexAttribArray_(1);
+        glDisableVertexAttribArray_(5);
         enabletangents = false;
     }
 

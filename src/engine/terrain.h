@@ -53,6 +53,10 @@ template<class T> struct vector;
 
 void clearterrainheightfield();
 void renderterrainheightfield();
+// Depth-only heightfield draw for shadow caster passes (CSM/RSM/
+// point/spot via rendershadowmapworld). Caller sets the shadow
+// shader (shadowmapworld) and shadowmatrix; this only emits verts.
+void renderterrainshadow();
 
 // True if a heightfield terrain is active; fills its world bounds
 // (XY placement + basez..basez+height). The minimap generator uses

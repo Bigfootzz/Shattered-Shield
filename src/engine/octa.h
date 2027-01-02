@@ -158,6 +158,7 @@ struct vtxarray
     int hasmerges, mergelevel;
     uint dynlightmask;
     bool shadowed;
+    int shadowmask, rdistance; // deferred shadow atlas (renderlights)
 };
 
 struct cube;

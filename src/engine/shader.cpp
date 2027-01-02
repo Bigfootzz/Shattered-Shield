@@ -2,21 +2,43 @@
 
 #include "engine.h"
 
-struct GlobalShaderParamState : ShaderParamState
+struct EnvShaderParamState : ShaderParamState
 {
     uint version;
 
-    GlobalShaderParamState() : version(0) {}
+    EnvShaderParamState() : version(0) {}
 };
 
 Shader *Shader::lastshader = NULL;
 
 Shader *defaultshader = NULL, *rectshader = NULL, *cubemapshader = NULL, *notextureshader = NULL, *nocolorshader = NULL, *nocolorglslshader = NULL, *foggedshader = NULL, *foggednotextureshader = NULL, *stdworldshader = NULL, *lineshader = NULL, *foggedlineshader = NULL;
+// Tesseract deferred-pass shaders (merge lane A, Jan 1): defined in the
+// imported data/glsl.cfg block; NULL on non-GLSL paths / if cfg absent.
+Shader *nullshader = NULL, *hudshader = NULL, *hudnotextureshader = NULL, *ldrshader = NULL, *ldrnotextureshader = NULL, *rsmworldshader = NULL;
 
 static hashtable<const char *, Shader> shaders;
+static hashtable<const char *, GlobalShaderParamState> globalparamstates(256);
+static hashtable<const char *, int> localparamindices(256);
+
+#ifndef __APPLE__
+// Tesseract param entry points SS never loaded. Defined here so the
+// param definitions link; rendergl lane must load them in gl_init
+// (getprocaddress glUniform2i/3i/4i, glUniform1iv/2iv/3iv/4iv,
+// glUniformMatrix2fv/3fv/4fv). Flush/set guard NULL until then.
+PFNGLUNIFORM2IPROC        glUniform2i_        = NULL;
+PFNGLUNIFORM3IPROC        glUniform3i_        = NULL;
+PFNGLUNIFORM4IPROC        glUniform4i_        = NULL;
+PFNGLUNIFORM1IVPROC       glUniform1iv_       = NULL;
+PFNGLUNIFORM2IVPROC       glUniform2iv_       = NULL;
+PFNGLUNIFORM3IVPROC       glUniform3iv_       = NULL;
+PFNGLUNIFORM4IVPROC       glUniform4iv_       = NULL;
+PFNGLUNIFORMMATRIX2FVPROC glUniformMatrix2fv_ = NULL;
+PFNGLUNIFORMMATRIX3FVPROC glUniformMatrix3fv_ = NULL;
+PFNGLUNIFORMMATRIX4FVPROC glUniformMatrix4fv_ = NULL;
+#endif
 static Shader *curshader = NULL;
 static vector<ShaderParam> curparams;
-static GlobalShaderParamState vertexparamstate[RESERVEDSHADERPARAMS + MAXSHADERPARAMS], pixelparamstate[RESERVEDSHADERPARAMS + MAXSHADERPARAMS];
+static EnvShaderParamState vertexparamstate[RESERVEDSHADERPARAMS + MAXSHADERPARAMS], pixelparamstate[RESERVEDSHADERPARAMS + MAXSHADERPARAMS];
 static bool dirtyenvparams = false, standardshader = false, forceshaders = true;
 static uint paramversion = 0;
 
@@ -54,6 +76,12 @@ void loadshaders()
     foggednotextureshader = lookupshaderbyname("foggednotexture");
     lineshader = lookupshaderbyname(ati_line_bug && renderpath == R_ASMGLSLANG ? "notextureglsl" : "notexture");
     foggedlineshader = lookupshaderbyname(ati_line_bug && renderpath == R_ASMGLSLANG ? "foggednotextureglsl" : "foggednotexture");
+    nullshader = lookupshaderbyname("null");
+    hudshader = lookupshaderbyname("hud");
+    hudnotextureshader = lookupshaderbyname("hudnotexture");
+    ldrshader = lookupshaderbyname("ldr");
+    ldrnotextureshader = lookupshaderbyname("ldrnotexture");
+    rsmworldshader = lookupshaderbyname("rsmworld");
     
     defaultshader->set();
 }
@@ -62,6 +90,27 @@ Shader *lookupshaderbyname(const char *name)
 { 
     Shader *s = shaders.access(name);
     return s && s->detailshader ? s : NULL;
+}
+
+// Generates a shader by executing a formatted glsl.cfg command (e.g.
+// deferredlightshader/bilateralshader/fxaashaders) once, then looking the
+// result up by name. Those commands land with the Tesseract glsl.cfg
+// merge; until then the command is unknown, execute() reports it, and
+// the default shader is returned instead of NULL so callers can set it.
+Shader *generateshader(const char *name, const char *fmt, ...)
+{
+    if(!defaultshader) return NULL;
+    Shader *s = name ? lookupshaderbyname(name) : NULL;
+    if(!s)
+    {
+        defvformatstring(cmd, fmt, fmt);
+        standardshader = true;
+        execute(cmd);
+        standardshader = false;
+        s = name ? lookupshaderbyname(name) : NULL;
+        if(!s) s = defaultshader;
+    }
+    return s;
 }
 
 static bool compileasmshader(GLenum type, GLuint &idx, const char *def, const char *tname, const char *name, bool msg = true, bool nativeonly = false)
@@ -286,16 +335,16 @@ static int addextparam(Shader &s, const char *name, int type, int index, int loc
 {
     if(!(s.numextparams%4))
     {
-        LocalShaderParamState *extparams = new LocalShaderParamState[s.numextparams+4];
+        SlotShaderParamState *extparams = new SlotShaderParamState[s.numextparams+4];
         if(s.extparams)
         {
-            memcpy(extparams, s.extparams, s.numextparams*sizeof(LocalShaderParamState));
+            memcpy(extparams, s.extparams, s.numextparams*sizeof(SlotShaderParamState));
             delete[] s.extparams;
         }
         s.extparams = extparams;
     }
     int extindex = s.numextparams;
-    LocalShaderParamState &ext = s.extparams[extindex];
+    SlotShaderParamState &ext = s.extparams[extindex];
     ext.name = name;
     ext.type = type;
     ext.index = index;
@@ -315,7 +364,7 @@ static void allocglsluniformparam(Shader &s, int type, int index, bool local = f
     }
     if(loc >= 0) loopi(s.numextparams)
     {
-        LocalShaderParamState &ext = s.extparams[i];
+        SlotShaderParamState &ext = s.extparams[i];
         if(ext.loc != loc) continue;
         if(ext.type==SHPARAM_LOOKUP) 
         {
@@ -338,6 +387,77 @@ static void allocglsluniformparam(Shader &s, int type, int index, bool local = f
     else s.extpixparams[index] = extindex;
 }
 
+int getlocalparam(const char *name)
+{
+    return localparamindices.access(name, int(localparamindices.numelems));
+}
+
+static int addlocalparam(Shader &s, const char *name, int loc, int size, GLenum format)
+{
+    int idx = getlocalparam(name);
+    if(idx >= s.localparamremap.length())
+    {
+        int n = idx + 1 - s.localparamremap.length();
+        memset(s.localparamremap.pad(n), 0xFF, n);
+    }
+    s.localparamremap[idx] = s.localparams.length();
+
+    LocalShaderParamState &l = s.localparams.add();
+    l.name = name;
+    l.loc = loc;
+    l.size = size;
+    l.format = format;
+    return idx;
+}
+
+GlobalShaderParamState *getglobalparam(const char *name)
+{
+    GlobalShaderParamState *param = globalparamstates.access(name);
+    if(!param)
+    {
+        param = &globalparamstates[name];
+        param->name = name;
+        memset(param->buf, -1, sizeof(param->buf));
+        param->version = -1;
+    }
+    return param;
+}
+
+static GlobalShaderParamUse *addglobalparam(Shader &s, GlobalShaderParamState *param, int loc, int size, GLenum format)
+{
+    GlobalShaderParamUse &g = s.globalparams.add();
+    g.param = param;
+    g.version = -2;
+    g.loc = loc;
+    g.size = size;
+    g.format = format;
+    return &g;
+}
+
+int GlobalShaderParamState::nextversion = 0;
+
+void GlobalShaderParamState::resetversions()
+{
+    enumerate(shaders, Shader, s, 
+    { 
+        loopv(s.globalparams)
+        {
+            GlobalShaderParamUse &u = s.globalparams[i];
+            if(u.version != u.param->version) u.version = -2;
+        }
+    });
+    nextversion = 0;
+    enumerate(globalparamstates, GlobalShaderParamState, g, { g.version = ++nextversion; });
+    enumerate(shaders, Shader, s,
+    {
+        loopv(s.globalparams)
+        {
+            GlobalShaderParamUse &u = s.globalparams[i];
+            if(u.version >= 0) u.version = u.param->version;
+        }
+    });
+}
+
 static void setglsluniformformat(Shader &s, const char *name, GLenum format, int size)
 {
     switch(format)
@@ -345,26 +465,44 @@ static void setglsluniformformat(Shader &s, const char *name, GLenum format, int
         case GL_FLOAT:
         case GL_FLOAT_VEC2:
         case GL_FLOAT_VEC3:
-            break;
         case GL_FLOAT_VEC4:
+        case GL_INT:
+        case GL_INT_VEC2:
+        case GL_INT_VEC3:
+        case GL_INT_VEC4:
+        case GL_BOOL:
+        case GL_BOOL_VEC2:
+        case GL_BOOL_VEC3:
+        case GL_BOOL_VEC4:
+        case GL_FLOAT_MAT2:
+        case GL_FLOAT_MAT3:
+        case GL_FLOAT_MAT4:
+            break;
         default:
             return;
     }
-    if(size > 1 || !strncmp(name, "gl_", 3)) return;
+    if(!strncmp(name, "gl_", 3)) return;
     int loc = glGetUniformLocation_(s.program, name);
     if(loc < 0) return;
+    bool floatformat = format==GL_FLOAT || format==GL_FLOAT_VEC2 || format==GL_FLOAT_VEC3;
     loopvj(s.defaultparams) if(s.defaultparams[j].loc == loc)
     {
-        s.defaultparams[j].format = format;
+        if(floatformat) s.defaultparams[j].format = format;
         return;
     }
     loopj(s.numextparams) if(s.extparams[j].loc == loc)
     {
-        s.extparams[j].format = format;
+        if(floatformat) s.extparams[j].format = format;
         return;
     }
-    int extindex = addextparam(s, NULL, SHPARAM_LOOKUP, -1, loc);
-    if(extindex >= 0) s.extparams[extindex].format = format;
+    loopvj(s.uniformlocs) if(s.uniformlocs[j].loc == loc) return;
+    loopvj(s.globalparams) if(s.globalparams[j].loc == loc) return;
+    loopvj(s.localparams) if(s.localparams[j].loc == loc) return;
+
+    name = getshaderparamname(name);
+    GlobalShaderParamState *param = globalparamstates.access(name);
+    if(param) addglobalparam(s, param, loc, size, format);
+    else addlocalparam(s, name, loc, size, format);
 }
 
 static void allocglslactiveuniforms(Shader &s)
@@ -379,20 +517,22 @@ static void allocglslactiveuniforms(Shader &s)
         GLenum format = GL_FLOAT_VEC4;
         name[0] = '\0';
         glGetActiveUniform_(s.program, i, sizeof(name)-1, &namelen, &size, &format, name);
-        if(namelen <= 0) continue;
+        if(namelen <= 0 || size <= 0) continue;
         name[clamp(int(namelen), 0, (int)sizeof(name)-2)] = '\0'; 
+        char *brak = strchr(name, '[');
+        if(brak) *brak = '\0';
         setglsluniformformat(s, name, format, size);
     } 
 }
 
-static inline bool duplicateenvparam(GlobalShaderParamState &param)
+static inline bool duplicateenvparam(EnvShaderParamState &param)
 {
     loopj(RESERVEDSHADERPARAMS) 
     {
-        GlobalShaderParamState &vp = vertexparamstate[j];
+        EnvShaderParamState &vp = vertexparamstate[j];
         if(vp.name && !vp.local && vp.version > param.version && !strcmp(vp.name, param.name))
             return true;
-        GlobalShaderParamState &pp = pixelparamstate[j];
+        EnvShaderParamState &pp = pixelparamstate[j];
         if(pp.name && !pp.local && pp.version > param.version && !strcmp(pp.name, param.name))
             return true;
     }
@@ -421,6 +561,7 @@ void Shader::allocenvparams(Slot *slot)
         else UNIFORMTEX("lightmap", 1);
         if(type & SHADER_ENVMAP) UNIFORMTEX("envmap", tmu++);
         UNIFORMTEX("shadowmap", 7);
+        UNIFORMTEX("blendmap", 7); // rsmworld blend variant; TMU7 as upstream
         int stex = 0;
         loopv(slot->sts)
         {
@@ -455,7 +596,7 @@ void Shader::allocenvparams(Slot *slot)
     allocglslactiveuniforms(*this);
 }
 
-static inline void setuniformval(LocalShaderParamState &l, const float *val)
+static inline void setuniformval(SlotShaderParamState &l, const float *val)
 {
     if(memcmp(l.curval, val, sizeof(l.curval)))
     {
@@ -487,14 +628,14 @@ static inline void flushparam(int type, int index)
     }
 }
 
-static inline bool sortparamversions(const GlobalShaderParamState *x, const GlobalShaderParamState *y)
+static inline bool sortparamversions(const EnvShaderParamState *x, const EnvShaderParamState *y)
 {
     return x->version < y->version;
 }
 
 static uint resetparamversions()
 {
-    GlobalShaderParamState *params[2*(RESERVEDSHADERPARAMS + MAXSHADERPARAMS)];
+    EnvShaderParamState *params[2*(RESERVEDSHADERPARAMS + MAXSHADERPARAMS)];
     loopi(RESERVEDSHADERPARAMS + MAXSHADERPARAMS)
     {
         params[2*i+0] = &vertexparamstate[i];  
@@ -508,7 +649,7 @@ static uint resetparamversions()
  
 static inline ShaderParamState &setparamf(const char *name, int type, int index, float x, float y, float z, float w)
 {
-    GlobalShaderParamState &val = (type==SHPARAM_VERTEX ? vertexparamstate[index] : pixelparamstate[index]);
+    EnvShaderParamState &val = (type==SHPARAM_VERTEX ? vertexparamstate[index] : pixelparamstate[index]);
     val.name = name;
     val.version = ++paramversion > 0 ? paramversion : resetparamversions();
     if(val.dirty==ShaderParamState::INVALID || val.val[0]!=x || val.val[1]!=y || val.val[2]!=z || val.val[3]!=w)
@@ -524,7 +665,7 @@ static inline ShaderParamState &setparamf(const char *name, int type, int index,
 
 static inline ShaderParamState &setparamfv(const char *name, int type, int index, const float *v)
 {
-    GlobalShaderParamState &val = (type==SHPARAM_VERTEX ? vertexparamstate[index] : pixelparamstate[index]);
+    EnvShaderParamState &val = (type==SHPARAM_VERTEX ? vertexparamstate[index] : pixelparamstate[index]);
     val.name = name;
     val.version = ++paramversion > 0 ? paramversion : resetparamversions();
     if(val.dirty==ShaderParamState::INVALID || memcmp(val.val, v, sizeof(val.val)))
@@ -579,7 +720,7 @@ void setlocalparamfv(const char *name, int type, int index, const float *v)
 
 void invalidateenvparams(int type, int start, int count)
 {
-    GlobalShaderParamState *paramstate = type==SHPARAM_VERTEX ? vertexparamstate : pixelparamstate;
+    EnvShaderParamState *paramstate = type==SHPARAM_VERTEX ? vertexparamstate : pixelparamstate;
     int end = min(start + count, RESERVEDSHADERPARAMS + MAXSHADERPARAMS);
     while(start < end)
     {
@@ -596,10 +737,11 @@ void Shader::flushenvparams(Slot *slot)
             
         loopi(numextparams)
         {
-            LocalShaderParamState &ext = extparams[i];
+            SlotShaderParamState &ext = extparams[i];
             if(ext.index >= 0)
                 setuniformval(ext, ext.type==SHPARAM_VERTEX ? vertexparamstate[ext.index].val : pixelparamstate[ext.index].val);
         }
+        loopv(globalparams) globalparams[i].flush();
     }
     else if(dirtyenvparams)
     {
@@ -622,7 +764,7 @@ void Shader::flushenvparams(Slot *slot)
     used = true;
 }
 
-static inline void setglslslotparam(const ShaderParam &p, LocalShaderParamState &l, uint &mask, int i)
+static inline void setglslslotparam(const ShaderParam &p, SlotShaderParamState &l, uint &mask, int i)
 {
     if(!(mask&(1<<i)))
     {
@@ -631,31 +773,31 @@ static inline void setglslslotparam(const ShaderParam &p, LocalShaderParamState 
     }
 }
 
-static inline void setglslslotparams(vector<LocalShaderParamState> &defaultparams, Slot &slot, VSlot &vslot)
+static inline void setglslslotparams(vector<SlotShaderParamState> &defaultparams, Slot &slot, VSlot &vslot)
 {
     uint unimask = 0;
     loopv(vslot.params)
     {
         ShaderParam &p = vslot.params[i];
         if(!defaultparams.inrange(p.loc)) continue;
-        LocalShaderParamState &l = defaultparams[p.loc];
+        SlotShaderParamState &l = defaultparams[p.loc];
         setglslslotparam(p, l, unimask, p.loc);
     }
     loopv(slot.params)
     {
         ShaderParam &p = slot.params[i];
         if(!defaultparams.inrange(p.loc)) continue;
-        LocalShaderParamState &l = defaultparams[p.loc];
+        SlotShaderParamState &l = defaultparams[p.loc];
         setglslslotparam(p, l, unimask, p.loc);
     }
     loopv(defaultparams)
     {
-        LocalShaderParamState &l = defaultparams[i];
+        SlotShaderParamState &l = defaultparams[i];
         setglslslotparam(l, l, unimask, i);
     }
 }
 
-static inline void setasmslotparam(const ShaderParam &p, LocalShaderParamState &l, uint &mask)
+static inline void setasmslotparam(const ShaderParam &p, SlotShaderParamState &l, uint &mask)
 {
     if(!(mask&(1<<l.index)))
     {
@@ -669,26 +811,26 @@ static inline void setasmslotparam(const ShaderParam &p, LocalShaderParamState &
     }
 }
 
-static inline void setasmslotparams(vector<LocalShaderParamState> &defaultparams, Slot &slot, VSlot &vslot)
+static inline void setasmslotparams(vector<SlotShaderParamState> &defaultparams, Slot &slot, VSlot &vslot)
 {
     uint vertmask = 0, pixmask = 0;
     loopv(vslot.params)
     {
         ShaderParam &p = vslot.params[i];
         if(!defaultparams.inrange(p.loc) || p.type==SHPARAM_UNIFORM) continue;
-        LocalShaderParamState &l = defaultparams[p.loc];
+        SlotShaderParamState &l = defaultparams[p.loc];
         setasmslotparam(p, l, l.type==SHPARAM_VERTEX ? vertmask : pixmask);
     }
     loopv(slot.params)
     {
         ShaderParam &p = slot.params[i];
         if(!defaultparams.inrange(p.loc) || p.type==SHPARAM_UNIFORM) continue;
-        LocalShaderParamState &l = defaultparams[p.loc];
+        SlotShaderParamState &l = defaultparams[p.loc];
         setasmslotparam(p, l, l.type==SHPARAM_VERTEX ? vertmask : pixmask);
     }
     loopv(defaultparams)
     {
-        LocalShaderParamState &l = defaultparams[i];
+        SlotShaderParamState &l = defaultparams[i];
         if(l.type!=SHPARAM_UNIFORM) setasmslotparam(l, l, l.type==SHPARAM_VERTEX ? vertmask : pixmask);
     }
 }
@@ -756,6 +898,9 @@ void Shader::cleanup(bool invalid)
     if(program) { glDeleteProgram_(program); program = 0; }
     numextparams = 0;
     DELETEA(extparams);
+    globalparams.setsize(0);
+    localparams.setsize(0);
+    localparamremap.setsize(0);
     DELETEA(extvertparams);
     extpixparams = NULL;
     loopv(defaultparams) memset(defaultparams[i].curval, -1, sizeof(defaultparams[i].curval));
@@ -833,13 +978,13 @@ Shader *newshader(int type, const char *name, const char *vs, const char *ps, Sh
         if(!vs[0] || sscanf(vs, "%d , %d", &row, &col) >= 1) 
         {
             DELETEA(s.vsstr);
-            s.reusevs = !vs[0] ? variant : (variant->variants[row].inrange(col) ? variant->variants[row][col] : NULL);
+            s.reusevs = !vs[0] ? variant : (row >= 0 && row < MAXVARIANTROWS && variant->variants[row].inrange(col) ? variant->variants[row][col] : NULL);
         }
         row = col = 0;
         if(!ps[0] || sscanf(ps, "%d , %d", &row, &col) >= 1)
         {
             DELETEA(s.psstr);
-            s.reuseps = !ps[0] ? variant : (variant->variants[row].inrange(col) ? variant->variants[row][col] : NULL);
+            s.reuseps = !ps[0] ? variant : (row >= 0 && row < MAXVARIANTROWS && variant->variants[row].inrange(col) ? variant->variants[row][col] : NULL);
         }
     }
     if(variant) loopv(variant->defaultparams) s.defaultparams.add(variant->defaultparams[i]);
@@ -857,7 +1002,7 @@ Shader *newshader(int type, const char *name, const char *vs, const char *ps, Sh
         if(variant) shaders.remove(rname);
         return NULL;
     }
-    if(variant) variant->variants[row].add(&s);
+    if(variant && row >= 0 && row < MAXVARIANTROWS) variant->variants[row].add(&s);
     s.fixdetailshader();
     return &s;
 }
@@ -1058,6 +1203,7 @@ VAR(minimizedynlighttcusage, 1, 0, 0);
 
 static void gengenericvariant(Shader &s, const char *sname, const char *vs, const char *ps, int row)
 {
+    if(row < 0 || row >= MAXVARIANTROWS) return;
     bool vschanged = false, pschanged = false;
     vector<char> vsv, psv;
     vsv.put(vs, strlen(vs)+1);
@@ -1637,11 +1783,16 @@ void shader(int *type, char *name, char *vs, char *ps)
     curparams.shrink(0);
 }
 
-void variantshader(int *type, char *name, int *row, char *vs, char *ps)
+void variantshader(int *type, char *name, int *row, char *vs, char *ps, int *maxvariants)
 {
     if(*row < 0)
     {
         shader(type, name, vs, ps);
+        return;
+    }
+    if(*row >= MAXVARIANTROWS)
+    {
+        conoutf(CON_ERROR, "variantshader %s: row %d out of range (MAXVARIANTROWS %d)", name, *row, MAXVARIANTROWS);
         return;
     }
 
@@ -1649,6 +1800,14 @@ void variantshader(int *type, char *name, int *row, char *vs, char *ps)
 
     Shader *s = lookupshaderbyname(name);
     if(!s) return;
+
+    if(*maxvariants > 0 && renderpath!=R_FIXEDFUNCTION)
+    {
+        int numvariants = 0;
+        loopi(MAXVARIANTROWS) numvariants += s->variants[i].length();
+        defformatstring(info)("shader %s", name);
+        renderprogress(loadprogress, info);
+    }
 
     defformatstring(varname)("<variant:%d,%d>%s", s->variants[*row].length(), *row, name);
     //defformatstring(info)("shader %s", varname);
@@ -1797,7 +1956,7 @@ void fastshader(char *nice, char *fast, int *detail)
 }
 
 COMMAND(shader, "isss");
-COMMAND(variantshader, "isiss");
+COMMAND(variantshader, "isissi");
 COMMAND(setshader, "s");
 COMMAND(altshader, "ss");
 COMMAND(fastshader, "ssi");
@@ -1900,6 +2059,8 @@ static int allocatepostfxtex(int scale)
     createtexture(t.id, max(scr_w>>scale, 1), max(scr_h>>scale, 1), NULL, 3, 1, GL_RGB, GL_TEXTURE_RECTANGLE_ARB);
     return postfxtexs.length()-1;
 }
+
+VAR(smoothshadowmappeel, 0, 1, 1);
 
 void cleanuppostfx(bool fullclean)
 {
@@ -2338,3 +2499,6 @@ void setblurshader(int pass, int size, int radius, float *weights, float *offset
     }
 }
 
+
+// Tesseract no-arg form used by renderlights cleanup: full clean.
+void cleanuppostfx() { cleanuppostfx(true); }

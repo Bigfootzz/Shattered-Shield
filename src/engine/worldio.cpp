@@ -2,6 +2,13 @@
 
 #include "engine.h"
 
+// Legacy baked-lightmap tail (v<=33 maps): skipped on load, never written.
+// Pack dimensions/type bits are worldio-local compat constants only;
+// lightmap.h/lightmap.cpp retired in the deferred light seam.
+#define LM_PACKW 512
+#define LM_PACKH 512
+enum { LM_BUMPMAP1 = 2, LM_TYPE = 0x0F, LM_ALPHA = 1<<4 };
+
 void cutogz(char *s) 
 {   
     char *ogzp = strstr(s, ".ogz");
@@ -45,6 +52,13 @@ static void fixent(entity &e, int version)
     if(version <= 23 && e.type >= ET_SPOTLIGHT) e.type++;
     if(version <= 30 && (e.type == ET_MAPMODEL || e.type == ET_PLAYERSTART)) e.attr1 = (int(e.attr1)+180)%360;
     if(version <= 31 && e.type == ET_MAPMODEL) { int yaw = (int(e.attr1)%360 + 360)%360 + 7; e.attr1 = yaw - yaw%15; }
+    // v34 ET_LIGHT attr5: old bit0 dynamic + bits1-2 animation
+    // (1 steady, 3 flicker, 5 pulse) -> new bit0 L_NOSHADOW,
+    // bit1 L_NODYNSHADOW, bits2-3 animation, bit4 L_ANIMATED_SHADOW.
+    // Legacy lights cast shadows (shadow bits clear); only the
+    // animation style carries over. Saving writes MAPVERSION 34, so
+    // the remap runs once per old map, never on a v34 file.
+    if(version <= 33 && e.type == ET_LIGHT) e.attr5 = ((int(e.attr5)>>1)&3)<<2;
 }
 
 bool loadents(const char *fname, vector<entity> &ents, uint *crc)
@@ -910,7 +924,7 @@ bool save_world(const char *mname, bool nolms)
     const vector<extentity *> &ents = entities::getents();
     loopv(ents) if(ents[i]->type!=ET_EMPTY || nolms) hdr.numents++;
     hdr.numpvs = nolms ? 0 : getnumviewcells();
-    hdr.lightmaps = nolms ? 0 : lightmaps.length();
+    hdr.lightmaps = 0; // deferred renderer: no baked lightmaps written
     hdr.blendmap = shouldsaveblendmap();
     hdr.numvars = 0;
     hdr.numvslots = numvslots;
@@ -979,23 +993,7 @@ bool save_world(const char *mname, bool nolms)
     renderprogress(0, "saving octree...");
     savec(worldroot, ivec(0, 0, 0), worldsize>>1, f, nolms);
 
-    if(!nolms) 
-    {
-        if(lightmaps.length()) renderprogress(0, "saving lightmaps...");
-        loopv(lightmaps)
-        {
-            LightMap &lm = lightmaps[i];
-            f->putchar(lm.type | (lm.unlitx>=0 ? 0x80 : 0));
-            if(lm.unlitx>=0)
-            {
-                f->putlil<ushort>(ushort(lm.unlitx));
-                f->putlil<ushort>(ushort(lm.unlity));
-            }
-            f->write(lm.data, lm.bpp*LM_PACKW*LM_PACKH);
-            renderprogress(float(i+1)/lightmaps.length(), "saving lightmaps...");
-        }
-        if(getnumviewcells()>0) { renderprogress(0, "saving pvs..."); savepvs(f); }
-    }
+    if(!nolms && getnumviewcells()>0) { renderprogress(0, "saving pvs..."); savepvs(f); }
     if(shouldsaveblendmap()) { renderprogress(0, "saving blendmap..."); saveblendmap(f); }
 
     delete f;
@@ -1109,6 +1107,11 @@ bool load_world(const char *mname, const char *cname)        // still supports a
             {
                 int val = f->getlil<int>();
                 if(exists && id->minval <= id->maxval) setvar(name, val);
+                // Vars whose type changed between engine generations
+                // (e.g. sunlightyaw/pitch: int in legacy maps, float
+                // now) were silently dropped by the type check above,
+                // losing the stored sun direction. Convert instead.
+                else if(id && id->type == ID_FVAR && id->minvalf <= id->maxvalf) setfvar(name, float(val));
                 if(dbgvars) conoutf(CON_DEBUG, "read var %s: %d", name, val);
                 break;
             }
@@ -1117,6 +1120,7 @@ bool load_world(const char *mname, const char *cname)        // still supports a
             {
                 float val = f->getlil<float>();
                 if(exists && id->minvalf <= id->maxvalf) setfvar(name, val);
+                else if(id && id->type == ID_VAR && id->minval <= id->maxval) setvar(name, int(val));
                 if(dbgvars) conoutf(CON_DEBUG, "read fvar %s: %f", name, val);
                 break;
             }
@@ -1236,25 +1240,19 @@ bool load_world(const char *mname, const char *cname)        // still supports a
 
     if(!failed)
     {
-        loadprogressstage(0.04f, 0.08f);   // lightmaps
+        loadprogressstage(0.04f, 0.08f);   // legacy lightmaps: skip-only
         if(hdr.version >= 7) loopi(hdr.lightmaps)
         {
-            renderprogress(i/(float)hdr.lightmaps, "loading lightmaps...");
-            LightMap &lm = lightmaps.add();
+            renderprogress(i/(float)hdr.lightmaps, "skipping lightmaps...");
+            int type = 0;
             if(hdr.version >= 17)
             {
-                int type = f->getchar();
-                lm.type = type&0x7F;
-                if(hdr.version >= 20 && type&0x80)
-                {
-                    lm.unlitx = f->getlil<ushort>();
-                    lm.unlity = f->getlil<ushort>();
-                }
+                int rawtype = f->getchar();
+                type = rawtype&0x7F;
+                if(hdr.version >= 20 && rawtype&0x80) { f->getlil<ushort>(); f->getlil<ushort>(); }
             }
-            if(lm.type&LM_ALPHA && (lm.type&LM_TYPE)!=LM_BUMPMAP1) lm.bpp = 4;
-            lm.data = new uchar[lm.bpp*LM_PACKW*LM_PACKH];
-            f->read(lm.data, lm.bpp * LM_PACKW * LM_PACKH);
-            lm.finalize();
+            int bpp = (type&LM_ALPHA && (type&LM_TYPE)!=LM_BUMPMAP1) ? 4 : 3;
+            f->seek(bpp*LM_PACKW*LM_PACKH, SEEK_CUR); // reads through: map CRC preserved
         }
 
         if(hdr.version >= 25 && hdr.numpvs > 0) loadpvs(f, hdr.numpvs);
@@ -1275,11 +1273,6 @@ bool load_world(const char *mname, const char *cname)        // still supports a
     execfile(cfgname, false);
     RPGPROF("map cfg exec");
     identflags &= ~IDF_OVERRIDDEN;
-
-    extern void fixlightmapnormals();
-    if(hdr.version <= 25) fixlightmapnormals();
-    extern void fixrotatedlightmaps();
-    if(hdr.version <= 31) fixrotatedlightmaps();
 
     loadprogressstage(0.15f, 0.20f);   // mapmodels
     preloadusedmapmodels(true);

@@ -263,6 +263,7 @@ struct vacollect : verthash
 
     void remapunlit(vector<sortkey> &remap)
     {
+#ifndef SS_DEFERRED_RENDERER
         uint lastlmid[8] = { LMID_AMBIENT, LMID_AMBIENT, LMID_AMBIENT, LMID_AMBIENT, LMID_AMBIENT, LMID_AMBIENT, LMID_AMBIENT, LMID_AMBIENT }, 
              firstlmid[8] = { LMID_AMBIENT, LMID_AMBIENT, LMID_AMBIENT, LMID_AMBIENT, LMID_AMBIENT, LMID_AMBIENT, LMID_AMBIENT, LMID_AMBIENT };
         int firstlit[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
@@ -352,6 +353,7 @@ struct vacollect : verthash
             sortval *dst = indices.access(sortkey(k.tex, t.unlit, k.dim, k.layer, k.envmap, k.alpha));
             if(dst) loopl(2) loopvj(t.tris[l]) dst->tris[l].add(t.tris[l][j]);
         }
+#endif // SS_DEFERRED_RENDERER: no baked lightmaps to remap unlit faces onto
     }
                     
     void optimize()
@@ -360,6 +362,7 @@ struct vacollect : verthash
         enumeratekt(indices, sortkey, k, sortval, t,
             loopl(2) if(t.tris[l].length() && t.unlit<=0)
             {
+#ifndef SS_DEFERRED_RENDERER
                 if(k.lmid>=LMID_RESERVED && lightmaptexs[k.lmid].unlitx>=0)
                 {
                     sortkey ukey(k.tex, LMID_AMBIENT, k.dim, k.layer, k.envmap, k.alpha);
@@ -371,7 +374,9 @@ struct vacollect : verthash
                         uval->unlit = k.lmid;
                     }
                 }
-                else if(k.lmid==LMID_AMBIENT)
+                else
+#endif
+                if(k.lmid==LMID_AMBIENT)
                 {
                     remap.add(k);
                     t.unlit = -1;
@@ -560,6 +565,7 @@ int recalcprogress = 0;
 vector<tjoint> tjoints;
 
 vec shadowmapmin, shadowmapmax;
+ivec worldmin(0, 0, 0), worldmax(0, 0, 0); // deferred CSM/RSM bounds
 
 int calcshadowmask(vec *pos, int numpos)
 {
@@ -822,6 +828,7 @@ void addcubeverts(VSlot &vslot, int orient, int size, vec *pos, int convex, usho
     int dim = dimension(orient);
     int shadowmask = texture==DEFAULT_SKY || alpha ? 0 : calcshadowmask(pos, numverts);
 
+#ifndef SS_DEFERRED_RENDERER
     LightMap *lm = NULL;
     LightMapTexture *lmtex = NULL;
     if(!nolights && lightmaps.inrange(lmid-LMID_RESERVED))
@@ -834,6 +841,7 @@ void addcubeverts(VSlot &vslot, int orient, int size, vec *pos, int convex, usho
             lmtex = &lightmaptexs[lm->tex];
         else lm = NULL;
     }
+#endif
 
     vec4 sgen, tgen;
     calctexgen(vslot, dim, sgen, tgen);
@@ -845,12 +853,15 @@ void addcubeverts(VSlot &vslot, int orient, int size, vec *pos, int convex, usho
         v.pos = pos[k];
         v.u = sgen.dot(v.pos);
         v.v = tgen.dot(v.pos);
-        if(lmtex) 
-        { 
-            v.lmu = short(ceil((lm->offsetx + vinfo[k].u*(float(LM_PACKW)/float(USHRT_MAX+1)) + 0.5f) * float(SHRT_MAX)/lmtex->w)); 
+#ifndef SS_DEFERRED_RENDERER
+        if(lmtex)
+        {
+            v.lmu = short(ceil((lm->offsetx + vinfo[k].u*(float(LM_PACKW)/float(USHRT_MAX+1)) + 0.5f) * float(SHRT_MAX)/lmtex->w));
             v.lmv = short(ceil((lm->offsety + vinfo[k].v*(float(LM_PACKH)/float(USHRT_MAX+1)) + 0.5f) * float(SHRT_MAX)/lmtex->h));
         }
-        else v.lmu = v.lmv = 0;
+        else
+#endif
+        v.lmu = v.lmv = 0;
         if(renderpath!=R_FIXEDFUNCTION && vinfo && vinfo[k].norm)
         {
             vec n = decodenormal(vinfo[k].norm), t = orientation_tangent[vslot.rotation][dim];
@@ -873,7 +884,11 @@ void addcubeverts(VSlot &vslot, int orient, int size, vec *pos, int convex, usho
         vc.skymask |= 0x3F&~(1<<orient);
     }
 
+#ifdef SS_DEFERRED_RENDERER
+    lmid = LMID_AMBIENT; // G-buffer: batch by texture only; deferred shading lights albedo/normal/glow, no baked lightmap
+#else
     if(lmid >= LMID_RESERVED) lmid = lm ? lm->tex : LMID_AMBIENT;
+#endif
 
     sortkey key(texture, lmid, vslot.scrollS || vslot.scrollT ? dim : 3, layer == LAYER_BLEND ? LAYER_BLEND : LAYER_TOP, envmap, alpha ? (vslot.alphaback ? ALPHA_BACK : (vslot.alphafront ? ALPHA_FRONT : NO_ALPHA)) : NO_ALPHA);
     addtris(key, orient, verts, index, numverts, convex, shadowmask, tj);
@@ -1781,7 +1796,6 @@ void allchanged(bool load)
     resetqueries();
     resetclipplanes();
     if(load) initenvmaps();
-    guessshadowdir();
     entitiesinoctanodes();
     tjoints.setsize(0);
     if(filltjoints) findtjoints();
@@ -1790,8 +1804,21 @@ void allchanged(bool load)
     setupmaterials();
     invalidatepostfx();
     updatevabbs(true);
+    // Deferred CSM/RSM world bounds: must run after updatevabbs(),
+    // which is what fills va->bbmin/bbmax (they are -1 until then).
+    // Computing this before updatevabbs gave worldmin=(-1,-1,-1),
+    // worldmax=(0,0,0), collapsing the CSM depth range to +-512 in
+    // light space: town casters (light-z ~1000-2000) were z-clipped
+    // out of the atlas and receivers sampled tc.z < 0 (always lit),
+    // so no sun shadow ever landed in town (run31/run32 bisect).
+    worldmin = ivec(worldsize, worldsize, worldsize);
+    worldmax = ivec(0, 0, 0);
+    loopv(varoot) if(varoot[i]->bbmin.x >= 0) { worldmin.min(varoot[i]->bbmin); worldmax.max(varoot[i]->bbmax); }
+    if(worldmin.x >= worldmax.x) { worldmin = ivec(0, 0, 0); worldmax = ivec(worldsize, worldsize, worldsize); }
     resetblobs();
-    lightents();
+#ifndef SS_DEFERRED_RENDERER
+    lightents(); // baked entity lighting; deferred collectlights() replaces it
+#endif
     if(load) 
     {
         seedparticles();

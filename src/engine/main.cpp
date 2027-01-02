@@ -1027,9 +1027,7 @@ void resetgl()
     extern void cleanupsky();
     extern void cleanupmodels();
     extern void cleanuptextures();
-    extern void cleanuplightmaps();
     extern void cleanupblendmap();
-    extern void cleanshadowmap();
     extern void cleanreflections();
     extern void cleanupglare();
     extern void cleanupdepthfx();
@@ -1041,9 +1039,7 @@ void resetgl()
     cleanupsky();
     cleanupmodels();
     cleanuptextures();
-    cleanuplightmaps();
     cleanupblendmap();
-    cleanshadowmap();
     cleanreflections();
     cleanupglare();
     cleanupdepthfx();

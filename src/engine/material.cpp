@@ -516,6 +516,8 @@ static inline bool vismatcmp(const materialsurface *xm, const materialsurface *y
 
 extern vtxarray *visibleva, *reflectedva;
 
+static int matfilter = 0; // deferred layers: 1 liquid, 2 solid, 0 all
+
 void sortmaterials(vector<materialsurface *> &vismats)
 {
     sortorigin = ivec(camera1->o);
@@ -534,6 +536,12 @@ void sortmaterials(vector<materialsurface *> &vismats)
         loopi(va->matsurfs)
         {
             materialsurface &m = va->matbuf[i];
+            if(matfilter)
+            {
+                int matvol = m.material&MATF_VOLUME;
+                bool liquid = matvol==MAT_WATER || matvol==MAT_LAVA;
+                if((matfilter==1) != liquid) { i += m.skip; continue; }
+            }
             if(!editmode || !showmat || envmapping)
             {
                 int matvol = m.material&MATF_VOLUME;
@@ -972,3 +980,169 @@ void rendermaterials()
     }
 }
 
+
+// --- Tesseract deferred material layers (light seam, Jan 1) ---
+// findmaterials/tiles ported from upstream; SS va has no per-material
+// bounds, so matmin/matmax scissor is conservative. Layer rendering
+// reuses SS rendermaterials() with the matfilter above, plus SS
+// renderwater() for top water surfaces.
+vector<materialsurface> editsurfs, glasssurfs[4], watersurfs[4], waterfallsurfs[4], lavasurfs[4], lavafallsurfs[4];
+float matliquidsx1 = -1, matliquidsy1 = -1, matliquidsx2 = 1, matliquidsy2 = 1;
+float matsolidsx1 = -1, matsolidsy1 = -1, matsolidsx2 = 1, matsolidsy2 = 1;
+float matrefractsx1 = -1, matrefractsy1 = -1, matrefractsx2 = 1, matrefractsy2 = 1;
+uint matliquidtiles[LIGHTTILE_MAXH], matsolidtiles[LIGHTTILE_MAXH];
+const vec matnormals[6] =
+{
+    vec(-1, 0, 0), vec(1, 0, 0), vec(0, -1, 0),
+    vec(0, 1, 0), vec(0, 0, -1), vec(0, 0, 1)
+};
+
+FVARR(glassrefract, 0, 0.1f, 1e3f);
+FVARR(glass2refract, 0, 0.1f, 1e3f);
+FVARR(glass3refract, 0, 0.1f, 1e3f);
+FVARR(glass4refract, 0, 0.1f, 1e3f);
+VARR(glassspec, 0, 150, 200);
+VARR(glass2spec, 0, 150, 200);
+VARR(glass3spec, 0, 150, 200);
+VARR(glass4spec, 0, 150, 200);
+GETMATIDXVAR(glass, refract, float)
+GETMATIDXVAR(glass, spec, int)
+
+int findmaterials()
+{
+    editsurfs.setsize(0);
+    loopi(4)
+    {
+        glasssurfs[i].setsize(0);
+        watersurfs[i].setsize(0);
+        waterfallsurfs[i].setsize(0);
+        lavasurfs[i].setsize(0);
+        lavafallsurfs[i].setsize(0);
+    }
+    matliquidsx1 = matliquidsy1 = matsolidsx1 = matsolidsy1 = matrefractsx1 = matrefractsy1 = 1;
+    matliquidsx2 = matliquidsy2 = matsolidsx2 = matsolidsy2 = matrefractsx2 = matrefractsy2 = -1;
+    memset(matliquidtiles, 0, sizeof(matliquidtiles));
+    memset(matsolidtiles, 0, sizeof(matsolidtiles));
+    int hasmats = 0;
+    for(vtxarray *va = visibleva; va; va = va->next)
+    {
+        if(!va->matsurfs || va->occluded >= OCCLUDE_BB || va->curvfc >= VFC_FOGGED) continue;
+        if(editmode && showmat && !drawtex)
+        {
+            loopi(va->matsurfs) editsurfs.add(va->matbuf[i]);
+            continue;
+        }
+        float sx1 = -1, sy1 = -1, sx2 = 1, sy2 = 1;
+        bool scissored = calcbbscissor(va->matmin, va->matmax, sx1, sy1, sx2, sy2);
+        if(!scissored) { sx1 = sy1 = -1; sx2 = sy2 = 1; }
+        loopi(va->matsurfs)
+        {
+            materialsurface &m = va->matbuf[i];
+            int matvol = m.material&MATF_VOLUME, idx = m.material&MATF_INDEX;
+            if(m.flags&materialsurface::F_EDIT) { i += m.skip; continue; }
+            switch(matvol)
+            {
+                case MAT_LAVA:
+                    hasmats |= 1;
+                    matliquidsx1 = min(matliquidsx1, sx1); matliquidsy1 = min(matliquidsy1, sy1);
+                    matliquidsx2 = max(matliquidsx2, sx2); matliquidsy2 = max(matliquidsy2, sy2);
+                    masktiles(matliquidtiles, sx1, sy1, sx2, sy2);
+                    if(m.orient == O_TOP) lavasurfs[idx].put(&m, 1+int(m.skip));
+                    else lavafallsurfs[idx].put(&m, 1+int(m.skip));
+                    break;
+                case MAT_WATER:
+                    hasmats |= 4|1;
+                    matliquidsx1 = min(matliquidsx1, sx1); matliquidsy1 = min(matliquidsy1, sy1);
+                    matliquidsx2 = max(matliquidsx2, sx2); matliquidsy2 = max(matliquidsy2, sy2);
+                    masktiles(matliquidtiles, sx1, sy1, sx2, sy2);
+                    matrefractsx1 = min(matrefractsx1, sx1); matrefractsy1 = min(matrefractsy1, sy1);
+                    matrefractsx2 = max(matrefractsx2, sx2); matrefractsy2 = max(matrefractsy2, sy2);
+                    if(m.orient == O_TOP) watersurfs[idx].put(&m, 1+int(m.skip));
+                    else waterfallsurfs[idx].put(&m, 1+int(m.skip));
+                    break;
+                case MAT_GLASS:
+                    if(drawtex == DRAWTEX_ENVMAP) break;
+                    hasmats |= 4|2;
+                    matsolidsx1 = min(matsolidsx1, sx1); matsolidsy1 = min(matsolidsy1, sy1);
+                    matsolidsx2 = max(matsolidsx2, sx2); matsolidsy2 = max(matsolidsy2, sy2);
+                    masktiles(matsolidtiles, sx1, sy1, sx2, sy2);
+                    matrefractsx1 = min(matrefractsx1, sx1); matrefractsy1 = min(matrefractsy1, sy1);
+                    matrefractsx2 = max(matrefractsx2, sx2); matrefractsy2 = max(matrefractsy2, sy2);
+                    glasssurfs[idx].put(&m, 1+int(m.skip));
+                    break;
+            }
+            i += m.skip;
+        }
+    }
+    return hasmats;
+}
+
+static void waterprobe()
+{
+    extern int waterenvmap;
+    int hasmats = findmaterials();
+    int surfs = 0, falls = 0;
+    float surfz = -1;
+    loopk(4)
+    {
+        surfs += watersurfs[k].length();
+        falls += waterfallsurfs[k].length();
+        if(watersurfs[k].length()) surfz = watersurfs[k][0].o.z;
+    }
+    vec cam = camera1 ? camera1->o : vec(0, 0, 0);
+    int matcam = lookupmaterial(cam);
+    int matbelow = lookupmaterial(vec(cam.x, cam.y, cam.z - 16));
+    int matfloor = lookupmaterial(vec(cam.x, cam.y, cam.z - 32));
+    conoutf("waterprobe: hasmats %d watersurfs %d waterfallsurfs %d surfz %.1f cam %.0f %.0f %.0f matcam %d mat-16 %d mat-32 %d waterreflect %d waterenvmap %d waterrefract %d",
+        hasmats, surfs, falls, surfz, cam.x, cam.y, cam.z, matcam, matbelow, matfloor,
+        waterreflect, waterenvmap, waterrefract);
+}
+COMMAND(waterprobe, "");
+
+void rendermaterialmask()
+{
+    glDisable(GL_CULL_FACE);
+    varray::enable();
+    loopk(4) { vector<materialsurface> &surfs = glasssurfs[k]; loopv(surfs) drawmaterial(surfs[i], 0.1f); }
+    loopk(4) { vector<materialsurface> &surfs = watersurfs[k]; loopv(surfs) drawmaterial(surfs[i], WATER_OFFSET); }
+    loopk(4) { vector<materialsurface> &surfs = waterfallsurfs[k]; loopv(surfs) drawmaterial(surfs[i], 0.1f); }
+    xtraverts += varray::end();
+    varray::disable();
+    glEnable(GL_CULL_FACE);
+}
+
+extern void renderwater();
+
+void renderliquidmaterials()
+{
+    renderwater();
+#ifndef SS_DEFERRED_RENDERER
+    matfilter = 1;
+    rendermaterials();
+    matfilter = 0;
+#endif
+    // Run37: legacy waterfall/side material draw covered the
+    // cloister foreground with a black plane in deferred (nowaterfall
+    // vars did not stop it); top surface is renderwater() above.
+}
+
+void rendersolidmaterials()
+{
+    matfilter = 2;
+    rendermaterials();
+    matfilter = 0;
+}
+
+void rendereditmaterials()
+{
+    if(editsurfs.empty()) return;
+    rendermaterials();
+}
+
+void renderminimapmaterials()
+{
+    renderwater();
+    matfilter = 1;
+    rendermaterials();
+    matfilter = 0;
+}

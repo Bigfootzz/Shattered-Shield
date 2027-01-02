@@ -31,12 +31,15 @@ namespace
         vector<grasstri> grasstris;
         Texture *texgrass;
         // render mesh
-        struct Vert { vec pos; bvec4 color; float u, v, wu, wv; }; // wu/wv = dirt/rock splat weights
+        struct Vert { vec pos; vec normal; bvec4 color; float u, v, wu, wv; }; // wu/wv = dirt/rock splat weights
         vector<Vert> verts;
         vector<uint> indices;
         int gw, gh;            // mesh grid verts per side
+        GLuint vbuf, ebuf;     // VBO/EBO mirror of verts/indices (run30)
+        vector<uint> shadowindices; // step-2 grid, shadow caster LOD (run33)
+        GLuint sebuf;
 
-        Terrain() : active(false), heights(NULL), tex(NULL), texdirt(NULL), texrock(NULL), cw(0), ch(0), control(NULL), texgrass(NULL) {}
+        Terrain() : active(false), heights(NULL), tex(NULL), texdirt(NULL), texrock(NULL), cw(0), ch(0), control(NULL), texgrass(NULL), vbuf(0), ebuf(0), sebuf(0) {}
     } terrain;
 
     // Water plane/volume over the terrain (river/lake). One per map.
@@ -50,7 +53,8 @@ namespace
         struct Vert { vec pos; bvec4 color; float u, v, fu, fv; };
         vector<Vert> verts;
         vector<uint> indices;
-        Water() : active(false), level(0), flow(0,0,0), deepdepth(0), deepfactor(1), deepcurrent(1), tex(NULL) {}
+        GLuint vbuf, ebuf;     // VBO/EBO mirror of verts/indices (run30)
+        Water() : active(false), level(0), flow(0,0,0), deepdepth(0), deepfactor(1), deepcurrent(1), tex(NULL), vbuf(0), ebuf(0) {}
     } water;
 
     float smooth01(float t) { t = clamp(t, 0.0f, 1.0f); return t*t*(3-2*t); }
@@ -95,6 +99,38 @@ namespace
         return (s0*(1-tx) + s1*tx)*(1-ty) + (s2*(1-tx) + s3*tx)*ty;
     }
 
+    // Run30 (Blocker 3): terrain/water must draw from VBO/EBO with
+    // generic gle attribs. The old client-array indexed draw ran
+    // under gle's default VAO with a stale ELEMENT_ARRAY_BUFFER
+    // binding, so glDrawElements read indices out of whatever EBO
+    // was bound last and the heightfield rendered as giant striped
+    // walls (run28 Riverbend, minimap included). Upload at build
+    // time, delete on clear, unbind after every draw.
+    template<class T>
+    void uploadbuffers(GLuint &vbuf, GLuint &ebuf, const vector<T> &verts, const vector<uint> &indices)
+    {
+        if(!hasVBO || verts.empty() || indices.empty())
+        {
+            if(vbuf) { glDeleteBuffers_(1, &vbuf); vbuf = 0; }
+            if(ebuf) { glDeleteBuffers_(1, &ebuf); ebuf = 0; }
+            return;
+        }
+        if(!vbuf) glGenBuffers_(1, &vbuf);
+        glBindBuffer_(GL_ARRAY_BUFFER_ARB, vbuf);
+        glBufferData_(GL_ARRAY_BUFFER_ARB, verts.length()*sizeof(T), verts.getbuf(), GL_STATIC_DRAW_ARB);
+        glBindBuffer_(GL_ARRAY_BUFFER_ARB, 0);
+        if(!ebuf) glGenBuffers_(1, &ebuf);
+        glBindBuffer_(GL_ELEMENT_ARRAY_BUFFER_ARB, ebuf);
+        glBufferData_(GL_ELEMENT_ARRAY_BUFFER_ARB, indices.length()*sizeof(uint), indices.getbuf(), GL_STATIC_DRAW_ARB);
+        glBindBuffer_(GL_ELEMENT_ARRAY_BUFFER_ARB, 0);
+    }
+
+    void deletebuffers(GLuint &vbuf, GLuint &ebuf)
+    {
+        if(vbuf) { glDeleteBuffers_(1, &vbuf); vbuf = 0; }
+        if(ebuf) { glDeleteBuffers_(1, &ebuf); ebuf = 0; }
+    }
+
     void buildmesh()
     {
         terrain.verts.shrink(0);
@@ -121,12 +157,18 @@ namespace
             vec n(-hx/(2*e), -hy/(2*e), 1.0f); n.normalize();
             float diff = max(n.dot(sun), 0.0f);
             float light = 0.30f + 0.54f*diff; // natural exposure, was clipping bright (Dec 25)
+            (void)light; // deferred build: baked sun unused, see vert.color below
             // Gentle height tint so relief reads even untextured.
             Terrain::Vert vert;
             vert.pos = vec(wx, wy, wz);
+            vert.normal = n;
+#ifdef SS_DEFERRED_RENDERER
+            vert.color = bvec4(255, 255, 255, 255); // G-buffer albedo; sun applied once, deferred
+#else
             vert.color = bvec4(uchar(clamp(light*255, 0.0f, 255.0f)),
                                uchar(clamp(light*250, 0.0f, 255.0f)),
                                uchar(clamp(light*235, 0.0f, 255.0f)), 255);
+#endif
             vert.u = wx/terrain.uvscale;
             vert.v = wy/terrain.uvscale;
             splatweights(u, 1.0f-v, wz, n, vert.wu, vert.wv);
@@ -137,6 +179,24 @@ namespace
             uint a = y*gw+x, b = a+1, c = a+gw, d = c+1;
             terrain.indices.add(a); terrain.indices.add(b); terrain.indices.add(c);
             terrain.indices.add(b); terrain.indices.add(d); terrain.indices.add(c);
+        }
+        uploadbuffers(terrain.vbuf, terrain.ebuf, terrain.verts, terrain.indices);
+        // Shadow caster LOD: every 2nd grid vertex (quarter tris).
+        // Heightfield must cast into every CSM split or the hill
+        // shadow ends at a straight cascade edge (run30 island).
+        terrain.shadowindices.shrink(0);
+        for(int y = 0; y+2 < gh; y += 2) for(int x = 0; x+2 < gw; x += 2)
+        {
+            uint a = y*gw+x, b = a+2, c = a+2*gw, d = c+2;
+            terrain.shadowindices.add(a); terrain.shadowindices.add(b); terrain.shadowindices.add(c);
+            terrain.shadowindices.add(b); terrain.shadowindices.add(d); terrain.shadowindices.add(c);
+        }
+        if(hasVBO && !terrain.shadowindices.empty())
+        {
+            if(!terrain.sebuf) glGenBuffers_(1, &terrain.sebuf);
+            glBindBuffer_(GL_ELEMENT_ARRAY_BUFFER_ARB, terrain.sebuf);
+            glBufferData_(GL_ELEMENT_ARRAY_BUFFER_ARB, terrain.shadowindices.length()*sizeof(uint), terrain.shadowindices.getbuf(), GL_STATIC_DRAW_ARB);
+            glBindBuffer_(GL_ELEMENT_ARRAY_BUFFER_ARB, 0);
         }
     }
     // Build grasstris from mesh cells on grass-weight, flat ground.
@@ -182,7 +242,7 @@ namespace
     {
         water.verts.shrink(0);
         water.indices.shrink(0);
-        if(!water.active) return;
+        if(!water.active) { deletebuffers(water.vbuf, water.ebuf); return; }
         int gw = clamp(int(water.sx/16)+1, 2, 161);
         int gh = clamp(int(water.sy/16)+1, 2, 161);
         loop(y, gh) loop(x, gw)
@@ -212,6 +272,7 @@ namespace
             water.indices.add(a); water.indices.add(c); water.indices.add(b);
             water.indices.add(b); water.indices.add(c); water.indices.add(d);
         }
+        uploadbuffers(water.vbuf, water.ebuf, water.verts, water.indices);
     }
 
 }
@@ -223,6 +284,9 @@ void clearterrainheightfield()
     terrain.cw = terrain.ch = 0;
     terrain.verts.shrink(0);
     terrain.indices.shrink(0);
+    deletebuffers(terrain.vbuf, terrain.ebuf);
+    if(terrain.sebuf) { glDeleteBuffers_(1, &terrain.sebuf); terrain.sebuf = 0; }
+    terrain.shadowindices.shrink(0);
     terrain.grasstris.shrink(0);
     terrain.active = false;
     terrain.tex = terrain.texdirt = terrain.texrock = terrain.texgrass = NULL;
@@ -232,6 +296,7 @@ void clearterrainheightfield()
     water.deepcurrent = 1;
     water.verts.shrink(0);
     water.indices.shrink(0);
+    deletebuffers(water.vbuf, water.ebuf);
     water.tex = NULL;
 }
 
@@ -304,32 +369,49 @@ static void renderterrainwater()
     static Shader *watershader = NULL;
     if(!watershader) watershader = useshaderbyname("terrainwater");
     if(watershader) watershader->set(); else SETSHADER(rgbonly);
+    // Defensive unit0: cleanupTMUs used to leave TEXTURE7 active
+    // (run30 Blocker 3); never bind the diffuse on a leaked unit.
+    glActiveTexture_(GL_TEXTURE0_ARB);
     if(water.tex) glBindTexture(GL_TEXTURE_2D, water.tex->id);
     glDisable(GL_CULL_FACE);
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glDepthMask(GL_FALSE);
+    // Generic gle attribs from VBO/EBO (run30): vvertex 0, vcolor 1,
+    // vtexcoord0 2 (uv), vtexcoord1 3 (flow). Water::Vert offsets:
+    // pos 0, color 12, u 16, fu 24, stride 32.
+    typedef char watervertstridecheck[sizeof(Water::Vert)==32 ? 1 : -1];
+    const uchar *wbase = water.vbuf ? (const uchar *)0 : (const uchar *)water.verts.getbuf();
+    if(hasVBO)
+    {
+        glBindBuffer_(GL_ARRAY_BUFFER_ARB, water.vbuf);
+        glBindBuffer_(GL_ELEMENT_ARRAY_BUFFER_ARB, water.ebuf);
+    }
+    gle::enablevertex();    gle::vertexpointer(sizeof(Water::Vert), wbase);
+    gle::enablecolor();     gle::colorpointer(sizeof(Water::Vert), wbase+12);
+    gle::enabletexcoord0(); gle::texcoord0pointer(sizeof(Water::Vert), wbase+16, GL_FLOAT, 4); // xy uv, zw flow (run36)
+    // Legacy alias enables, same Intel compat-profile reason as terrain.
     glEnableClientState(GL_VERTEX_ARRAY);
-    glVertexPointer(3, GL_FLOAT, sizeof(Water::Vert), water.verts[0].pos.v);
+    glVertexPointer(3, GL_FLOAT, sizeof(Water::Vert), wbase);
     glEnableClientState(GL_COLOR_ARRAY);
-    glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(Water::Vert), water.verts[0].color.v);
-    glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-    glTexCoordPointer(2, GL_FLOAT, sizeof(Water::Vert), &water.verts[0].u);
-    glActiveTexture_(GL_TEXTURE1_ARB);
-    glClientActiveTexture_(GL_TEXTURE1_ARB);
-    glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-    glTexCoordPointer(2, GL_FLOAT, sizeof(Water::Vert), &water.verts[0].fu);
+    glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(Water::Vert), wbase+12);
     glClientActiveTexture_(GL_TEXTURE0_ARB);
-    glActiveTexture_(GL_TEXTURE0_ARB);
-    glDrawElements(GL_TRIANGLES, water.indices.length(), GL_UNSIGNED_INT, water.indices.getbuf());
+    glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+    glTexCoordPointer(2, GL_FLOAT, sizeof(Water::Vert), wbase+16);
+    glDrawElements(GL_TRIANGLES, water.indices.length(), GL_UNSIGNED_INT,
+                   water.ebuf ? (const void *)0 : (const void *)water.indices.getbuf());
+    gle::disablevertex(); gle::disablecolor();
+    gle::disabletexcoord0();
     glDisableClientState(GL_VERTEX_ARRAY);
     glDisableClientState(GL_COLOR_ARRAY);
-    glDisableClientState(GL_TEXTURE_COORD_ARRAY);
-    glActiveTexture_(GL_TEXTURE1_ARB);
-    glClientActiveTexture_(GL_TEXTURE1_ARB);
-    glDisableClientState(GL_TEXTURE_COORD_ARRAY);
     glClientActiveTexture_(GL_TEXTURE0_ARB);
-    glActiveTexture_(GL_TEXTURE0_ARB);
+    glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+    if(hasVBO)
+    {
+        glBindBuffer_(GL_ARRAY_BUFFER_ARB, 0);
+        glBindBuffer_(GL_ELEMENT_ARRAY_BUFFER_ARB, 0);
+    }
+    gle::disable(); // resync gle enabled-mask after direct disables
     glDepthMask(GL_TRUE);
     glDisable(GL_BLEND);
     glEnable(GL_CULL_FACE);
@@ -344,7 +426,16 @@ void renderterrainheightfield()
     bool splat = splatshader && terrain.texdirt && terrain.texrock;
     static bool splatwarned = false;
     if(!splatshader && !splatwarned) { splatwarned = true; conoutf(CON_ERROR, "terrain splat fallback: shader %s dirt %s rock %s", splatshader ? "ok" : "missing", terrain.texdirt ? "ok" : "missing", terrain.texrock ? "ok" : "missing"); }
+    // Run34: minimap capture is forward albedo; splat albedo is
+    // calibrated dark for deferred sun+sky+GI, so minimap read
+    // brown. Boost only the minimap pass. Param must be set
+    // before shader->set() or it uploads on the next bind and
+    // the main pass reads the 0 default (black terrain, rb34d).
+    extern bool minimapping;
+    GLOBALPARAMF(terrainminimap, (minimapping ? 3.1f : 1.0f)); // run35: compensate darker splat albedo
     if(splat) splatshader->set(); else SETSHADER(rgbonly);
+    // Defensive unit0 before any bind (run30 Blocker 3 TMU leak).
+    glActiveTexture_(GL_TEXTURE0_ARB);
     if(terrain.tex) glBindTexture(GL_TEXTURE_2D, terrain.tex->id);
     if(splat)
     {
@@ -352,37 +443,88 @@ void renderterrainheightfield()
         glActiveTexture_(GL_TEXTURE2_ARB); glBindTexture(GL_TEXTURE_2D, terrain.texrock->id);
         glActiveTexture_(GL_TEXTURE0_ARB);
     }
-    glEnableClientState(GL_VERTEX_ARRAY);
-    glVertexPointer(3, GL_FLOAT, sizeof(Terrain::Vert), terrain.verts[0].pos.v);
-    glEnableClientState(GL_COLOR_ARRAY);
-    glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(Terrain::Vert), terrain.verts[0].color.v);
-    glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-    glTexCoordPointer(2, GL_FLOAT, sizeof(Terrain::Vert), &terrain.verts[0].u);
-    if(splat)
+    // Generic gle attribs from VBO/EBO (run30): vvertex 0, vcolor 1,
+    // vtexcoord0 2 (uv), vtexcoord1 3 (splat weights), vnormal 4.
+    // Terrain::Vert offsets: pos 0, normal 12, color 24, u 28,
+    // wu 36, stride 44.
+    typedef char terrainvertstridecheck[sizeof(Terrain::Vert)==44 ? 1 : -1];
+    const uchar *tbase = terrain.vbuf ? (const uchar *)0 : (const uchar *)terrain.verts.getbuf();
+    if(hasVBO)
     {
-        glActiveTexture_(GL_TEXTURE1_ARB);
-        glClientActiveTexture_(GL_TEXTURE1_ARB);
-        glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-        glTexCoordPointer(2, GL_FLOAT, sizeof(Terrain::Vert), &terrain.verts[0].wu);
-        glClientActiveTexture_(GL_TEXTURE0_ARB);
-        glActiveTexture_(GL_TEXTURE0_ARB);
+        glBindBuffer_(GL_ARRAY_BUFFER_ARB, terrain.vbuf);
+        glBindBuffer_(GL_ELEMENT_ARRAY_BUFFER_ARB, terrain.ebuf);
     }
-    glDrawElements(GL_TRIANGLES, terrain.indices.length(),
-                   GL_UNSIGNED_INT, terrain.indices.getbuf());
+    gle::enablevertex();    gle::vertexpointer(sizeof(Terrain::Vert), tbase);
+    gle::enablecolor();     gle::colorpointer(sizeof(Terrain::Vert), tbase+24);
+    gle::enabletexcoord0(); gle::texcoord0pointer(sizeof(Terrain::Vert), tbase+28, GL_FLOAT, 4); // xy uv, zw splat weights (run36: vtexcoord1 read 0,0)
+    gle::enablenormal();    gle::normalpointer(sizeof(Terrain::Vert), tbase+12);
+    // Intel compat-profile aliasing: generic attribs 1-4 alias the
+    // legacy color/texcoord/normal arrays; cleanupTMUs disabled the
+    // legacy arrays, which starves the generic attribs on UHD 630
+    // (run30 diag: VAO state correct, shader values zero). Enable
+    // the legacy arrays with the same VBO offsets alongside.
+    glEnableClientState(GL_VERTEX_ARRAY);
+    glVertexPointer(3, GL_FLOAT, sizeof(Terrain::Vert), tbase);
+    glEnableClientState(GL_COLOR_ARRAY);
+    glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(Terrain::Vert), tbase+24);
+    glEnableClientState(GL_NORMAL_ARRAY);
+    glNormalPointer(GL_FLOAT, sizeof(Terrain::Vert), tbase+12);
+    glClientActiveTexture_(GL_TEXTURE0_ARB);
+    glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+    glTexCoordPointer(2, GL_FLOAT, sizeof(Terrain::Vert), tbase+28);
+    glDrawElements(GL_TRIANGLES, terrain.indices.length(), GL_UNSIGNED_INT,
+                   terrain.ebuf ? (const void *)0 : (const void *)terrain.indices.getbuf());
+    gle::disablevertex(); gle::disablecolor();
+    gle::disabletexcoord0();
+    gle::disablenormal();
     glDisableClientState(GL_VERTEX_ARRAY);
     glDisableClientState(GL_COLOR_ARRAY);
+    glDisableClientState(GL_NORMAL_ARRAY);
+    glClientActiveTexture_(GL_TEXTURE0_ARB);
     glDisableClientState(GL_TEXTURE_COORD_ARRAY);
-    if(splat)
+    if(hasVBO)
     {
-        glActiveTexture_(GL_TEXTURE1_ARB);
-        glClientActiveTexture_(GL_TEXTURE1_ARB);
-        glDisableClientState(GL_TEXTURE_COORD_ARRAY);
-        glClientActiveTexture_(GL_TEXTURE0_ARB);
-        glActiveTexture_(GL_TEXTURE0_ARB);
+        glBindBuffer_(GL_ARRAY_BUFFER_ARB, 0);
+        glBindBuffer_(GL_ELEMENT_ARRAY_BUFFER_ARB, 0);
     }
+    gle::disable(); // resync gle enabled-mask after direct disables
     xtravertsva += terrain.indices.length();
     // grass drawn by rendergrass() via generategrass() grasstris
     renderterrainwater();
+}
+
+VARF(ssterraincast, 0, 1, 1, clearshadowcache()); // run35: caster toggle must not reuse cached CSM depth
+void renderterrainshadow()
+{
+    if(!ssterraincast || !terrain.active || terrain.shadowindices.empty()) return;
+    const uchar *tbase = terrain.vbuf ? (const uchar *)0 : (const uchar *)terrain.verts.getbuf();
+    if(hasVBO)
+    {
+        glBindBuffer_(GL_ARRAY_BUFFER_ARB, terrain.vbuf);
+        glBindBuffer_(GL_ELEMENT_ARRAY_BUFFER_ARB, terrain.sebuf);
+    }
+    gle::enablevertex(); gle::vertexpointer(sizeof(Terrain::Vert), tbase);
+    glEnableClientState(GL_VERTEX_ARRAY);
+    glVertexPointer(3, GL_FLOAT, sizeof(Terrain::Vert), tbase);
+    // Single-sided heightfield: CSM pass culls GL_FRONT for closed
+    // octree casters, which would cull the whole terrain surface.
+    // Draw both sides, restore caller cull state after.
+    GLint cullmode = GL_BACK; GLboolean cullenabled = glIsEnabled(GL_CULL_FACE);
+    glGetIntegerv(GL_CULL_FACE_MODE, &cullmode);
+    glDisable(GL_CULL_FACE);
+    glDrawElements(GL_TRIANGLES, terrain.shadowindices.length(), GL_UNSIGNED_INT,
+                   terrain.sebuf ? (const void *)0 : (const void *)terrain.shadowindices.getbuf());
+    glCullFace(cullmode);
+    if(cullenabled) glEnable(GL_CULL_FACE);
+    gle::disablevertex();
+    glDisableClientState(GL_VERTEX_ARRAY);
+    if(hasVBO)
+    {
+        glBindBuffer_(GL_ARRAY_BUFFER_ARB, 0);
+        glBindBuffer_(GL_ELEMENT_ARRAY_BUFFER_ARB, 0);
+    }
+    gle::disable();
+    xtravertsva += terrain.shadowindices.length();
 }
 
 bool terrainbounds(vec &bbmin, vec &bbmax)

@@ -633,6 +633,21 @@ void setuptexparameters(int tnum, void *pixels, int clamp, int filter, GLenum fo
 
 void createtexture(int tnum, int w, int h, void *pixels, int clamp, int filter, GLenum component, GLenum subtarget, int pw, int ph, int pitch, bool resize, GLenum format)
 {
+    // Lane B (Jan 1): run4 g-buffer main reported glerror=0x0502 while
+    // HDR/refraction reported 0. checkgbufferfbo() is the first
+    // glGetError() drain in the whole run (GLERROR is gated by glerr=0),
+    // so that 0502 may be stale from any earlier GL call, not from the
+    // g-buffer. For FBO setup textures only (rectangle/depth-stencil,
+    // a handful per resize), drain and report any pre-existing error
+    // here and check again after upload, so the next run attributes
+    // the error to createtexture, to setupgbuffer's mask/attach calls,
+    // or to before setupgbuffer entirely.
+    bool diagtex = subtarget == GL_TEXTURE_RECTANGLE_ARB || component == GL_DEPTH24_STENCIL8;
+    if(diagtex)
+    {
+        GLenum stale = glGetError();
+        if(stale != GL_NO_ERROR) printf("createtexture: stale glerror=0x%04X before tex=%d %dx%d component=0x%04X target=0x%04X\n", stale, tnum, w, h, component, subtarget);
+    }
     GLenum target = textarget(subtarget), type = GL_UNSIGNED_BYTE;
     switch(component)
     {
@@ -650,14 +665,33 @@ void createtexture(int tnum, int w, int h, void *pixels, int clamp, int filter, 
             type = GL_FLOAT;
             break;
 
+        case GL_DEPTH_COMPONENT:
         case GL_DEPTH_COMPONENT16:
         case GL_DEPTH_COMPONENT24:
         case GL_DEPTH_COMPONENT32:
             if(!format) format = GL_DEPTH_COMPONENT;
+            type = GL_UNSIGNED_INT;
+            break;
+
+        case GL_DEPTH24_STENCIL8:
+            if(!format) format = GL_DEPTH_STENCIL;
+            type = GL_UNSIGNED_INT_24_8;
+            break;
+
+        case GL_R16F:
+        case GL_R32F:
+            if(!format) format = GL_RED;
+            type = GL_FLOAT;
+            break;
+
+        case GL_R11F_G11F_B10F:
+            if(!format) format = GL_RGB;
+            type = GL_UNSIGNED_INT_10F_11F_11F_REV;
             break;
 
         case GL_RGB5:
         case GL_RGB8:
+        case GL_RGB10:
         case GL_RGB16:
         case GL_COMPRESSED_RGB_ARB:
         case GL_COMPRESSED_RGB_S3TC_DXT1_EXT:
@@ -684,7 +718,12 @@ void createtexture(int tnum, int w, int h, void *pixels, int clamp, int filter, 
         resizetexture(w, h, mipmap, false, target, 0, tw, th);
         if(mipmap) component = compressedformat(component, tw, th);
     }
-    uploadtexture(subtarget, component, tw, th, format, type, pixels, pw, ph, pitch, mipmap); 
+    uploadtexture(subtarget, component, tw, th, format, type, pixels, pw, ph, pitch, mipmap);
+    if(diagtex)
+    {
+        GLenum error = glGetError();
+        if(error != GL_NO_ERROR) printf("createtexture: glerror=0x%04X after tex=%d %dx%d component=0x%04X format=0x%04X type=0x%04X target=0x%04X\n", error, tnum, tw, th, component, format, type, subtarget);
+    }
 }
 
 void createcompressedtexture(int tnum, int w, int h, uchar *data, int align, int blocksize, int levels, int clamp, int filter, GLenum format, GLenum subtarget)
@@ -2179,6 +2218,16 @@ void texffenv(int *ffenv)
 }
 COMMAND(texffenv, "i");
 
+// Tesseract smooth-group assignment for the last texture slot; the
+// group angle itself is registered by smoothangle() in normal.cpp.
+void texsmooth(int *id, int *angle)
+{
+    if(slots.empty()) return;
+    Slot &s = *slots.last();
+    s.smooth = smoothangle(*id, *angle);
+}
+COMMAND(texsmooth, "ib");
+
 static int findtextype(Slot &s, int type, int last = -1)
 {
     for(int i = last+1; i<s.sts.length(); i++) if((type&(1<<s.sts[i].type)) && s.sts[i].combined<0) return i;
@@ -3578,3 +3627,40 @@ void mergenormalmaps(char *heightfile, char *normalfile) // jpg/png/tga + tga ->
 COMMAND(flipnormalmapy, "ss");
 COMMAND(mergenormalmaps, "ss");
 
+
+// Tesseract deferred definitions (light seam, Jan 1).
+bool floatformat(GLenum format)
+{
+    switch(format)
+    {
+        case GL_R16F:
+        case GL_R32F:
+        case GL_RG16F:
+        case GL_RG32F:
+        case GL_RGB16F:
+        case GL_RGB32F:
+        case GL_R11F_G11F_B10F:
+        case GL_RGBA16F:
+        case GL_RGBA32F:
+            return true;
+        default:
+            return false;
+    }
+}
+
+void create3dtexture(GLuint &tex, int w, int h, int d, const void *pixels, int clamp, int filter, GLenum component)
+{
+    if(!tex) glGenTextures(1, &tex);
+    GLenum format = GL_RGBA, type = GL_UNSIGNED_BYTE;
+    if(floatformat(component)) type = GL_FLOAT;
+    switch(component)
+    {
+        case GL_R16F: case GL_R32F: case GL_R8: format = GL_RED; break;
+        case GL_RG16F: case GL_RG32F: case GL_RG8: format = GL_RG; break;
+        case GL_RGB16F: case GL_RGB32F: case GL_RGB8: format = GL_RGB; break;
+        default: format = GL_RGBA; break;
+    }
+    setuptexparameters(tex, (void *)pixels, clamp, filter, format, GL_TEXTURE_3D);
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_R, clamp&4 ? GL_CLAMP_TO_EDGE : GL_REPEAT);
+    glTexImage3D_(GL_TEXTURE_3D, 0, component, w, h, d, 0, format, type, pixels);
+}

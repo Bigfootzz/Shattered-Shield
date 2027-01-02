@@ -96,3 +96,14 @@ Skyboxes:
    Remus - skyboxes/remus/sky01 (used as the rpg_01 sky since v0.1.31;
    free to use for personal and commercial purposes with credit, per
    packages/skyboxes/remus/readme.txt)
+
+Renderer shaders (deferred renderer merge, Jan 1 2027):
+   Tesseract engine by Lee Salzman (lsalzman/tesseract): deferred
+   lighting shader set imported into data/glsl.cfg, and data/smaa.cfg /
+   data/fxaa.cfg imported with SS adaptations noted in each file.
+   Uses SMAA. Copyright (C) 2011 by Jorge Jimenez, Jose I. Echevarria,
+   Belen Masia, Fernando Navarro and Diego Gutierrez. (SMAA shader in
+   data/smaa.cfg; full license header retained in that file.)
+   NVIDIA FXAA 3.11 by Timothy Lottes, Copyright (C) 2010, 2011 NVIDIA
+   Corporation (FXAA shader in data/fxaa.cfg; full license header
+   retained in that file).

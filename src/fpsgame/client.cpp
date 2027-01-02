@@ -1631,8 +1631,44 @@ namespace game
     // TEST-ONLY (harness): place the player at an exact position (radar proofs).
     ICOMMAND(rpgtestteleport, "fff", (float *x, float *y, float *z), { if(player1) { player1->o = vec(*x, *y, *z); player1->resetinterp(); player1->vel = vec(0, 0, 0); } });
     ICOMMAND(rpgtestlook, "ff", (float *yaw, float *pitch), { if(player1) { player1->yaw = *yaw; player1->pitch = *pitch; } if(camera1) { camera1->yaw = *yaw; camera1->pitch = *pitch; } }); // Dec 30: camera yaw drives player yaw in RPG mode; setting player only snapped back to spawn yaw
+    static int rpg_testcamhold = 0; // TEST-ONLY: freeze player/camera yaw steering for orbit proof shots
     static void rpg_testnpcpos(int *i) { float x = 0, y = 0, z = 0, yaw = 0; bool moving = false; rpg::npcpos(*i, x, y, z, yaw, moving); const rpg::npcdef *nd = rpg::npcat(*i); conoutf("rpgtestnpcpos: %d %s %.1f %.1f %.1f yaw %.1f moving %d", *i, nd ? nd->id : "?", x, y, z, yaw, moving ? 1 : 0); }
     ICOMMAND(rpgtestnpcpos, "i", (int *i), rpg_testnpcpos(i));
+    // TEST-ONLY (harness, client-only): frame an NPC for proof shots.
+    // rpgtestnpccam <index> <dist> <yaw-offset>: place the player eye
+    // at NPC feet+15, dist units from the NPC along NPC facing rotated
+    // by yaw-offset (0 = in front of the NPC, 90 = side, 180 = behind),
+    // looking back at the NPC (pitch -5). Index -1 orbits the camera
+    // around the player instead: yaw-offset is added to the player yaw
+    // for the camera only (0 = back view, 90 = side, 180 = front),
+    // dist unused; the body facing is untouched because only mousemove
+    // syncs player yaw from the camera. No server state is touched.
+    static void rpg_testnpccam(int *i, float *dist, float *yawoff)
+    {
+        if(!player1) return;
+        if(*i < 0)
+        {
+            rpg_testcamhold = 1;
+            if(camera1 && camera1 != player1) { camera1->yaw = player1->yaw + *yawoff; camera1->pitch = -5; }
+            conoutf("rpgtestnpccam: self orbit yawoff %.1f pyaw %.1f cyaw %.1f", *yawoff, player1->yaw, camera1 ? camera1->yaw : -999);
+            return;
+        }
+        rpg_testcamhold = 0;
+        float x = 0, y = 0, z = 0, yaw = 0; bool moving = false;
+        rpg::npcpos(*i, x, y, z, yaw, moving);
+        const rpg::npcdef *nd = rpg::npcat(*i);
+        if(!nd) { conoutf("rpgtestnpccam: bad index %d", *i); return; }
+        float cyaw = yaw + *yawoff;
+        vec fwd(-sinf(cyaw*RAD), cosf(cyaw*RAD), 0);
+        player1->o = vec(x + fwd.x**dist, y + fwd.y**dist, z + 15);
+        player1->resetinterp(); player1->vel = vec(0, 0, 0);
+        float look = cyaw + 180;
+        player1->yaw = look; player1->pitch = -5;
+        if(camera1) { camera1->yaw = look; camera1->pitch = -5; }
+        conoutf("rpgtestnpccam: %d %s npc %.1f %.1f %.1f yaw %.1f moving %d eye %.1f %.1f %.1f look %.1f",
+            *i, nd->id, x, y, z, yaw, moving ? 1 : 0, player1->o.x, player1->o.y, player1->o.z, look);
+    }
+    ICOMMAND(rpgtestnpccam, "iff", (int *i, float *dist, float *yawoff), rpg_testnpccam(i, dist, yawoff));
     ICOMMAND(rpgtesttalk, "i", (int *i), addmsg(N_RPG_TALK, "ri", *i));
     // TEST-ONLY: set the RPG monster target by clientnum (headless
     // harness cannot click). Same style as rpgtestteleport/rpgtestgod.
@@ -2615,7 +2651,7 @@ namespace game
                     // follows the PLAYER per rpg_camfollow below.
                 }
             }
-            if(!rpg_targetdriven)
+            if(!rpg_targetdriven && !rpg_testcamhold)
                 player1->yaw = rpg_steeryaw(player1->yaw, camera1->yaw, rpg_faceturn * (curtime/1000.0f));
         }
 
@@ -2655,7 +2691,7 @@ namespace game
         // whenever facing is the player's own; targeting is truly
         // selection-only and the camera never follows the target
         // before engage, during, or after.
-        if(rpg_camfollow > 0 && !turndir && !rpg_targetdriven && player1->state == CS_ALIVE)
+        if(rpg_camfollow > 0 && !turndir && !rpg_targetdriven && !rpg_testcamhold && player1->state == CS_ALIVE)
         {
             bool recentre = rpg_camfollow == 2;
             if(!recentre && rpg_camfollow == 1)
@@ -3046,6 +3082,10 @@ namespace game
     // crafted buffs otherwise). Console-only, like the rest of the
     // rpgtest* family.
     ICOMMAND(rpgtestuse, "s", (char *s), { addmsg(N_RPG_USE, "rs", s); conoutf("rpgtestuse: sent '%s'", s); });
+    // TEST-ONLY (harness): equip through the same path as rpgequip
+    // (same N_RPG_EQUIP message; server validates ownership/slot),
+    // without the hardware-event gate, mirroring rpgtestuse.
+    ICOMMAND(rpgtestequip, "s", (char *s), { addmsg(N_RPG_EQUIP, "rs", s); conoutf("rpgtestequip: sent '%s'", s); });
     // Drag-and-drop step 6: move one inventory display position
     // (from, to, 0-based). One message per completed drag, no streaming.
     ICOMMAND(rpginvmove, "ii", (int *from, int *to), { if(!require_hardware_event("rpginvmove")) return; addmsg(N_RPG_INVMOVE, "rii", *from, *to); });

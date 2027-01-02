@@ -5,7 +5,7 @@ VARP(grass, 0, 1, 1);
 VAR(dbggrass, 0, 0, 1);
 VARP(grassdist, 0, 256, 10000);
 FVARP(grasstaper, 0, 0.2, 1);
-FVARP(grassstep, 0.5, 2, 8);
+FVARP(grassstep, 0.5, 1, 8); // run37: step 2 read sparse vs .230 farm (alpha-test vs blending); step 1 matched density, farm 64 FPS tier1 UHD630
 VARP(grassheight, 1, 4, 64);
 // Grass exclusion boxes (Dec 30, Ed: grass in windows/doorways).
 // Map cfg declares building footprints; grass tris centred inside
@@ -75,8 +75,11 @@ HVARFR(grasscolour, 0, 0xFFFFFF, 0xFFFFFF,
     grasscolor = bvec((grasscolour>>16)&0xFF, (grasscolour>>8)&0xFF, grasscolour&0xFF);
 });
 FVARR(grassalpha, 0, 1, 1);
+#ifdef SS_DEFERRED_RENDERER
+FVARR(grasstest, 0, 0.08f, 1); // run37: SS autograss is <agrad:0,0.2><premul> (mean alpha ~0.3); upstream 0.6 discards nearly every blade. Alpha-test threshold calibrated vs .230 farm/spawn (see REPORT-run37-gate.md)
+#endif
  
-static void gengrassquads(grassgroup *&group, const grasswedge &w, const grasstri &g, Texture *tex)
+static void gengrassquads(grassgroup *&group, const grasswedge &w, const grasstri &g, Texture *tex, float heightscale = 1.0f)
 {
     float t = camera1->o.dot(w.dir);
     int tstep = int(ceil(t/grassstep));
@@ -168,10 +171,14 @@ static void gengrassquads(grassgroup *&group, const grasswedge &w, const grasstr
             group = &grassgroups.add();
             group->tri = &g;
             group->tex = tex->id;
+#ifdef SS_DEFERRED_RENDERER
+            group->lmtex = notexture->id; // no baked lightmap; deferred pass lights grass from the G-buffer
+#else
             extern bool brightengeom;
             extern int fullbright;
             int lmid = brightengeom && (g.lmid < LMID_RESERVED || (fullbright && editmode)) ? LMID_BRIGHT : g.lmid;
             group->lmtex = lightmaptexs.inrange(lmid) ? lightmaptexs[lmid].id : notexture->id;
+#endif
             group->offset = grassverts.length();
             group->numquads = 0;
             if(lastgrassanim!=lastmillis) animategrass();
@@ -185,7 +192,7 @@ static void gengrassquads(grassgroup *&group, const grasswedge &w, const grasstr
               lm1u = g.tcu.dot(p1), lm1v = g.tcv.dot(p1),
               lm2u = g.tcu.dot(p2), lm2v = g.tcv.dot(p2),
               fade = dist - t > taperdist ? (grassdist - (dist - t))*taperscale : 1,
-              height = grassheight * fade;
+              height = grassheight * heightscale * fade; // run37: .230 height exactly (grassheight 4); run36 3x was compensating for blades not drawing at all
         bvec4 color(grasscolor, uchar(fade*grassalpha*255));
 
         #define GRASSVERT(n, tcv, modify) { \
@@ -206,6 +213,20 @@ static void gengrassquads(grassgroup *&group, const grasswedge &w, const grasstr
 
 void parseGrassVars(const char *name, int &height, int &distance)
 {
+    // Optimization lane A: this ran per grass tri per frame, string-
+    // parsing the same autograss name thousands of times. Cache the
+    // parsed overrides per name (height/distance inputs are the
+    // current var defaults, applied after the cache lookup).
+    struct grassvarcache { const char *name; int height, distance; bool hasheight, hasdistance; };
+    static grassvarcache cache[16];
+    static int cacheused = 0;
+    loopi(cacheused) if(cache[i].name == name || !strcmp(cache[i].name, name))
+    {
+        if(cache[i].hasheight) height = cache[i].height;
+        if(cache[i].hasdistance) distance = cache[i].distance;
+        return;
+    }
+    int inheight = height, indistance = distance;
     if(name[0] !='<' || !strrchr(name, '>')) 
     {
         return;
@@ -239,9 +260,15 @@ void parseGrassVars(const char *name, int &height, int &distance)
         }
         #undef PARSETEXCOMMANDS
     }
+    if(cacheused < 16)
+    {
+        grassvarcache &c = cache[cacheused++];
+        c.name = name; c.height = height; c.distance = distance;
+        c.hasheight = height != inheight; c.hasdistance = distance != indistance;
+    }
 }
 
-static void gengrassquads(const grasstri &g, Texture *tex)
+static void gengrassquads(const grasstri &g, Texture *tex, float heightscale = 1.0f)
 {
     if(isfoggedsphere(g.radius, g.center)) return;
     float dist = g.center.dist(camera1->o);
@@ -252,7 +279,7 @@ static void gengrassquads(const grasstri &g, Texture *tex)
     {
         grasswedge &w = grasswedges[i];
         if(w.bound1.dist(g.center) > g.radius || w.bound2.dist(g.center) > g.radius) continue;
-        gengrassquads(group, w, g, tex);
+        gengrassquads(group, w, g, tex, heightscale);
     }
     if(group) group->dist = dist;
 }
@@ -324,33 +351,124 @@ void generategrass()
             const grasstri &g = tris[i];
             if(g.maxz < waterlevel) continue;
             if(grassExcluded(g)) continue;
-            gengrassquads(g, gtex);
+            gengrassquads(g, gtex, 1.5f); // run37: alpha-test cuts agrad tip vs .230 blending; 1.5x (eff. height 6) matched .230 farm/spawn read in rb37i h6 A/B
         }
     }
 
     grassgroups.sort(comparegrassgroups);
+#ifdef SS_DEFERRED_RENDERER
+    // Run37 upstream grass VBO: client-memory attribs + GL_QUADS
+    // never rasterized in the deferred context; upload verts and
+    // draw indexed triangles via gle::drawquads.
+    static GLuint grassvbo = 0;
+    static int grassvbosize = 0;
+    if(!grassvbo) glGenBuffers_(1, &grassvbo);
+    glBindBuffer_(GL_ARRAY_BUFFER_ARB, grassvbo);
+    int size = grassverts.length()*sizeof(grassvert);
+    grassvbosize = max(grassvbosize, size);
+    glBufferData_(GL_ARRAY_BUFFER_ARB, grassvbosize, size == grassvbosize ? grassverts.getbuf() : NULL, GL_STREAM_DRAW_ARB);
+    if(size != grassvbosize) glBufferSubData_(GL_ARRAY_BUFFER_ARB, 0, size, grassverts.getbuf());
+    glBindBuffer_(GL_ARRAY_BUFFER_ARB, 0);
+    // stash for rendergrass via file-scope below
+    extern GLuint ssgrassvbo; ssgrassvbo = grassvbo;
+#endif
 }
+
+GLuint ssgrassvbo = 0;
+static void grassdiag()
+{
+    int quads = 0;
+    loopv(grassgroups) quads += grassgroups[i].numquads;
+    conoutf("grassdiag: groups %d quads %d verts %d grass %d grassdist %d grassheight %d grasstest %.3f cam %.0f %.0f %.0f",
+        grassgroups.length(), quads, grassverts.length(), grass, grassdist, grassheight, grasstest,
+        camera1 ? camera1->o.x : 0, camera1 ? camera1->o.y : 0, camera1 ? camera1->o.z : 0);
+    if(grassverts.length() >= 4) loopi(4) conoutf("grassdiag vert%d %.1f %.1f %.1f uv %.2f %.2f col %d %d %d %d", i,
+        grassverts[i].pos.x, grassverts[i].pos.y, grassverts[i].pos.z, grassverts[i].u, grassverts[i].v,
+        grassverts[i].color.x, grassverts[i].color.y, grassverts[i].color.z, grassverts[i].color.w);
+    if(grassgroups.length()) conoutf("grassdiag group0 offset %d numquads %d tex %d", grassgroups[0].offset, grassgroups[0].numquads, grassgroups[0].tex);
+    if(grassverts.length() && camera1)
+    {
+        int best = 0; float bd = 1e30f;
+        loopv(grassverts) { float d = grassverts[i].pos.dist(camera1->o); if(d < bd) { bd = d; best = i; } }
+        extern glmatrixf camprojmatrix;
+        vec4 clip; camprojmatrix.transform(vec4(grassverts[best].pos, 1), clip);
+        conoutf("grassdiag nearest vert%d dist %.1f pos %.1f %.1f %.1f clip %.2f %.2f %.2f %.2f", best, bd,
+            grassverts[best].pos.x, grassverts[best].pos.y, grassverts[best].pos.z, clip.x, clip.y, clip.z, clip.w);
+    }
+}
+COMMAND(grassdiag, "");
 
 void rendergrass()
 {
     if(!grass || !grassdist || grassgroups.empty() || dbggrass) return;
 
     glDisable(GL_CULL_FACE);
+#ifdef SS_DEFERRED_RENDERER
+    glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LESS); glDepthMask(GL_TRUE);
+    glDisable(GL_BLEND); glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glDisable(GL_STENCIL_TEST); glDisable(GL_SCISSOR_TEST);
+    glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+#endif
+#ifndef SS_DEFERRED_RENDERER
     glEnable(GL_BLEND);
     glBlendFunc(renderpath==R_FIXEDFUNCTION ? GL_SRC_ALPHA : GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
     glDepthMask(GL_FALSE);
-
+#endif
+    // Deferred: grass writes the G-buffer (albedo/normal/glow) with alpha
+    // test instead of blending lightmapped color; depth write stays on.
+#ifdef SS_DEFERRED_RENDERER
+    GLOBALPARAMF(grasstest, (grasstest)); // before set(): after-set global params never uploaded (rb37f black quads, A/B identical)
+#endif
     SETSHADER(grass);
-
+    // Run30 (Blocker 3) defensive: grass binds its texture bare
+    // below; cleanupTMUs used to leak TEXTURE7 as the active unit,
+    // so the bind missed tex0. Pin unit 0 first.
+    glActiveTexture_(GL_TEXTURE0_ARB);
+    glClientActiveTexture_(GL_TEXTURE0_ARB);
+    // Run30: legacy client arrays must not read through gle's VBO/EBO
+    // bindings in the default VAO (same corruption class as terrain).
+    gle::disable();
+#ifdef SS_DEFERRED_RENDERER
+    if(hasVBO) { glBindBuffer_(GL_ARRAY_BUFFER_ARB, ssgrassvbo); glBindBuffer_(GL_ELEMENT_ARRAY_BUFFER_ARB, 0); }
+#else
+    if(hasVBO) { glBindBuffer_(GL_ARRAY_BUFFER_ARB, 0); glBindBuffer_(GL_ELEMENT_ARRAY_BUFFER_ARB, 0); }
+#endif
+#ifdef SS_DEFERRED_RENDERER
+    // Run37 proper deferred grass path (upstream Tesseract): generic
+    // gle attribs vvertex 0 / vcolor 1 / vtexcoord0 2 feeding the
+    // grass G-buffer shader, plus the legacy alias arrays at the same
+    // offsets (Intel UHD 630 compat-profile aliasing, same lesson as
+    // terrain run30: legacy-only arrays were starved by stale generic
+    // attrib state and blades never reached the screen -- red diag
+    // rb36c showed no red at farm/spawn, grassheight 10 included).
+    // Client memory, no VBO: grassverts is rebuilt every frame.
+    {
+        const uchar *gbase = (const uchar *)0; // VBO offsets
+        gle::enablevertex();    gle::vertexpointer(sizeof(grassvert), gbase);
+        gle::enablecolor();     gle::colorpointer(sizeof(grassvert), gbase+12);
+        gle::enabletexcoord0(); gle::texcoord0pointer(sizeof(grassvert), gbase+16);
+    }
+#endif
     glEnableClientState(GL_VERTEX_ARRAY);
+#ifdef SS_DEFERRED_RENDERER
+    glVertexPointer(3, GL_FLOAT, sizeof(grassvert), (const void *)0);
+#else
     glVertexPointer(3, GL_FLOAT, sizeof(grassvert), grassverts[0].pos.v);
-
+#endif
     glEnableClientState(GL_COLOR_ARRAY);
+#ifdef SS_DEFERRED_RENDERER
+    glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(grassvert), (const void *)12);
+#else
     glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(grassvert), grassverts[0].color.v);
-
+#endif
     glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+#ifdef SS_DEFERRED_RENDERER
+    glTexCoordPointer(2, GL_FLOAT, sizeof(grassvert), (const void *)16);
+#else
     glTexCoordPointer(2, GL_FLOAT, sizeof(grassvert), &grassverts[0].u);
+#endif
 
+#ifndef SS_DEFERRED_RENDERER
     if(renderpath!=R_FIXEDFUNCTION || maxtmus>=2)
     {
         glActiveTexture_(GL_TEXTURE1_ARB);
@@ -358,12 +476,13 @@ void rendergrass()
         glEnable(GL_TEXTURE_2D);
         glEnableClientState(GL_TEXTURE_COORD_ARRAY);
         glTexCoordPointer(2, GL_FLOAT, sizeof(grassvert), &grassverts[0].lmu);
-        if(renderpath==R_FIXEDFUNCTION) setuptmu(1, "P * T x 2"); 
+        if(renderpath==R_FIXEDFUNCTION) setuptmu(1, "P * T x 2");
         glClientActiveTexture_(GL_TEXTURE0_ARB);
         glActiveTexture_(GL_TEXTURE0_ARB);
     }
+#endif
 
-    int texid = -1, lmtexid = -1;
+    int texid = -1, lmtexid = -1; (void)lmtexid;
     loopv(grassgroups)
     {
         grassgroup &g = grassgroups[i];
@@ -379,6 +498,7 @@ void rendergrass()
             glBindTexture(GL_TEXTURE_2D, g.tex);
             texid = g.tex;
         }
+#ifndef SS_DEFERRED_RENDERER
         if(lmtexid != g.lmtex)
         {
             if(renderpath!=R_FIXEDFUNCTION || maxtmus>=2)
@@ -389,15 +509,50 @@ void rendergrass()
             }
             lmtexid = g.lmtex;
         }
+#endif
 
+#ifdef SS_DEFERRED_RENDERER
+        // Run37 root cause: GL_QUADS is invalid in the deferred
+        // core-profile context (glerror 0x500 every draw, blades
+        // never rasterized). Upstream Tesseract draws grass as
+        // indexed triangles via gle::drawquads.
+        gle::enablequads();
+        gle::drawquads(g.offset, g.numquads);
+        gle::disablequads();
+#else
         glDrawArrays(GL_QUADS, g.offset, 4*g.numquads);
+#endif
         xtravertsva += 4*g.numquads;
+#ifdef SS_DEFERRED_RENDERER
+        static int grasslog = 0;
+        if(grasslog < 6)
+        {
+            grasslog++;
+            GLint fbo = -1, vp[4] = {0,0,0,0}, df = 0;
+            glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fbo);
+            glGetIntegerv(GL_VIEWPORT, vp);
+            glGetIntegerv(GL_DEPTH_FUNC, &df);
+            GLint db[4] = {0,0,0,0}, prog = 0, cmask[4] = {0,0,0,0};
+            loopi(4) glGetIntegerv(GL_DRAW_BUFFER0+i, &db[i]);
+            glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+            glGetIntegerv(GL_COLOR_WRITEMASK, cmask);
+            conoutf("grassdraw: fbo %d vp %d %d %d %d depthfunc 0x%x glerror 0x%x offset %d quads %d tex %d stencil %d scissor %d drawbufs 0x%x 0x%x 0x%x 0x%x prog %d cmask %d%d%d%d depthmask %d blend %d",
+                fbo, vp[0], vp[1], vp[2], vp[3], df, glGetError(), g.offset, g.numquads, g.tex, glIsEnabled(GL_STENCIL_TEST), glIsEnabled(GL_SCISSOR_TEST),
+                db[0], db[1], db[2], db[3], prog, cmask[0], cmask[1], cmask[2], cmask[3], glIsEnabled(GL_DEPTH_WRITEMASK), glIsEnabled(GL_BLEND));
+        }
+#endif
     }
 
+#ifdef SS_DEFERRED_RENDERER
+    gle::disablevertex(); gle::disablecolor(); gle::disabletexcoord0();
+    if(hasVBO) glBindBuffer_(GL_ARRAY_BUFFER_ARB, 0);
+    gle::disable(); // resync gle enabled-mask after direct disables
+#endif
     glDisableClientState(GL_VERTEX_ARRAY);
     glDisableClientState(GL_COLOR_ARRAY);
     glDisableClientState(GL_TEXTURE_COORD_ARRAY);
 
+#ifndef SS_DEFERRED_RENDERER
     if(renderpath!=R_FIXEDFUNCTION || maxtmus>=2)
     {
         glActiveTexture_(GL_TEXTURE1_ARB);
@@ -411,6 +566,7 @@ void rendergrass()
 
     glDisable(GL_BLEND);
     glDepthMask(GL_TRUE);
+#endif
     glEnable(GL_CULL_FACE);
 }
 

@@ -140,7 +140,9 @@ void draw_env_overlay(int w, Texture *overlay = NULL, float tx = 0, float ty = 0
 {
     float z = w*cloudheight, tsz = 0.5f*(1-cloudfade)/cloudscale, psz = w*(1-cloudfade);
     glBindTexture(GL_TEXTURE_2D, overlay ? overlay->id : notexture->id);
-    float r = (cloudcolour>>16)/255.0f, g = ((cloudcolour>>8)&255)/255.0f, b = (cloudcolour&255)/255.0f;
+    // Deferred HDR FBO: cloud overlay must be ldrscale-scaled like the
+    // skybox (run7 chapel yaw0 uniform white band, unscaled cloud plane).
+    float r = (cloudcolour>>16)/255.0f*ldrscale, g = ((cloudcolour>>8)&255)/255.0f*ldrscale, b = (cloudcolour&255)/255.0f*ldrscale;
     glColor4f(r, g, b, cloudalpha);
     glBegin(GL_TRIANGLE_FAN);
     loopi(cloudsubdiv+1)
@@ -405,7 +407,7 @@ static void drawfogdome(int farplane)
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
     glPushMatrix();
-    glLoadMatrixf(viewmatrix.v);
+    glLoadMatrixf(viewmatrix.a.v);
     glRotatef(camera1->roll, 0, 1, 0);
     glRotatef(camera1->pitch, -1, 0, 0);
     glRotatef(camera1->yaw, 0, 0, -1);
@@ -491,10 +493,12 @@ void drawskybox(int farplane, bool limited)
 
     if(clampsky) glDepthRange(1, 1);
 
-    glColor3f((skyboxcolour>>16)/255.0f, ((skyboxcolour>>8)&255)/255.0f, (skyboxcolour&255)/255.0f);
+    // Deferred HDR FBO: sky must be ldrscale-scaled like deferred light,
+    // unscaled sky tonemaps to blown white (run6 chapel sky).
+    glColor3f(((skyboxcolour>>16)&255)/255.0f*ldrscale, ((skyboxcolour>>8)&255)/255.0f*ldrscale, (skyboxcolour&255)/255.0f*ldrscale);
 
     glPushMatrix();
-    glLoadMatrixf(viewmatrix.v);
+    glLoadMatrixf(viewmatrix.a.v);
     glRotatef(camera1->roll, 0, 1, 0);
     glRotatef(camera1->pitch, -1, 0, 0);
     glRotatef(camera1->yaw+spinsky*lastmillis/1000.0f+yawsky, 0, 0, -1);
@@ -516,10 +520,10 @@ void drawskybox(int farplane, bool limited)
         glEnable(GL_BLEND);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
-        glColor4f((cloudboxcolour>>16)/255.0f, ((cloudboxcolour>>8)&255)/255.0f, (cloudboxcolour&255)/255.0f, cloudboxalpha);
+        glColor4f(((cloudboxcolour>>16)&255)/255.0f*ldrscale, ((cloudboxcolour>>8)&255)/255.0f*ldrscale, (cloudboxcolour&255)/255.0f*ldrscale, cloudboxalpha);
 
         glPushMatrix();
-        glLoadMatrixf(viewmatrix.v);
+        glLoadMatrixf(viewmatrix.a.v);
         glRotatef(camera1->roll, 0, 1, 0);
         glRotatef(camera1->pitch, -1, 0, 0);
         glRotatef(camera1->yaw+spinclouds*lastmillis/1000.0f+yawclouds, 0, 0, -1);
@@ -540,7 +544,7 @@ void drawskybox(int farplane, bool limited)
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
         glPushMatrix();
-        glLoadMatrixf(viewmatrix.v);
+        glLoadMatrixf(viewmatrix.a.v);
         glRotatef(camera1->roll, 0, 1, 0);
         glRotatef(camera1->pitch, -1, 0, 0);
         glRotatef(camera1->yaw+spincloudlayer*lastmillis/1000.0f+yawcloudlayer, 0, 0, -1);
@@ -584,3 +588,9 @@ bool limitsky()
     return (explicitsky && (useskytexture || editmode)) || (sparklyfix && skyarea / (double(worldsize)*double(worldsize)*6) < 0.9);
 }
 
+
+// Tesseract overload: unlimited skybox.
+void drawskybox(int farplane)
+{
+    drawskybox(farplane, false);
+}

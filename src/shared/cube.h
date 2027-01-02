@@ -69,6 +69,10 @@
 #include "command_server.h"
 #endif
 
+#ifndef STANDALONE
+#include "glemu.h"
+#endif
+
 #include "iengine.h"
 #include "igame.h"
 

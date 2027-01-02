@@ -110,7 +110,7 @@ namespace game
     extern bool getbgloadinfo(const char *&mapdisplay, const char *&modelabel, const char *&flavor); // battlegrounds load screen: true only while a battleground match map is loading (flag set in changemapserv around load_world, cleared after startgame); fills the display strings
     extern dynent *iterdynents(int i);
     extern int numdynents();
-    extern void rendergame(bool mainpass);
+    extern void rendergame(bool mainpass = false);
     extern void renderavatar();
     extern void renderplayerpreview(int model, int team, int weap);
     extern void writegamedata(vector<char> &extras);

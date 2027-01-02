@@ -185,6 +185,79 @@ namespace varray
     int end()
     {
         if(data.empty()) return 0;
+#ifdef SS_DEFERRED_RENDERER
+        // Run37: legacy client-memory GL_QUADS never rasterized in
+        // the deferred context (grass proof rb37red4; octree water
+        // surfaces are the same varray path). Upload to a streaming
+        // VBO, bind generic gle attribs + legacy aliases at VBO
+        // offsets, draw quads as indexed triangles (upstream gle).
+        {
+            static GLuint varrayvbo = 0;
+            static int varrayvbosize = 0;
+            if(!varrayvbo) glGenBuffers_(1, &varrayvbo);
+            glBindBuffer_(GL_ARRAY_BUFFER_ARB, varrayvbo);
+            int size = data.length();
+            varrayvbosize = max(varrayvbosize, size);
+            glBufferData_(GL_ARRAY_BUFFER_ARB, varrayvbosize, size == varrayvbosize ? data.getbuf() : NULL, GL_STREAM_DRAW_ARB);
+            if(size != varrayvbosize) glBufferSubData_(GL_ARRAY_BUFFER_ARB, 0, size, data.getbuf());
+            loopi(numattribs)
+            {
+                const attribinfo &a = attribs[i];
+                const void *off = (const void *)(size_t)a.offset;
+                switch(a.type)
+                {
+                    case ATTRIB_VERTEX:
+                        gle::enablevertex(); gle::vertexpointer(vertexsize, off, a.format, a.size);
+                        glEnableClientState(GL_VERTEX_ARRAY); glVertexPointer(a.size, a.format, vertexsize, off);
+                        break;
+                    case ATTRIB_COLOR:
+                        gle::enablecolor(); gle::colorpointer(vertexsize, off, a.format, a.size);
+                        glEnableClientState(GL_COLOR_ARRAY); glColorPointer(a.size, a.format, vertexsize, off);
+                        break;
+                    case ATTRIB_NORMAL:
+                        gle::enablenormal(); gle::normalpointer(vertexsize, off, a.format, a.size);
+                        glEnableClientState(GL_NORMAL_ARRAY); glNormalPointer(a.format, vertexsize, off);
+                        break;
+                    case ATTRIB_TEXCOORD0:
+                        gle::enabletexcoord0(); gle::texcoord0pointer(vertexsize, off, a.format, a.size);
+                        glClientActiveTexture_(GL_TEXTURE0_ARB);
+                        glEnableClientState(GL_TEXTURE_COORD_ARRAY); glTexCoordPointer(a.size, a.format, vertexsize, off);
+                        break;
+                    case ATTRIB_TEXCOORD1:
+                        gle::enabletexcoord1(); gle::texcoord1pointer(vertexsize, off, a.format, a.size);
+                        glClientActiveTexture_(GL_TEXTURE1_ARB);
+                        glEnableClientState(GL_TEXTURE_COORD_ARRAY); glTexCoordPointer(a.size, a.format, vertexsize, off);
+                        glClientActiveTexture_(GL_TEXTURE0_ARB);
+                        break;
+                }
+                enabled |= a.type;
+            }
+            int numvertexes = data.length()/vertexsize;
+            if(primtype == GL_QUADS)
+            {
+                gle::enablequads();
+                gle::drawquads(0, numvertexes/4);
+                gle::disablequads();
+            }
+            else glDrawArrays(primtype, 0, numvertexes);
+            loopi(numattribs)
+            {
+                const attribinfo &a = attribs[i];
+                switch(a.type)
+                {
+                    case ATTRIB_VERTEX: gle::disablevertex(); break;
+                    case ATTRIB_COLOR: gle::disablecolor(); break;
+                    case ATTRIB_NORMAL: gle::disablenormal(); break;
+                    case ATTRIB_TEXCOORD0: gle::disabletexcoord0(); break;
+                    case ATTRIB_TEXCOORD1: gle::disabletexcoord1(); break;
+                }
+            }
+            gle::disable();
+            glBindBuffer_(GL_ARRAY_BUFFER_ARB, 0);
+            data.setsize(0);
+            return numvertexes;
+        }
+#endif
         uchar *buf = data.getbuf();
         bool forceattribs = numattribs != numlastattribs || vertexsize != lastvertexsize || buf != lastbuf;
         if(forceattribs || changedattribs)

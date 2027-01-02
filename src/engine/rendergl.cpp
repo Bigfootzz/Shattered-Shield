@@ -11,6 +11,10 @@
 
 bool hasVBO = false, hasDRE = false, hasOQ = false, hasTR = false, hasFBO = false, hasDS = false, hasTF = false, hasBE = false, hasBC = false, hasCM = false, hasNP2 = false, hasTC = false, hasS3TC = false, hasFXT1 = false, hasTE = false, hasMT = false, hasD3 = false, hasAF = false, hasVP2 = false, hasVP3 = false, hasPP = false, hasMDA = false, hasTE3 = false, hasTE4 = false, hasVP = false, hasFP = false, hasGLSL = false, hasGM = false, hasNVFB = false, hasSGIDT = false, hasSGISH = false, hasDT = false, hasSH = false, hasNVPCF = false, hasRN = false, hasPBO = false, hasFBB = false, hasUBO = false, hasBUE = false, hasMBR = false, hasFC = false, hasTEX = false;
 int hasstencil = 0;
+// Tesseract has* extension superset (declared in engine.h). Only the flags
+// for entry points loaded in gl_checkextensions below are set there; the
+// rest stay false until their own loader lands.
+bool hasVAO = false, hasTSW = false, hasAFBO = false, hasCBF = false, hasFBMS = false, hasTMS = false, hasMSS = false, hasFBMSBS = false, hasNVFBMSC = false, hasNVTMS = false, hasDB = false, hasTG = false, hasT4 = false, hasTQ = false, hasPF = false, hasTRG = false, hasDBT = false, hasDC = false, hasDBGO = false, hasGPU4 = false, hasGPU5 = false, hasEAL = false;
 
 VAR(renderpath, 1, 0, 0);
 VAR(glversion, 1, 0, 0);
@@ -67,6 +71,7 @@ PFNGLGENFRAMEBUFFERSEXTPROC         glGenFramebuffers_         = NULL;
 PFNGLFRAMEBUFFERTEXTURE2DEXTPROC    glFramebufferTexture2D_    = NULL;
 PFNGLFRAMEBUFFERRENDERBUFFEREXTPROC glFramebufferRenderbuffer_ = NULL;
 PFNGLGENERATEMIPMAPEXTPROC          glGenerateMipmap_          = NULL;
+PFNGLGETFRAMEBUFFERATTACHMENTPARAMETERIVEXTPROC glGetFramebufferAttachmentParameteriv_ = NULL;
 
 // GL_EXT_framebuffer_blit
 PFNGLBLITFRAMEBUFFEREXTPROC         glBlitFramebuffer_         = NULL;
@@ -125,6 +130,7 @@ PFNGLMULTIDRAWELEMENTSEXTPROC glMultiDrawElements_ = NULL;
 
 // GL_ARB_texture_compression
 PFNGLCOMPRESSEDTEXIMAGE3DARBPROC    glCompressedTexImage3D_    = NULL;
+PFNGLTEXIMAGE3DPROC                 glTexImage3D_              = NULL;
 PFNGLCOMPRESSEDTEXIMAGE2DARBPROC    glCompressedTexImage2D_    = NULL;
 PFNGLCOMPRESSEDTEXIMAGE1DARBPROC    glCompressedTexImage1D_    = NULL;
 PFNGLCOMPRESSEDTEXSUBIMAGE3DARBPROC glCompressedTexSubImage3D_ = NULL;
@@ -152,6 +158,33 @@ PFNGLFOGCOORDPOINTEREXTPROC glFogCoordPointer_ = NULL;
 // GL_ARB_map_buffer_range
 PFNGLMAPBUFFERRANGEPROC         glMapBufferRange_         = NULL;
 PFNGLFLUSHMAPPEDBUFFERRANGEPROC glFlushMappedBufferRange_ = NULL;
+
+// Tesseract deferred-renderer entry points (declared in engine.h Jan 1;
+// loaded in gl_checkextensions, callers gate on the has* flags)
+PFNGLDRAWBUFFERSPROC glDrawBuffers_ = NULL;
+PFNGLCLAMPCOLORPROC glClampColor_ = NULL;
+PFNGLDEPTHBOUNDSEXTPROC glDepthBounds_ = NULL;
+PFNGLFRAMEBUFFERTEXTURE3DPROC glFramebufferTexture3D_ = NULL;
+PFNGLTEXIMAGE2DMULTISAMPLEPROC glTexImage2DMultisample_ = NULL;
+PFNGLRENDERBUFFERSTORAGEMULTISAMPLEPROC glRenderbufferStorageMultisample_ = NULL;
+PFNGLGETMULTISAMPLEFVPROC glGetMultisamplefv_ = NULL;
+PFNGLRENDERBUFFERSTORAGEMULTISAMPLECOVERAGENVPROC glRenderbufferStorageMultisampleCoverageNV_ = NULL;
+PFNGLTEXIMAGE2DMULTISAMPLECOVERAGENVPROC glTexImage2DMultisampleCoverageNV_ = NULL;
+
+// gle:: vertex-attrib setters + VAO entry points (declared in shared/glemu.h;
+// enable/disable/pointer and buffer/draw-range pointers are defined above)
+PFNGLVERTEXATTRIB1FPROC   glVertexAttrib1f_   = NULL;
+PFNGLVERTEXATTRIB2FPROC   glVertexAttrib2f_   = NULL;
+PFNGLVERTEXATTRIB3FPROC   glVertexAttrib3f_   = NULL;
+PFNGLVERTEXATTRIB4FPROC   glVertexAttrib4f_   = NULL;
+PFNGLVERTEXATTRIB1FVPROC  glVertexAttrib1fv_  = NULL;
+PFNGLVERTEXATTRIB2FVPROC  glVertexAttrib2fv_  = NULL;
+PFNGLVERTEXATTRIB3FVPROC  glVertexAttrib3fv_  = NULL;
+PFNGLVERTEXATTRIB4FVPROC  glVertexAttrib4fv_  = NULL;
+PFNGLVERTEXATTRIB4NUBPROC glVertexAttrib4Nub_ = NULL;
+PFNGLGENVERTEXARRAYSPROC    glGenVertexArrays_    = NULL;
+PFNGLBINDVERTEXARRAYPROC    glBindVertexArray_    = NULL;
+PFNGLDELETEVERTEXARRAYSPROC glDeleteVertexArrays_ = NULL;
 
 void *getprocaddress(const char *name)
 {
@@ -326,9 +359,6 @@ void gl_checkextensions()
     {
         hasTF = true;
         if(dbgexts) conoutf(CON_INIT, "Using GL_ARB_texture_float extension.");
-        shadowmap = 1;
-        extern int smoothshadowmappeel;
-        smoothshadowmappeel = 1;
     }
 
     if(hasext(exts, "GL_NV_float_buffer")) 
@@ -348,8 +378,10 @@ void gl_checkextensions()
         glDeleteFramebuffers_      = (PFNGLDELETEFRAMEBUFFERSEXTPROC)     getprocaddress("glDeleteFramebuffersEXT");
         glGenFramebuffers_         = (PFNGLGENFRAMEBUFFERSEXTPROC)        getprocaddress("glGenFramebuffersEXT");
         glFramebufferTexture2D_    = (PFNGLFRAMEBUFFERTEXTURE2DEXTPROC)   getprocaddress("glFramebufferTexture2DEXT");
+        glFramebufferTexture3D_    = (PFNGLFRAMEBUFFERTEXTURE3DPROC)      getprocaddress("glFramebufferTexture3DEXT");
         glFramebufferRenderbuffer_ = (PFNGLFRAMEBUFFERRENDERBUFFEREXTPROC)getprocaddress("glFramebufferRenderbufferEXT");
         glGenerateMipmap_          = (PFNGLGENERATEMIPMAPEXTPROC)         getprocaddress("glGenerateMipmapEXT");
+        glGetFramebufferAttachmentParameteriv_ = (PFNGLGETFRAMEBUFFERATTACHMENTPARAMETERIVEXTPROC)getprocaddress("glGetFramebufferAttachmentParameterivEXT");
         hasFBO = true;
         if(dbgexts) conoutf(CON_INIT, "Using GL_EXT_framebuffer_object extension.");
 
@@ -406,6 +438,15 @@ void gl_checkextensions()
         glEnableVertexAttribArray_ =   (PFNGLENABLEVERTEXATTRIBARRAYPROC)   getprocaddress("glEnableVertexAttribArrayARB");
         glDisableVertexAttribArray_ =  (PFNGLDISABLEVERTEXATTRIBARRAYPROC)  getprocaddress("glDisableVertexAttribArrayARB");
         glVertexAttribPointer_ =       (PFNGLVERTEXATTRIBPOINTERPROC)       getprocaddress("glVertexAttribPointerARB");
+        glVertexAttrib1f_ =            (PFNGLVERTEXATTRIB1FPROC)            getprocaddress("glVertexAttrib1fARB");
+        glVertexAttrib2f_ =            (PFNGLVERTEXATTRIB2FPROC)            getprocaddress("glVertexAttrib2fARB");
+        glVertexAttrib3f_ =            (PFNGLVERTEXATTRIB3FPROC)            getprocaddress("glVertexAttrib3fARB");
+        glVertexAttrib4f_ =            (PFNGLVERTEXATTRIB4FPROC)            getprocaddress("glVertexAttrib4fARB");
+        glVertexAttrib1fv_ =           (PFNGLVERTEXATTRIB1FVPROC)           getprocaddress("glVertexAttrib1fvARB");
+        glVertexAttrib2fv_ =           (PFNGLVERTEXATTRIB2FVPROC)           getprocaddress("glVertexAttrib2fvARB");
+        glVertexAttrib3fv_ =           (PFNGLVERTEXATTRIB3FVPROC)           getprocaddress("glVertexAttrib3fvARB");
+        glVertexAttrib4fv_ =           (PFNGLVERTEXATTRIB4FVPROC)           getprocaddress("glVertexAttrib4fvARB");
+        glVertexAttrib4Nub_ =          (PFNGLVERTEXATTRIB4NUBPROC)          getprocaddress("glVertexAttrib4NubARB");
         #endif
         
         if(ati) ati_dph_bug = ati_line_bug = 1;
@@ -445,6 +486,16 @@ void gl_checkextensions()
         glUniform3fv_ =               (PFNGLUNIFORM3FVPROC)               getprocaddress("glUniform3fv");
         glUniform4fv_ =               (PFNGLUNIFORM4FVPROC)               getprocaddress("glUniform4fv");
         glUniform1i_ =                (PFNGLUNIFORM1IPROC)                getprocaddress("glUniform1i");
+        glUniform2i_ = (PFNGLUNIFORM2IPROC) getprocaddress("glUniform2i");
+        glUniform3i_ = (PFNGLUNIFORM3IPROC) getprocaddress("glUniform3i");
+        glUniform4i_ = (PFNGLUNIFORM4IPROC) getprocaddress("glUniform4i");
+        glUniform1iv_ = (PFNGLUNIFORM1IVPROC) getprocaddress("glUniform1iv");
+        glUniform2iv_ = (PFNGLUNIFORM2IVPROC) getprocaddress("glUniform2iv");
+        glUniform3iv_ = (PFNGLUNIFORM3IVPROC) getprocaddress("glUniform3iv");
+        glUniform4iv_ = (PFNGLUNIFORM4IVPROC) getprocaddress("glUniform4iv");
+        glUniformMatrix2fv_ = (PFNGLUNIFORMMATRIX2FVPROC) getprocaddress("glUniformMatrix2fv");
+        glUniformMatrix3fv_ = (PFNGLUNIFORMMATRIX3FVPROC) getprocaddress("glUniformMatrix3fv");
+        glUniformMatrix4fv_ = (PFNGLUNIFORMMATRIX4FVPROC) getprocaddress("glUniformMatrix4fv");
         glBindAttribLocation_ =       (PFNGLBINDATTRIBLOCATIONPROC)       getprocaddress("glBindAttribLocation");
         glGetActiveUniform_ =         (PFNGLGETACTIVEUNIFORMPROC)         getprocaddress("glGetActiveUniform");
         glEnableVertexAttribArray_ =  (PFNGLENABLEVERTEXATTRIBARRAYPROC)  getprocaddress("glEnableVertexAttribArray");
@@ -485,7 +536,7 @@ void gl_checkextensions()
         }
     }
 
-    extern int reservedynlighttc, reserveshadowmaptc, batchlightmaps, ffdynlights, fpdepthfx;
+    extern int reservedynlighttc, reserveshadowmaptc, ffdynlights, fpdepthfx;
     if(ati)
     {
         //conoutf(CON_WARN, "WARNING: ATI cards may show garbage in skybox. (use \"/ati_skybox_bug 1\" to fix)");
@@ -528,7 +579,6 @@ void gl_checkextensions()
             if(hwtexsize < 4096)
             {
                 maxtexsize = hwtexsize >= 2048 ? 512 : 256;
-                batchlightmaps = 0;
             }
             if(!hasTF) ffdynlights = 0;
         }
@@ -565,6 +615,94 @@ void gl_checkextensions()
         glFlushMappedBufferRange_ = (PFNGLFLUSHMAPPEDBUFFERRANGEPROC)getprocaddress("glFlushMappedBufferRange");
         hasMBR = true;
         if(dbgexts) conoutf(CON_INIT, "Using GL_ARB_map_buffer_range.");
+    }
+
+    // Tesseract deferred-renderer entry points (Jan 1 engine.h declarations)
+    // plus the gle:: core vertex-attrib setters and VAO entry points. Same
+    // pattern as above: has* flags are set only when the entry points
+    // actually resolved, and callers gate on the flags.
+    if(glversion >= 200)
+    {
+        glVertexAttrib1f_ =   (PFNGLVERTEXATTRIB1FPROC)   getprocaddress("glVertexAttrib1f");
+        glVertexAttrib2f_ =   (PFNGLVERTEXATTRIB2FPROC)   getprocaddress("glVertexAttrib2f");
+        glVertexAttrib3f_ =   (PFNGLVERTEXATTRIB3FPROC)   getprocaddress("glVertexAttrib3f");
+        glVertexAttrib4f_ =   (PFNGLVERTEXATTRIB4FPROC)   getprocaddress("glVertexAttrib4f");
+        glVertexAttrib1fv_ =  (PFNGLVERTEXATTRIB1FVPROC)  getprocaddress("glVertexAttrib1fv");
+        glVertexAttrib2fv_ =  (PFNGLVERTEXATTRIB2FVPROC)  getprocaddress("glVertexAttrib2fv");
+        glVertexAttrib3fv_ =  (PFNGLVERTEXATTRIB3FVPROC)  getprocaddress("glVertexAttrib3fv");
+        glVertexAttrib4fv_ =  (PFNGLVERTEXATTRIB4FVPROC)  getprocaddress("glVertexAttrib4fv");
+        glVertexAttrib4Nub_ = (PFNGLVERTEXATTRIB4NUBPROC) getprocaddress("glVertexAttrib4Nub");
+
+        glDrawBuffers_ = (PFNGLDRAWBUFFERSPROC)getprocaddress("glDrawBuffers");
+    }
+    else if(hasext(exts, "GL_ARB_draw_buffers"))
+        glDrawBuffers_ = (PFNGLDRAWBUFFERSPROC)getprocaddress("glDrawBuffersARB");
+    else if(hasext(exts, "GL_ATI_draw_buffers"))
+        glDrawBuffers_ = (PFNGLDRAWBUFFERSPROC)getprocaddress("glDrawBuffersATI");
+
+    if(hasext(exts, "GL_ARB_vertex_array_object") || glversion >= 300)
+    {
+        glGenVertexArrays_    = (PFNGLGENVERTEXARRAYSPROC)   getprocaddress("glGenVertexArrays");
+        glBindVertexArray_    = (PFNGLBINDVERTEXARRAYPROC)   getprocaddress("glBindVertexArray");
+        glDeleteVertexArrays_ = (PFNGLDELETEVERTEXARRAYSPROC)getprocaddress("glDeleteVertexArrays");
+        if(!glGenVertexArrays_)    glGenVertexArrays_    = (PFNGLGENVERTEXARRAYSPROC)   getprocaddress("glGenVertexArraysARB");
+        if(!glBindVertexArray_)    glBindVertexArray_    = (PFNGLBINDVERTEXARRAYPROC)   getprocaddress("glBindVertexArrayARB");
+        if(!glDeleteVertexArrays_) glDeleteVertexArrays_ = (PFNGLDELETEVERTEXARRAYSPROC)getprocaddress("glDeleteVertexArraysARB");
+        hasVAO = glGenVertexArrays_ && glBindVertexArray_ && glDeleteVertexArrays_;
+        if(dbgexts && hasVAO) conoutf(CON_INIT, "Using GL_ARB_vertex_array_object extension.");
+    }
+
+    if(hasext(exts, "GL_ARB_framebuffer_object") || glversion >= 300)
+    {
+        hasAFBO = true;
+        // EXT name already loaded with GL_EXT_framebuffer_object above; only
+        // fall back to the core/ARB name when that block did not run.
+        if(!glFramebufferTexture3D_) glFramebufferTexture3D_ = (PFNGLFRAMEBUFFERTEXTURE3DPROC)getprocaddress("glFramebufferTexture3D");
+        if(!glTexImage3D_) glTexImage3D_ = (PFNGLTEXIMAGE3DPROC)getprocaddress("glTexImage3D");
+        if(dbgexts) conoutf(CON_INIT, "Using GL_ARB_framebuffer_object extension.");
+    }
+
+    if(hasext(exts, "GL_ARB_color_buffer_float") || glversion >= 300)
+    {
+        glClampColor_ = (PFNGLCLAMPCOLORPROC)getprocaddress(glversion >= 300 ? "glClampColor" : "glClampColorARB");
+        hasCBF = glClampColor_ != NULL;
+        if(dbgexts && hasCBF) conoutf(CON_INIT, "Using GL_ARB_color_buffer_float extension.");
+    }
+
+    if(hasext(exts, "GL_EXT_depth_bounds_test"))
+    {
+        glDepthBounds_ = (PFNGLDEPTHBOUNDSEXTPROC)getprocaddress("glDepthBoundsEXT");
+        hasDBT = glDepthBounds_ != NULL;
+        if(dbgexts && hasDBT) conoutf(CON_INIT, "Using GL_EXT_depth_bounds_test extension.");
+    }
+
+    if(hasext(exts, "GL_EXT_framebuffer_multisample") || glversion >= 300)
+    {
+        glRenderbufferStorageMultisample_ = (PFNGLRENDERBUFFERSTORAGEMULTISAMPLEPROC)getprocaddress(glversion >= 300 ? "glRenderbufferStorageMultisample" : "glRenderbufferStorageMultisampleEXT");
+        hasFBMS = glRenderbufferStorageMultisample_ != NULL;
+        if(dbgexts && hasFBMS) conoutf(CON_INIT, "Using GL_EXT_framebuffer_multisample extension.");
+    }
+
+    if(hasext(exts, "GL_ARB_texture_multisample") || glversion >= 320)
+    {
+        glTexImage2DMultisample_ = (PFNGLTEXIMAGE2DMULTISAMPLEPROC)getprocaddress("glTexImage2DMultisample");
+        glGetMultisamplefv_ =      (PFNGLGETMULTISAMPLEFVPROC)     getprocaddress("glGetMultisamplefv");
+        hasTMS = glTexImage2DMultisample_ && glGetMultisamplefv_;
+        if(dbgexts && hasTMS) conoutf(CON_INIT, "Using GL_ARB_texture_multisample extension.");
+    }
+
+    if(hasext(exts, "GL_NV_framebuffer_multisample_coverage"))
+    {
+        glRenderbufferStorageMultisampleCoverageNV_ = (PFNGLRENDERBUFFERSTORAGEMULTISAMPLECOVERAGENVPROC)getprocaddress("glRenderbufferStorageMultisampleCoverageNV");
+        hasNVFBMSC = glRenderbufferStorageMultisampleCoverageNV_ != NULL;
+        if(dbgexts && hasNVFBMSC) conoutf(CON_INIT, "Using GL_NV_framebuffer_multisample_coverage extension.");
+    }
+
+    if(hasext(exts, "GL_NV_texture_multisample"))
+    {
+        glTexImage2DMultisampleCoverageNV_ = (PFNGLTEXIMAGE2DMULTISAMPLECOVERAGENVPROC)getprocaddress("glTexImage2DMultisampleCoverageNV");
+        hasNVTMS = glTexImage2DMultisampleCoverageNV_ != NULL;
+        if(dbgexts && hasNVTMS) conoutf(CON_INIT, "Using GL_NV_texture_multisample extension.");
     }
 
     if(hasext(exts, "GL_ARB_uniform_buffer_object"))
@@ -606,6 +744,12 @@ void gl_checkextensions()
     {
         hasDS = true;
         if(dbgexts) conoutf(CON_INIT, "Using GL_EXT_packed_depth_stencil extension.");
+    }
+
+    if(hasext(exts, "GL_EXT_packed_float") || glversion >= 300)
+    {
+        hasPF = true;
+        if(dbgexts) conoutf(CON_INIT, "Using GL_EXT_packed_float extension.");
     }
 
     if(hasext(exts, "GL_EXT_blend_minmax"))
@@ -730,8 +874,6 @@ void gl_checkextensions()
         if(dbgexts) conoutf(CON_INIT, "Using GL_EXT_rescale_normal extension.");
     }
 
-    if(!hasSGIDT && !hasSGISH) shadowmap = 0;
-
     if(hasext(exts, "GL_EXT_gpu_shader4") && !avoidshaders)
     {
         // on DX10 or above class cards (i.e. GF8 or RadeonHD) enable expensive features
@@ -815,6 +957,12 @@ void gl_init(int w, int h, int bpp, int depth, int fsaa)
 
     inittmus();
     setuptexcompress();
+
+    // gle:: default VAO (glversion >= 300 only, inside gle::setup). Paired
+    // with gle::cleanup in cleanupgl, so the resetgl cycle recreates it on
+    // the new context. gl_checkextensions has already loaded the VAO entry
+    // points by the time gl_init runs.
+    gle::setup();
 }
 
 void cleanupgl()
@@ -827,6 +975,14 @@ void cleanupgl()
 
     extern void clearminimap();
     clearminimap();
+
+    gle::cleanup();
+}
+
+// Tesseract name for the SS cleanupgl above (declared in engine.h).
+void cleangl()
+{
+    cleanupgl();
 }
 
 #define VARRAY_INTERNAL
@@ -858,7 +1014,7 @@ void findorientation()
 void transplayer()
 {
     // move from RH to Z-up LH quake style worldspace
-    glLoadMatrixf(viewmatrix.v);
+    glLoadMatrixf(viewmatrix.a.v);
 
     glRotatef(camera1->roll, 0, 1, 0);
     glRotatef(camera1->pitch, -1, 0, 0);
@@ -868,6 +1024,39 @@ void transplayer()
 }
 
 float curfov = 100, potfov = 100, curavatarfov = 65, potavatarfov = 65, fovy, aspect, scopev = 0;
+
+// hudmatrix uniform (Tesseract merge lane A, Jan 1): upstream rendergl
+// stack, verbatim except flushparams maps to SS flushenvparams().
+glmatrix hudmatrix, hudmatrixstack[64];
+static int hudmatrixpos = 0;
+
+void resethudmatrix()
+{
+    hudmatrixpos = 0;
+    GLOBALPARAM(hudmatrix, hudmatrix);
+}
+
+void pushhudmatrix()
+{
+    if(hudmatrixpos >= 0 && hudmatrixpos < int(sizeof(hudmatrixstack)/sizeof(hudmatrixstack[0]))) hudmatrixstack[hudmatrixpos] = hudmatrix;
+    ++hudmatrixpos;
+}
+
+void flushhudmatrix(bool flushparams)
+{
+    GLOBALPARAM(hudmatrix, hudmatrix);
+    if(flushparams && Shader::lastshader) Shader::lastshader->flushenvparams();
+}
+
+void pophudmatrix(bool flush, bool flushparams)
+{
+    --hudmatrixpos;
+    if(hudmatrixpos >= 0 && hudmatrixpos < int(sizeof(hudmatrixstack)/sizeof(hudmatrixstack[0])))
+    {
+        hudmatrix = hudmatrixstack[hudmatrixpos];
+        if(flush) flushhudmatrix(flushparams);
+    }
+}
 int farplane;
 VARP(zoominvel, 0, 250, 5000);
 VARP(zoomoutvel, 0, 100, 5000);
@@ -1101,15 +1290,25 @@ void recomputecamera()
 
 extern const glmatrixf viewmatrix(vec4(-1, 0, 0, 0), vec4(0, 0, 1, 0), vec4(0, -1, 0, 0));
 glmatrixf mvmatrix, projmatrix, mvpmatrix, invmvmatrix, invmvpmatrix;
+// Tesseract deferred names for the same matrices (cam = modelview).
+glmatrixf cammatrix, camprojmatrix, invcammatrix, invcamprojmatrix, invprojmatrix;
+int screenw = 0, screenh = 0, vieww = -1, viewh = -1, drawtex = 0;
 
 void readmatrices()
 {
-    glGetFloatv(GL_MODELVIEW_MATRIX, mvmatrix.v);
-    glGetFloatv(GL_PROJECTION_MATRIX, projmatrix.v);
+    glGetFloatv(GL_MODELVIEW_MATRIX, mvmatrix.a.v);
+    glGetFloatv(GL_PROJECTION_MATRIX, projmatrix.a.v);
 
     mvpmatrix.mul(projmatrix, mvmatrix);
     invmvmatrix.invert(mvmatrix);
     invmvpmatrix.invert(mvpmatrix);
+    cammatrix = mvmatrix;
+    camprojmatrix = mvpmatrix;
+    invcammatrix = invmvmatrix;
+    invcamprojmatrix = invmvpmatrix;
+    invprojmatrix.invert(projmatrix);
+    screenw = scr_w;
+    screenh = scr_h;
 }
 
 FVAR(nearplane, 0.01f, 0.54f, 2.0f);
@@ -1152,11 +1351,11 @@ void pushprojection(const glmatrixf &m = dummymatrix)
 {
     glMatrixMode(GL_PROJECTION);
     if(projectioncount <= 0) glPushMatrix();
-    if(&m != &dummymatrix) glLoadMatrixf(m.v);
+    if(&m != &dummymatrix) glLoadMatrixf(m.a.v);
     if(fogging)
     {
-        glMultMatrixf(mvmatrix.v);
-        glMultMatrixf(invfogmatrix.v);
+        glMultMatrixf(mvmatrix.a.v);
+        glMultMatrixf(invfogmatrix.a.v);
     }
     glMatrixMode(GL_MODELVIEW);
     projectioncount++;
@@ -1172,8 +1371,8 @@ void popprojection()
         glPushMatrix();
         if(fogging)
         {
-            glMultMatrixf(mvmatrix.v);
-            glMultMatrixf(invfogmatrix.v);
+            glMultMatrixf(mvmatrix.a.v);
+            glMultMatrixf(invfogmatrix.a.v);
         }
     }
     glMatrixMode(GL_MODELVIEW);
@@ -1199,11 +1398,11 @@ void enablepolygonoffset(GLenum type)
 
     glMatrixMode(GL_PROJECTION);
     if(!clipped) glPushMatrix();
-    glLoadMatrixf(offsetmatrix.v);
+    glLoadMatrixf(offsetmatrix.a.v);
     if(fogging)
     {
-        glMultMatrixf(mvmatrix.v);
-        glMultMatrixf(invfogmatrix.v);
+        glMultMatrixf(mvmatrix.a.v);
+        glMultMatrixf(invfogmatrix.a.v);
     }
     glMatrixMode(GL_MODELVIEW);
 }
@@ -1221,11 +1420,11 @@ void disablepolygonoffset(GLenum type)
     glMatrixMode(GL_PROJECTION);
     if(clipped)
     {
-        glLoadMatrixf(clipmatrix.v);
+        glLoadMatrixf(clipmatrix.a.v);
         if(fogging)
         {
-            glMultMatrixf(mvmatrix.v);
-            glMultMatrixf(invfogmatrix.v);
+            glMultMatrixf(mvmatrix.a.v);
+            glMultMatrixf(invfogmatrix.a.v);
         }
     }
     else glPopMatrix();
@@ -1551,11 +1750,11 @@ void drawreflection(float z, bool refract, int fogdepth, const bvec &col)
              0,   0,  1, 0,
             -camera1->o.x, -camera1->o.y, -camera1->o.z, 1
         };
-        memcpy(fogmatrix.v, m, sizeof(m));
+        memcpy(fogmatrix.a.v, m, sizeof(m));
         invfogmatrix.invert(fogmatrix);
         pushprojection();
         glPushMatrix();
-        glLoadMatrixf(fogmatrix.v);
+        glLoadMatrixf(fogmatrix.a.v);
         float fogc[4] = { col.x/255.0f, col.y/255.0f, col.z/255.0f, 1.0f };
         glFogfv(GL_FOG_COLOR, fogc);
     }
@@ -1621,7 +1820,7 @@ void drawreflection(float z, bool refract, int fogdepth, const bvec &col)
         {
             pushprojection();
             glPushMatrix();
-            glLoadMatrixf(fogmatrix.v);
+            glLoadMatrixf(fogmatrix.a.v);
         }
         if(reflectclip && z>=0) pushprojection(clipmatrix);
         if(fading) glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
@@ -1842,7 +2041,8 @@ HVARFR(minimapcolour, 0, 0, 0xFFFFFF,
     minimapcolor = bvec((minimapcolour>>16)&0xFF, (minimapcolour>>8)&0xFF, minimapcolour&0xFF);
 });
 VARR(minimapclip, 0, 0, 1);
-VARFP(minimapsize, 7, 8, 10, { if(minimaptex) drawminimap(); });
+VARFP(minimapsize, 9, 9, 10, // Run34: min 9 so persisted 256 (8) clamps to 512 for existing players
+     { if(minimaptex) drawminimap(); });
 
 void bindminimap()
 {
@@ -1990,8 +2190,8 @@ void drawminimap()
     envmapping = minimapping = false;
 
     glBindTexture(GL_TEXTURE_2D, minimaptex);
-    glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGB5, 0, 0, size, size, 0);
-    setuptexparameters(minimaptex, NULL, 3, 1, GL_RGB5, GL_TEXTURE_2D);
+    glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, 0, 0, size, size, 0);
+    setuptexparameters(minimaptex, NULL, 3, 1, GL_RGB8, GL_TEXTURE_2D);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER);
     GLfloat border[4] = { minimapcolor.x/255.0f, minimapcolor.y/255.0f, minimapcolor.z/255.0f, 1.0f };
@@ -2189,8 +2389,182 @@ void gl_drawzombieframe(float &a, float &b)
     a += (0.5f+zombiescale*0.5f)*sinf(lastmillis/2000.0);
     b += (0.5f+zombiescale*0.5f)*sinf(lastmillis/2000.0+PI)*0.05f;
 }
+
+#ifdef SS_DEFERRED_RENDERER
+// Tesseract deferred (G-buffer) frame flow, ported from upstream
+// rendergl.cpp gl_drawframe and adapted to SS. Compiled only with
+// SS_DEFERRED_RENDERER, which also requires renderlights.cpp + aa.cpp
+// in the build (light-seam commit; shadowmap.cpp must leave first,
+// both define shadowmapping). Default build is untouched: the legacy
+// forward path below remains the shipped frame.
+// SS adaptations vs upstream: terrain-water fog test + infected wobble
+// kept from the SS forward frame; collectlights() called here after
+// visiblecubes() (upstream calls it inside renderva VA finding, which
+// SS renderva does not do yet); no setuppostfx() in SS shader.cpp, so
+// doaa resolves to the scale FBO / screen and SS renderpostfx() runs
+// after, unchained (postfx FBO chaining is a seam-commit item).
+static void gl_drawframe_deferred(int w, int h)
+{
+    ssperf_frame();
+    ssperf_begin("setup+vis");
+    setupframe(w, h);
+
+    GLuint scalefbo = shouldscale();
+    if(scalefbo) { vieww = gw; viewh = gh; }
+    else { vieww = w; viewh = h; }
+    aspect = forceaspect ? forceaspect : vieww/float(viewh);
+    fovy = 2*atan2(tan(curfov/2*RAD), aspect)/RAD;
+
+    int fogmat = lookupmaterial(camera1->o)&(MATF_VOLUME|MATF_INDEX), abovemat = MAT_AIR;
+    bool terrainunderwater = !isliquid(fogmat&MATF_VOLUME) && terrainwaterat(camera1->o.x, camera1->o.y, camera1->o.z);
+    if(terrainunderwater) fogmat = MAT_WATER;
+    float fogblend = 1.0f, fogbelow = 0.0f;
+    if(isliquid(fogmat&MATF_VOLUME))
+    {
+        float z = terrainunderwater ? terrainwaterlevel() : findsurface(fogmat, camera1->o, abovemat) - WATER_OFFSET;
+        if(camera1->o.z < z + 1) { fogblend = min(z + 1 - camera1->o.z, 1.0f); fogbelow = z - camera1->o.z; }
+        else fogmat = abovemat;
+    }
+    else fogmat = MAT_AIR;
+    setfog(abovemat);
+    if(fogmat!=MAT_AIR)
+    {
+        float blend = abovemat==MAT_AIR ? fogblend : 1.0f;
+        fovy += blend*sinf(lastmillis/1000.0)*2.0f;
+        aspect += blend*sinf(lastmillis/1000.0+PI)*0.1f;
+    }
+    if(game::isinfected()) gl_drawzombieframe(fovy, aspect);
+
+    farplane = worldsize*2;
+
+    resetlights();
+
+    project(fovy, aspect, farplane);
+    transplayer();
+    readmatrices();
+    findorientation();
+    setenvmatrix();
+
+    glEnable(GL_CULL_FACE);
+    glEnable(GL_DEPTH_TEST);
+
+    xtravertsva = xtraverts = glde = gbatches = 0;
+
+    ldrscale = hdr ? 0.5f : 1;
+    ldrscaleb = ldrscale/255;
+    GLOBALPARAMF(ldrscale, (ldrscale));
+    GLOBALPARAM(camera, camera1->o);
+    GLOBALPARAM(camprojmatrix, camprojmatrix); // run37: refractmask/water camprojmatrix uniform was never set (zero matrix, mask degenerate, octree water depth read garbage)
+    GLOBALPARAM(lineardepthscale, projmatrix.lineardepthscale());
+    // hudmatrix (merge lane A, Jan 1): hud/hudrect/hud3d/hudcubemap
+    // debug quads are in screen pixels, as upstream gl_drawhud sets it;
+    // set before the deferred passes that consume it.
+    hudmatrix.ortho(0, screenw, screenh, 0, -1, 1);
+    resethudmatrix();
+    GLOBALPARAMF(millis, (lastmillis/1000.0f));
+
+    visiblecubes();
+    collectlights();
+    ssperf_end();
+
+    if(wireframe && editmode) glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+
+    ssperf_begin("gbuffer");
+    rendergbuffer();
+    ssperf_end();
+
+    if(wireframe && editmode) glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+    else if(limitsky() && editmode) renderexplicitsky();
+
+    ssperf_begin("ao");
+    renderao();
+    ssperf_end();
+
+    // render grass after AO to avoid disturbing shimmering patterns
+    ssperf_begin("grass");
+    generategrass();
+    rendergrass();
+    ssperf_end();
+
+    ssperf_begin("rh-gi");
+    renderradiancehints();
+    ssperf_end();
+
+    ssperf_begin("shadow");
+    rendershadowatlas();
+    ssperf_end();
+
+    ssperf_begin("shade");
+    shadegbuffer();
+    ssperf_end();
+
+    if(fogmat!=MAT_AIR)
+    {
+        // renderwaterfog() takes fogbelow (camera depth under the
+        // surface), not fogblend; passing fogblend put the fog
+        // surface plane at camera.z+~1 instead of the real surface.
+        setfog(fogmat, 1.0f, abovemat);
+        renderwaterfog(fogmat, fogbelow);
+        setfog(fogmat, fogblend, abovemat);
+    }
+
+    // Liquid layer inside rendertransparent() draws octree water
+    // (renderwater() -> watersurfs) into the G-buffer and shades it
+    // in HDR; no queryreflections()/drawreflections() in the
+    // deferred frame (planar reflections are the legacy path).
+    ssperf_begin("transp");
+    rendertransparent();
+    ssperf_end();
+
+    extern int outline;
+    if(!wireframe && editmode && outline) renderoutline();
+
+    rendereditmaterials();
+
+    renderparticles(true);
+
+#ifdef WITH_EFFEKSEER
+    effekseer_render_frame(fovy, aspect, farplane);
+#endif
+
+    extern void drawsounds();
+    drawsounds();
+
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_DEPTH_TEST);
+
+    if(isliquid(fogmat&MATF_VOLUME)) drawfogoverlay(fogmat, fogblend, abovemat);
+
+    ssperf_begin("aa+hdr");
+    doaa(scalefbo, processhdr);
+    renderpostfx();
+    ssperf_end();
+    if(scalefbo) { vieww = w; viewh = h; doscale(vieww, viewh); }
+
+    defaultshader->set();
+    g3d_render();
+
+    glDisable(GL_TEXTURE_2D);
+    notextureshader->set();
+
+    ssperf_begin("hud");
+    gl_drawhud(vieww, viewh);
+    ssperf_end();
+
+    // Debug overlays (shadow atlas/AO/depth/RSM): debuglights() existed
+    // but was never called in the deferred frame, so debugshadowatlas
+    // showed nothing (run31 bisect).
+    debuglights();
+
+    renderedgame = false;
+}
+#endif
+
 static void gl_drawframe_real(int w, int h)
 {
+#ifdef SS_DEFERRED_RENDERER
+    return gl_drawframe_deferred(w, h);
+#endif
     defaultshader->set();
 
     updatedynlights();
@@ -2247,8 +2621,6 @@ static void gl_drawframe_real(int w, int h)
     }
 
     visiblecubes();
-
-    if(shadowmap && !hasFBO) rendershadowmap();
 
     glClear(GL_DEPTH_BUFFER_BIT|(wireframe && editmode ? GL_COLOR_BUFFER_BIT : 0)|(hasstencil ? GL_STENCIL_BUFFER_BIT : 0));
 
@@ -2783,6 +3155,7 @@ static time_t walltime = 0;
 
 VARP(showfps, 0, 1, 1);
 VARP(showfpsrange, 0, 0, 1);
+VAR(fpslog, 0, 0, 1); // Jan 1 renderer proof: log fps line/sec to stdout
 VAR(showeditstats, 0, 0, 1);
 VAR(statrate, 1, 200, 1000);
 
@@ -2791,6 +3164,35 @@ FVARP(conscale, 1e-3f, 0.33f, 1e3f);
 void gl_drawhud(int w, int h)
 {
     if(forceaspect) w = int(ceil(h*forceaspect));
+
+    // Lane B (Jan 1): run4 deferred frame drew minimap/hotbar but no
+    // FPS overlay despite showfps/showfpsrange 1 in autoexec. The
+    // legacy HUD text path (draw_text -> varray client arrays +
+    // defaultshader) assumes forward-frame GL state; deferred passes
+    // (gle attribs/VBOs, stencil/scissor/depth, colour mask, active
+    // texture unit, viewport) can leak state that silently discards
+    // it while immediate-mode HUD icons still draw. Reset that state
+    // at HUD entry; harmless on the forward/mainmenu paths, which
+    // already arrive in this state. gle::disable() first so its
+    // attrib tracking stays truthful, then clear any generic attrib
+    // arrays enabled outside gle.
+    gle::disable();
+    if(glDisableVertexAttribArray_) loopi(8) glDisableVertexAttribArray_(i);
+    if(glBindBuffer_) { glBindBuffer_(GL_ARRAY_BUFFER, 0); glBindBuffer_(GL_ELEMENT_ARRAY_BUFFER, 0); }
+    if(glActiveTexture_) glActiveTexture_(GL_TEXTURE0);
+    if(glClientActiveTexture_) glClientActiveTexture_(GL_TEXTURE0);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_STENCIL_TEST);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_CULL_FACE);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glDepthMask(GL_TRUE);
+    glViewport(0, 0, w, h);
+    if(!mainmenu)
+    {
+        static bool huddiag = false;
+        if(!huddiag) { huddiag = true; printf("gl_drawhud: %dx%d showfps=%d showfpsrange=%d hidestats=%d hidehud=%d cameracap=%d conscale=%f\n", w, h, showfps, showfpsrange, hidestats, hidehud, cameracap, conscale); fflush(stdout); }
+    }
 
     if(editmode && !hidehud && !mainmenu)
     {
@@ -2814,13 +3216,6 @@ void gl_drawhud(int w, int h)
     glLoadIdentity();
 
     glColor3f(1, 1, 1);
-
-    extern int debugsm;
-    if(debugsm)
-    {
-        extern void viewshadowmap();
-        viewshadowmap();
-    }
 
     extern int debugglare;
     if(debugglare)
@@ -2877,6 +3272,7 @@ void gl_drawhud(int w, int h)
                 int nextfps[3];
                 getfps(nextfps[0], nextfps[1], nextfps[2]);
                 loopi(3) if(prevfps[i]==curfps[i]) curfps[i] = nextfps[i];
+                if(fpslog) { static int lastlog = 0; if(totalmillis - lastlog >= 1000) { lastlog = totalmillis; printf("fpslog: t=%d fps=%d+%d-%d\n", totalmillis, curfps[0], curfps[1], curfps[2]); fflush(stdout); } }
                 if(showfpsrange) draw_textf("fps %d+%d-%d", conw-7*FONTH, conh-FONTH*6/2 - (1340*h/1800), curfps[0], curfps[1], curfps[2]);
                 else draw_textf("fps %d", conw-5*FONTH, conh-FONTH*6/2 - (1340*h/1800), curfps[0]);
                 roffset += FONTH;
@@ -2925,7 +3321,7 @@ void gl_drawhud(int w, int h)
 
                 abovehud -= 2*FONTH;
                 draw_textf("wtr:%dk(%d%%) wvt:%dk(%d%%) evt:%dk eva:%dk", FONTH/2, abovehud, wtris/1024, curstats[0], wverts/1024, curstats[1], curstats[2], curstats[3]);
-                draw_textf("ond:%d va:%d gl:%d(%d) oq:%d lm:%d rp:%d pvs:%d", FONTH/2, abovehud+FONTH, allocnodes*8, allocva, curstats[4], curstats[5], curstats[6], lightmaps.length(), curstats[7], getnumviewcells());
+                draw_textf("ond:%d va:%d gl:%d(%d) oq:%d lm:%d rp:%d pvs:%d", FONTH/2, abovehud+FONTH, allocnodes*8, allocva, curstats[4], curstats[5], curstats[6], 0, curstats[7], getnumviewcells());
                 limitgui = abovehud;
             }
 
@@ -3063,3 +3459,349 @@ void gl_drawhud(int w, int h)
 }
 
 
+
+// --- Tesseract deferred-renderer definitions (light seam, Jan 1) ---
+// Ported from upstream rendergl.cpp, adapted to SS gle/glmatrixf.
+VAR(glerr, 0, 0, 1);
+VAR(ati_pf_bug, 0, 0, 1);
+VAR(usetexgather, 1, 0, 0);
+
+void glerror(const char *file, int line, GLenum error)
+{
+    const char *desc = "unknown";
+    switch(error)
+    {
+    case GL_NO_ERROR: desc = "no error"; break;
+    case GL_INVALID_ENUM: desc = "invalid enum"; break;
+    case GL_INVALID_VALUE: desc = "invalid value"; break;
+    case GL_INVALID_OPERATION: desc = "invalid operation"; break;
+    case GL_STACK_OVERFLOW: desc = "stack overflow"; break;
+    case GL_STACK_UNDERFLOW: desc = "stack underflow"; break;
+    case GL_OUT_OF_MEMORY: desc = "out of memory"; break;
+    }
+    printf("GL error: %s:%d: %s (%x)\n", file, line, desc, error);
+}
+
+struct timer
+{
+    const char *name;
+    bool gpu;
+    int starttime;
+    float result;
+};
+static vector<timer> timers;
+VAR(usetimers, 0, 0, 1);
+
+timer *begintimer(const char *name, bool gpu)
+{
+    if(!usetimers || inbetweenframes || (gpu && !hasTQ)) return NULL;
+    timer *t = NULL;
+    loopv(timers) if(!strcmp(timers[i].name, name) && timers[i].gpu == gpu) { t = &timers[i]; break; }
+    if(!t) { t = &timers.add(); t->name = name; t->gpu = gpu; t->result = -1; }
+    // GPU query objects are not wired in SS yet (hasTQ false-by-design,
+    // B5); CPU timers measure wall time. gpu=true returns NULL above
+    // until the TQ loader lands, so no fake GPU numbers are reported.
+    t->starttime = getclockmillis();
+    return t;
+}
+
+void endtimer(timer *t)
+{
+    if(!t) return;
+    t->result = max(float(getclockmillis() - t->starttime), 0.0f);
+}
+
+void screenquad()
+{
+    gle::defvertex(2);
+    gle::begin(GL_TRIANGLE_STRIP);
+    gle::attribf(1, -1);
+    gle::attribf(-1, -1);
+    gle::attribf(1, 1);
+    gle::attribf(-1, 1);
+    gle::end();
+    gle::disable();
+}
+
+#define SCREENQUAD1(x1, y1, x2, y2, sx1, sy1, sx2, sy2) { \
+    gle::defvertex(2); \
+    gle::deftexcoord0(); \
+    gle::begin(GL_TRIANGLE_STRIP); \
+    gle::attribf(x2, y1); gle::attribf(sx2, sy1); \
+    gle::attribf(x1, y1); gle::attribf(sx1, sy1); \
+    gle::attribf(x2, y2); gle::attribf(sx2, sy2); \
+    gle::attribf(x1, y2); gle::attribf(sx1, sy2); \
+    gle::end(); \
+}
+
+void screenquad(float sw, float sh)
+{
+    SCREENQUAD1(-1, -1, 1, 1, 0, 0, sw, sh);
+    gle::disable();
+}
+
+void screenquadflipped(float sw, float sh)
+{
+    SCREENQUAD1(-1, -1, 1, 1, 0, sh, sw, 0);
+    gle::disable();
+}
+
+#define SCREENQUAD2(x1, y1, x2, y2, sx1, sy1, sx2, sy2, tx1, ty1, tx2, ty2) { \
+    gle::defvertex(2); \
+    gle::deftexcoord0(); \
+    gle::deftexcoord1(); \
+    gle::begin(GL_TRIANGLE_STRIP); \
+    gle::attribf(x2, y1); gle::attribf(sx2, sy1); gle::attribf(tx2, ty1); \
+    gle::attribf(x1, y1); gle::attribf(sx1, sy1); gle::attribf(tx1, ty1); \
+    gle::attribf(x2, y2); gle::attribf(sx2, sy2); gle::attribf(tx2, ty2); \
+    gle::attribf(x1, y2); gle::attribf(sx1, sy2); gle::attribf(tx1, ty2); \
+    gle::end(); \
+}
+
+void screenquad(float sw, float sh, float sw2, float sh2)
+{
+    SCREENQUAD2(-1, -1, 1, 1, 0, 0, sw, sh, 0, 0, sw2, sh2);
+    gle::disable();
+}
+
+void screenquadoffset(float x, float y, float w, float h)
+{
+    SCREENQUAD1(-1, -1, 1, 1, x, y, x+w, y+h);
+    gle::disable();
+}
+
+void screenquadoffset(float x, float y, float w, float h, float x2, float y2, float w2, float h2)
+{
+    SCREENQUAD2(-1, -1, 1, 1, x, y, x+w, y+h, x2, y2, x2+w2, y2+h2);
+    gle::disable();
+}
+
+void hudquad(float x, float y, float w, float h, float tx, float ty, float tw, float th)
+{
+    SCREENQUAD1(x, y, x+w, y+h, tx, ty, tx+tw, ty+th);
+}
+
+void debugquad(float x, float y, float w, float h, float tx, float ty, float tw, float th)
+{
+    SCREENQUAD1(x, y, x+w, y+h, tx, ty+th, tx+tw, ty);
+    gle::disable();
+}
+
+float calcfrustumboundsphere(float nearplane, float farplane,  const vec &pos, const vec &view, vec &center)
+{
+    if(drawtex == DRAWTEX_MINIMAP)
+    {
+        center = minimapcenter;
+        return minimapradius.magnitude();
+    }
+
+    float width = tan(fov/2.0f*RAD), height = width / aspect,
+          cdist = ((nearplane + farplane)/2)*(1 + width*width + height*height);
+    if(cdist <= farplane)
+    {
+        center = vec(view).mul(cdist).add(pos);
+        return vec(width*nearplane, height*nearplane, cdist-nearplane).magnitude();
+    }
+    else
+    {
+        center = vec(view).mul(farplane).add(pos);
+        return vec(width*farplane, height*farplane, 0).magnitude();
+    }
+}
+
+bool calcspherescissor(const vec &center, float size, float &sx1, float &sy1, float &sx2, float &sy2, float &sz1, float &sz2)
+{
+    vec e;
+    cammatrix.transform(center, e);
+    if(e.z > 2*size) { sx1 = sy1 = sz1 = 1; sx2 = sy2 = sz2 = -1; return false; }
+    if(drawtex == DRAWTEX_MINIMAP)
+    {
+        vec dir(size, size, size);
+        if(projmatrix.a.x < 0) dir.x = -dir.x;
+        if(projmatrix.b.y < 0) dir.y = -dir.y;
+        if(projmatrix.c.z < 0) dir.z = -dir.z;
+        sx1 = max(projmatrix.a.x*(e.x - dir.x) + projmatrix.d.x, -1.0f);
+        sx2 = min(projmatrix.a.x*(e.x + dir.x) + projmatrix.d.x, 1.0f);
+        sy1 = max(projmatrix.b.y*(e.y - dir.y) + projmatrix.d.y, -1.0f);
+        sy2 = min(projmatrix.b.y*(e.y + dir.y) + projmatrix.d.y, 1.0f);
+        sz1 = max(projmatrix.c.z*(e.z - dir.z) + projmatrix.d.z, -1.0f);
+        sz2 = min(projmatrix.c.z*(e.z + dir.z) + projmatrix.d.z, 1.0f);
+        return sx1 < sx2 && sy1 < sy2 && sz1 < sz2;
+    }
+    float zzrr = e.z*e.z - size*size,
+          dx = e.x*e.x + zzrr, dy = e.y*e.y + zzrr,
+          focaldist = 1.0f/tan(fovy*0.5f*RAD);
+    sx1 = sy1 = -1;
+    sx2 = sy2 = 1;
+    #define CHECKPLANE(c, dir, focaldist, low, high) \
+    do { \
+        float nzc = (cz*cz + 1) / (cz dir drt) - cz, \
+              pz = (d##c)/(nzc*e.c - e.z); \
+        if(pz > 0) \
+        { \
+            float c = (focaldist)*nzc, \
+                  pc = pz*nzc; \
+            if(pc < e.c) low = c; \
+            else if(pc > e.c) high = c; \
+        } \
+    } while(0)
+    if(dx > 0)
+    {
+        float cz = e.x/e.z, drt = sqrtf(dx)/size;
+        CHECKPLANE(x, -, focaldist/aspect, sx1, sx2);
+        CHECKPLANE(x, +, focaldist/aspect, sx1, sx2);
+    }
+    if(dy > 0)
+    {
+        float cz = e.y/e.z, drt = sqrtf(dy)/size;
+        CHECKPLANE(y, -, focaldist, sy1, sy2);
+        CHECKPLANE(y, +, focaldist, sy1, sy2);
+    }
+    float z1 = min(e.z + size, -1e-3f - nearplane), z2 = min(e.z - size, -1e-3f - nearplane);
+    sz1 = (z1*projmatrix.c.z + projmatrix.d.z) / (z1*projmatrix.c.w + projmatrix.d.w);
+    sz2 = (z2*projmatrix.c.z + projmatrix.d.z) / (z2*projmatrix.c.w + projmatrix.d.w);
+    return sx1 < sx2 && sy1 < sy2 && sz1 < sz2;
+}
+
+bool calcbbscissor(const ivec &bbmin, const ivec &bbmax, float &sx1, float &sy1, float &sx2, float &sy2)
+{
+#define ADDXYSCISSOR(p) do { \
+        if(p.z >= -p.w) \
+        { \
+            float x = p.x / p.w, y = p.y / p.w; \
+            sx1 = min(sx1, x); \
+            sy1 = min(sy1, y); \
+            sx2 = max(sx2, x); \
+            sy2 = max(sy2, y); \
+        } \
+    } while(0)
+    vec4 v[8];
+    sx1 = sy1 = 1;
+    sx2 = sy2 = -1;
+    camprojmatrix.transform(vec(bbmin.x, bbmin.y, bbmin.z), v[0]);
+    ADDXYSCISSOR(v[0]);
+    camprojmatrix.transform(vec(bbmax.x, bbmin.y, bbmin.z), v[1]);
+    ADDXYSCISSOR(v[1]);
+    camprojmatrix.transform(vec(bbmin.x, bbmax.y, bbmin.z), v[2]);
+    ADDXYSCISSOR(v[2]);
+    camprojmatrix.transform(vec(bbmax.x, bbmax.y, bbmin.z), v[3]);
+    ADDXYSCISSOR(v[3]);
+    camprojmatrix.transform(vec(bbmin.x, bbmin.y, bbmax.z), v[4]);
+    ADDXYSCISSOR(v[4]);
+    camprojmatrix.transform(vec(bbmax.x, bbmin.y, bbmax.z), v[5]);
+    ADDXYSCISSOR(v[5]);
+    camprojmatrix.transform(vec(bbmin.x, bbmax.y, bbmax.z), v[6]);
+    ADDXYSCISSOR(v[6]);
+    camprojmatrix.transform(vec(bbmax.x, bbmax.y, bbmax.z), v[7]);
+    ADDXYSCISSOR(v[7]);
+    if(sx1 > sx2 || sy1 > sy2) return false;
+    loopi(8)
+    {
+        const vec4 &p = v[i];
+        if(p.z >= -p.w) continue;
+        loopj(3)
+        {
+            const vec4 &o = v[i^(1<<j)];
+            if(o.z <= -o.w) continue;
+#define INTERPXYSCISSOR(p, o) do { \
+            float t = (p.z + p.w)/(p.z + p.w - o.z - o.w), \
+                  w = p.w + t*(o.w - p.w), \
+                  x = (p.x + t*(o.x - p.x))/w, \
+                  y = (p.y + t*(o.y - p.y))/w; \
+            sx1 = min(sx1, x); \
+            sy1 = min(sy1, y); \
+            sx2 = max(sx2, x); \
+            sy2 = max(sy2, y); \
+        } while(0)
+            INTERPXYSCISSOR(p, o);
+        }
+    }
+    sx1 = max(sx1, -1.0f);
+    sy1 = max(sy1, -1.0f);
+    sx2 = min(sx2, 1.0f);
+    sy2 = min(sy2, 1.0f);
+    return true;
+}
+
+bool calcspotscissor(const vec &origin, float radius, const vec &dir, int spot, const vec &spotx, const vec &spoty, float &sx1, float &sy1, float &sx2, float &sy2, float &sz1, float &sz2)
+{
+    const vec2 &sc = sincos360[spot];
+    float spotscale = radius*sc.y/sc.x;
+    vec up = vec(spotx).rescale(spotscale), right = vec(spoty).rescale(spotscale), center = vec(dir).mul(radius).add(origin);
+#define ADDXYZSCISSOR(p) do { \
+        if(p.z >= -p.w) \
+        { \
+            float x = p.x / p.w, y = p.y / p.w, z = p.z / p.w; \
+            sx1 = min(sx1, x); \
+            sy1 = min(sy1, y); \
+            sz1 = min(sz1, z); \
+            sx2 = max(sx2, x); \
+            sy2 = max(sy2, y); \
+            sz2 = max(sz2, z); \
+        } \
+    } while(0)
+    vec4 v[5];
+    sx1 = sy1 = sz1 = 1;
+    sx2 = sy2 = sz2 = -1;
+    camprojmatrix.transform(vec(center).sub(right).sub(up), v[0]);
+    ADDXYZSCISSOR(v[0]);
+    camprojmatrix.transform(vec(center).add(right).sub(up), v[1]);
+    ADDXYZSCISSOR(v[1]);
+    camprojmatrix.transform(vec(center).sub(right).add(up), v[2]);
+    ADDXYZSCISSOR(v[2]);
+    camprojmatrix.transform(vec(center).add(right).add(up), v[3]);
+    ADDXYZSCISSOR(v[3]);
+    camprojmatrix.transform(origin, v[4]);
+    ADDXYZSCISSOR(v[4]);
+    if(sx1 > sx2 || sy1 > sy2 || sz1 > sz2) return false;
+    loopi(4)
+    {
+        const vec4 &p = v[i];
+        if(p.z >= -p.w) continue;
+        loopj(2)
+        {
+            const vec4 &o = v[i^(1<<j)];
+            if(o.z <= -o.w) continue;
+#define INTERPXYZSCISSOR(p, o) do { \
+            float t = (p.z + p.w)/(p.z + p.w - o.z - o.w), \
+                  w = p.w + t*(o.w - p.w), \
+                  x = (p.x + t*(o.x - p.x))/w, \
+                  y = (p.y + t*(o.y - p.y))/w; \
+            sx1 = min(sx1, x); \
+            sy1 = min(sy1, y); \
+            sz1 = min(sz1, -1.0f); \
+            sx2 = max(sx2, x); \
+            sy2 = max(sy2, y); \
+        } while(0)
+            INTERPXYZSCISSOR(p, o);
+        }
+        if(v[4].z > -v[4].w) INTERPXYZSCISSOR(p, v[4]);
+    }
+    if(v[4].z < -v[4].w) loopj(4)
+    {
+        const vec4 &o = v[j];
+        if(o.z <= -o.w) continue;
+        INTERPXYZSCISSOR(v[4], o);
+    }
+    sx1 = max(sx1, -1.0f);
+    sy1 = max(sy1, -1.0f);
+    sz1 = max(sz1, -1.0f);
+    sx2 = min(sx2, 1.0f);
+    sy2 = min(sy2, 1.0f);
+    sz2 = min(sz2, 1.0f);
+    return true;
+}
+
+
+// Tesseract deferred avatar pass, adapted to SS projection helpers.
+void renderavatar()
+{
+    if(!isthirdperson())
+    {
+        project(curavatarfov, aspect, farplane, false, false, false, avatardepth);
+        readmatrices();
+        game::renderavatar();
+        project(fovy, aspect, farplane);
+        readmatrices();
+    }
+}

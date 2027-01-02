@@ -148,7 +148,7 @@ void toggleedit(bool force)
     keyrepeat(editmode);
     editing = entediting = editmode;
     extern int fullbright;
-    if(fullbright) { initlights(); lightents(); }
+    if(fullbright) initlights();
     if(!force) game::edittoggled(editmode);
 }
 

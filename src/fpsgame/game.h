@@ -27,11 +27,16 @@ enum                            // static entity types
 {
     NOTUSED = ET_EMPTY,         // entity slot not in use in map
     LIGHT = ET_LIGHT,           // lightsource, attr1 = radius, attr2/3/4 = R/G/B 0..255
-                               // attr5 bit0 = DYNAMIC light entity: never baked into lightmaps,
-                               //   re-registered every frame as a runtime dynamic light.
-                               // attr5 bits1-2 = animation style: 0 steady, 1 flicker, 2 pulse
-                               //   (so attr5 = 1 steady, 3 flicker, 5 pulse).
-                               // attr1 <= 0 dynamic lights use radius 200.
+                               // attr5 (MAPVERSION 34 flags, see engine.h L_*):
+                               //   bit0 L_NOSHADOW (1), bit1 L_NODYNSHADOW (2),
+                               //   bits2-3 animation: 0 steady, 1 flicker (4), 2 pulse (8),
+                               //   bit4 L_ANIMATED_SHADOW (16, animated light may use the
+                               //   static shadow cache; clear = dynamic uncached, default).
+                               //   So attr5 = 0 steady+shadow, 4 flicker+shadow, 8 pulse+shadow,
+                               //   1 steady no-shadow. Maps v<=33 stored bit0 dynamic +
+                               //   bits1-2 animation (1 steady, 3 flicker, 5 pulse);
+                               //   fixent() in worldio.cpp remaps on load, save writes v34.
+                               // attr1 <= 0 is the legacy sun entity (synthesized CSM sun).
     MAPMODEL = ET_MAPMODEL,     // attr1 = angle, attr2 = idx
     PLAYERSTART,                // attr1 = angle, attr2 = team
     ENVMAP = ET_ENVMAP,         // attr1 = radius

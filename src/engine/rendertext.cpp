@@ -204,9 +204,10 @@ static float draw_char(Texture *&tex, int c, float x, float y, float scale)
     font::charinfo &info = curfont->chars[c-curfont->charoffset];
     if(tex != curfont->texs[info.tex])
     {
-        xtraverts += varray::end();
+        glEnd();
         tex = curfont->texs[info.tex];
         glBindTexture(GL_TEXTURE_2D, tex->id);
+        glBegin(GL_QUADS);
     }
 
     float x1 = x + scale*info.offsetx,
@@ -218,10 +219,14 @@ static float draw_char(Texture *&tex, int c, float x, float y, float scale)
           tx2 = (info.x + info.w) / float(tex->xs),
           ty2 = (info.y + info.h) / float(tex->ys);
 
-    varray::attrib<float>(x1, y1); varray::attrib<float>(tx1, ty1);
-    varray::attrib<float>(x2, y1); varray::attrib<float>(tx2, ty1);
-    varray::attrib<float>(x2, y2); varray::attrib<float>(tx2, ty2);
-    varray::attrib<float>(x1, y2); varray::attrib<float>(tx1, ty2);
+    // Immediate mode: varray client arrays do not rasterize after the
+    // deferred gle/VAO frame on UHD 630 (run6: all draw_text missing,
+    // immediate-mode HUD quads fine). Same order/coords as before.
+    glTexCoord2f(tx1, ty1); glVertex2f(x1, y1);
+    glTexCoord2f(tx2, ty1); glVertex2f(x2, y1);
+    glTexCoord2f(tx2, ty2); glVertex2f(x2, y2);
+    glTexCoord2f(tx1, ty2); glVertex2f(x1, y2);
+    xtraverts += 4;
 
     return scale*info.advance;
 }
@@ -236,7 +241,7 @@ static void text_color(char c, char *stack, int size, int &sp, bvec color, int a
     }
     else
     {
-        xtraverts += varray::end();
+        glEnd();
         if(c=='S') c = stack[(sp > 0) ? --sp : sp]; // restore color
         else stack[sp] = c;
         switch(c)
@@ -267,6 +272,7 @@ static void text_color(char c, char *stack, int size, int &sp, bvec color, int a
             // provided color: everything else
         }
         glColor4ub(color.x, color.y, color.z, a);
+        glBegin(GL_QUADS);
     }
 }
 
@@ -399,21 +405,18 @@ void draw_text(const char *str, int left, int top, int r, int g, int b, int a, i
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glBindTexture(GL_TEXTURE_2D, tex->id);
     glColor4ub(color.x, color.y, color.z, a);
-    varray::enable();
-    varray::defattrib(varray::ATTRIB_VERTEX, 2, GL_FLOAT);
-    varray::defattrib(varray::ATTRIB_TEXCOORD0, 2, GL_FLOAT);
-    varray::begin(GL_QUADS);
+    glBegin(GL_QUADS);
     TEXTSKELETON
     TEXTEND(cursor)
-    xtraverts += varray::end();
+    glEnd();
     if(cursor >= 0 && (totalmillis/250)&1)
     {
         glColor4ub(r, g, b, a);
         if(maxwidth != -1 && cx >= maxwidth) { cx = 0; cy += FONTH; }
+        glBegin(GL_QUADS);
         draw_char(tex, '_', left+cx, top+cy, scale);
-        xtraverts += varray::end();
+        glEnd();
     }
-    varray::disable();
     #undef TEXTINDEX
     #undef TEXTWHITE
     #undef TEXTLINE

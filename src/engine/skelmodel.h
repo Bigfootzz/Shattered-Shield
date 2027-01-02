@@ -521,18 +521,18 @@ struct skelmodel : animmodel
                 {
                     if(!enabletangents || lastxbuf!=lastvbuf)
                     {
-                        if(!enabletangents) glEnableVertexAttribArray_(1);
+                        if(!enabletangents) glEnableVertexAttribArray_(5);
                         if(lastxbuf!=lastvbuf)
                         {
                             if(((skelmeshgroup *)group)->vertsize==sizeof(vvertbumpw))
                             {
                                 vvertbumpw *vverts = hasVBO ? 0 : (vvertbumpw *)vc.vdata;
-                                glVertexAttribPointer_(1, 4, GL_FLOAT, GL_FALSE, ((skelmeshgroup *)group)->vertsize, &vverts->tangent.x);
+                                glVertexAttribPointer_(5, 4, GL_FLOAT, GL_FALSE, ((skelmeshgroup *)group)->vertsize, &vverts->tangent.x);
                             }
                             else
                             {
                                 vvertbump *vverts = hasVBO ? 0 : (vvertbump *)vc.vdata;
-                                glVertexAttribPointer_(1, 4, GL_FLOAT, GL_FALSE, ((skelmeshgroup *)group)->vertsize, &vverts->tangent.x);
+                                glVertexAttribPointer_(5, 4, GL_FLOAT, GL_FALSE, ((skelmeshgroup *)group)->vertsize, &vverts->tangent.x);
                             }
                         }
                         lastxbuf = lastvbuf;
@@ -1568,6 +1568,13 @@ struct skelmodel : animmodel
             *(animcacheentry *)&corr_sc = *(animcacheentry *)&sc;
             corr_sc.bdata = sc.bdata ? corr_bdata : NULL;
             corr_sc.mdata = sc.mdata ? corr_mdata : NULL;
+            // corr_sc buffers are constant pointers, so the GPU bone
+            // upload cache (setglslbones/setasmbones keyed on
+            // version+data) must see sc's version or it early-outs
+            // forever after the first upload, freezing this model's
+            // bones at whatever pose first used each shader variant
+            // (run8 camera-tracking crumpled mound). Propagate it.
+            if(corr_sc.version != sc.version) { corr_sc.version = sc.version; corr_sc.dirty = true; }
             return &corr_sc;
         }
 
@@ -1719,7 +1726,22 @@ struct skelmodel : animmodel
             }
             if(as->cur.anim&ANIM_NOSKIN)
             {
-                if(enabletc) disabletc();
+                // alphashadowmodel discards on diffuse alpha, so shadow
+                // casters keep texcoords; depth-only casters ignore them.
+                if(shadowmapping)
+                {
+                    if(!enabletc)
+                    {
+                        glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+                        enabletc = true;
+                    }
+                    if(lasttcbuf!=lastvbuf)
+                    {
+                        glTexCoordPointer(2, GL_FLOAT, vertsize, &vverts->u);
+                        lasttcbuf = lastvbuf;
+                    }
+                }
+                else if(enabletc) disabletc();
                 if(enablenormals) disablenormals();
             }
             else
@@ -1967,9 +1989,9 @@ struct skelmodel : animmodel
             {
                 glmatrixf &gm = animmodel::matrixstack[animmodel::matrixpos];
                 matrix3x4 worldmat;
-                worldmat.a = vec4(gm.v[0], gm.v[4], gm.v[8], gm.v[12]);
-                worldmat.b = vec4(gm.v[1], gm.v[5], gm.v[9], gm.v[13]);
-                worldmat.c = vec4(gm.v[2], gm.v[6], gm.v[10], gm.v[14]);
+                worldmat.a = vec4(gm.a.v[0], gm.a.v[4], gm.a.v[8], gm.a.v[12]);
+                worldmat.b = vec4(gm.a.v[1], gm.a.v[5], gm.a.v[9], gm.a.v[13]);
+                worldmat.c = vec4(gm.a.v[2], gm.a.v[6], gm.a.v[10], gm.a.v[14]);
                 cape_update(skel, rsc.bdata, worldmat, d);
             }
             if(!(as->cur.anim&ANIM_NORENDER))

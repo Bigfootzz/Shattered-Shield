@@ -261,11 +261,11 @@ struct vertmodel : animmodel
                 {
                     if(!enabletangents || lastxbuf!=lastvbuf)
                     {
-                        if(!enabletangents) glEnableVertexAttribArray_(1);
+                        if(!enabletangents) glEnableVertexAttribArray_(5);
                         if(lastxbuf!=lastvbuf)
                         {
                             vvertbump *vverts = hasVBO ? 0 : (vvertbump *)vc.vdata;
-                            glVertexAttribPointer_(1, 4, GL_FLOAT, GL_FALSE, ((vertmeshgroup *)group)->vertsize, &vverts->tangent.x);
+                            glVertexAttribPointer_(5, 4, GL_FLOAT, GL_FALSE, ((vertmeshgroup *)group)->vertsize, &vverts->tangent.x);
                         }
                         lastxbuf = lastvbuf;
                         enabletangents = true;
@@ -478,7 +478,22 @@ struct vertmodel : animmodel
             }
             if(as->cur.anim&ANIM_NOSKIN)
             {
-                if(enabletc) disabletc();
+                // alphashadowmodel discards on diffuse alpha, so shadow
+                // casters keep texcoords; depth-only casters ignore them.
+                if(shadowmapping)
+                {
+                    if(!enabletc)
+                    {
+                        glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+                        enabletc = true;
+                    }
+                    if(lasttcbuf!=lastvbuf)
+                    {
+                        glTexCoordPointer(2, GL_FLOAT, vertsize, &vverts->u);
+                        lasttcbuf = lastvbuf;
+                    }
+                }
+                else if(enabletc) disabletc();
                 if(enablenormals) disablenormals();
             }
             else

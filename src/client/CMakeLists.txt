@@ -1,4 +1,4 @@
-add_definitions(-DFPS -DCLIENT -DRR_SERVER_BINARY="server_${BUILD_PLATFORM_BIN}_${BUILD_TARGET_ARCH}" -DRR_SERVER_BINARY_DIR="bin_${BUILD_PLATFORM_BIN}" -DRR_INSTALL_LOCATIONS="${BUILD_SYSTEM_INSTALL_LOCATIONS}")
+add_definitions(-DFPS -DCLIENT -DSS_DEFERRED_RENDERER -DRR_SERVER_BINARY="server_${BUILD_PLATFORM_BIN}_${BUILD_TARGET_ARCH}" -DRR_SERVER_BINARY_DIR="bin_${BUILD_PLATFORM_BIN}" -DRR_INSTALL_LOCATIONS="${BUILD_SYSTEM_INSTALL_LOCATIONS}")
 
 option(WITH_BULLET "Build with bullet physics support" 1)
 
@@ -38,6 +38,7 @@ endif()
 set(CLIENT_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/../shared/crypto
     ${CMAKE_CURRENT_SOURCE_DIR}/../shared/geom
+    ${CMAKE_CURRENT_SOURCE_DIR}/../shared/glemu
     ${CMAKE_CURRENT_SOURCE_DIR}/../shared/stream
     ${CMAKE_CURRENT_SOURCE_DIR}/../shared/tools
     ${CMAKE_CURRENT_SOURCE_DIR}/../shared/zip
@@ -83,8 +84,9 @@ set(CLIENT_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/../engine/world
     ${CMAKE_CURRENT_SOURCE_DIR}/../engine/worldio
     ${CMAKE_CURRENT_SOURCE_DIR}/../engine/serverbrowser
-    ${CMAKE_CURRENT_SOURCE_DIR}/../engine/shadowmap
-    ${CMAKE_CURRENT_SOURCE_DIR}/../engine/lightmap
+    ${CMAKE_CURRENT_SOURCE_DIR}/../engine/light
+    ${CMAKE_CURRENT_SOURCE_DIR}/../engine/renderlights
+    ${CMAKE_CURRENT_SOURCE_DIR}/../engine/aa
     ${CMAKE_CURRENT_SOURCE_DIR}/../engine/glare
     ${CMAKE_CURRENT_SOURCE_DIR}/../engine/blob
     ${CMAKE_CURRENT_SOURCE_DIR}/../engine/localserver

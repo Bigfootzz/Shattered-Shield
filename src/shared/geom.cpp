@@ -11,12 +11,12 @@ static inline float det3x3(float a1, float a2, float a3,
          + c1 * det2x2(a2, a3, b2, b3);
 }
 
-float glmatrixf::determinant() const
+float glmatrix::determinant() const
 {
-    float a1 = v[0], a2 = v[1], a3 = v[2], a4 = v[3],
-          b1 = v[4], b2 = v[5], b3 = v[6], b4 = v[7],
-          c1 = v[8], c2 = v[9], c3 = v[10], c4 = v[11],
-          d1 = v[12], d2 = v[13], d3 = v[14], d4 = v[15];
+    float a1 = a.v[0], a2 = a.v[1], a3 = a.v[2], a4 = a.v[3],
+          b1 = a.v[4], b2 = a.v[5], b3 = a.v[6], b4 = a.v[7],
+          c1 = a.v[8], c2 = a.v[9], c3 = a.v[10], c4 = a.v[11],
+          d1 = a.v[12], d2 = a.v[13], d3 = a.v[14], d4 = a.v[15];
 
     return a1 * det3x3(b2, b3, b4, c2, c3, c4, d2, d3, d4)
          - b1 * det3x3(a2, a3, a4, c2, c3, c4, d2, d3, d4)
@@ -24,42 +24,42 @@ float glmatrixf::determinant() const
          - d1 * det3x3(a2, a3, a4, b2, b3, b4, c2, c3, c4);
 }
 
-void glmatrixf::adjoint(const glmatrixf &m)
+void glmatrix::adjoint(const glmatrix &m)
 {
-    float a1 = m.v[0], a2 = m.v[1], a3 = m.v[2], a4 = m.v[3],
-          b1 = m.v[4], b2 = m.v[5], b3 = m.v[6], b4 = m.v[7],
-          c1 = m.v[8], c2 = m.v[9], c3 = m.v[10], c4 = m.v[11],
-          d1 = m.v[12], d2 = m.v[13], d3 = m.v[14], d4 = m.v[15];
+    float a1 = m.a.v[0], a2 = m.a.v[1], a3 = m.a.v[2], a4 = m.a.v[3],
+          b1 = m.a.v[4], b2 = m.a.v[5], b3 = m.a.v[6], b4 = m.a.v[7],
+          c1 = m.a.v[8], c2 = m.a.v[9], c3 = m.a.v[10], c4 = m.a.v[11],
+          d1 = m.a.v[12], d2 = m.a.v[13], d3 = m.a.v[14], d4 = m.a.v[15];
 
-    v[0]  =  det3x3(b2, b3, b4, c2, c3, c4, d2, d3, d4);
-    v[1]  = -det3x3(a2, a3, a4, c2, c3, c4, d2, d3, d4);
-    v[2]  =  det3x3(a2, a3, a4, b2, b3, b4, d2, d3, d4);
-    v[3]  = -det3x3(a2, a3, a4, b2, b3, b4, c2, c3, c4);
+    a.v[0]  =  det3x3(b2, b3, b4, c2, c3, c4, d2, d3, d4);
+    a.v[1]  = -det3x3(a2, a3, a4, c2, c3, c4, d2, d3, d4);
+    a.v[2]  =  det3x3(a2, a3, a4, b2, b3, b4, d2, d3, d4);
+    a.v[3]  = -det3x3(a2, a3, a4, b2, b3, b4, c2, c3, c4);
 
-    v[4]  = -det3x3(b1, b3, b4, c1, c3, c4, d1, d3, d4);
-    v[5]  =  det3x3(a1, a3, a4, c1, c3, c4, d1, d3, d4);
-    v[6]  = -det3x3(a1, a3, a4, b1, b3, b4, d1, d3, d4);
-    v[7]  =  det3x3(a1, a3, a4, b1, b3, b4, c1, c3, c4);
+    a.v[4]  = -det3x3(b1, b3, b4, c1, c3, c4, d1, d3, d4);
+    a.v[5]  =  det3x3(a1, a3, a4, c1, c3, c4, d1, d3, d4);
+    a.v[6]  = -det3x3(a1, a3, a4, b1, b3, b4, d1, d3, d4);
+    a.v[7]  =  det3x3(a1, a3, a4, b1, b3, b4, c1, c3, c4);
 
-    v[8]  =  det3x3(b1, b2, b4, c1, c2, c4, d1, d2, d4);
-    v[9]  = -det3x3(a1, a2, a4, c1, c2, c4, d1, d2, d4);
-    v[10] =  det3x3(a1, a2, a4, b1, b2, b4, d1, d2, d4);
-    v[11] = -det3x3(a1, a2, a4, b1, b2, b4, c1, c2, c4);
+    a.v[8]  =  det3x3(b1, b2, b4, c1, c2, c4, d1, d2, d4);
+    a.v[9]  = -det3x3(a1, a2, a4, c1, c2, c4, d1, d2, d4);
+    a.v[10] =  det3x3(a1, a2, a4, b1, b2, b4, d1, d2, d4);
+    a.v[11] = -det3x3(a1, a2, a4, b1, b2, b4, c1, c2, c4);
 
-    v[12] = -det3x3(b1, b2, b3, c1, c2, c3, d1, d2, d3);
-    v[13] =  det3x3(a1, a2, a3, c1, c2, c3, d1, d2, d3);
-    v[14] = -det3x3(a1, a2, a3, b1, b2, b3, d1, d2, d3);
-    v[15] =  det3x3(a1, a2, a3, b1, b2, b3, c1, c2, c3);
+    a.v[12] = -det3x3(b1, b2, b3, c1, c2, c3, d1, d2, d3);
+    a.v[13] =  det3x3(a1, a2, a3, c1, c2, c3, d1, d2, d3);
+    a.v[14] = -det3x3(a1, a2, a3, b1, b2, b3, d1, d2, d3);
+    a.v[15] =  det3x3(a1, a2, a3, b1, b2, b3, c1, c2, c3);
 }
 
-bool glmatrixf::invert(const glmatrixf &m, float mindet)
+bool glmatrix::invert(const glmatrix &m, float mindet)
 {
-    float a1 = m.v[0], b1 = m.v[4], c1 = m.v[8], d1 = m.v[12]; 
+    float a1 = m.a.v[0], b1 = m.a.v[4], c1 = m.a.v[8], d1 = m.a.v[12]; 
     adjoint(m);
-    float det = a1*v[0] + b1*v[1] + c1*v[2] + d1*v[3]; // float det = m.determinant(); 
+    float det = a1*a.v[0] + b1*a.v[1] + c1*a.v[2] + d1*a.v[3]; // float det = m.determinant(); 
     if(fabs(det) < mindet) return false;
     float invdet = 1/det;
-    loopi(16) v[i] *= invdet;
+    loopi(16) a.v[i] *= invdet;
     return true;
 }
 

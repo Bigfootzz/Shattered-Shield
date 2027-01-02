@@ -1,6 +1,7 @@
 // renderva.cpp: handles the occlusion and rendering of vertex arrays
 
 #include "engine.h"
+#include "terrain.h" // run33: heightfield shadow caster
 
 static inline void drawtris(GLsizei numindices, const GLvoid *indices, ushort minvert, ushort maxvert)
 {
@@ -394,11 +395,30 @@ void findvisiblemms(const vector<extentity *> &ents)
     }
 }
 
+#ifdef SS_DEFERRED_RENDERER
+// Run36: mapmodel occlusion queries cull visible mapmodels in the
+// deferred G-buffer pass (island stone bridges/pines/rocks missing
+// at matched .230 marks, shadows present; oqmm 0 A/B restored all).
+// Default off until the query fragment count is root-caused; va/PVS
+// visibility still culls. Legacy path keeps upstream default.
+VAR(oqmm, 0, 0, 8);
+#else
 VAR(oqmm, 0, 4, 8);
+#endif
 
 void rendermapmodel(extentity &e)
 {
     int anim = ANIM_MAPMODEL|ANIM_LOOP, basetime = 0;
+#ifdef SS_DEFERRED_RENDERER
+    // Run36 mapmodel albedo calibration vs designed .230: deferred
+    // sun+sky+GI over-lights mapmodel albedo (pine green ~1.9x,
+    // stonebridge deck blue ~1.3x, riverrock tops white discs).
+    // Terrain splat carries its own albedo scale; mapmodels get
+    // theirs through the entity light colour (white in deferred).
+    e.light.color = vec(0.82f, 0.60f, 0.46f);
+    e.light.dir = vec(0, 0, 1);
+    e.light.millis = lastmillis;
+#endif
     if(e.flags&extentity::F_ANIM) entities::animatemapmodel(e, anim, basetime);
     mapmodelinfo *mmi = getmminfo(e.attr2);
     if(mmi) rendermodel(&e.light, mmi->name, anim, e.o, e.attr1, 0, MDL_CULL_VFC | MDL_CULL_DIST | MDL_DYNLIGHT, NULL, NULL, basetime);
@@ -719,6 +739,9 @@ void renderblendbrush(GLuint tex, float x, float y, float w, float h)
  
 void rendershadowmapreceivers()
 {
+#ifdef SS_DEFERRED_RENDERER
+    return; // forward shadowmap receiver pass; deferred shadow atlas replaces it
+#else
     if(!hasBE) return;
 
     SETSHADER(shadowmapreceiver);
@@ -774,6 +797,7 @@ void rendershadowmapreceivers()
     }
     glDisableClientState(GL_VERTEX_ARRAY);
     glEnable(GL_TEXTURE_2D);
+#endif
 }
 
 void renderdepthobstacles(const vec &bbmin, const vec &bbmax, float scale, float *ranges, int numranges)
@@ -864,14 +888,14 @@ struct renderstate
     Slot *slot, *texgenslot;
     VSlot *vslot, *texgenvslot;
     float texgenscrollS, texgenscrollT;
-    int texgendim;
+    int texgendim, texgenmillis;
     bool mttexgen, specmask;
     int visibledynlights;
     uint dynlightmask;
     vec dynlightpos;
     float dynlightradius;
 
-    renderstate() : colormask(true), depthmask(true), blending(false), mtglow(false), skipped(0), alphaing(0), vbuf(0), diffusetmu(0), lightmaptmu(1), glowtmu(-1), causticstmu(-1), colorscale(1, 1, 1), glowcolor(1, 1, 1), envscale(0, 0, 0), alphascale(0), slot(NULL), texgenslot(NULL), vslot(NULL), texgenvslot(NULL), texgenscrollS(0), texgenscrollT(0), texgendim(-1), mttexgen(false), specmask(false), visibledynlights(0), dynlightmask(0)
+    renderstate() : colormask(true), depthmask(true), blending(false), mtglow(false), skipped(0), alphaing(0), vbuf(0), diffusetmu(0), lightmaptmu(1), glowtmu(-1), causticstmu(-1), colorscale(1, 1, 1), glowcolor(1, 1, 1), envscale(0, 0, 0), alphascale(0), slot(NULL), texgenslot(NULL), vslot(NULL), texgenvslot(NULL), texgenscrollS(0), texgenscrollT(0), texgendim(-1), texgenmillis(lastmillis), mttexgen(false), specmask(false), visibledynlights(0), dynlightmask(0)
     {
         loopk(4) color[k] = 1;
         loopk(8) textures[k] = 0;
@@ -909,8 +933,21 @@ enum
     RENDERPASS_FOG,
     RENDERPASS_SHADOWMAP,
     RENDERPASS_DYNLIGHT,
-    RENDERPASS_LIGHTMAP_BLEND
+    RENDERPASS_LIGHTMAP_BLEND,
+    RENDERPASS_RSM,
+    RENDERPASS_RSM_BLEND
 };
+
+#ifdef SS_DEFERRED_RENDERER
+// G-buffer main pass reuses the legacy main-pass slot; baked-lightmap
+// binding/sampling inside it is compiled out below, and the slot
+// shaders write albedo/normal/glow for the deferred lighting pass.
+#define RENDERPASS_GBUFFER RENDERPASS_LIGHTMAP
+#define RENDERPASS_GBUFFER_BLEND RENDERPASS_LIGHTMAP_BLEND
+#define MAINPASS RENDERPASS_GBUFFER
+#else
+#define MAINPASS (nolights ? RENDERPASS_COLOR : RENDERPASS_LIGHTMAP)
+#endif
 
 struct geombatch
 {
@@ -946,6 +983,8 @@ struct geombatch
         if(es.envmap > b.es.envmap) return 1;
         if(es.dim < b.es.dim) return -1;
         if(es.dim > b.es.dim) return 1;
+        if(es.layer < b.es.layer) return -1;
+        if(es.layer > b.es.layer) return 1;
         return 0;
     }
 };
@@ -1122,8 +1161,10 @@ static void changevbuf(renderstate &cur, int pass, vtxarray *va)
             glClientActiveTexture_(GL_TEXTURE0_ARB+cur.glowtmu);
             glTexCoordPointer(2, GL_FLOAT, VTXSIZE, &va->vdata[0].u);
         }
+#ifndef SS_DEFERRED_RENDERER
         glClientActiveTexture_(GL_TEXTURE0_ARB+cur.lightmaptmu);
         glTexCoordPointer(2, renderpath==R_FIXEDFUNCTION ? GL_FLOAT : GL_SHORT, VTXSIZE, &va->vdata[0].lmu);
+#endif
         glClientActiveTexture_(GL_TEXTURE0_ARB+cur.diffusetmu);
         if(renderpath!=R_FIXEDFUNCTION)
         {
@@ -1140,20 +1181,42 @@ static void changevbuf(renderstate &cur, int pass, vtxarray *va)
     }
     else if(pass==RENDERPASS_COLOR || pass==RENDERPASS_GLOW || pass==RENDERPASS_DYNLIGHT)
         glTexCoordPointer(2, GL_FLOAT, VTXSIZE, &va->vdata[0].u);
+    else if(pass==RENDERPASS_RSM)
+    {
+        // rsmworld attribs are generic (gle indices), not the legacy
+        // gl_Vertex/gl_MultiTexCoord0/gl_Normal client arrays MAINPASS uses.
+        gle::vertexpointer(VTXSIZE, va->vdata[0].pos.v);
+        gle::texcoord0pointer(VTXSIZE, &va->vdata[0].u);
+        gle::normalpointer(VTXSIZE, va->vdata[0].norm.v, GL_BYTE);
+    }
 }
 
 static void changebatchtmus(renderstate &cur, int pass, geombatch &b)
 {
+    if(pass==RENDERPASS_RSM)
+    {
+        // rsmworld blend variant samples blendmap on TMU7 (shader.cpp
+        // allocenvparams); bindblendtexture also sets blendmapparams.
+        if(b.es.layer&LAYER_BOTTOM)
+        {
+            glActiveTexture_(GL_TEXTURE7);
+            bindblendtexture(b.va->o);
+            glActiveTexture_(GL_TEXTURE0_ARB+cur.diffusetmu);
+        }
+        return;
+    }
     bool changed = false;
+#ifndef SS_DEFERRED_RENDERER
     extern bool brightengeom;
     extern int fullbright;
-    int lmid = brightengeom && (b.es.lmid < LMID_RESERVED || (fullbright && editmode)) ? LMID_BRIGHT : b.es.lmid; 
+    int lmid = brightengeom && (b.es.lmid < LMID_RESERVED || (fullbright && editmode)) ? LMID_BRIGHT : b.es.lmid;
     if(cur.textures[cur.lightmaptmu]!=lightmaptexs[lmid].id)
     {
         glActiveTexture_(GL_TEXTURE0_ARB+cur.lightmaptmu);
         glBindTexture(GL_TEXTURE_2D, cur.textures[cur.lightmaptmu] = lightmaptexs[lmid].id);
         changed = true;
     }
+#endif
     if(renderpath==R_FIXEDFUNCTION)
     {
         if(b.vslot.slot->shader->type&SHADER_ENVMAP && b.es.envmap!=EMID_CUSTOM && cur.envscale.x)
@@ -1172,13 +1235,15 @@ static void changebatchtmus(renderstate &cur, int pass, geombatch &b)
         int tmu = cur.lightmaptmu+1;
         if(b.vslot.slot->shader->type&SHADER_NORMALSLMS)
         {
+#ifndef SS_DEFERRED_RENDERER
             if(cur.textures[tmu]!=lightmaptexs[lmid+1].id)
             {
                 glActiveTexture_(GL_TEXTURE0_ARB+tmu);
                 glBindTexture(GL_TEXTURE_2D, cur.textures[tmu] = lightmaptexs[lmid+1].id);
                 changed = true;
             }
-            tmu++;
+#endif
+            tmu++; // deferred: lmdir TMU slot stays reserved (shader.cpp layout), just unbound
         }
         if(b.vslot.slot->shader->type&SHADER_ENVMAP && b.es.envmap!=EMID_CUSTOM)
         {
@@ -1193,11 +1258,13 @@ static void changebatchtmus(renderstate &cur, int pass, geombatch &b)
     }
     if(changed) glActiveTexture_(GL_TEXTURE0_ARB+cur.diffusetmu);
 
+#ifndef SS_DEFERRED_RENDERER
     if(cur.dynlightmask != b.va->dynlightmask)
     {
         cur.visibledynlights = setdynlights(b.va);
         cur.dynlightmask = b.va->dynlightmask;
     }
+#endif
 }
 
 static inline void disableenv(renderstate &cur)
@@ -1220,7 +1287,7 @@ static inline void enableenv(renderstate &cur)
     glEnable(GL_TEXTURE_GEN_T);
     glEnable(GL_TEXTURE_GEN_R);
     glMatrixMode(GL_TEXTURE);
-    glLoadMatrixf(envmatrix.v);
+    glLoadMatrixf(envmatrix.a.v);
     glMatrixMode(GL_MODELVIEW);
     glEnable(GL_TEXTURE_CUBE_MAP_ARB);
 }
@@ -1453,7 +1520,7 @@ static void changecolor(renderstate &cur, int pass, Slot &slot, VSlot &vslot)
 
 static void changeslottmus(renderstate &cur, int pass, Slot &slot, VSlot &vslot)
 {
-    if(pass==RENDERPASS_LIGHTMAP || pass==RENDERPASS_COLOR || pass==RENDERPASS_ENVMAP || pass==RENDERPASS_DYNLIGHT) 
+    if(pass==RENDERPASS_LIGHTMAP || pass==RENDERPASS_COLOR || pass==RENDERPASS_ENVMAP || pass==RENDERPASS_DYNLIGHT || pass==RENDERPASS_RSM) 
     {
         GLuint diffusetex = slot.sts.empty() ? notexture->id : slot.sts[0].t->id;
         if(cur.textures[cur.diffusetmu]!=diffusetex)
@@ -1531,7 +1598,11 @@ static void changeslottmus(renderstate &cur, int pass, Slot &slot, VSlot &vslot)
             {
                 cur.colorscale = vslot.colorscale;
                 cur.alphascale = alpha;
+#ifdef SS_DEFERRED_RENDERER
+                setenvparamf("colorparams", SHPARAM_PIXEL, 6, alpha*vslot.colorscale.x, alpha*vslot.colorscale.y, alpha*vslot.colorscale.z, alpha);
+#else
                 setenvparamf("colorparams", SHPARAM_PIXEL, 6, 2*alpha*vslot.colorscale.x, 2*alpha*vslot.colorscale.y, 2*alpha*vslot.colorscale.z, alpha);
+#endif
                 GLfloat fogc[4] = { alpha*cur.fogcolor[0], alpha*cur.fogcolor[1], alpha*cur.fogcolor[2], cur.fogcolor[3] };
                 glFogfv(GL_FOG_COLOR, fogc);
             }
@@ -1539,12 +1610,16 @@ static void changeslottmus(renderstate &cur, int pass, Slot &slot, VSlot &vslot)
         else if(cur.colorscale != vslot.colorscale)
         {
             cur.colorscale = vslot.colorscale;
+#ifdef SS_DEFERRED_RENDERER
+            setenvparamf("colorparams", SHPARAM_PIXEL, 6, vslot.colorscale.x, vslot.colorscale.y, vslot.colorscale.z, 1);
+#else
             setenvparamf("colorparams", SHPARAM_PIXEL, 6, 2*vslot.colorscale.x, 2*vslot.colorscale.y, 2*vslot.colorscale.z, 1);
+#endif
         }
         int tmu = cur.lightmaptmu+1, envmaptmu = -1;
         if(slot.shader->type&SHADER_NORMALSLMS) tmu++;
         if(slot.shader->type&SHADER_ENVMAP) envmaptmu = tmu++;
-        loopvj(slot.sts)
+        if(pass!=RENDERPASS_RSM) loopvj(slot.sts)
         {
             Slot::Tex &t = slot.sts[j];
             if(t.type==TEX_DIFFUSE || t.combined>=0) continue;
@@ -1575,6 +1650,11 @@ static void changeslottmus(renderstate &cur, int pass, Slot &slot, VSlot &vslot)
 
 static void changeshader(renderstate &cur, Shader *s, Slot &slot, VSlot &vslot, bool shadowed)
 {
+#ifdef SS_DEFERRED_RENDERER
+    (void)cur; (void)shadowed;
+    s->set(slot, vslot); // G-buffer output only; deferred pass applies lights/shadows/glare
+    return;
+#else
     if(glaring)
     {
         static Shader *noglareshader = NULL, *noglareblendshader = NULL, *noglarealphashader = NULL;
@@ -1593,6 +1673,7 @@ static void changeshader(renderstate &cur, Shader *s, Slot &slot, VSlot &vslot, 
     else if(shadowed) s->setvariant(cur.visibledynlights, 1, slot, vslot);
     else if(!cur.visibledynlights) s->set(slot, vslot);
     else s->setvariant(cur.visibledynlights-1, 0, slot, vslot);
+#endif
 }
 
 static void changetexgen(renderstate &cur, int dim, Slot &slot, VSlot &vslot)
@@ -1611,8 +1692,8 @@ static void changetexgen(renderstate &cur, int dim, Slot &slot, VSlot &vslot)
                   ys = (vslot.rotation>=1 && vslot.rotation<=2) || vslot.rotation==5 ? -tex->ys : tex->ys,
                   scrollS = vslot.scrollS, scrollT = vslot.scrollT;
             if((vslot.rotation&5)==1) swap(scrollS, scrollT);
-            scrollS *= lastmillis*tex->xs/xs;
-            scrollT *= lastmillis*tex->ys/ys;
+            scrollS *= cur.texgenmillis*tex->xs/xs;
+            scrollT *= cur.texgenmillis*tex->ys/ys;
             if(cur.texgenscrollS != scrollS || cur.texgenscrollT != scrollT)
             {
                 cur.texgenscrollS = scrollS;
@@ -1663,7 +1744,14 @@ static void renderbatch(renderstate &cur, int pass, geombatch &b)
         {
             if(rendered < 0)
             {
-                if(renderpath!=R_FIXEDFUNCTION) changeshader(cur, b.vslot.slot->shader, *b.vslot.slot, b.vslot, false);
+                if(pass==RENDERPASS_RSM)
+                {
+                    // Flux+normal via rsmworld/rsmmatrix, never the slot
+                    // MAINPASS shader (camera ftransform into the RSM FBO).
+                    if(b.es.layer&LAYER_BOTTOM) rsmworldshader->setvariant(0, 0, *b.vslot.slot, b.vslot);
+                    else rsmworldshader->set(*b.vslot.slot, b.vslot);
+                }
+                else if(renderpath!=R_FIXEDFUNCTION) changeshader(cur, b.vslot.slot->shader, *b.vslot.slot, b.vslot, false);
                 rendered = 0;
                 gbatches++;
             }
@@ -1726,7 +1814,7 @@ static void renderbatches(renderstate &cur, int pass)
             if(cur.texgendim != b.es.dim || (cur.texgendim <= 2 && cur.texgenvslot != &b.vslot) || (!cur.mttexgen && cur.mtglow && !cur.envscale.x)) changetexgen(cur, b.es.dim, *b.vslot.slot, b.vslot);
         }
         else if(cur.texgendim != b.es.dim) changetexgen(cur, b.es.dim, *b.vslot.slot, b.vslot);
-        if(pass == RENDERPASS_LIGHTMAP) changebatchtmus(cur, pass, b);
+        if(pass == RENDERPASS_LIGHTMAP || pass == RENDERPASS_RSM) changebatchtmus(cur, pass, b);
         else if(pass == RENDERPASS_ENVMAP) changeenv(cur, pass, *b.vslot.slot, b.vslot, &b);
 
         renderbatch(cur, pass, b);
@@ -1811,6 +1899,11 @@ vector<vtxarray *> foggedvas;
 
 void renderfoggedvas(renderstate &cur, bool doquery = false)
 {
+#ifdef SS_DEFERRED_RENDERER
+    // Run36 skyline: fogged vas drawn flat fog colour silhouette
+    // against cloudy sky (chapel tower). Skip them; sky shows.
+    if(!fogging) { foggedvas.setsize(0); return; }
+#endif
     static Shader *fogshader = NULL;
     if(!fogshader) fogshader = lookupshaderbyname("fogworld");
     if(fading) fogshader->setvariant(0, 2);
@@ -1880,14 +1973,20 @@ void renderva(renderstate &cur, vtxarray *va, int pass = RENDERPASS_LIGHTMAP, bo
             va->dynlightmask = 0;
             if(fogpass ? va->geommax.z<=reflectz-refractfog || !refractfog : va->curvfc==VFC_FOGGED)
             {
+                // Run36 skyline: deferred kept fogged vas and shaded
+                // them flat fog colour, silhouetting the chapel tower
+                // against cloudy sky. Upstream fogged-vas path lets
+                // sky show through; restore it in deferred too.
                 if(!cur.alphaing && !cur.blending) foggedvas.add(va);
                 break;
             }
+#ifndef SS_DEFERRED_RENDERER
             if(renderpath!=R_FIXEDFUNCTION && !envmapping && !glaring && !cur.alphaing)
             {
                 va->shadowed = isshadowmapreceiver(va);
                 calcdynlightmask(va);
             }
+#endif
             if(doquery) startvaquery(va, { if(geombatches.length()) renderbatches(cur, pass); });
             mergetexs(cur, va);
             if(doquery) endvaquery(va, { if(geombatches.length()) renderbatches(cur, pass); });
@@ -1903,6 +2002,18 @@ void renderva(renderstate &cur, vtxarray *va, int pass = RENDERPASS_LIGHTMAP, bo
             break;
         }
 
+        case RENDERPASS_RSM:
+            va->shadowed = false; // full elementsets; no legacy receiver split
+            mergetexs(cur, va);
+            if(!batchgeom && geombatches.length()) renderbatches(cur, pass);
+            break;
+
+        case RENDERPASS_RSM_BLEND:
+            va->shadowed = false;
+            mergetexs(cur, va, &va->eslist[va->texs], va->blends, va->edata + 3*va->tris);
+            if(!batchgeom && geombatches.length()) renderbatches(cur, RENDERPASS_RSM);
+            break;
+
         case RENDERPASS_DYNLIGHT:
             if(cur.dynlightpos.dist_to_bb(va->geommin, va->geommax) >= cur.dynlightradius) break;
             vverts += va->verts;
@@ -1917,7 +2028,9 @@ void renderva(renderstate &cur, vtxarray *va, int pass = RENDERPASS_LIGHTMAP, bo
             break;
 
         case RENDERPASS_SHADOWMAP:
+#ifndef SS_DEFERRED_RENDERER
             if(isshadowmapreceiver(va)) rendershadowmappass(cur, va);
+#endif
             break;
 
         case RENDERPASS_CAUSTICS:
@@ -2098,7 +2211,11 @@ void setupTMUs(renderstate &cur, float causticspass, bool fogpass)
         glEnableClientState(GL_COLOR_ARRAY);
         loopi(8-2) { glActiveTexture_(GL_TEXTURE2_ARB+i); glEnable(GL_TEXTURE_2D); }
         glActiveTexture_(GL_TEXTURE0_ARB);
+#ifdef SS_DEFERRED_RENDERER
+        setenvparamf("colorparams", SHPARAM_PIXEL, 6, 1, 1, 1, 1);
+#else
         setenvparamf("colorparams", SHPARAM_PIXEL, 6, 2, 2, 2, 1);
+#endif
         setenvparamf("camera", SHPARAM_VERTEX, 4, camera1->o.x, camera1->o.y, camera1->o.z, 1);
         setenvparamf("ambient", SHPARAM_PIXEL, 5, ambientcolor.x/255.0f, ambientcolor.y/255.0f, ambientcolor.z/255.0f);
         setenvparamf("millis", SHPARAM_VERTEX, 6, lastmillis/1000.0f, lastmillis/1000.0f, lastmillis/1000.0f);
@@ -2106,6 +2223,7 @@ void setupTMUs(renderstate &cur, float causticspass, bool fogpass)
  
     glColor4fv(cur.color);
 
+#ifndef SS_DEFERRED_RENDERER
     if(cur.lightmaptmu>=0)
     {
         glActiveTexture_(GL_TEXTURE0_ARB+cur.lightmaptmu);
@@ -2120,9 +2238,10 @@ void setupTMUs(renderstate &cur, float causticspass, bool fogpass)
 
         glActiveTexture_(GL_TEXTURE0_ARB+cur.diffusetmu);
         glClientActiveTexture_(GL_TEXTURE0_ARB+cur.diffusetmu);
-        glEnable(GL_TEXTURE_2D); 
+        glEnable(GL_TEXTURE_2D);
         setuptmu(cur.diffusetmu, cur.diffusetmu>0 ? "P * T" : "= T", cur.alphaing ? "= Ca" : (cur.diffusetmu>0 ? "= Ta" : "Ca * Ta"));
     }
+#endif
 
     // diffusetmu
     glEnableClientState(GL_TEXTURE_COORD_ARRAY);
@@ -2133,6 +2252,7 @@ void setupTMUs(renderstate &cur, float causticspass, bool fogpass)
 
 void cleanupTMUs(renderstate &cur, float causticspass, bool fogpass)
 {
+#ifndef SS_DEFERRED_RENDERER
     if(cur.lightmaptmu>=0)
     {
         glActiveTexture_(GL_TEXTURE0_ARB+cur.lightmaptmu);
@@ -2145,6 +2265,7 @@ void cleanupTMUs(renderstate &cur, float causticspass, bool fogpass)
         glLoadIdentity();
         glMatrixMode(GL_MODELVIEW);
     }
+#endif
     if(cur.glowtmu>=0)
     {
         glActiveTexture_(GL_TEXTURE0_ARB+cur.glowtmu);
@@ -2164,6 +2285,7 @@ void cleanupTMUs(renderstate &cur, float causticspass, bool fogpass)
         glDisable(GL_TEXTURE_2D);
     }
         
+#ifndef SS_DEFERRED_RENDERER
     if(cur.lightmaptmu>=0)
     {
         glActiveTexture_(GL_TEXTURE0_ARB+cur.diffusetmu);
@@ -2171,6 +2293,7 @@ void cleanupTMUs(renderstate &cur, float causticspass, bool fogpass)
         resettmu(cur.diffusetmu);
         glDisable(GL_TEXTURE_2D);
     }
+#endif
 
     glDisableClientState(GL_TEXTURE_COORD_ARRAY);
     glMatrixMode(GL_TEXTURE);
@@ -2182,14 +2305,21 @@ void cleanupTMUs(renderstate &cur, float causticspass, bool fogpass)
         glDisableClientState(GL_NORMAL_ARRAY);
         glDisableClientState(GL_COLOR_ARRAY);
         loopi(8-2) { glActiveTexture_(GL_TEXTURE2_ARB+i); glDisable(GL_TEXTURE_2D); }
+        // Run30 (Blocker 3): the loop above leaves TEXTURE7 active;
+        // the next bare glBindTexture (grass) landed on unit 7 while
+        // its sampler reads tex0. Always hand back unit 0.
+        glActiveTexture_(GL_TEXTURE0_ARB);
+        glClientActiveTexture_(GL_TEXTURE0_ARB);
     }
 
+#ifndef SS_DEFERRED_RENDERER
     if(cur.lightmaptmu>=0)
     {
         glActiveTexture_(GL_TEXTURE0_ARB);
         glClientActiveTexture_(GL_TEXTURE0_ARB);
         glEnable(GL_TEXTURE_2D);
     }
+#endif
 }
 
 #define FIRSTVA (reflecting ? reflectedva : visibleva)
@@ -2240,7 +2370,7 @@ static void setupenvpass(renderstate &cur)
     glEnable(GL_TEXTURE_GEN_T);
     glEnable(GL_TEXTURE_GEN_R);
     glMatrixMode(GL_TEXTURE);
-    glLoadMatrixf(envmatrix.v);
+    glLoadMatrixf(envmatrix.a.v);
     glMatrixMode(GL_MODELVIEW);
     glEnableClientState(GL_NORMAL_ARRAY);
 
@@ -2285,6 +2415,9 @@ static void cleanupenvpass(renderstate &cur)
 
 void rendergeom(float causticspass, bool fogpass)
 {
+#ifdef SS_DEFERRED_RENDERER
+    causticspass = 0; // forward caustics would write into the G-buffer; deferred shading owns lighting
+#endif
     if(causticspass && ((renderpath==R_FIXEDFUNCTION && maxtmus<2) || !causticscale || !causticmillis)) causticspass = 0;
     if(causticspass)
     {
@@ -2294,22 +2427,38 @@ void rendergeom(float causticspass, bool fogpass)
 
     bool mainpass = !reflecting && !refracting && !envmapping && !glaring,
          doOQ = hasOQ && oqfrags && oqgeom && mainpass,
+#ifdef SS_DEFERRED_RENDERER
+         doZP = doOQ && zpass > 1, // deferred: no Z prepass unless forced (zpass 2)
+#else
          doZP = doOQ && zpass,
+#endif
+#ifdef SS_DEFERRED_RENDERER
+         doSM = false; // deferred shadow atlas (renderlights) replaces the forward shadowmap
+#else
          doSM = shadowmap && !envmapping && !glaring && renderpath!=R_FIXEDFUNCTION;
+#endif
     renderstate cur;
     if(mainpass)
     {
         flipqueries();
         vtris = vverts = 0;
     }
-    if(!doZP) 
+    if(!doZP)
     {
+#ifndef SS_DEFERRED_RENDERER
         if(shadowmap && hasFBO && mainpass) rendershadowmap();
+#endif
         setupTMUs(cur, causticspass, fogpass);
+#ifndef SS_DEFERRED_RENDERER
         if(doSM) pushshadowmap();
+#endif
     }
 
+#ifdef SS_DEFERRED_RENDERER
+    int hasdynlights = 0; (void)hasdynlights; // collectlights() in the deferred frame owns dynamic lights
+#else
     int hasdynlights = finddynlights();
+#endif
 
     resetbatches();
 
@@ -2344,7 +2493,7 @@ void rendergeom(float causticspass, bool fogpass)
             {
                 if(va->query) 
                 {
-                    if(!zpass && geombatches.length()) renderbatches(cur, nolights ? RENDERPASS_COLOR : RENDERPASS_LIGHTMAP);
+                    if(!zpass && geombatches.length()) renderbatches(cur, MAINPASS);
                     renderquery(cur, va->query, va);
                 }
                 continue;
@@ -2358,10 +2507,10 @@ void rendergeom(float causticspass, bool fogpass)
         }
 
         if(!doZP) blends += va->blends;
-        renderva(cur, va, doZP ? RENDERPASS_Z : (nolights ? RENDERPASS_COLOR : RENDERPASS_LIGHTMAP), fogpass, doOQ);
+        renderva(cur, va, doZP ? RENDERPASS_Z : (MAINPASS), fogpass, doOQ);
     }
 
-    if(geombatches.length()) renderbatches(cur, nolights ? RENDERPASS_COLOR : RENDERPASS_LIGHTMAP);
+    if(geombatches.length()) renderbatches(cur, MAINPASS);
 
     if(!cur.colormask) { cur.colormask = true; glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE); }
     if(!cur.depthmask) { cur.depthmask = true; glDepthMask(GL_TRUE); }
@@ -2371,6 +2520,7 @@ void rendergeom(float causticspass, bool fogpass)
     if(doZP)
     {
     glFlush();
+#ifndef SS_DEFERRED_RENDERER
         if(shadowmap && hasFBO && mainpass)
         {
             glDisableClientState(GL_VERTEX_ARRAY);
@@ -2382,8 +2532,11 @@ void rendergeom(float causticspass, bool fogpass)
             rendershadowmap();
             glEnableClientState(GL_VERTEX_ARRAY);
         }
+#endif
         setupTMUs(cur, causticspass, fogpass);
+#ifndef SS_DEFERRED_RENDERER
         if(doSM) pushshadowmap();
+#endif
         if(!multipassing) { multipassing = true; glDepthFunc(GL_LEQUAL); }
         cur.vbuf = 0;
         cur.texgendim = -1;
@@ -2392,9 +2545,9 @@ void rendergeom(float causticspass, bool fogpass)
         {
             if(!va->texs || va->occluded >= OCCLUDE_GEOM) continue;
             blends += va->blends;
-            renderva(cur, va, nolights ? RENDERPASS_COLOR : RENDERPASS_LIGHTMAP, fogpass);
+            renderva(cur, va, MAINPASS, fogpass);
         }
-        if(geombatches.length()) renderbatches(cur, nolights ? RENDERPASS_COLOR : RENDERPASS_LIGHTMAP);
+        if(geombatches.length()) renderbatches(cur, MAINPASS);
         for(vtxarray *va = visibleva; va; va = va->next)
         {
             if(!va->texs || va->occluded < OCCLUDE_GEOM) continue;
@@ -2411,9 +2564,9 @@ void rendergeom(float causticspass, bool fogpass)
             }
 
             blends += va->blends;
-            renderva(cur, va, nolights ? RENDERPASS_COLOR : RENDERPASS_LIGHTMAP, fogpass);
+            renderva(cur, va, MAINPASS, fogpass);
         }
-        if(geombatches.length()) renderbatches(cur, nolights ? RENDERPASS_COLOR : RENDERPASS_LIGHTMAP);
+        if(geombatches.length()) renderbatches(cur, MAINPASS);
     }
 
     if(blends && (renderpath!=R_FIXEDFUNCTION || !nolights))
@@ -2427,12 +2580,14 @@ void rendergeom(float causticspass, bool fogpass)
         cur.vbuf = 0;
         cur.texgendim = -1;
         cur.blending = true;
+#ifndef SS_DEFERRED_RENDERER
         if(cur.lightmaptmu>=0)
         {
             glActiveTexture_(GL_TEXTURE0_ARB+cur.lightmaptmu);
             setuptmu(cur.lightmaptmu, "P * T x 2", "= Ta");
             glActiveTexture_(GL_TEXTURE0_ARB+cur.diffusetmu);
         }
+#endif
         for(vtxarray *va = FIRSTVA; va; va = NEXTVA)
         {
             if(!va->blends) continue;
@@ -2458,12 +2613,15 @@ void rendergeom(float causticspass, bool fogpass)
         glDepthMask(GL_TRUE);
     }
 
+#ifndef SS_DEFERRED_RENDERER
     if(doSM) popshadowmap();
+#endif
 
     cleanupTMUs(cur, causticspass, fogpass);
 
     if(foggedvas.length()) renderfoggedvas(cur, doOQ && !zpass);
 
+#ifndef SS_DEFERRED_RENDERER
     if(renderpath==R_FIXEDFUNCTION ? (glowpass && cur.skipped) || (causticspass>=1 && cur.causticstmu<0) || (shadowmap && shadowmapcasters) || hasdynlights : causticspass)
     {
         if(!multipassing) { multipassing = true; glDepthFunc(GL_LEQUAL); }
@@ -2586,6 +2744,7 @@ void rendergeom(float causticspass, bool fogpass)
         glDisable(GL_BLEND);
         glDepthMask(GL_TRUE);
     }
+#endif // SS_DEFERRED_RENDERER: glow/envmap are G-buffer outputs, lights are deferred
 
     if(multipassing) glDepthFunc(GL_LESS);
 
@@ -2597,7 +2756,7 @@ void rendergeom(float causticspass, bool fogpass)
     glDisableClientState(GL_VERTEX_ARRAY);
 }
 
-void renderalphageom(bool fogpass)
+static void renderalphageom_impl(bool fogpass, int sidemask)
 {
     static vector<vtxarray *> alphavas;
     alphavas.setsize(0);
@@ -2635,7 +2794,7 @@ void renderalphageom(bool fogpass)
 
     glGetFloatv(GL_FOG_COLOR, cur.fogcolor);
 
-    loop(front, 2) if(front || hasback)
+    loop(front, 2) if((front ? sidemask&2 : sidemask&1) && (front || hasback))
     {
         cur.alphaing = front+1;
         if(!front) glCullFace(GL_FRONT);
@@ -2659,7 +2818,7 @@ void renderalphageom(bool fogpass)
         loopk(3) cur.color[k] = 1;
         cur.alphascale = -1;
         loopv(alphavas) if(front || alphavas[i]->alphabacktris) renderva(cur, alphavas[i], RENDERPASS_LIGHTMAP, fogpass);
-        if(geombatches.length()) renderbatches(cur, nolights ? RENDERPASS_COLOR : RENDERPASS_LIGHTMAP);
+        if(geombatches.length()) renderbatches(cur, MAINPASS);
 
         cleanupTMUs(cur, 0, fogpass);
 
@@ -2718,7 +2877,19 @@ void renderalphageom(bool fogpass)
     }
     glDisableClientState(GL_VERTEX_ARRAY);
 }
- 
+
+void renderalphageom(bool fogpass)
+{
+    renderalphageom_impl(fogpass, 3);
+}
+
+// Tesseract deferred transparent layers render one side at a time:
+// side 1 = alpha-back, side 2 = alpha-front (renderlights layer pass).
+void renderalphageom(int side)
+{
+    renderalphageom_impl(false, side==2 ? 2 : 1);
+}
+
 void findreflectedvas(vector<vtxarray *> &vas, int prevvfc = VFC_PART_VISIBLE)
 {
     loopv(vas)
@@ -2844,3 +3015,594 @@ bool rendersky(bool explicitonly)
     return renderedsky+renderedexplicitsky > 0;
 }
 
+
+// --- Tesseract deferred shadow/alpha/RSM definitions (light seam, Jan 1) ---
+// Ported from upstream renderva.cpp, adapted to SS vtxarray (edata/skydata
+// are VBO offsets, no refracttris/alphamin fields: geom bounds used).
+int calcbbsidemask(const vec &bbmin, const vec &bbmax, const vec &lightpos, float lightradius, float bias)
+{
+    vec pmin = vec(bbmin).sub(lightpos).div(lightradius), pmax = vec(bbmax).sub(lightpos).div(lightradius);
+    int mask = 0x3F;
+    float dp1 = pmax.x + pmax.y, dn1 = pmax.x - pmin.y, ap1 = fabs(dp1), an1 = fabs(dn1),
+          dp2 = pmin.x + pmin.y, dn2 = pmin.x - pmax.y, ap2 = fabs(dp2), an2 = fabs(dn2);
+    if(ap1 > bias*an1 && ap2 > bias*an2)
+        mask &= (3<<4)
+            | (dp1 >= 0 ? (1<<0)|(1<<2) : (2<<0)|(2<<2))
+            | (dp2 >= 0 ? (1<<0)|(1<<2) : (2<<0)|(2<<2));
+    if(an1 > bias*ap1 && an2 > bias*ap2)
+        mask &= (3<<4)
+            | (dn1 >= 0 ? (1<<0)|(2<<2) : (2<<0)|(1<<2))
+            | (dn2 >= 0 ? (1<<0)|(2<<2) : (2<<0)|(1<<2));
+
+    dp1 = pmax.y + pmax.z, dn1 = pmax.y - pmin.z, ap1 = fabs(dp1), an1 = fabs(dn1),
+    dp2 = pmin.y + pmin.z, dn2 = pmin.y - pmax.z, ap2 = fabs(dp2), an2 = fabs(dn2);
+    if(ap1 > bias*an1 && ap2 > bias*an2)
+        mask &= (3<<0)
+            | (dp1 >= 0 ? (1<<2)|(1<<4) : (2<<2)|(2<<4))
+            | (dp2 >= 0 ? (1<<2)|(1<<4) : (2<<2)|(2<<4));
+    if(an1 > bias*ap1 && an2 > bias*ap2)
+        mask &= (3<<0)
+            | (dn1 >= 0 ? (1<<2)|(2<<4) : (2<<2)|(1<<4))
+            | (dn2 >= 0 ? (1<<2)|(2<<4) : (2<<2)|(1<<4));
+
+    dp1 = pmax.z + pmax.x, dn1 = pmax.z - pmin.x, ap1 = fabs(dp1), an1 = fabs(dn1),
+    dp2 = pmin.z + pmin.x, dn2 = pmin.z - pmax.x, ap2 = fabs(dp2), an2 = fabs(dn2);
+    if(ap1 > bias*an1 && ap2 > bias*an2)
+        mask &= (3<<2)
+            | (dp1 >= 0 ? (1<<4)|(1<<0) : (2<<4)|(2<<0))
+            | (dp2 >= 0 ? (1<<4)|(1<<0) : (2<<4)|(2<<0));
+    if(an1 > bias*ap1 && an2 > bias*ap2)
+        mask &= (3<<2)
+            | (dn1 >= 0 ? (1<<4)|(2<<0) : (2<<4)|(1<<0))
+            | (dn2 >= 0 ? (1<<4)|(2<<0) : (2<<4)|(1<<0));
+
+    return mask;
+}
+
+int calcspheresidemask(const vec &p, float radius, float bias)
+{
+    // p is in the cubemap's local coordinate system
+    // bias = border/(size - border)
+    float dxyp = p.x + p.y, dxyn = p.x - p.y, axyp = fabs(dxyp), axyn = fabs(dxyn),
+          dyzp = p.y + p.z, dyzn = p.y - p.z, ayzp = fabs(dyzp), ayzn = fabs(dyzn),
+          dzxp = p.z + p.x, dzxn = p.z - p.x, azxp = fabs(dzxp), azxn = fabs(dzxn);
+    int mask = 0x3F;
+    radius *= SQRT2;
+    if(axyp > bias*axyn + radius) mask &= dxyp < 0 ? ~((1<<0)|(1<<2)) : ~((2<<0)|(2<<2));
+    if(axyn > bias*axyp + radius) mask &= dxyn < 0 ? ~((1<<0)|(2<<2)) : ~((2<<0)|(1<<2));
+    if(ayzp > bias*ayzn + radius) mask &= dyzp < 0 ? ~((1<<2)|(1<<4)) : ~((2<<2)|(2<<4));
+    if(ayzn > bias*ayzp + radius) mask &= dyzn < 0 ? ~((1<<2)|(2<<4)) : ~((2<<2)|(1<<4));
+    if(azxp > bias*azxn + radius) mask &= dzxp < 0 ? ~((1<<4)|(1<<0)) : ~((2<<4)|(2<<0));
+    if(azxn > bias*azxp + radius) mask &= dzxn < 0 ? ~((1<<4)|(2<<0)) : ~((2<<4)|(1<<0));
+    return mask;
+}
+
+int calctrisidemask(const vec &p1, const vec &p2, const vec &p3, float bias)
+{
+    // p1, p2, p3 are in the cubemap's local coordinate system
+    // bias = border/(size - border)
+    int mask = 0x3F;
+    float dp1 = p1.x + p1.y, dn1 = p1.x - p1.y, ap1 = fabs(dp1), an1 = fabs(dn1),
+          dp2 = p2.x + p2.y, dn2 = p2.x - p2.y, ap2 = fabs(dp2), an2 = fabs(dn2),
+          dp3 = p3.x + p3.y, dn3 = p3.x - p3.y, ap3 = fabs(dp3), an3 = fabs(dn3);
+    if(ap1 > bias*an1 && ap2 > bias*an2 && ap3 > bias*an3)
+        mask &= (3<<4)
+            | (dp1 >= 0 ? (1<<0)|(1<<2) : (2<<0)|(2<<2))
+            | (dp2 >= 0 ? (1<<0)|(1<<2) : (2<<0)|(2<<2))
+            | (dp3 >= 0 ? (1<<0)|(1<<2) : (2<<0)|(2<<2));
+    if(an1 > bias*ap1 && an2 > bias*ap2 && an3 > bias*ap3)
+        mask &= (3<<4)
+            | (dn1 >= 0 ? (1<<0)|(2<<2) : (2<<0)|(1<<2))
+            | (dn2 >= 0 ? (1<<0)|(2<<2) : (2<<0)|(1<<2))
+            | (dn3 >= 0 ? (1<<0)|(2<<2) : (2<<0)|(1<<2));
+
+    dp1 = p1.y + p1.z, dn1 = p1.y - p1.z, ap1 = fabs(dp1), an1 = fabs(dn1),
+    dp2 = p2.y + p2.z, dn2 = p2.y - p2.z, ap2 = fabs(dp2), an2 = fabs(dn2),
+    dp3 = p3.y + p3.z, dn3 = p3.y - p3.z, ap3 = fabs(dp3), an3 = fabs(dn3);
+    if(ap1 > bias*an1 && ap2 > bias*an2 && ap3 > bias*an3)
+        mask &= (3<<0)
+            | (dp1 >= 0 ? (1<<2)|(1<<4) : (2<<2)|(2<<4))
+            | (dp2 >= 0 ? (1<<2)|(1<<4) : (2<<2)|(2<<4))
+            | (dp3 >= 0 ? (1<<2)|(1<<4) : (2<<2)|(2<<4));
+    if(an1 > bias*ap1 && an2 > bias*ap2 && an3 > bias*ap3)
+        mask &= (3<<0)
+            | (dn1 >= 0 ? (1<<2)|(2<<4) : (2<<2)|(1<<4))
+            | (dn2 >= 0 ? (1<<2)|(2<<4) : (2<<2)|(1<<4))
+            | (dn3 >= 0 ? (1<<2)|(2<<4) : (2<<2)|(1<<4));
+
+    dp1 = p1.z + p1.x, dn1 = p1.z - p1.x, ap1 = fabs(dp1), an1 = fabs(dn1),
+    dp2 = p2.z + p2.x, dn2 = p2.z - p2.x, ap2 = fabs(dp2), an2 = fabs(dn2),
+    dp3 = p3.z + p3.x, dn3 = p3.z - p3.x, ap3 = fabs(dp3), an3 = fabs(dn3);
+    if(ap1 > bias*an1 && ap2 > bias*an2 && ap3 > bias*an3)
+        mask &= (3<<2)
+            | (dp1 >= 0 ? (1<<4)|(1<<0) : (2<<4)|(2<<0))
+            | (dp2 >= 0 ? (1<<4)|(1<<0) : (2<<4)|(2<<0))
+            | (dp3 >= 0 ? (1<<4)|(1<<0) : (2<<4)|(2<<0));
+    if(an1 > bias*ap1 && an2 > bias*ap2 && an3 > bias*ap3)
+        mask &= (3<<2)
+            | (dn1 >= 0 ? (1<<4)|(2<<0) : (2<<4)|(1<<0))
+            | (dn2 >= 0 ? (1<<4)|(2<<0) : (2<<4)|(1<<0))
+            | (dn3 >= 0 ? (1<<4)|(2<<0) : (2<<4)|(1<<0));
+
+    return mask;
+}
+
+
+int cullfrustumsides(const vec &lightpos, float lightradius, float size, float border)
+{
+    int sides = 0x3F, masks[6] = { 3<<4, 3<<4, 3<<0, 3<<0, 3<<2, 3<<2 };
+    float scale = (size - 2*border)/size, bias = border / (float)(size - border);
+    // check if cone enclosing side would cross frustum plane 
+    scale = 2 / (scale*scale + 2);
+    loopi(5) if(vfcP[i].dist(lightpos) <= -0.03125f)
+    {
+        vec n = vec(vfcP[i]).div(lightradius);
+        float len = scale*n.squaredlen();
+        if(n.x*n.x > len) sides &= n.x < 0 ? ~(1<<0) : ~(2 << 0);
+        if(n.y*n.y > len) sides &= n.y < 0 ? ~(1<<2) : ~(2 << 2);
+        if(n.z*n.z > len) sides &= n.z < 0 ? ~(1<<4) : ~(2 << 4);
+    }
+    if (vfcP[4].dist(lightpos) >= vfcDfog + 0.03125f)
+    {
+        vec n = vec(vfcP[4]).div(lightradius);
+        float len = scale*n.squaredlen();
+        if(n.x*n.x > len) sides &= n.x >= 0 ? ~(1<<0) : ~(2 << 0);
+        if(n.y*n.y > len) sides &= n.y >= 0 ? ~(1<<2) : ~(2 << 2);
+        if(n.z*n.z > len) sides &= n.z >= 0 ? ~(1<<4) : ~(2 << 4);
+    }
+    // this next test usually clips off more sides than the former, but occasionally clips fewer/different ones, so do both and combine results
+    // check if frustum corners/origin cross plane sides
+    // infinite version, assumes frustum corners merely give direction and extend to infinite distance
+    vec p = vec(camera1->o).sub(lightpos).div(lightradius);
+    float dp = p.x + p.y, dn = p.x - p.y, ap = fabs(dp), an = fabs(dn);
+    masks[0] |= ap <= bias*an ? 0x3F : (dp >= 0 ? (1<<0)|(1<<2) : (2<<0)|(2<<2));
+    masks[1] |= an <= bias*ap ? 0x3F : (dn >= 0 ? (1<<0)|(2<<2) : (2<<0)|(1<<2));
+    dp = p.y + p.z, dn = p.y - p.z, ap = fabs(dp), an = fabs(dn);
+    masks[2] |= ap <= bias*an ? 0x3F : (dp >= 0 ? (1<<2)|(1<<4) : (2<<2)|(2<<4));
+    masks[3] |= an <= bias*ap ? 0x3F : (dn >= 0 ? (1<<2)|(2<<4) : (2<<2)|(1<<4));
+    dp = p.z + p.x, dn = p.z - p.x, ap = fabs(dp), an = fabs(dn);
+    masks[4] |= ap <= bias*an ? 0x3F : (dp >= 0 ? (1<<4)|(1<<0) : (2<<4)|(2<<0));
+    masks[5] |= an <= bias*ap ? 0x3F : (dn >= 0 ? (1<<4)|(2<<0) : (2<<4)|(1<<0));
+    loopi(4)
+    {
+        vec n;
+        switch(i)
+        {
+            case 0: n.cross(vfcP[0], vfcP[2]); break;
+            case 1: n.cross(vfcP[3], vfcP[0]); break;
+            case 2: n.cross(vfcP[2], vfcP[1]); break;
+            case 3: n.cross(vfcP[1], vfcP[3]); break;
+        }
+        dp = n.x + n.y, dn = n.x - n.y, ap = fabs(dp), an = fabs(dn);
+        if(ap > 0) masks[0] |= dp >= 0 ? (1<<0)|(1<<2) : (2<<0)|(2<<2);
+        if(an > 0) masks[1] |= dn >= 0 ? (1<<0)|(2<<2) : (2<<0)|(1<<2);
+        dp = n.y + n.z, dn = n.y - n.z, ap = fabs(dp), an = fabs(dn);
+        if(ap > 0) masks[2] |= dp >= 0 ? (1<<2)|(1<<4) : (2<<2)|(2<<4);
+        if(an > 0) masks[3] |= dn >= 0 ? (1<<2)|(2<<4) : (2<<2)|(1<<4);
+        dp = n.z + n.x, dn = n.z - n.x, ap = fabs(dp), an = fabs(dn);
+        if(ap > 0) masks[4] |= dp >= 0 ? (1<<4)|(1<<0) : (2<<4)|(2<<0);
+        if(an > 0) masks[5] |= dn >= 0 ? (1<<4)|(2<<0) : (2<<4)|(1<<0);
+    }
+    return sides & masks[0] & masks[1] & masks[2] & masks[3] & masks[4] & masks[5];
+}
+
+
+VAR(smbbcull, 0, 1, 1);
+VAR(smdistcull, 0, 1, 1);
+VAR(smnodraw, 0, 0, 1);
+VAR(skyshadow, 0, 1, 1);
+// Run35: octree sky surfaces are an invisible shell over
+// heightfield maps (Riverbend); casting them drew the straight
+// island shadow edge + foreground darkness (skyshadow 0 A/B
+// proven, invariant to splits/bias/filter/terrain caster).
+// Indoor octree maps keep sky casters so sun does not leak
+// through sky openings.
+static bool skyshadowactive()
+{
+    if(!skyshadow) return false;
+    vec bbmin, bbmax;
+    return !terrainbounds(bbmin, bbmax);
+}
+
+vec shadoworigin(0, 0, 0), shadowdir(0, 0, 0);
+float shadowradius = 0, shadowbias = 0;
+int shadowside = 0, shadowspot = 0;
+
+static vtxarray *shadowva = NULL;
+
+static inline void addshadowva(vtxarray *va, float dist)
+{
+    va->rdistance = int(dist);
+    int hash = shadowradius > 0 ? clamp(int(dist*VASORTSIZE/shadowradius), 0, VASORTSIZE-1) : 0;
+    vtxarray **prev = &vasort[hash], *cur = vasort[hash];
+    while(cur && va->rdistance > cur->rdistance)
+    {
+        prev = &cur->rnext;
+        cur = cur->rnext;
+    }
+    va->rnext = cur;
+    *prev = va;
+}
+
+static void sortshadowvas()
+{
+    shadowva = NULL;
+    vtxarray **last = &shadowva;
+    loopi(VASORTSIZE) if(vasort[i])
+    {
+        vtxarray *va = vasort[i];
+        *last = va;
+        while(va->rnext) va = va->rnext;
+        last = &va->rnext;
+    }
+}
+
+static void findshadowvas(vector<vtxarray *> &vas)
+{
+    loopv(vas)
+    {
+        vtxarray &v = *vas[i];
+        float dist = vadist(&v, shadoworigin);
+        if(dist < shadowradius || !smdistcull)
+        {
+            v.shadowmask = !smbbcull ? 0x3F : (v.children.length() || v.mapmodels.length() ?
+                                calcbbsidemask(v.bbmin.tovec(), v.bbmax.tovec(), shadoworigin, shadowradius, shadowbias) :
+                                calcbbsidemask(v.geommin.tovec(), v.geommax.tovec(), shadoworigin, shadowradius, shadowbias));
+            addshadowva(&v, dist);
+            if(v.children.length()) findshadowvas(v.children);
+        }
+    }
+}
+
+static void findcsmshadowvas(vector<vtxarray *> &vas)
+{
+    loopv(vas)
+    {
+        vtxarray &v = *vas[i];
+        ivec bbmin, bbmax;
+        if(v.children.length() || v.mapmodels.length()) { bbmin = v.bbmin; bbmax = v.bbmax; }
+        else { bbmin = v.geommin; bbmax = v.geommax; }
+        v.shadowmask = calcbbcsmsplits(bbmin, bbmax);
+        if(v.shadowmask)
+        {
+            float dist = shadowdir.project_bb(bbmin, bbmax) - shadowbias;
+            addshadowva(&v, dist);
+            if(v.children.length()) findcsmshadowvas(v.children);
+        }
+    }
+}
+
+static void findrsmshadowvas(vector<vtxarray *> &vas)
+{
+    loopv(vas)
+    {
+        vtxarray &v = *vas[i];
+        ivec bbmin, bbmax;
+        if(v.children.length() || v.mapmodels.length()) { bbmin = v.bbmin; bbmax = v.bbmax; }
+        else { bbmin = v.geommin; bbmax = v.geommax; }
+        v.shadowmask = calcbbrsmsplits(bbmin, bbmax);
+        if(v.shadowmask)
+        {
+            float dist = shadowdir.project_bb(bbmin, bbmax) - shadowbias;
+            addshadowva(&v, dist);
+            if(v.children.length()) findrsmshadowvas(v.children);
+        }
+    }
+}
+
+static void findspotshadowvas(vector<vtxarray *> &vas)
+{
+    loopv(vas)
+    {
+        vtxarray &v = *vas[i];
+        float dist = vadist(&v, shadoworigin);
+        if(dist < shadowradius || !smdistcull)
+        {
+            v.shadowmask = !smbbcull || (v.children.length() || v.mapmodels.length() ?
+                                bbinsidespot(shadoworigin, shadowdir, shadowspot, v.bbmin, v.bbmax) :
+                                bbinsidespot(shadoworigin, shadowdir, shadowspot, v.geommin, v.geommax)) ? 1 : 0;
+            addshadowva(&v, dist);
+            if(v.children.length()) findspotshadowvas(v.children);
+        }
+    }
+}
+
+void findshadowvas()
+{
+    memset(vasort, 0, sizeof(vasort));
+    switch(shadowmapping)
+    {
+        case SM_REFLECT: findrsmshadowvas(varoot); break;
+        case SM_CUBEMAP: findshadowvas(varoot); break;
+        case SM_CASCADE: findcsmshadowvas(varoot); break;
+        case SM_SPOT: findspotshadowvas(varoot); break;
+    }
+    sortshadowvas();
+}
+
+void rendershadowmapworld()
+{
+    SETSHADER(shadowmapworld);
+    renderterrainshadow(); // run33: terrain casts in every split, no cascade edge
+    gle::enablevertex();
+    vtxarray *prev = NULL;
+    for(vtxarray *va = shadowva; va; va = va->rnext) if(va->tris && va->shadowmask&(1<<shadowside))
+    {
+        if(!prev || va->vbuf != prev->vbuf)
+        {
+            glBindBuffer_(GL_ARRAY_BUFFER, va->vbuf);
+            glBindBuffer_(GL_ELEMENT_ARRAY_BUFFER, va->ebuf);
+            const vertex *ptr = 0;
+            gle::vertexpointer(sizeof(vertex), ptr->pos.v);
+        }
+        if(!smnodraw) drawvatris(va, 3*va->tris, va->edata);
+        xtravertsva += va->verts;
+        prev = va;
+    }
+    if(skyshadowactive())
+    {
+        prev = NULL;
+        for(vtxarray *va = shadowva; va; va = va->rnext) if(va->sky && va->shadowmask&(1<<shadowside))
+        {
+            if(!prev || va->vbuf != prev->vbuf)
+            {
+                glBindBuffer_(GL_ARRAY_BUFFER, va->vbuf);
+                glBindBuffer_(GL_ELEMENT_ARRAY_BUFFER, va->skybuf);
+                const vertex *ptr = 0;
+                gle::vertexpointer(sizeof(vertex), ptr->pos.v);
+            }
+            if(!smnodraw) drawvatris(va, va->sky, va->skydata);
+            xtravertsva += va->sky/3;
+            prev = va;
+        }
+    }
+    glBindBuffer_(GL_ARRAY_BUFFER, 0);
+    glBindBuffer_(GL_ELEMENT_ARRAY_BUFFER, 0);
+    gle::disablevertex();
+}
+
+static octaentities *shadowmms = NULL;
+
+void findshadowmms()
+{
+    shadowmms = NULL;
+    octaentities **lastmms = &shadowmms;
+    for(vtxarray *va = shadowva; va; va = va->rnext) loopvj(va->mapmodels)
+    {
+        octaentities *oe = va->mapmodels[j];
+        switch(shadowmapping)
+        {
+            case SM_REFLECT:
+                break;
+            case SM_CASCADE:
+                if(!calcbbcsmsplits(oe->bbmin, oe->bbmax)) continue;
+                break;
+            case SM_CUBEMAP:
+                if(smdistcull && shadoworigin.dist_to_bb(oe->bbmin, oe->bbmax) >= shadowradius) continue;
+                break;
+            case SM_SPOT:
+                if(smdistcull && shadoworigin.dist_to_bb(oe->bbmin, oe->bbmax) >= shadowradius) continue;
+                if(smbbcull && !bbinsidespot(shadoworigin, shadowdir, shadowspot, oe->bbmin, oe->bbmax)) continue;
+                break;
+        }
+        oe->rnext = NULL;
+        *lastmms = oe;
+        lastmms = &oe->rnext;
+    }
+}
+
+static vector<extentity *> queuedshadowmapmodels;
+
+void clearqueuedshadowmapmodels() { queuedshadowmapmodels.setsize(0); }
+
+void renderqueuedshadowmapmodels()
+{
+    // Rendered only from rendershadowmodelbatches(), i.e. inside the
+    // shadow/RSM FBO with viewport+matrix set. Rendering in
+    // batchshadowmapmodels() leaked shadow-caster mapmodels into the
+    // still-bound G-buffer (run6 pale/green triangles indoors).
+    loopv(queuedshadowmapmodels)
+    {
+        extentity &e = *queuedshadowmapmodels[i];
+        int anim = ANIM_MAPMODEL|ANIM_LOOP, basetime = 0;
+        if(e.flags&extentity::F_ANIM) entities::animatemapmodel(e, anim, basetime);
+        mapmodelinfo *mmi = getmminfo(e.attr2);
+        if(mmi) rendermodel(&e.light, mmi->name, anim, e.o, e.attr1, 0, MDL_SHADOW|MDL_DYNSHADOW, NULL, NULL, basetime);
+    }
+}
+
+void batchshadowmapmodels()
+{
+    queuedshadowmapmodels.setsize(0);
+    if(!shadowmms) return;
+    const vector<extentity *> &ents = entities::getents();
+    for(octaentities *oe = shadowmms; oe; oe = oe->rnext) loopvk(oe->mapmodels)
+    {
+        extentity &e = *ents[oe->mapmodels[k]];
+        if(e.flags&(extentity::F_NOVIS|extentity::F_NOSHADOW)) continue;
+        e.visible = true;
+    }
+    for(octaentities *oe = shadowmms; oe; oe = oe->rnext) loopvj(oe->mapmodels)
+    {
+        extentity &e = *ents[oe->mapmodels[j]];
+        if(!e.visible) continue;
+        e.visible = false;
+        queuedshadowmapmodels.add(&e); // queue only; see renderqueuedshadowmapmodels()
+    }
+}
+
+int dynamicshadowvabounds(int mask, vec &bbmin, vec &bbmax)
+{
+    int vis = 0;
+    for(vtxarray *va = shadowva; va; va = va->rnext) if(va->shadowmask&mask && va->texs)
+    {
+        bbmin.min(va->geommin.tovec());
+        bbmax.max(va->geommax.tovec());
+        vis++;
+    }
+    return vis;
+}
+
+void renderrsmgeom(bool dyntex)
+{
+    if(skyshadowactive())
+    {
+        SETSHADER(rsmsky);
+        gle::enablevertex();
+        vtxarray *prev = NULL;
+        for(vtxarray *va = shadowva; va; va = va->rnext) if(va->sky)
+        {
+            if(!prev || va->vbuf != prev->vbuf)
+            {
+                glBindBuffer_(GL_ARRAY_BUFFER, va->vbuf);
+                glBindBuffer_(GL_ELEMENT_ARRAY_BUFFER, va->skybuf);
+                const vertex *ptr = 0;
+                gle::vertexpointer(sizeof(vertex), ptr->pos.v);
+            }
+            drawvatris(va, va->sky, va->skydata);
+            xtravertsva += va->sky/3;
+            prev = va;
+        }
+        glBindBuffer_(GL_ARRAY_BUFFER, 0);
+        glBindBuffer_(GL_ELEMENT_ARRAY_BUFFER, 0);
+        gle::disablevertex();
+    }
+    // RSM geometry is flux+normal through rsmworld (rsmmatrix set by
+    // renderradiancehints), NOT the slot MAINPASS shaders: those project
+    // with camera ftransform() and write G-buffer albedo/normal/glow
+    // into the RSM FBO. SS texs hold the bottom layer as its own
+    // elementset and blends hold the blendmap-masked top layer, so the
+    // base variant draws texs and the blend variant (blendlayer 0)
+    // adds blends, upstream RENDERPASS_RSM/RSM_BLEND semantics.
+    renderstate cur;
+    if(!dyntex) cur.texgenmillis = 0; // cached RSM: freeze texture scroll
+    resetbatches();
+    glActiveTexture_(GL_TEXTURE0_ARB+cur.diffusetmu);
+    // Name the env/global params before rsmworld is first set, so
+    // allocglslactiveuniforms registers them as env/global instead of
+    // local (colorparams/texgenscroll ride the SS env-param slots the
+    // MAINPASS slot shaders use: pixel 6 / vertex 0).
+    setenvparamf("colorparams", SHPARAM_PIXEL, 6, 1, 1, 1, 1);
+    setenvparamf("texgenscroll", SHPARAM_VERTEX, 0, 0, 0);
+    GLOBALPARAMF(blendlayer, (1.0f));
+    GLOBALPARAMF(blendmapparams, (0.0f, 0.0f, 1.0f, 1.0f));
+    gle::enablevertex();
+    gle::enabletexcoord0();
+    gle::enablenormal();
+    int blends = 0;
+    for(vtxarray *va = shadowva; va; va = va->rnext) if(va->texs)
+    {
+        blends += va->blends;
+        renderva(cur, va, RENDERPASS_RSM);
+    }
+    if(geombatches.length()) renderbatches(cur, RENDERPASS_RSM);
+    if(blends)
+    {
+        glDepthFunc(GL_LEQUAL);
+        glDepthMask(GL_FALSE);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_ONE, GL_ONE);
+        GLOBALPARAMF(blendlayer, (0.0f));
+        cur.texgendim = -1;
+        for(vtxarray *va = shadowva; va; va = va->rnext) if(va->blends) renderva(cur, va, RENDERPASS_RSM_BLEND);
+        if(geombatches.length()) renderbatches(cur, RENDERPASS_RSM);
+        glDisable(GL_BLEND);
+        glDepthMask(GL_TRUE);
+        glDepthFunc(GL_LESS);
+    }
+    gle::disablevertex();
+    gle::disabletexcoord0();
+    gle::disablenormal();
+    if(hasVBO)
+    {
+        glBindBuffer_(GL_ARRAY_BUFFER_ARB, 0);
+        glBindBuffer_(GL_ELEMENT_ARRAY_BUFFER_ARB, 0);
+    }
+}
+
+static vector<vtxarray *> alphavas;
+static int alphabackvas = 0;
+float alphafrontsx1 = -1, alphafrontsx2 = 1, alphafrontsy1 = -1, alphafrontsy2 = 1,
+      alphabacksx1 = -1, alphabacksx2 = 1, alphabacksy1 = -1, alphabacksy2 = 1,
+      alpharefractsx1 = -1, alpharefractsx2 = 1, alpharefractsy1 = -1, alpharefractsy2 = 1;
+uint alphatiles[LIGHTTILE_MAXH];
+
+int findalphavas()
+{
+    alphavas.setsize(0);
+    alphafrontsx1 = alphafrontsy1 = alphabacksx1 = alphabacksy1 = alpharefractsx1 = alpharefractsy1 = 1;
+    alphafrontsx2 = alphafrontsy2 = alphabacksx2 = alphabacksy2 = alpharefractsx2 = alpharefractsy2 = -1;
+    alphabackvas = 0;
+    memset(alphatiles, 0, sizeof(alphatiles));
+    for(vtxarray *va = visibleva; va; va = va->next) if(va->alphabacktris || va->alphafronttris)
+    {
+        if(va->occluded >= OCCLUDE_BB) continue;
+        if(va->curvfc==VFC_FOGGED) continue;
+        alphavas.add(va);
+        float sx1 = -1, sx2 = 1, sy1 = -1, sy2 = 1;
+        if(!calcbbscissor(va->geommin, va->geommax, sx1, sy1, sx2, sy2)) { sx1 = sy1 = -1; sx2 = sy2 = 1; }
+        masktiles(alphatiles, sx1, sy1, sx2, sy2);
+        alphafrontsx1 = min(alphafrontsx1, sx1);
+        alphafrontsy1 = min(alphafrontsy1, sy1);
+        alphafrontsx2 = max(alphafrontsx2, sx2);
+        alphafrontsy2 = max(alphafrontsy2, sy2);
+        if(va->alphabacktris)
+        {
+            alphabackvas++;
+            alphabacksx1 = min(alphabacksx1, sx1);
+            alphabacksy1 = min(alphabacksy1, sy1);
+            alphabacksx2 = max(alphabacksx2, sx2);
+            alphabacksy2 = max(alphabacksy2, sy2);
+        }
+    }
+    return (alphavas.length() ? 2 : 0) | (alphabackvas ? 1 : 0);
+}
+
+void renderrefractmask()
+{
+    // SS geometry has no refracttris split; refraction mask is empty
+    // until the alpha/refract VA split is ported. Glass/water refract
+    // through the material layers instead.
+}
+
+HVARP(explicitskycolour, 0, 0x800080, 0xFFFFFF);
+
+void renderexplicitsky()
+{
+    vtxarray *prev = NULL;
+    for(vtxarray *va = visibleva; va; va = va->next) if(va->sky+va->explicitsky && va->occluded < OCCLUDE_BB)
+    {
+        if(!prev || va->vbuf != prev->vbuf)
+        {
+            if(!prev)
+            {
+                gle::enablevertex();
+                nocolorshader->set();
+                glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+            }
+            glBindBuffer_(GL_ARRAY_BUFFER, va->vbuf);
+            glBindBuffer_(GL_ELEMENT_ARRAY_BUFFER, va->skybuf);
+            const vertex *ptr = 0;
+            gle::vertexpointer(sizeof(vertex), ptr->pos.v);
+        }
+        drawvatris(va, va->sky+va->explicitsky, va->skydata);
+        xtraverts += (va->sky+va->explicitsky)/3;
+        prev = va;
+    }
+    if(!prev) return;
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    gle::disablevertex();
+    glBindBuffer_(GL_ARRAY_BUFFER, 0);
+    glBindBuffer_(GL_ELEMENT_ARRAY_BUFFER, 0);
+}
+
+// Shadow meshes are a cached-shadow optimization upstream; SS VA data
+// is VBO-offset based with no CPU index copy, so generation is scoped
+// out (smmesh default 0) and findshadowmesh always falls back to
+// rendershadowmapworld(), which is the correct uncached path.
+struct shadowmesh {};
+VAR(smmesh, 0, 0, 1);
+void clearshadowmeshes() {}
+void genshadowmeshes() { clearshadowmeshes(); }
+shadowmesh *findshadowmesh(int idx, extentity &e) { (void)idx; (void)e; return NULL; }
+void rendershadowmesh(shadowmesh *m) { (void)m; }

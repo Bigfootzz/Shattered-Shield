@@ -375,7 +375,7 @@ void setprojtexmatrix(Reflection &ref, bool init = true)
 {
     if(init && ref.lastupdate==totalmillis) (ref.projmat = mvpmatrix).projective();
     
-    glLoadMatrixf(ref.projmat.v);
+    glLoadMatrixf(ref.projmat.a.v);
 }
 
 void setuprefractTMUs()
@@ -579,6 +579,32 @@ void preloadwatershaders(bool force)
     if(force) needwater = true;
     if(!needwater) return;
 
+#ifdef SS_DEFERRED_RENDERER
+    // Deferred water (Jan 1): G-buffer liquid shaders, see
+    // renderwaterdeferred() below. No planar reflection/refraction
+    // textures and no caustics variants in the deferred frame:
+    // refraction/SSR sample the HDR + refract-mask textures that
+    // rendertransparent() binds on tex7/8/9.
+    if(waterreflect) useshaderbyname("waterreflect");
+    else if(waterenvmap && hasCM) useshaderbyname("waterenv");
+    else useshaderbyname("water");
+    useshaderbyname("underwater");
+    useshaderbyname("waterfog");
+    useshaderbyname("waterminimap");
+    // Side-water (waterfall) surfaces still draw through the legacy
+    // rendermaterials() path in the deferred frame's liquid layer,
+    // which SETSHADERs waterfallenv / waterfallenvrefract /
+    // waterfallrefract. Those are lazyshaders: without a preload here
+    // lookupshaderbyname() returns NULL and SETSHADER null-derefs
+    // (drowned_bell crash, run29). Mirror the legacy preload below.
+    {
+        extern int waterfallenv;
+        if(waterfallenv && hasCM) useshaderbyname("waterfallenv");
+        if(waterfallrefract) useshaderbyname(waterfallenv && hasCM ? "waterfallenvrefract" : "waterfallrefract");
+    }
+    return;
+#endif
+
     useshaderbyname("waterglare");
 
     if(waterenvmap && !waterreflect && hasCM)
@@ -592,8 +618,148 @@ void preloadwatershaders(bool force)
     if(waterfallrefract) useshaderbyname(waterfallenv && hasCM ? "waterfallenvrefract" : "waterfallrefract");
 }
 
+#ifdef SS_DEFERRED_RENDERER
+// Deferred (Tesseract) water, Jan 1. The legacy renderwater() below
+// draws top water surfaces from the planar-reflection list that
+// queryreflections()/drawreflections() build; the deferred frame
+// never calls those, so rplanes stayed 0 and octree water simply
+// never drew, while rendertransparent()'s liquid layer shaded an
+// empty G-buffer stencil. Upstream instead draws the material
+// surfaces findmaterials() collected (watersurfs) into the
+// G-buffer liquid layer: the water shader refracts the already
+// shaded HDR image (tex8, masked by tex7, depth tex9), reflects
+// by screen-space ray march (waterreflect) or envmap (waterenv),
+// and writes gcolor/gnormal/gglow so renderlights() then lights
+// it (sun/point spec from gcolor.a, opacity from gglow.a) in the
+// HDR pass. Geometry emission is the same varray vertex+texcoord0
+// the legacy path uses; only the shader and surface list differ.
+// SS slot layout differs from upstream: sts[2] is watern (normal),
+// sts[3] waterdudv; upstream binds sts[1] as the normal map.
+static void renderwaterdeferred()
+{
+    if(editmode && showmat && !envmapping) return;
+    if(nowater || glaring) return;
+
+    if(minimapping && drawtex != DRAWTEX_MINIMAP)
+    {
+        // Legacy drawminimap() still renders forward and never
+        // calls findmaterials(); collect the surfaces here and
+        // draw the flat water colour it used to get from the
+        // legacy path. The G-buffer minimap (drawtex) uses the
+        // waterminimap shader below instead.
+        findmaterials();
+        glDisable(GL_CULL_FACE);
+        notextureshader->set();
+        varray::enable();
+        loopk(4)
+        {
+            vector<materialsurface> &surfs = watersurfs[k];
+            if(surfs.empty()) continue;
+            glColor3ubv(getwatercolor(k).v);
+            loopv(surfs) renderwater(surfs[i]);
+            xtraverts += varray::end();
+        }
+        varray::disable();
+        glEnable(GL_CULL_FACE);
+        return;
+    }
+
+    // lineardepth varying for the refract-mask depth compare;
+    // nothing else in the SS deferred frame sets this global yet.
+    GLOBALPARAM(lineardepthscale, projmatrix.lineardepthscale());
+
+    glDisable(GL_CULL_FACE);
+    gle::disable(); // run37: clear stale generic attribs; varray legacy arrays alias attribs 0-2 on UHD 630 and stale gle pointers starve gl_Vertex/gl_MultiTexCoord0
+    varray::enable();
+
+    loopk(4)
+    {
+        vector<materialsurface> &surfs = watersurfs[k];
+        if(surfs.empty()) continue;
+
+        MSlot &wslot = lookupmaterialslot(MAT_WATER+k);
+
+        glBindTexture(GL_TEXTURE_2D, wslot.sts.inrange(0) ? wslot.sts[0].t->id : notexture->id);
+        glActiveTexture_(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, wslot.sts.inrange(2) ? wslot.sts[2].t->id : notexture->id);
+        if(waterenvmap && !waterreflect && hasCM && drawtex != DRAWTEX_MINIMAP)
+        {
+            glActiveTexture_(GL_TEXTURE4);
+            glBindTexture(GL_TEXTURE_CUBE_MAP, lookupenvmap(wslot));
+        }
+        glActiveTexture_(GL_TEXTURE0);
+
+        float colorscale = 0.5f/255, refractscale = colorscale/ldrscale, reflectscale = 0.5f/ldrscale;
+        const bvec &color = getwatercolor(k);
+        const bvec &deepcolor = getwaterdeepcolor(k);
+        const bvec &deepfadecolor = getwaterdeepfadecolor(k);
+        int fog = getwaterfog(k), deep = getwaterdeep(k), spec = getwaterspec(k);
+        GLOBALPARAMF(watercolor, (color.x*colorscale, color.y*colorscale, color.z*colorscale));
+        GLOBALPARAMF(waterdeepcolor, (deepcolor.x*colorscale, deepcolor.y*colorscale, deepcolor.z*colorscale));
+        GLOBALPARAMF(waterfog, (fog ? 1.0f/fog : 1e4f));
+        ivec deepfade = ivec(deepfadecolor.x, deepfadecolor.y, deepfadecolor.z).mul(deep);
+        GLOBALPARAMF(waterdeepfade, (deepfade.x ? 255.0f/deepfade.x : 1e4f, deepfade.y ? 255.0f/deepfade.y : 1e4f, deepfade.z ? 255.0f/deepfade.z : 1e4f, deep ? 1.0f/deep : 1e4f));
+        GLOBALPARAMF(waterspec, (0.5f*spec/100.0f));
+        // Upstream waterreflectstep (32) and waterrefract strength
+        // (0.1) / refract colour (white) have no SS vars: the SS
+        // waterrefract/waterreflect vars are the legacy on/off
+        // toggles, so keep the upstream defaults as constants and
+        // map waterrefract 0 to no refraction offset.
+        GLOBALPARAMF(waterreflect, (reflectscale, reflectscale, reflectscale, 32.0f));
+        GLOBALPARAMF(waterrefract, (refractscale, refractscale, refractscale, waterrefract ? 0.1f*viewh : 0.0f));
+
+        #define SETDEFERREDWATERSHADER(which, name) \
+        do { \
+            static Shader *name##shader = NULL; \
+            if(!name##shader) name##shader = lookupshaderbyname(#name); \
+            which##shader = name##shader; \
+        } while(0)
+
+        Shader *aboveshader = NULL;
+        if(drawtex == DRAWTEX_MINIMAP) SETDEFERREDWATERSHADER(above, waterminimap);
+        else if(waterreflect) SETDEFERREDWATERSHADER(above, waterreflect);
+        else if(waterenvmap && hasCM) SETDEFERREDWATERSHADER(above, waterenv);
+        else SETDEFERREDWATERSHADER(above, water);
+
+        Shader *belowshader = NULL;
+        if(drawtex != DRAWTEX_MINIMAP) SETDEFERREDWATERSHADER(below, underwater);
+
+        if(aboveshader)
+        {
+            aboveshader->set();
+            loopv(surfs)
+            {
+                materialsurface &m = surfs[i];
+                if(camera1->o.z < m.o.z - WATER_OFFSET) continue;
+                renderwater(m);
+            }
+            xtraverts += varray::end();
+        }
+
+        if(belowshader)
+        {
+            belowshader->set();
+            loopv(surfs)
+            {
+                materialsurface &m = surfs[i];
+                if(camera1->o.z >= m.o.z - WATER_OFFSET) continue;
+                renderwater(m);
+            }
+            xtraverts += varray::end();
+        }
+    }
+
+    varray::disable();
+    glEnable(GL_CULL_FACE);
+}
+#endif
+
 void renderwater()
 {
+#ifdef SS_DEFERRED_RENDERER
+    renderwaterdeferred();
+    return;
+#endif
     if(editmode && showmat && !envmapping) return;
     if(!rplanes) return;
 
@@ -1406,3 +1572,111 @@ nowaterfall:
     defaultshader->set();
 }
 
+
+// --- Tesseract deferred water definitions (light seam, Jan 1) ---
+#define WATERDEEPVARS(name) \
+    bvec name##deepcolor(0x0A, 0x2A, 0x33), name##deepfadecolor(0x0A, 0x2A, 0x33); \
+    HVARFR(name##deepcolour, 0, 0x0A2A33, 0xFFFFFF, \
+    { \
+        name##deepcolor = bvec((name##deepcolour>>16)&0xFF, (name##deepcolour>>8)&0xFF, name##deepcolour&0xFF); \
+    }); \
+    HVARFR(name##deepfadecolour, 0, 0x0A2A33, 0xFFFFFF, \
+    { \
+        name##deepfadecolor = bvec((name##deepfadecolour>>16)&0xFF, (name##deepfadecolour>>8)&0xFF, name##deepfadecolour&0xFF); \
+    }); \
+    VARR(name##deep, 0, 64, 10000);
+
+WATERDEEPVARS(water)
+WATERDEEPVARS(water2)
+WATERDEEPVARS(water3)
+WATERDEEPVARS(water4)
+
+GETMATIDXVAR(water, deepcolour, int)
+GETMATIDXVAR(water, deepcolor, const bvec &)
+GETMATIDXVAR(water, deepfadecolour, int)
+GETMATIDXVAR(water, deepfadecolor, const bvec &)
+GETMATIDXVAR(water, deep, int)
+
+void renderwaterfog(int mat, float surface)
+{
+    glDisable(GL_DEPTH_TEST);
+    glEnable(GL_BLEND);
+    glActiveTexture_(GL_TEXTURE9);
+    if(msaasamples) glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, msdepthtex);
+    else glBindTexture(GL_TEXTURE_RECTANGLE, gdepthtex);
+    glActiveTexture_(GL_TEXTURE0);
+    vec p[4] =
+    {
+        invcamprojmatrix.perspectivetransform(vec(-1, -1, -1)),
+        invcamprojmatrix.perspectivetransform(vec(-1, 1, -1)),
+        invcamprojmatrix.perspectivetransform(vec(1, -1, -1)),
+        invcamprojmatrix.perspectivetransform(vec(1, 1, -1))
+    };
+    float bz = surface + camera1->o.z + (vertwater ? WATER_AMPLITUDE : 0),
+          syl = p[1].z > p[0].z ? 2*(bz - p[0].z)/(p[1].z - p[0].z) - 1 : 1,
+          syr = p[3].z > p[2].z ? 2*(bz - p[2].z)/(p[3].z - p[2].z) - 1 : 1;
+    if((mat&MATF_VOLUME) == MAT_WATER)
+    {
+        const bvec &deepcolor = getwaterdeepcolor(mat);
+        const bvec &deepfadecolor = getwaterdeepfadecolor(mat);
+        int deep = getwaterdeep(mat);
+        GLOBALPARAMF(waterdeepcolor, (deepcolor.x*ldrscaleb, deepcolor.y*ldrscaleb, deepcolor.z*ldrscaleb));
+        ivec deepfade = ivec(deepfadecolor.x, deepfadecolor.y, deepfadecolor.z).mul(deep);
+        GLOBALPARAMF(waterdeepfade, (deepfade.x ? 255.0f/deepfade.x : 1e4f, deepfade.y ? 255.0f/deepfade.y : 1e4f, deepfade.z ? 255.0f/deepfade.z : 1e4f, deep ? 1.0f/deep : 1e4f));
+        // caustics pass scoped out: SS caustics live in renderva forward pass
+        glDisable(GL_DEPTH_TEST);
+        glEnable(GL_BLEND);
+    }
+    else
+    {
+        GLOBALPARAMF(waterdeepcolor, (0, 0, 0));
+        GLOBALPARAMF(waterdeepfade, (0, 0, 0));
+    }
+    // The waterfog shader reads the fogcolor/fogparams globals,
+    // which SS renderlights() hardcodes to air fog; set the liquid
+    // values here (upstream setfog() did this in rendergl). surface
+    // is fogbelow: distance of the camera under the surface.
+    if((mat&MATF_VOLUME) == MAT_WATER)
+    {
+        const bvec &wcol = getwatercolor(mat), &wdeepcol = getwaterdeepcolor(mat);
+        int wfog = getwaterfog(mat), wdeep = getwaterdeep(mat);
+        float deepfade = clamp(surface/max(wdeep, wfog), 0.0f, 1.0f);
+        vec fogc = vec(wcol.x, wcol.y, wcol.z).lerp(vec(wdeepcol.x, wdeepcol.y, wdeepcol.z), deepfade);
+        GLOBALPARAMF(fogcolor, (fogc.x/255.0f*ldrscale, fogc.y/255.0f*ldrscale, fogc.z/255.0f*ldrscale));
+        float fogend = min(float(fog), float(max(wfog*2, 16)));
+        GLOBALPARAMF(fogparams, (0.0f, fogend, fogend > 0 ? 1.0f/fogend : 0.0f));
+    }
+    else if((mat&MATF_VOLUME) == MAT_LAVA)
+    {
+        const bvec &lcol = getlavacolor(mat);
+        int lfog = getlavafog(mat);
+        GLOBALPARAMF(fogcolor, (lcol.x/255.0f*ldrscale, lcol.y/255.0f*ldrscale, lcol.z/255.0f*ldrscale));
+        float fogend = min(float(fog), float(max(lfog*2, 16)));
+        GLOBALPARAMF(fogparams, (0.0f, fogend, fogend > 0 ? 1.0f/fogend : 0.0f));
+    }
+
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    vec4 d = cammatrix.getrow(2);
+    glmatrix m(d, vec4(0, 1, 0, 0), vec4(0, 0, -1, bz));
+    m.mul(worldmatrix);
+    GLOBALPARAM(waterfogmatrix, m);
+    static Shader *waterfogshader = NULL;
+    if(!waterfogshader) waterfogshader = lookupshaderbyname("waterfog");
+    if(!waterfogshader) { glDisable(GL_BLEND); glEnable(GL_DEPTH_TEST); return; }
+    waterfogshader->set();
+    gle::defvertex(2);
+    gle::begin(GL_TRIANGLE_STRIP);
+    gle::attribf(1, -1);
+    gle::attribf(-1, -1);
+    gle::attribf(1, syr);
+    gle::attribf(-1, syl);
+    gle::end();
+    gle::disable();
+    glDisable(GL_BLEND);
+    glEnable(GL_DEPTH_TEST);
+}
+
+void renderwaterfalls()
+{
+    // SS waterfalls render inside rendermaterials() liquid layer.
+}

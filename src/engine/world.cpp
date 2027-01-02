@@ -1528,7 +1528,7 @@ void resetmap()
     cleanreflections();
     resetblendmap();
     clearterrainheightfield();
-    resetlightmaps();
+    clearlights();
     clearpvs();
     clearslots();
     clearparticles();

@@ -442,7 +442,7 @@ struct iqm : skelmodel, skelloader<iqm>
             return true;
 
         error:
-            printf("IQM error: %s\n", errorName);
+            printf("IQM error: %s: %s\n", filename, errorName);
             if(buf) delete[] buf;
             delete f;
             return false;

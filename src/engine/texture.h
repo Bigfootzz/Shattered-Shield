@@ -58,6 +58,13 @@ typedef void (APIENTRYP PFNGLUNIFORMMATRIX4X3FVPROC) (GLint location, GLsizei co
 #define glUniform3fv_ glUniform3fv
 #define glUniform4fv_ glUniform4fv
 #define glUniform1i_ glUniform1i
+#define glUniform2i_ glUniform2i
+#define glUniform3i_ glUniform3i
+#define glUniform4i_ glUniform4i
+#define glUniform1iv_ glUniform1iv
+#define glUniform2iv_ glUniform2iv
+#define glUniform3iv_ glUniform3iv
+#define glUniform4iv_ glUniform4iv
 #define glUniformMatrix2fv_ glUniformMatrix2fv
 #define glUniformMatrix3fv_ glUniformMatrix3fv
 #define glUniformMatrix4fv_ glUniformMatrix4fv
@@ -97,6 +104,16 @@ extern PFNGLUNIFORM2FVPROC               glUniform2fv_;
 extern PFNGLUNIFORM3FVPROC               glUniform3fv_;
 extern PFNGLUNIFORM4FVPROC               glUniform4fv_;
 extern PFNGLUNIFORM1IPROC                glUniform1i_;
+extern PFNGLUNIFORM2IPROC                glUniform2i_;
+extern PFNGLUNIFORM3IPROC                glUniform3i_;
+extern PFNGLUNIFORM4IPROC                glUniform4i_;
+extern PFNGLUNIFORM1IVPROC               glUniform1iv_;
+extern PFNGLUNIFORM2IVPROC               glUniform2iv_;
+extern PFNGLUNIFORM3IVPROC               glUniform3iv_;
+extern PFNGLUNIFORM4IVPROC               glUniform4iv_;
+extern PFNGLUNIFORMMATRIX2FVPROC         glUniformMatrix2fv_;
+extern PFNGLUNIFORMMATRIX3FVPROC         glUniformMatrix3fv_;
+extern PFNGLUNIFORMMATRIX4FVPROC         glUniformMatrix4fv_;
 extern PFNGLBINDATTRIBLOCATIONPROC       glBindAttribLocation_;
 extern PFNGLGETACTIVEUNIFORMPROC         glGetActiveUniform_;
 extern PFNGLENABLEVERTEXATTRIBARRAYPROC  glEnableVertexAttribArray_;
@@ -211,16 +228,16 @@ struct ShaderParam
     float val[4];
 };
 
-struct LocalShaderParamState : ShaderParam
+struct SlotShaderParamState : ShaderParam
 {
     float curval[4];
     GLenum format;
 
-    LocalShaderParamState() : format(GL_FLOAT_VEC4_ARB) 
+    SlotShaderParamState() : format(GL_FLOAT_VEC4_ARB) 
     { 
         memset(curval, -1, sizeof(curval)); 
     }
-    LocalShaderParamState(const ShaderParam &p) : ShaderParam(p), format(GL_FLOAT_VEC4_ARB)
+    SlotShaderParamState(const ShaderParam &p) : ShaderParam(p), format(GL_FLOAT_VEC4_ARB)
     {
         memset(curval, -1, sizeof(curval));
     }
@@ -247,6 +264,88 @@ struct ShaderParamState
     }
 };
 
+// Tesseract shader-param state (merge lane B, Jan 1): name-keyed global
+// params flushed per shader on set, and per-shader local params resolved
+// by name. Additive next to the SS env/slot param system above; the
+// classification of an active uniform as global vs local happens in
+// shader.cpp allocglslactiveuniforms on first use, as in Tesseract.
+// Int/matrix uniform entry points (glUniform*i[v]_, glUniformMatrix*fv_)
+// are defined NULL in shader.cpp and must be loaded by the rendergl lane
+// in gl_init; flush/set guard them, float/vec params use entry points
+// SS already loads.
+struct GlobalShaderParamState
+{
+    const char *name;
+    union
+    {
+        float fval[32];
+        int ival[32];
+        uchar buf[32*sizeof(float)];
+    };
+    int version;
+
+    static int nextversion;
+
+    void resetversions();
+
+    void changed()
+    {
+        if(++nextversion < 0) resetversions();
+        version = nextversion;
+    }
+};
+
+struct ShaderParamBinding
+{
+    int loc, size;
+    GLenum format;
+};
+
+struct GlobalShaderParamUse : ShaderParamBinding
+{
+    GlobalShaderParamState *param;
+    int version;
+
+    void flush()
+    {
+        if(version == param->version) return;
+        switch(format)
+        {
+            case GL_BOOL:
+            case GL_FLOAT:      glUniform1fv_(loc, size, param->fval); break;
+            case GL_BOOL_VEC2:
+            case GL_FLOAT_VEC2: glUniform2fv_(loc, size, param->fval); break;
+            case GL_BOOL_VEC3:
+            case GL_FLOAT_VEC3: glUniform3fv_(loc, size, param->fval); break;
+            case GL_BOOL_VEC4:
+            case GL_FLOAT_VEC4: glUniform4fv_(loc, size, param->fval); break;
+#ifndef __APPLE__
+            case GL_INT:        if(glUniform1iv_) glUniform1iv_(loc, size, param->ival); break;
+            case GL_INT_VEC2:   if(glUniform2iv_) glUniform2iv_(loc, size, param->ival); break;
+            case GL_INT_VEC3:   if(glUniform3iv_) glUniform3iv_(loc, size, param->ival); break;
+            case GL_INT_VEC4:   if(glUniform4iv_) glUniform4iv_(loc, size, param->ival); break;
+            case GL_FLOAT_MAT2: if(glUniformMatrix2fv_) glUniformMatrix2fv_(loc, size, GL_FALSE, param->fval); break;
+            case GL_FLOAT_MAT3: if(glUniformMatrix3fv_) glUniformMatrix3fv_(loc, size, GL_FALSE, param->fval); break;
+            case GL_FLOAT_MAT4: if(glUniformMatrix4fv_) glUniformMatrix4fv_(loc, size, GL_FALSE, param->fval); break;
+#else
+            case GL_INT:        glUniform1iv_(loc, size, param->ival); break;
+            case GL_INT_VEC2:   glUniform2iv_(loc, size, param->ival); break;
+            case GL_INT_VEC3:   glUniform3iv_(loc, size, param->ival); break;
+            case GL_INT_VEC4:   glUniform4iv_(loc, size, param->ival); break;
+            case GL_FLOAT_MAT2: glUniformMatrix2fv_(loc, size, GL_FALSE, param->fval); break;
+            case GL_FLOAT_MAT3: glUniformMatrix3fv_(loc, size, GL_FALSE, param->fval); break;
+            case GL_FLOAT_MAT4: glUniformMatrix4fv_(loc, size, GL_FALSE, param->fval); break;
+#endif
+        }
+        version = param->version;
+    }
+};
+
+struct LocalShaderParamState : ShaderParamBinding
+{
+    const char *name;
+};
+
 enum 
 { 
     SHADER_DEFAULT    = 0, 
@@ -260,7 +359,10 @@ enum
 };
 
 #define MAXSHADERDETAIL 3
-#define MAXVARIANTROWS 5
+// 8 (Tesseract merge lane A, Jan 1): deferredlightshader generates
+// variant rows 0-7 and renderlights setvariant()s rows up to 7; SS
+// rows 0-4 (dynlight/shadowmap/water/generic) are unchanged.
+#define MAXVARIANTROWS 8
 
 extern int shaderdetail;
 
@@ -290,13 +392,16 @@ struct Shader
     int type;
     GLuint vs, ps;
     GLuint program, vsobj, psobj;
-    vector<LocalShaderParamState> defaultparams;
+    vector<SlotShaderParamState> defaultparams;
+    vector<GlobalShaderParamUse> globalparams;
+    vector<LocalShaderParamState> localparams;
+    vector<uchar> localparamremap;
     Shader *detailshader, *variantshader, *altshader, *fastshader[MAXSHADERDETAIL];
     vector<Shader *> variants[MAXVARIANTROWS];
     bool standard, forced, used, native;
     Shader *reusevs, *reuseps;
     int numextparams;
-    LocalShaderParamState *extparams;
+    SlotShaderParamState *extparams;
     uchar *extvertparams, *extpixparams;
     vector<UniformLoc> uniformlocs;
     vector<AttribLoc> attriblocs;
@@ -325,13 +430,14 @@ struct Shader
 
     bool hasoption(int row)
     {
-        if(!detailshader || detailshader->variants[row].empty()) return false;
+        if(!detailshader || row < 0 || row >= MAXVARIANTROWS || detailshader->variants[row].empty()) return false;
         return (detailshader->variants[row][0]->type&SHADER_OPTION)!=0;
     }
 
     void setvariant_(int col, int row, Shader *fallbackshader)
     {
         Shader *s = fallbackshader;
+        if(row < 0 || row >= MAXVARIANTROWS) { if(lastshader!=s && s) s->bindprograms(); return; }
         for(col = min(col, detailshader->variants[row].length()-1); col >= 0; col--) 
             if(!(detailshader->variants[row][col]->type&SHADER_INVALID)) 
             { 
@@ -397,11 +503,203 @@ struct Shader
     static int uniformlocversion();
 };
 
+// Tesseract shader-param macros (shim step 4, Dec 31; definitions lane B,
+// Jan 1). Global params are name-keyed state flushed when a shader whose
+// program uses them is set; local params upload immediately to the last
+// set shader. Both resolve through shader.cpp registries.
+struct GlobalShaderParam
+{
+    const char *name;
+    GlobalShaderParamState *param;
+
+    GlobalShaderParam(const char *name) : name(name), param(NULL) {}
+
+    GlobalShaderParamState *resolve()
+    {
+        extern GlobalShaderParamState *getglobalparam(const char *name);
+        if(!param) param = getglobalparam(name);
+        param->changed();
+        return param;
+    }
+
+    void setf(float x = 0, float y = 0, float z = 0, float w = 0)
+    {
+        GlobalShaderParamState *g = resolve();
+        g->fval[0] = x;
+        g->fval[1] = y;
+        g->fval[2] = z;
+        g->fval[3] = w;
+    }
+    void set(const vec &v, float w = 0) { setf(v.x, v.y, v.z, w); }
+    void set(const vec2 &v, float z = 0, float w = 0) { setf(v.x, v.y, z, w); }
+    void set(const vec4 &v) { setf(v.x, v.y, v.z, v.w); }
+    void set(const plane &p) { setf(p.x, p.y, p.z, p.offset); }
+    void set(const matrix3x3 &m)
+    {
+        // SS matrix3x3 has no transpose(float*); flush uploads GL_FALSE,
+        // so store the transpose of the row-major a/b/c rows.
+        float *f = resolve()->fval;
+        f[0] = m.a.x; f[1] = m.b.x; f[2] = m.c.x;
+        f[3] = m.a.y; f[4] = m.b.y; f[5] = m.c.y;
+        f[6] = m.a.z; f[7] = m.b.z; f[8] = m.c.z;
+    }
+    void set(const glmatrixf &m) { memcpy(resolve()->fval, m.a.v, sizeof(m)); }
+    void set(const glmatrix3x3 &m) { memcpy(resolve()->fval, m.a.v, sizeof(m)); }
+    void set(const glmatrix2x2 &m) { memcpy(resolve()->fval, m.a.v, sizeof(m)); }
+
+    template<class T>
+    void setv(const T *v, int n = 1) { memcpy(resolve()->buf, v, n*sizeof(T)); }
+
+    void seti(int x = 0, int y = 0, int z = 0, int w = 0)
+    {
+        GlobalShaderParamState *g = resolve();
+        g->ival[0] = x;
+        g->ival[1] = y;
+        g->ival[2] = z;
+        g->ival[3] = w;
+    }
+    void set(const ivec &v, int w = 0) { seti(v.x, v.y, v.z, w); }
+    void set(const ivec2 &v) { seti(v.x, v.y); }
+    void set(const ivec4 &v) { seti(v.x, v.y, v.z, v.w); }
+
+    template<class T>
+    T *reserve(int n = 1) { return (T *)resolve()->buf; }
+};
+
+struct LocalShaderParam
+{
+    const char *name;
+    int loc;
+
+    LocalShaderParam(const char *name) : name(name), loc(-1) {}
+
+    LocalShaderParamState *resolve()
+    {
+        Shader *s = Shader::lastshader;
+        if(!s) return NULL;
+        if(!s->localparamremap.inrange(loc))
+        {
+            extern int getlocalparam(const char *name);
+            if(loc == -1) loc = getlocalparam(name);
+            if(!s->localparamremap.inrange(loc)) return NULL;
+        }
+        return &s->localparams[s->localparamremap[loc]];
+    }
+
+    void setf(float x = 0, float y = 0, float z = 0, float w = 0)
+    {
+        ShaderParamBinding *b = resolve();
+        if(b) switch(b->format)
+        {
+            case GL_BOOL:
+            case GL_FLOAT:      glUniform1f_(b->loc, x); break;
+            case GL_BOOL_VEC2:
+            case GL_FLOAT_VEC2: glUniform2f_(b->loc, x, y); break;
+            case GL_BOOL_VEC3:
+            case GL_FLOAT_VEC3: glUniform3f_(b->loc, x, y, z); break;
+            case GL_BOOL_VEC4:
+            case GL_FLOAT_VEC4: glUniform4f_(b->loc, x, y, z, w); break;
+#ifndef __APPLE__
+            case GL_INT:        if(glUniform1i_) glUniform1i_(b->loc, int(x)); break;
+            case GL_INT_VEC2:   if(glUniform2i_) glUniform2i_(b->loc, int(x), int(y)); break;
+            case GL_INT_VEC3:   if(glUniform3i_) glUniform3i_(b->loc, int(x), int(y), int(z)); break;
+            case GL_INT_VEC4:   if(glUniform4i_) glUniform4i_(b->loc, int(x), int(y), int(z), int(w)); break;
+#else
+            case GL_INT:        glUniform1i_(b->loc, int(x)); break;
+            case GL_INT_VEC2:   glUniform2i_(b->loc, int(x), int(y)); break;
+            case GL_INT_VEC3:   glUniform3i_(b->loc, int(x), int(y), int(z)); break;
+            case GL_INT_VEC4:   glUniform4i_(b->loc, int(x), int(y), int(z), int(w)); break;
+#endif
+        }
+    }
+    void set(const vec &v, float w = 0) { setf(v.x, v.y, v.z, w); }
+    void set(const vec2 &v, float z = 0, float w = 0) { setf(v.x, v.y, z, w); }
+    void set(const vec4 &v) { setf(v.x, v.y, v.z, v.w); }
+    void set(const plane &p) { setf(p.x, p.y, p.z, p.offset); }
+    void setv(const float *f, int n = 1) { ShaderParamBinding *b = resolve(); if(b) glUniform1fv_(b->loc, n, f); }
+    void setv(const vec *v, int n = 1) { ShaderParamBinding *b = resolve(); if(b) glUniform3fv_(b->loc, n, v->v); }
+    void setv(const vec2 *v, int n = 1) { ShaderParamBinding *b = resolve(); if(b) glUniform2fv_(b->loc, n, v->v); }
+    void setv(const vec4 *v, int n = 1) { ShaderParamBinding *b = resolve(); if(b) glUniform4fv_(b->loc, n, v->v); }
+    void setv(const plane *p, int n = 1) { ShaderParamBinding *b = resolve(); if(b) glUniform4fv_(b->loc, n, p->v); }
+#ifndef __APPLE__
+    void setv(const matrix3x3 *m, int n = 1) { ShaderParamBinding *b = resolve(); if(b && glUniformMatrix3fv_) glUniformMatrix3fv_(b->loc, n, GL_TRUE, m->a.v); }
+    void setv(const glmatrixf *m, int n = 1) { ShaderParamBinding *b = resolve(); if(b && glUniformMatrix4fv_) glUniformMatrix4fv_(b->loc, n, GL_FALSE, m->a.v); }
+    void setv(const glmatrix3x3 *m, int n = 1) { ShaderParamBinding *b = resolve(); if(b && glUniformMatrix3fv_) glUniformMatrix3fv_(b->loc, n, GL_FALSE, m->a.v); }
+    void setv(const glmatrix2x2 *m, int n = 1) { ShaderParamBinding *b = resolve(); if(b && glUniformMatrix2fv_) glUniformMatrix2fv_(b->loc, n, GL_FALSE, m->a.v); }
+#else
+    void setv(const matrix3x3 *m, int n = 1) { ShaderParamBinding *b = resolve(); if(b) glUniformMatrix3fv_(b->loc, n, GL_TRUE, m->a.v); }
+    void setv(const glmatrixf *m, int n = 1) { ShaderParamBinding *b = resolve(); if(b) glUniformMatrix4fv_(b->loc, n, GL_FALSE, m->a.v); }
+    void setv(const glmatrix3x3 *m, int n = 1) { ShaderParamBinding *b = resolve(); if(b) glUniformMatrix3fv_(b->loc, n, GL_FALSE, m->a.v); }
+    void setv(const glmatrix2x2 *m, int n = 1) { ShaderParamBinding *b = resolve(); if(b) glUniformMatrix2fv_(b->loc, n, GL_FALSE, m->a.v); }
+#endif
+    void set(const matrix3x3 &m) { setv(&m); }
+    void set(const glmatrixf &m) { setv(&m); }
+    void set(const glmatrix3x3 &m) { setv(&m); }
+    void set(const glmatrix2x2 &m) { setv(&m); }
+
+    void seti(int x = 0, int y = 0, int z = 0, int w = 0)
+    {
+        ShaderParamBinding *b = resolve();
+        if(b) switch(b->format)
+        {
+            case GL_FLOAT:      glUniform1f_(b->loc, x); break;
+            case GL_FLOAT_VEC2: glUniform2f_(b->loc, x, y); break;
+            case GL_FLOAT_VEC3: glUniform3f_(b->loc, x, y, z); break;
+            case GL_FLOAT_VEC4: glUniform4f_(b->loc, x, y, z, w); break;
+#ifndef __APPLE__
+            case GL_BOOL:
+            case GL_INT:        if(glUniform1i_) glUniform1i_(b->loc, x); break;
+            case GL_BOOL_VEC2:
+            case GL_INT_VEC2:   if(glUniform2i_) glUniform2i_(b->loc, x, y); break;
+            case GL_BOOL_VEC3:
+            case GL_INT_VEC3:   if(glUniform3i_) glUniform3i_(b->loc, x, y, z); break;
+            case GL_BOOL_VEC4:
+            case GL_INT_VEC4:   if(glUniform4i_) glUniform4i_(b->loc, x, y, z, w); break;
+#else
+            case GL_BOOL:
+            case GL_INT:        glUniform1i_(b->loc, x); break;
+            case GL_BOOL_VEC2:
+            case GL_INT_VEC2:   glUniform2i_(b->loc, x, y); break;
+            case GL_BOOL_VEC3:
+            case GL_INT_VEC3:   glUniform3i_(b->loc, x, y, z); break;
+            case GL_BOOL_VEC4:
+            case GL_INT_VEC4:   glUniform4i_(b->loc, x, y, z, w); break;
+#endif
+        }
+    }
+    void set(const ivec &v, int w = 0) { seti(v.x, v.y, v.z, w); }
+    void set(const ivec2 &v) { seti(v.x, v.y); }
+    void set(const ivec4 &v) { seti(v.x, v.y, v.z, v.w); }
+#ifndef __APPLE__
+    void setv(const int *i, int n = 1) { ShaderParamBinding *b = resolve(); if(b && glUniform1iv_) glUniform1iv_(b->loc, n, i); }
+    void setv(const ivec *v, int n = 1) { ShaderParamBinding *b = resolve(); if(b && glUniform3iv_) glUniform3iv_(b->loc, n, v->v); }
+#else
+    void setv(const int *i, int n = 1) { ShaderParamBinding *b = resolve(); if(b) glUniform1iv_(b->loc, n, i); }
+    void setv(const ivec *v, int n = 1) { ShaderParamBinding *b = resolve(); if(b) glUniform3iv_(b->loc, n, v->v); }
+#endif
+};
+
+#define LOCALPARAM(name, vals) do { static LocalShaderParam param( #name ); param.set(vals); } while(0)
+#define LOCALPARAMF(name, vals) do { static LocalShaderParam param( #name ); param.setf vals ; } while(0)
+#define LOCALPARAMI(name, vals) do { static LocalShaderParam param( #name ); param.seti vals ; } while(0)
+#define LOCALPARAMV(name, vals, num) do { static LocalShaderParam param( #name ); param.setv(vals, num); } while(0)
+#define GLOBALPARAM(name, vals) do { static GlobalShaderParam param( #name ); param.set(vals); } while(0)
+#define GLOBALPARAMF(name, vals) do { static GlobalShaderParam param( #name ); param.setf vals ; } while(0)
+#define GLOBALPARAMI(name, vals) do { static GlobalShaderParam param( #name ); param.seti vals ; } while(0)
+#define GLOBALPARAMV(name, vals, num) do { static GlobalShaderParam param( #name ); param.setv(vals, num); } while(0)
+
 #define SETSHADER(name) \
     do { \
         static Shader *name##shader = NULL; \
         if(!name##shader) name##shader = lookupshaderbyname(#name); \
         name##shader->set(); \
+    } while(0)
+
+#define SETVARIANT(name, col, row) \
+    do { \
+        static Shader *name##shader = NULL; \
+        if(!name##shader) name##shader = lookupshaderbyname(#name); \
+        name##shader->setvariant(col, row); \
     } while(0)
 
 struct ImageData
@@ -620,6 +918,7 @@ struct Slot
     float layermaskscale;
     ImageData *layermask;
     bool ffenv;
+    int smooth; // Tesseract smooth-group id, -1 = angle-only grouping
 
     Slot(int index = -1) : index(index), variants(NULL), autograss(NULL), layermaskname(NULL), layermask(NULL) { reset(); }
     
@@ -638,6 +937,7 @@ struct Slot
         layermaskscale = 1;
         if(layermask) DELETEP(layermask);
         ffenv = false;
+        smooth = -1;
     }
 
     void cleanup()
@@ -692,9 +992,11 @@ struct cubemapside
 extern cubemapside cubemapsides[6];
 extern Texture *notexture;
 extern Shader *defaultshader, *rectshader, *cubemapshader, *notextureshader, *nocolorshader, *nocolorglslshader, *foggedshader, *foggednotextureshader, *stdworldshader, *lineshader, *foggedlineshader;
+extern Shader *nullshader, *hudshader, *hudnotextureshader, *ldrshader, *ldrnotextureshader, *rsmworldshader;
 extern int reservevpparams, maxvpenvparams, maxvplocalparams, maxfpenvparams, maxfplocalparams, maxvsuniforms, maxfsuniforms;
 
 extern Shader *lookupshaderbyname(const char *name);
+extern Shader *generateshader(const char *name, const char *fmt, ...);
 extern Shader *useshaderbyname(const char *name);
 extern Texture *loadthumbnail(Slot &slot);
 extern void resetslotshader();

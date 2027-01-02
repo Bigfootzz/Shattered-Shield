@@ -997,7 +997,7 @@ static void lockpvs_(bool lock)
 
 VARF(lockpvs, 0, 0, 1, lockpvs_(lockpvs!=0));
 
-VARN(pvs, usepvs, 0, 1, 1);
+VARN(pvs, usepvs, 0, 0, 1); // Run34: stale PVS culled ground at chapel hill (floating pines tier1+2, pvs0 A/B proven); realtime maps carry no PVS, default off
 VARN(waterpvs, usewaterpvs, 0, 1, 1);
 
 void setviewcell(const vec &p)

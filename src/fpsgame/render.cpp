@@ -1287,7 +1287,7 @@ namespace game
                     npcglowpos[ni] = vec(-1, -1, -1);
                     nat[nai++] = modelattach("tag_tip", &npcglowpos[ni]);
                 }
-                rendermodel(NULL, nd->model, (nmoving ? (ANIM_WALK|ANIM_LOOP) : (rpg_talkingnpc() == ni ? ((ANIM_TALK|ANIM_LOOP)|((ANIM_IDLE|ANIM_LOOP)<<ANIM_SECONDARY)) : (ANIM_IDLE|ANIM_LOOP))), vec(nx, ny, nz), nyaw, 0, MDL_CULL_VFC|MDL_CULL_DIST|MDL_CULL_OCCLUDED|MDL_LIGHT, NULL, nai ? nat : NULL);
+                rendermodel(NULL, nd->model, (nmoving ? (ANIM_WALK|ANIM_LOOP) : (rpg_talkingnpc() == ni ? ((ANIM_TALK|ANIM_LOOP)|((ANIM_IDLE|ANIM_LOOP)<<ANIM_SECONDARY)) : (ANIM_IDLE|ANIM_LOOP))), vec(nx, ny, nz), nyaw, 0, MDL_CULL_VFC|MDL_CULL_DIST|MDL_CULL_OCCLUDED|MDL_LIGHT|MDL_DYNSHADOW, NULL, nai ? nat : NULL); // DYNSHADOW: NPCs cast in the deferred shadow atlas
             }
             // Mining veins (Dec 29, protocol 291): static data like
             // the NPCs above, model per kind at its map position.
@@ -1314,7 +1314,7 @@ namespace game
                 }
                 float gtrans = !gactive ? 0.35f : (rpg_gather_nodecharges(gi) == 0 ? 0.35f : 1.0f);
                 rendermodel(NULL, rpg_gather_nodemodel(gi), ANIM_IDLE, vec(gx, gy, gz), gyaw, 0,
-                    MDL_CULL_VFC|MDL_CULL_DIST|MDL_CULL_OCCLUDED|MDL_LIGHT, NULL, NULL, 0, 0, gtrans);
+                    MDL_CULL_VFC|MDL_CULL_DIST|MDL_CULL_OCCLUDED|MDL_LIGHT|MDL_DYNSHADOW, NULL, NULL, 0, 0, gtrans); // DYNSHADOW: veins cast (translucent depleted nodes are masked out by transparent<1)
             }
             // Step 4: spawn-point markers. A spawn point whose mob is dead or
             // not yet spawned has no visible model; mark it in edit mode so

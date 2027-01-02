@@ -64,6 +64,17 @@ struct vec
     vec &reflectz(float rz) { z = 2*rz - z; return *this; }
     vec &reflect(const vec &n) { float k = 2*dot(n); x -= k*n.x; y -= k*n.y; z -= k*n.z; return *this; }
     vec &project(const vec &n) { float k = dot(n); x -= k*n.x; y -= k*n.y; z -= k*n.z; return *this; }
+    // Tesseract: projection of the bb corner extremal along this direction
+    // (bbmin/bbmax swapped by caller for the opposite extreme).
+    float project_bb(const vec &bbmin, const vec &bbmax) const
+    {
+        return (x > 0 ? bbmin.x : bbmax.x)*x + (y > 0 ? bbmin.y : bbmax.y)*y + (z > 0 ? bbmin.z : bbmax.z)*z;
+    }
+    // SS worldmin/worldmax are ivec (Tesseract: vec); same extremal corner.
+    template<class T> float project_bb(const T &bbmin, const T &bbmax) const
+    {
+        return (x > 0 ? bbmin.x : bbmax.x)*x + (y > 0 ? bbmin.y : bbmax.y)*y + (z > 0 ? bbmin.z : bbmax.z)*z;
+    }
     vec &projectxydir(const vec &n) { if(n.z) z = -(x*n.x/n.z + y*n.y/n.z); return *this; }
     vec &projectxy(const vec &n)
     {
@@ -81,6 +92,7 @@ struct vec
     }
     vec &lerp(const vec &b, float t) { x += (b.x-x)*t; y += (b.y-y)*t; z += (b.z-z)*t; return *this; }
     vec &lerp(const vec &a, const vec &b, float t) { x = a.x + (b.x-a.x)*t; y = a.y + (b.y-a.y)*t; z = a.z + (b.z-a.z)*t; return *this; }
+    vec &avg(const vec &b) { add(b); mul(0.5f); return *this; }
 
     vec &rescale(float k)
     {
@@ -179,6 +191,7 @@ struct vec4
     vec4() {}
     explicit vec4(const vec &p, float w = 0) : x(p.x), y(p.y), z(p.z), w(w) {}
     vec4(float x, float y, float z, float w) : x(x), y(y), z(z), w(w) {}
+    explicit vec4(const float *v) : x(v[0]), y(v[1]), z(v[2]), w(v[3]) {}
 
     float &operator[](int i)       { return v[i]; }
     float  operator[](int i) const { return v[i]; }
@@ -208,6 +221,7 @@ struct vec4
         w = a.w+(b.w-a.w)*t;
         return *this;
     }
+    vec4 &avg(const vec4 &b) { add(b); mul(0.5f); return *this; }
 
     vec4 &mul3(float f)      { x *= f; y *= f; z *= f; return *this; }
     vec4 &mul(float f)       { mul3(f); w *= f; return *this; }
@@ -273,6 +287,7 @@ struct vec2
 
     vec2 &lerp(const vec2 &b, float t) { x += (b.x-x)*t; y += (b.y-y)*t; return *this; }
     vec2 &lerp(const vec2 &a, const vec2 &b, float t) { x = a.x + (b.x-a.x)*t; y = a.y + (b.y-a.y)*t; return *this; }
+    vec2 &avg(const vec2 &b) { add(b); mul(0.5f); return *this; }
 };
 
 inline vec::vec(const vec2 &v, float z) : x(v.x), y(v.y), z(z) {}
@@ -520,11 +535,14 @@ struct dualquat
     }
 };
 
+struct glmatrix;
+
 struct matrix3x3
 {
     vec a, b, c;
 
     matrix3x3() {}
+    explicit matrix3x3(const glmatrix &m);
     matrix3x3(const vec &a, const vec &b, const vec &c) : a(a), b(b), c(c) {}
     explicit matrix3x3(float angle, const vec &axis) { rotate(angle, axis); }
     explicit matrix3x3(const quat &q)
@@ -676,6 +694,7 @@ struct matrix3x4
     vec4 a, b, c;
     
     matrix3x4() {}
+    explicit matrix3x4(const glmatrix &m);
     matrix3x4(const vec4 &x, const vec4 &y, const vec4 &z) : a(x), b(y), c(z) {}
     matrix3x4(const matrix3x3 &rot, const vec &trans)
      : a(rot.a, trans.x), b(rot.b, trans.y), c(rot.c, trans.z)
@@ -997,6 +1016,9 @@ const int R[3]  = {1, 2, 0}; // row
 const int C[3]  = {2, 0, 1}; // col
 const int D[3]  = {0, 1, 2}; // depth
 
+struct ivec4;
+struct ivec2;
+
 struct ivec
 {
     union
@@ -1027,6 +1049,8 @@ struct ivec
         y = cy+((i&2)>>1)*size;
         z = cz+((i&4)>>2)*size;
     }
+    explicit ivec(const ivec4 &v);
+    explicit ivec(const ivec2 &v, int z = 0);
     vec tovec() const { return vec(x, y, z); }
     int toint() const { return (x>0?1:0) + (y>0?2:0) + (z>0?4:0); }
 
@@ -1068,6 +1092,86 @@ static inline uint hthash(const ivec &k)
 {
     return k.x^k.y^k.z;
 }  
+
+struct ivec2
+{
+    union
+    {
+        struct { int x, y; };
+        int v[2];
+    };
+
+    ivec2() {}
+    ivec2(int x, int y) : x(x), y(y) {}
+    explicit ivec2(const ivec &v) : x(v.x), y(v.y) {}
+
+    int &operator[](int i)       { return v[i]; }
+    int  operator[](int i) const { return v[i]; }
+
+    bool operator==(const ivec2 &o) const { return x == o.x && y == o.y; }
+    bool operator!=(const ivec2 &o) const { return x != o.x || y != o.y; }
+
+    bool iszero() const { return x==0 && y==0; }
+    ivec2 &shl(int n) { x<<= n; y<<= n; return *this; }
+    ivec2 &shr(int n) { x>>= n; y>>= n; return *this; }
+    ivec2 &mul(int n) { x *= n; y *= n; return *this; }
+    ivec2 &div(int n) { x /= n; y /= n; return *this; }
+    ivec2 &add(int n) { x += n; y += n; return *this; }
+    ivec2 &sub(int n) { x -= n; y -= n; return *this; }
+    ivec2 &mul(const ivec2 &v) { x *= v.x; y *= v.y; return *this; }
+    ivec2 &div(const ivec2 &v) { x /= v.x; y /= v.y; return *this; }
+    ivec2 &add(const ivec2 &v) { x += v.x; y += v.y; return *this; }
+    ivec2 &sub(const ivec2 &v) { x -= v.x; y -= v.y; return *this; }
+    ivec2 &mask(int n) { x &= n; y &= n; return *this; }
+    ivec2 &neg() { x = -x; y = -y; return *this; }
+    ivec2 &min(const ivec2 &o) { x = ::min(x, o.x); y = ::min(y, o.y); return *this; }
+    ivec2 &max(const ivec2 &o) { x = ::max(x, o.x); y = ::max(y, o.y); return *this; }
+    ivec2 &min(int n) { x = ::min(x, n); y = ::min(y, n); return *this; }
+    ivec2 &max(int n) { x = ::max(x, n); y = ::max(y, n); return *this; }
+    ivec2 &abs() { x = ::abs(x); y = ::abs(y); return *this; }
+    int dot(const ivec2 &o) const { return x*o.x + y*o.y; }
+    int cross(const ivec2 &o) const { return x*o.y - y*o.x; }
+};
+
+inline ivec::ivec(const ivec2 &v, int z) : x(v.x), y(v.y), z(z) {}
+
+static inline bool htcmp(const ivec2 &x, const ivec2 &y)
+{
+    return x == y;
+}
+
+static inline uint hthash(const ivec2 &k)
+{
+    return k.x^k.y;
+}
+
+struct ivec4
+{
+    union
+    {
+        struct { int x, y, z, w; };
+        int v[4];
+    };
+
+    ivec4() {}
+    explicit ivec4(const ivec &p, int w = 0) : x(p.x), y(p.y), z(p.z), w(w) {}
+    ivec4(int x, int y, int z, int w) : x(x), y(y), z(z), w(w) {}
+
+    bool operator==(const ivec4 &o) const { return x == o.x && y == o.y && z == o.z && w == o.w; }
+    bool operator!=(const ivec4 &o) const { return x != o.x || y != o.y || z != o.z || w != o.w; }
+};
+
+inline ivec::ivec(const ivec4 &v) : x(v.x), y(v.y), z(v.z) {}
+
+static inline bool htcmp(const ivec4 &x, const ivec4 &y)
+{
+    return x == y;
+}
+
+static inline uint hthash(const ivec4 &k)
+{
+    return k.x^k.y^k.z^k.w;
+}
 
 struct bvec4;
 
@@ -1155,59 +1259,61 @@ struct bvec4
 
 inline bvec::bvec(const bvec4 &v) : x(v.x), y(v.y), z(v.z) {}
 
-struct glmatrixf
+// glmatrix superset (Tesseract merge shim step 1): SS glmatrixf float v[16]
+// and Tesseract vec4 a,b,c,d have identical memory order, verified from the
+// vec4/matrix3x4/float* constructors of both: v = a.x,b.x,c.x,d.x, a.y,b.y,
+// c.y,d.y, a.z,b.z,c.z,d.z, a.w,b.w,c.w,d.w, so a.v is the old v[16] base
+// pointer. An anonymous-struct union aliasing v[16] is rejected (vec4 has
+// constructors), so storage is Tesseract's vec4 a,b,c,d and SS .v callers
+// move to .a.v; glmatrixf remains as a typedef for existing SS callers.
+struct glmatrix
 {
-    float v[16];
+    vec4 a, b, c, d;
 
-    glmatrixf() {}
-    glmatrixf(const float *m) { memcpy(v, m, sizeof(v)); }
-    glmatrixf(const vec4 &a, const vec4 &b, const vec4 &c, const vec4 &d = vec4(0, 0, 0, 1))
-    {
-        v[0]  = a.x; v[1] =  b.x; v[2]  = c.x; v[3]  = d.x;
-        v[4]  = a.y; v[5] =  b.y; v[6]  = c.y; v[7]  = d.y;
-        v[8]  = a.z; v[9] =  b.z; v[10] = c.z; v[11] = d.z;
-        v[12] = a.w; v[13] = b.w; v[14] = c.w; v[15] = d.w;
-    }
-    glmatrixf(const matrix3x4 &m)
-    {
-        v[0]  = m.a.x; v[1] =  m.b.x; v[2]  = m.c.x; v[3]  = 0.0f;
-        v[4]  = m.a.y; v[5] =  m.b.y; v[6]  = m.c.y; v[7]  = 0.0f;
-        v[8]  = m.a.z; v[9] =  m.b.z; v[10] = m.c.z; v[11] = 0.0f;
-        v[12] = m.a.w; v[13] = m.b.w; v[14] = m.c.w; v[15] = 1.0f;
-    }
+    glmatrix() {}
+    glmatrix(const float *m) : a(m), b(m+4), c(m+8), d(m+12) {}
+    glmatrix(const vec &a, const vec &b, const vec &c = vec(0, 0, 1))
+        : a(a.x, b.x, c.x, 0), b(a.y, b.y, c.y, 0), c(a.z, b.z, c.z, 0), d(0, 0, 0, 1)
+    {}
+    glmatrix(const vec4 &a, const vec4 &b, const vec4 &c, const vec4 &d = vec4(0, 0, 0, 1))
+        : a(a.x, b.x, c.x, d.x), b(a.y, b.y, c.y, d.y), c(a.z, b.z, c.z, d.z), d(a.w, b.w, c.w, d.w)
+    {}
+    glmatrix(const matrix3x4 &m)
+        : a(m.a.x, m.b.x, m.c.x, 0), b(m.a.y, m.b.y, m.c.y, 0), c(m.a.z, m.b.z, m.c.z, 0), d(m.a.w, m.b.w, m.c.w, 1)
+    {}
 
-    float operator[](int i) const { return v[i]; }
-    float &operator[](int i) { return v[i]; }
+    float operator[](int i) const { return a.v[i]; }
+    float &operator[](int i) { return a.v[i]; }
 
     #define ROTVEC(A, B) \
     { \
-        float a = A, b = B; \
-        A = a*c + b*s; \
-        B = b*c - a*s; \
+        float ra = A, rb = B; \
+        A = ra*c + rb*s; \
+        B = rb*c - ra*s; \
     }
 
     void rotate_around_x(float angle)
     {
         float c = cosf(angle), s = sinf(angle);
-        ROTVEC(v[4], v[8]);
-        ROTVEC(v[5], v[9]);
-        ROTVEC(v[6], v[10]);
+        ROTVEC(a.v[4], a.v[8]);
+        ROTVEC(a.v[5], a.v[9]);
+        ROTVEC(a.v[6], a.v[10]);
     }
 
     void rotate_around_y(float angle)
     {
         float c = cosf(angle), s = sinf(angle);
-        ROTVEC(v[8], v[0]);
-        ROTVEC(v[9], v[1]);
-        ROTVEC(v[10], v[2]);
+        ROTVEC(a.v[8], a.v[0]);
+        ROTVEC(a.v[9], a.v[1]);
+        ROTVEC(a.v[10], a.v[2]);
     }
 
     void rotate_around_z(float angle)
     {
         float c = cosf(angle), s = sinf(angle);
-        ROTVEC(v[0], v[4]);
-        ROTVEC(v[1], v[5]);
-        ROTVEC(v[2], v[6]);
+        ROTVEC(a.v[0], a.v[4]);
+        ROTVEC(a.v[1], a.v[5]);
+        ROTVEC(a.v[2], a.v[6]);
     }
 
     #undef ROTVEC
@@ -1218,20 +1324,20 @@ struct glmatrixf
             c2(d.x*d.y*(1-c)-d.z*s, d.y*d.y*(1-c)+c, d.y*d.z*(1-c)+d.x*s),
             c3(d.x*d.z*(1-c)+d.y*s, d.y*d.z*(1-c)-d.x*s, d.z*d.z*(1-c)+c);
 
-        vec r1(v[0], v[4], v[8]);
-        v[0] = r1.dot(c1);
-        v[4] = r1.dot(c2);
-        v[8] = r1.dot(c3);
+        vec r1(a.v[0], a.v[4], a.v[8]);
+        a.v[0] = r1.dot(c1);
+        a.v[4] = r1.dot(c2);
+        a.v[8] = r1.dot(c3);
 
-        vec r2(v[1], v[5], v[9]);
-        v[1] = r2.dot(c1);
-        v[5] = r2.dot(c2);
-        v[9] = r2.dot(c3);
+        vec r2(a.v[1], a.v[5], a.v[9]);
+        a.v[1] = r2.dot(c1);
+        a.v[5] = r2.dot(c2);
+        a.v[9] = r2.dot(c3);
 
-        vec r3(v[2], v[6], v[10]);
-        v[2] = r3.dot(c1);
-        v[6] = r3.dot(c2);
-        v[10] = r3.dot(c3);
+        vec r3(a.v[2], a.v[6], a.v[10]);
+        a.v[2] = r3.dot(c1);
+        a.v[6] = r3.dot(c2);
+        a.v[10] = r3.dot(c3);
     }
 
     void rotate(float angle, const vec &d)
@@ -1240,8 +1346,37 @@ struct glmatrixf
         rotate(c, s, d);
     }
 
+    void rotate_around_x(float ck, float sk)
+    {
+        vec4 rb = vec4(b).mul(ck).add(vec4(c).mul(sk)),
+             rc = vec4(c).mul(ck).sub(vec4(b).mul(sk));
+        b = rb;
+        c = rc;
+    }
+    void rotate_around_x(const vec2 &sc) { rotate_around_x(sc.x, sc.y); }
+
+    void rotate_around_y(float ck, float sk)
+    {
+        vec4 rc = vec4(c).mul(ck).add(vec4(a).mul(sk)),
+             ra = vec4(a).mul(ck).sub(vec4(c).mul(sk));
+        c = rc;
+        a = ra;
+    }
+    void rotate_around_y(const vec2 &sc) { rotate_around_y(sc.x, sc.y); }
+
+    void rotate_around_z(float ck, float sk)
+    {
+        vec4 ra = vec4(a).mul(ck).add(vec4(b).mul(sk)),
+             rb = vec4(b).mul(ck).sub(vec4(a).mul(sk));
+        a = ra;
+        b = rb;
+    }
+    void rotate_around_z(const vec2 &sc) { rotate_around_z(sc.x, sc.y); }
+
+    void rotate(const vec2 &sc, const vec &dir) { rotate(sc.x, sc.y, dir); }
+
     #define MULMAT(row, col) \
-       v[col + row] = x[row]*y[col] + x[row + 4]*y[col + 1] + x[row + 8]*y[col + 2] + x[row + 12]*y[col + 3];
+       a.v[col + row] = x[row]*y[col] + x[row + 4]*y[col + 1] + x[row + 8]*y[col + 2] + x[row + 12]*y[col + 3];
 
     template<class XT, class YT>
     void mul(const XT x[16], const YT y[16])
@@ -1254,11 +1389,11 @@ struct glmatrixf
 
     #undef MULMAT
 
-    void mul(const glmatrixf &x, const glmatrixf &y)
+    void mul(const glmatrix &x, const glmatrix &y)
     {
-        mul(x.v, y.v);
+        mul(x.a.v, y.a.v);
     }
-    void mul(const glmatrixf &y) { mul(glmatrixf(*this), y); }
+    void mul(const glmatrix &y) { mul(glmatrix(*this), y); }
 
     void identity()
     {
@@ -1269,26 +1404,26 @@ struct glmatrixf
             0, 0, 1, 0,
             0, 0, 0, 1
         };
-        memcpy(v, m, sizeof(v));
+        memcpy(a.v, m, sizeof(glmatrix));
     }
 
-    void translate(float x, float y, float z)
-    {
-        v[12] += x;
-        v[13] += y;
-        v[14] += z;
-    }
+    void settranslation(const vec &v) { d.setxyz(v); }
+    void settranslation(float x, float y, float z) { d.x = x; d.y = y; d.z = z; }
 
-    void translate(const vec &o)
+    void translate(float x, float y, float z, float scale = 1)
     {
-        translate(o.x, o.y, o.z);
+        d.add(vec4(a).mul(x).add(vec4(b).mul(y)).add(vec4(c).mul(z)).mul3(scale));
+    }
+    void translate(const vec &p, float scale = 1)
+    {
+        translate(p.x, p.y, p.z, scale);
     }
 
     void transformedtranslate(float x, float y, float z, float scale = 1)
     {
-        v[12] += (x*v[0] + y*v[4] + z*v[8])*scale;
-        v[13] += (x*v[1] + y*v[5] + z*v[9])*scale;
-        v[14] += (x*v[2] + y*v[6] + z*v[10])*scale;
+        a.v[12] += (x*a.v[0] + y*a.v[4] + z*a.v[8])*scale;
+        a.v[13] += (x*a.v[1] + y*a.v[5] + z*a.v[9])*scale;
+        a.v[14] += (x*a.v[2] + y*a.v[6] + z*a.v[10])*scale;
     }
 
     void transformedtranslate(const vec &p, float scale = 1)
@@ -1298,40 +1433,83 @@ struct glmatrixf
 
     void scale(float x, float y, float z)
     {
-        v[0] *= x; v[1] *= x; v[2] *= x; v[3] *= x;
-        v[4] *= y; v[5] *= y; v[6] *= y; v[7] *= y;
-        v[8] *= z; v[9] *= z; v[10] *= z; v[11] *= z;
+        a.v[0] *= x; a.v[1] *= x; a.v[2] *= x; a.v[3] *= x;
+        a.v[4] *= y; a.v[5] *= y; a.v[6] *= y; a.v[7] *= y;
+        a.v[8] *= z; a.v[9] *= z; a.v[10] *= z; a.v[11] *= z;
+    }
+    void scale(const vec &v) { scale(v.x, v.y, v.z); }
+    void scale(float n) { scale(n, n, n); }
+
+    void setscale(float x, float y, float z) { a.x = x; b.y = y; c.z = z; }
+    void setscale(const vec &v) { setscale(v.x, v.y, v.z); }
+    void setscale(float n) { setscale(n, n, n); }
+
+    void scalez(float k)
+    {
+        a.z *= k;
+        b.z *= k;
+        c.z *= k;
+        d.z *= k;
+    }
+
+    void jitter(float x, float y)
+    {
+        a.x += x * a.w;
+        a.y += y * a.w;
+        b.x += x * b.w;
+        b.y += y * b.w;
+        c.x += x * c.w;
+        c.y += y * c.w;
+        d.x += x * d.w;
+        d.y += y * d.w;
     }
 
     void reflectz(float z)
     {
-        v[12] += 2*z*v[8];
-        v[13] += 2*z*v[9];
-        v[14] += 2*z*v[10];
-        v[15] += 2*z*v[11];
-        v[8] = -v[8]; v[9] = -v[9]; v[10] = -v[10]; v[11] = -v[11];
+        a.v[12] += 2*z*a.v[8];
+        a.v[13] += 2*z*a.v[9];
+        a.v[14] += 2*z*a.v[10];
+        a.v[15] += 2*z*a.v[11];
+        a.v[8] = -a.v[8]; a.v[9] = -a.v[9]; a.v[10] = -a.v[10]; a.v[11] = -a.v[11];
     }
 
     void projective(float zscale = 0.5f, float zoffset = 0.5f)
     {
-        loopi(2) loopj(4) v[i + j*4] = 0.5f*(v[i + j*4] + v[3 + j*4]); 
-        loopj(4) v[2 + j*4] = zscale*v[2 + j*4] + zoffset*v[3 + j*4];
+        loopi(2) loopj(4) a.v[i + j*4] = 0.5f*(a.v[i + j*4] + a.v[3 + j*4]); 
+        loopj(4) a.v[2 + j*4] = zscale*a.v[2 + j*4] + zoffset*a.v[3 + j*4];
     }
 
     void transpose()
     {
-        swap(v[1], v[4]); swap(v[2], v[8]); swap(v[3], v[12]);
-        swap(v[6], v[9]); swap(v[7], v[13]);
-        swap(v[11], v[14]);
+        swap(a.v[1], a.v[4]); swap(a.v[2], a.v[8]); swap(a.v[3], a.v[12]);
+        swap(a.v[6], a.v[9]); swap(a.v[7], a.v[13]);
+        swap(a.v[11], a.v[14]);
+    }
+
+    void transpose(const glmatrix &m)
+    {
+        a = vec4(m.a.x, m.b.x, m.c.x, m.d.x);
+        b = vec4(m.a.y, m.b.y, m.c.y, m.d.y);
+        c = vec4(m.a.z, m.b.z, m.c.z, m.d.z);
+        d = vec4(m.a.w, m.b.w, m.c.w, m.d.w);
+    }
+
+    void ortho(float left, float right, float bottom, float top, float znear, float zfar)
+    {
+        float width = right - left, height = top - bottom, zrange = znear - zfar;
+        a = vec4(2/width, 0, 0, 0);
+        b = vec4(0, 2/height, 0, 0);
+        c = vec4(0, 0, 2/zrange, 0);
+        d = vec4(-(right+left)/width, -(top+bottom)/height, (zfar+znear)/zrange, 1);
     }
 
     void frustum(float left, float right, float bottom, float top, float znear, float zfar)
     {
         float width = right - left, height = top - bottom, zrange = znear - zfar;
-        v[0] = 2*znear/width; v[4] = 0;              v[8] = (right + left)/width;   v[12] = 0;
-        v[1] = 0;             v[5] = 2*znear/height; v[9] = (top + bottom)/height;  v[13] = 0;
-        v[2] = 0;             v[6] = 0;              v[10] = (zfar + znear)/zrange; v[14] = 2*znear*zfar/zrange;
-        v[3] = 0;             v[7] = 0;              v[11] = -1;                    v[15] = 0;
+        a.v[0] = 2*znear/width; a.v[4] = 0;              a.v[8] = (right + left)/width;   a.v[12] = 0;
+        a.v[1] = 0;             a.v[5] = 2*znear/height; a.v[9] = (top + bottom)/height;  a.v[13] = 0;
+        a.v[2] = 0;             a.v[6] = 0;              a.v[10] = (zfar + znear)/zrange; a.v[14] = 2*znear*zfar/zrange;
+        a.v[3] = 0;             a.v[7] = 0;              a.v[11] = -1;                    a.v[15] = 0;
     }
 
     void perspective(float fovy, float aspect, float znear, float zfar)
@@ -1340,57 +1518,57 @@ struct glmatrixf
         frustum(-xdist, xdist, -ydist, ydist, znear, zfar);
     }
 
-    void clip(const plane &p, const glmatrixf &m)
+    void clip(const plane &p, const glmatrix &m)
     {
-        float x = ((p.x<0 ? -1 : (p.x>0 ? 1 : 0)) + m.v[8]) / m.v[0],
-              y = ((p.y<0 ? -1 : (p.y>0 ? 1 : 0)) + m.v[9]) / m.v[5],
-              w = (1 + m.v[10]) / m.v[14],
+        float x = ((p.x<0 ? -1 : (p.x>0 ? 1 : 0)) + m.a.v[8]) / m.a.v[0],
+              y = ((p.y<0 ? -1 : (p.y>0 ? 1 : 0)) + m.a.v[9]) / m.a.v[5],
+              w = (1 + m.a.v[10]) / m.a.v[14],
             scale = 2 / (x*p.x + y*p.y - p.z + w*p.offset);
-        memcpy(v, m.v, sizeof(v));
-        v[2] = p.x*scale;
-        v[6] = p.y*scale;
-        v[10] = p.z*scale + 1.0f;
-        v[14] = p.offset*scale;
+        memcpy(a.v, m.a.v, sizeof(glmatrix));
+        a.v[2] = p.x*scale;
+        a.v[6] = p.y*scale;
+        a.v[10] = p.z*scale + 1.0f;
+        a.v[14] = p.offset*scale;
     }
             
     float transformx(const vec &p) const
     {
-        return p.x*v[0] + p.y*v[4] + p.z*v[8] + v[12];
+        return p.x*a.v[0] + p.y*a.v[4] + p.z*a.v[8] + a.v[12];
     }
 
     float transformy(const vec &p) const
     {
-        return p.x*v[1] + p.y*v[5] + p.z*v[9] + v[13];
+        return p.x*a.v[1] + p.y*a.v[5] + p.z*a.v[9] + a.v[13];
     }
 
     float transformz(const vec &p) const
     {
-        return p.x*v[2] + p.y*v[6] + p.z*v[10] + v[14];
+        return p.x*a.v[2] + p.y*a.v[6] + p.z*a.v[10] + a.v[14];
     }
 
     float transformw(const vec &p) const
     {
-        return p.x*v[3] + p.y*v[7] + p.z*v[11] + v[15];
+        return p.x*a.v[3] + p.y*a.v[7] + p.z*a.v[11] + a.v[15];
     }
 
     float transformx(const vec4 &p) const
     {
-        return p.x*v[0] + p.y*v[4] + p.z*v[8] + p.w*v[12];
+        return p.x*a.v[0] + p.y*a.v[4] + p.z*a.v[8] + p.w*a.v[12];
     }
 
     float transformy(const vec4 &p) const
     {
-        return p.x*v[1] + p.y*v[5] + p.z*v[9] + p.w*v[13];
+        return p.x*a.v[1] + p.y*a.v[5] + p.z*a.v[9] + p.w*a.v[13];
     }
 
     float transformz(const vec4 &p) const
     {
-        return p.x*v[2] + p.y*v[6] + p.z*v[10] + p.w*v[14];
+        return p.x*a.v[2] + p.y*a.v[6] + p.z*a.v[10] + p.w*a.v[14];
     }
 
     float transformw(const vec4 &p) const
     {
-        return p.x*v[3] + p.y*v[7] + p.z*v[11] + p.w*v[15];
+        return p.x*a.v[3] + p.y*a.v[7] + p.z*a.v[11] + p.w*a.v[15];
     }
 
     template<class T> void transform(const T &in, vec &out) const
@@ -1408,6 +1586,13 @@ struct glmatrixf
         out.w = transformw(in);
     }
 
+    template<class T, class U> T transform(const U &in) const
+    {
+        T v;
+        transform(in, v);
+        return v;
+    }
+
     template<class T> vec perspectivetransform(const T &in) const
     {
         return vec(transformx(in), transformy(in), transformz(in)).div(transformw(in));
@@ -1415,50 +1600,98 @@ struct glmatrixf
 
     void transformnormal(const vec &in, vec &out) const
     {
-        out.x = in.x*v[0] + in.y*v[4] + in.z*v[8];
-        out.y = in.x*v[1] + in.y*v[5] + in.z*v[9];
-        out.z = in.x*v[2] + in.y*v[6] + in.z*v[10];
+        out.x = in.x*a.v[0] + in.y*a.v[4] + in.z*a.v[8];
+        out.y = in.x*a.v[1] + in.y*a.v[5] + in.z*a.v[9];
+        out.z = in.x*a.v[2] + in.y*a.v[6] + in.z*a.v[10];
+    }
+
+    void transformnormal(const vec &in, vec4 &out) const
+    {
+        out = vec4(a).mul(in.x).add(vec4(b).mul(in.y)).add(vec4(c).mul(in.z));
+    }
+
+    template<class T, class U> T transformnormal(const U &in) const
+    {
+        T v;
+        transformnormal(in, v);
+        return v;
     }
 
     void transposedtransform(const vec &in, vec &out) const
     {
-        vec p(in.x - v[12], in.y - v[13], in.z - v[14]);
-        out.x = p.x*v[0] + p.y*v[1] + p.z*v[2];
-        out.y = p.x*v[4] + p.y*v[5] + p.z*v[6];
-        out.z = p.x*v[8] + p.y*v[9] + p.z*v[10];
+        vec p(in.x - a.v[12], in.y - a.v[13], in.z - a.v[14]);
+        out.x = p.x*a.v[0] + p.y*a.v[1] + p.z*a.v[2];
+        out.y = p.x*a.v[4] + p.y*a.v[5] + p.z*a.v[6];
+        out.z = p.x*a.v[8] + p.y*a.v[9] + p.z*a.v[10];
     }
 
     void transposedtransformnormal(const vec &in, vec &out) const
     {
-        out.x = in.x*v[0] + in.y*v[1] + in.z*v[2];
-        out.y = in.x*v[4] + in.y*v[5] + in.z*v[6];
-        out.z = in.x*v[8] + in.y*v[9] + in.z*v[10];
+        out.x = in.x*a.v[0] + in.y*a.v[1] + in.z*a.v[2];
+        out.y = in.x*a.v[4] + in.y*a.v[5] + in.z*a.v[6];
+        out.z = in.x*a.v[8] + in.y*a.v[9] + in.z*a.v[10];
     }
 
     void transposedtransform(const plane &in, plane &out) const
     {
-        out.x      = in.x*v[0] + in.y*v[1] + in.z*v[2] + in.offset*v[3];
-        out.y      = in.x*v[4] + in.y*v[5] + in.z*v[6] + in.offset*v[7];
-        out.z      = in.x*v[8] + in.y*v[9] + in.z*v[10] + in.offset*v[11];
-        out.offset = in.x*v[12] + in.y*v[13] + in.z*v[14] + in.offset*v[15];
+        out.x      = in.x*a.v[0] + in.y*a.v[1] + in.z*a.v[2] + in.offset*a.v[3];
+        out.y      = in.x*a.v[4] + in.y*a.v[5] + in.z*a.v[6] + in.offset*a.v[7];
+        out.z      = in.x*a.v[8] + in.y*a.v[9] + in.z*a.v[10] + in.offset*a.v[11];
+        out.offset = in.x*a.v[12] + in.y*a.v[13] + in.z*a.v[14] + in.offset*a.v[15];
     }
 
     float getscale() const
     {
-        return sqrtf(v[0]*v[0] + v[4]*v[4] + v[8]*v[8]);
+        return sqrtf(a.v[0]*a.v[0] + a.v[4]*a.v[4] + a.v[8]*a.v[8]);
     }
 
     vec gettranslation() const
     {
-        return vec(v[12], v[13], v[14]);
+        return vec(a.v[12], a.v[13], a.v[14]);
     }
 
-    vec4 getrow(int i) const { return vec4(v[i], v[i+4], v[i+8], v[i+12]); }
-    vec4 getcolumn(int i) const { i *= 4; return vec4(v[i], v[i+1], v[i+2], v[i+3]); }
+    vec4 getrow(int i) const { return vec4(a.v[i], a.v[i+4], a.v[i+8], a.v[i+12]); }
+    vec4 getcolumn(int i) const { i *= 4; return vec4(a.v[i], a.v[i+1], a.v[i+2], a.v[i+3]); }
+
+    vec2 lineardepthscale() const
+    {
+        return vec2(d.w, -d.z).div(c.z*d.w - d.z*c.w);
+    }
 
     float determinant() const;
-    void adjoint(const glmatrixf &m);
-    bool invert(const glmatrixf &m, float mindet = 1.0e-10f);
+    void adjoint(const glmatrix &m);
+    bool invert(const glmatrix &m, float mindet = 1.0e-10f);
+};
+
+typedef glmatrix glmatrixf;
+
+inline matrix3x3::matrix3x3(const glmatrix &m)
+    : a(m.a.x, m.b.x, m.c.x), b(m.a.y, m.b.y, m.c.y), c(m.a.z, m.b.z, m.c.z)
+{}
+
+inline matrix3x4::matrix3x4(const glmatrix &m)
+    : a(m.a.x, m.b.x, m.c.x, m.d.x), b(m.a.y, m.b.y, m.c.y, m.d.y), c(m.a.z, m.b.z, m.c.z, m.d.z)
+{}
+
+struct glmatrix3x3
+{
+    vec a, b, c;
+
+    glmatrix3x3() {}
+    glmatrix3x3(const vec &a, const vec &b, const vec &c) : a(a), b(b), c(c) {}
+    explicit glmatrix3x3(const glmatrix &m) : a(m.a), b(m.b), c(m.c) {}
+    explicit glmatrix3x3(const matrix3x3 &m) : a(m.a.x, m.b.x, m.c.x), b(m.a.y, m.b.y, m.c.y), c(m.a.z, m.b.z, m.c.z) {}
+    explicit glmatrix3x3(const matrix3x4 &m) : a(m.a.x, m.b.x, m.c.x), b(m.a.y, m.b.y, m.c.y), c(m.a.z, m.b.z, m.c.z) {}
+};
+
+struct glmatrix2x2
+{
+    vec2 a, b;
+
+    glmatrix2x2() {}
+    glmatrix2x2(const vec2 &a, const vec2 &b) : a(a), b(b) {}
+    explicit glmatrix2x2(const glmatrix &m) : a(m.a), b(m.b) {}
+    explicit glmatrix2x2(const glmatrix3x3 &m) : a(m.a), b(m.b) {}
 };
 
 extern bool raysphereintersect(const vec &center, float radius, const vec &o, const vec &ray, float &dist);

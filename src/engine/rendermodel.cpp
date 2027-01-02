@@ -6,6 +6,7 @@
 #include <vector>
 
 VAR(oqdynent, 0, 1, 1);
+VAR(ssshadowlog, 0, 0, 1); // test-only: 1s-throttled shadow caster counters
 VAR(animationinterpolationtime, 0, 150, 1000);
 
 model *loadingmodel = NULL;
@@ -48,6 +49,27 @@ MODELTYPE(MDL_IQM, iqm);
 MODELTYPE(MDL_GLTF, gltf);
 
 #define checkmdl if(!loadingmodel) { conoutf(CON_ERROR, "not loading a model"); return; }
+
+// Legacy model cfgs (pre-Dec 28 shield/sword/bow/staff, and any
+// third-party/dungeon import copied from them) call bare "bumpmap"
+// instead of "<format>bumpmap", which spammed
+// "unknown command: bumpmap" once per model load and silently dropped
+// the normal map. Register the bare name and dispatch to whichever
+// format is currently loading its cfg, so the bumpmap actually
+// applies; outside a model cfg it is still a loud error.
+void bumpmap(char *meshname, char *normalmapfile, char *skinfile)
+{
+    if(iqm::loading) skelcommands<iqm>::setbumpmap(meshname, normalmapfile, skinfile);
+    else if(gltf::loading) skelcommands<gltf>::setbumpmap(meshname, normalmapfile, skinfile);
+    else if(md5::loading) skelcommands<md5>::setbumpmap(meshname, normalmapfile, skinfile);
+    else if(smd::loading) skelcommands<smd>::setbumpmap(meshname, normalmapfile, skinfile);
+    else if(obj::loading) vertcommands<obj>::setbumpmap(meshname, normalmapfile, skinfile);
+    else if(md3::loading) vertcommands<md3>::setbumpmap(meshname, normalmapfile, skinfile);
+    else if(md2::loading) vertcommands<md2>::setbumpmap(meshname, normalmapfile, skinfile);
+    else conoutf(CON_ERROR, "bumpmap: not loading a model (use <format>bumpmap inside a model cfg)");
+}
+
+COMMAND(bumpmap, "sss");
 
 void mdlcullface(int *cullface)
 {
@@ -1152,7 +1174,11 @@ model *loadmodel(const char *name, int i, bool msg)
     if(mm) m = *mm;
     else
     { 
+#ifdef SS_DEFERRED_RENDERER
+        if(!name[0] || loadingmodel) return NULL; // no baked lightmapping to exclude model loads from
+#else
         if(!name[0] || loadingmodel || lightmapping > 1) return NULL;
+#endif
         if(msg)
         {
             defformatstring(filename)("packages/models/%s", name);
@@ -1283,7 +1309,9 @@ void renderellipse(vec &o, float xradius, float yradius, float yaw)
 
 struct batchedmodel
 {
-    vec pos, color, dir;
+    vec pos, color, dir, center;
+    float radius;
+    int visible, culled;
     int anim;
     float yaw, pitch, transparent;
     int basetime, basetime2, flags;
@@ -1301,6 +1329,7 @@ struct modelbatch
 static vector<modelbatch *> batches;
 static vector<modelattach> modelattached;
 static int numbatches = -1;
+static int lastnumbatches = 0; // batches queued by the last G-buffer pass, for shadow atlas
 static occludequery *modelquery = NULL;
 
 void startmodelbatches()
@@ -1334,10 +1363,11 @@ void renderbatchedmodel(model *m, batchedmodel &b)
     if(b.attached>=0) a = &modelattached[b.attached];
 
     int anim = b.anim;
-    if(shadowmapping)
+    if(shadowmapping > SM_REFLECT)
     {
+        // Depth-only shadowmodel caster. SM_REFLECT keeps the skin so
+        // rsmmodel writes flux+normal into the RSM FBO (upstream split).
         anim |= ANIM_NOSKIN;
-        if(renderpath!=R_FIXEDFUNCTION) setenvparamf("shadowintensity", SHPARAM_VERTEX, 1, b.transparent);
     }
     else
     {
@@ -1372,6 +1402,7 @@ void endmodelbatches()
     {
         modelbatch &b = *batches[i];
         if(b.batched.empty()) continue;
+#ifndef SS_DEFERRED_RENDERER
         if(b.flags&(MDL_SHADOW|MDL_DYNSHADOW))
         {
             vec center, bbradius;
@@ -1384,6 +1415,7 @@ void endmodelbatches()
             }
             flushblobs();
         }
+#endif
         bool rendered = false;
         occludequery *query = NULL;
         if(b.flags&MDL_GHOST)
@@ -1449,6 +1481,7 @@ void endmodelbatches()
         if(query) endquery(query);
         if(lastmodel) lastmodel->endrender();
     }
+    lastnumbatches = numbatches;
     numbatches = -1;
 }
 
@@ -1526,7 +1559,11 @@ void rendermodel(entitylight *light, const char *mdl, int anim, const vec &o, fl
     if(!m) return;
     vec center(0, 0, 0), bbradius(0, 0, 0);
     float radius = 0;
+#ifdef SS_DEFERRED_RENDERER
+    bool shadow = false, // real deferred shadows replace blob shadows
+#else
     bool shadow = !shadowmap && !glaring && (flags&(MDL_SHADOW|MDL_DYNSHADOW)) && showblobs,
+#endif
          doOQ = flags&MDL_CULL_QUERY && hasOQ && oqfrags && oqdynent;
     if(flags&(MDL_CULL_VFC|MDL_CULL_DIST|MDL_CULL_OCCLUDED|MDL_CULL_QUERY|MDL_SHADOW|MDL_DYNSHADOW))
     {
@@ -1559,7 +1596,9 @@ void rendermodel(entitylight *light, const char *mdl, int anim, const vec &o, fl
                 if(center.dist(camera1->o)-radius>reflectdist) return;
             }
             if(isfoggedsphere(radius, center)) return;
+#ifndef SS_DEFERRED_RENDERER
             if(shadowmapping && !isshadowmapcaster(center, radius)) return;
+#endif
         }
         if(shadowmapping)
         {
@@ -1568,7 +1607,9 @@ void rendermodel(entitylight *light, const char *mdl, int anim, const vec &o, fl
                 if(flags&MDL_CULL_OCCLUDED && d->occluded>=OCCLUDE_PARENT) return;
                 if(doOQ && d->occluded+1>=OCCLUDE_BB && d->query && d->query->owner==d && checkquery(d->query)) return;
             }
+#ifndef SS_DEFERRED_RENDERER
             if(!addshadowmapcaster(center, radius, radius)) return;
+#endif
         }
         else if(flags&MDL_CULL_OCCLUDED && modeloccluded(center, radius))
         {
@@ -1625,8 +1666,12 @@ void rendermodel(entitylight *light, const char *mdl, int anim, const vec &o, fl
                     pos.z += radius/2;
                 }
                 else if(d->type < ENT_CAMERA) pos.z += 0.75f*(d->eyeheight + d->aboveeye);
+#ifdef SS_DEFERRED_RENDERER
+                light->color = vec(1, 1, 1); light->dir = vec(0, 0, 1); // G-buffer albedo unlit; deferred pass lights it
+#else
                 lightreaching(pos, light->color, light->dir, (flags&MDL_LIGHT_FAST)!=0);
                 dynlightreaching(pos, light->color, light->dir, (flags&MDL_HUD)!=0);
+#endif
                 game::lighteffects(d, light->color, light->dir);
                 light->millis = lastmillis;
             }
@@ -1635,18 +1680,26 @@ void rendermodel(entitylight *light, const char *mdl, int anim, const vec &o, fl
         {
             if(!light)
             {
+#ifndef SS_DEFERRED_RENDERER
                 lightreaching(pos, lightcolor, lightdir, (flags&MDL_LIGHT_FAST)!=0);
                 dynlightreaching(pos, lightcolor, lightdir, (flags&MDL_HUD)!=0);
+#endif
             }
             else if(light->millis!=lastmillis)
             {
+#ifdef SS_DEFERRED_RENDERER
+                light->color = vec(1, 1, 1); light->dir = vec(0, 0, 1);
+#else
                 lightreaching(pos, light->color, light->dir, (flags&MDL_LIGHT_FAST)!=0);
                 dynlightreaching(pos, light->color, light->dir, (flags&MDL_HUD)!=0);
+#endif
                 light->millis = lastmillis;
             }
         }
         if(light) { lightcolor = light->color; lightdir = light->dir; }
+#ifndef SS_DEFERRED_RENDERER
         if(flags&MDL_DYNLIGHT) dynlightreaching(pos, lightcolor, lightdir, (flags&MDL_HUD)!=0);
+#endif
     }
 
     if(a) for(int i = 0; a[i].tag; i++)
@@ -1664,6 +1717,18 @@ void rendermodel(entitylight *light, const char *mdl, int anim, const vec &o, fl
         b.query = modelquery;
         b.hidden = hiddenplayermeshes; // armor swap: capture the hide bits at queue time (the batch renders later, after renderplayer clears the global)
         b.pos = o;
+        b.center = center;
+        b.radius = radius;
+        b.visible = 0;
+        b.culled = 0;
+        if(b.radius <= 0)
+        {
+            vec bbcenter, bbrad;
+            m->boundbox(bbcenter, bbrad);
+            bbcenter.rotate_around_z(yaw*RAD);
+            b.center = bbcenter.add(o);
+            b.radius = bbrad.magnitude();
+        }
         b.color = lightcolor;
         b.dir = lightdir;
         b.anim = anim;
@@ -1673,7 +1738,17 @@ void rendermodel(entitylight *light, const char *mdl, int anim, const vec &o, fl
         b.basetime2 = basetime2;
         b.transparent = trans;
         b.flags = flags & ~(MDL_CULL_VFC | MDL_CULL_DIST | MDL_CULL_OCCLUDED);
+#ifdef SS_DEFERRED_RENDERER
+        // Keep MDL_SHADOW|MDL_DYNSHADOW on the batched entry: the shadow
+        // atlas masks/renders casters from these batches after the
+        // G-buffer pass, and `shadow` above is forced false under
+        // deferred only to suppress blob shadows. Stripping here (the
+        // old code) left every caster flagless. Reflect/refract still
+        // strip: those passes must not cast.
+        if(reflecting || refracting>0)
+#else
         if(!shadow || reflecting || refracting>0)
+#endif
         {
             b.flags &= ~(MDL_SHADOW|MDL_DYNSHADOW);
             if((flags&MDL_CULL_VFC) && refracting<0 && center.z-radius>=reflectz) b.flags |= MDL_CULL_VFC;
@@ -1695,10 +1770,11 @@ void rendermodel(entitylight *light, const char *mdl, int anim, const vec &o, fl
 
     m->startrender();
 
-    if(shadowmapping)
+    if(shadowmapping > SM_REFLECT)
     {
+        // As renderbatchedmodel: RSM (SM_REFLECT) keeps the skin for
+        // rsmmodel flux+normal; other shadow passes are depth-only.
         anim |= ANIM_NOSKIN;
-        if(renderpath!=R_FIXEDFUNCTION) setenvparamf("shadowintensity", SHPARAM_VERTEX, 1, trans);
     }
     else
     {
@@ -2100,3 +2176,206 @@ void setbbfrommodel(dynent *d, const char *mdl)
     if(dbgsetbbfrommodel) conoutf(CON_DEBUG, "(xradius:%f yradius:%f radius:%f eyeheight:%f aboveeye:%f)", d->xradius, d->yradius, d->radius, d->eyeheight, d->aboveeye);
 }
 
+
+// --- Tesseract deferred model-batch API (light seam, Jan 1) ---
+// SS lifecycle: mapmodels and dynamic models queue+render inside
+// rendermapmodels()/game::rendergame() via start/endmodelbatches, so
+// opaque+transparent already land in the G-buffer. These functions
+// operate on the batches that remain queued/last-queued for the
+// shadow atlas and transparent layer, upstream semantics adapted.
+float transmdlsx1 = -1, transmdlsy1 = -1, transmdlsx2 = 1, transmdlsy2 = 1;
+uint transmdltiles[LIGHTTILE_MAXH];
+
+void resetmodelbatches()
+{
+    startmodelbatches();
+}
+
+static int shadowbatchcount()
+{
+    return numbatches >= 0 ? numbatches : lastnumbatches;
+}
+
+static inline int shadowmaskmodel(const vec &center, float radius)
+{
+    switch(shadowmapping)
+    {
+        case SM_REFLECT:
+            return calcspherersmsplits(center, radius);
+        case SM_CUBEMAP:
+        {
+            vec scenter = vec(center).sub(shadoworigin);
+            float sradius = radius + shadowradius;
+            if(scenter.squaredlen() >= sradius*sradius) return 0;
+            return calcspheresidemask(scenter, radius, shadowbias);
+        }
+        case SM_CASCADE:
+            return calcspherecsmsplits(center, radius);
+        case SM_SPOT:
+        {
+            vec scenter = vec(center).sub(shadoworigin);
+            float sradius = radius + shadowradius;
+            return scenter.squaredlen() < sradius*sradius && sphereinsidespot(shadowdir, shadowspot, scenter, radius) ? 1 : 0;
+        }
+    }
+    return 0;
+}
+
+void shadowmaskbatchedmodels(bool dynshadow)
+{
+    int entries = 0, flagged = 0, masked = 0;
+    loopi(shadowbatchcount())
+    {
+        modelbatch &b = *batches[i];
+        loopvj(b.batched)
+        {
+            batchedmodel &bm = b.batched[j];
+            entries++;
+            // Honour the caster flags: only MDL_SHADOW|MDL_DYNSHADOW
+            // entries cast (NPCs/veins/players/mobs/mapmodels carry
+            // them; HUD/preview/ghost entries do not).
+            bool caster = (bm.flags&(MDL_SHADOW|MDL_DYNSHADOW)) != 0;
+            if(caster) flagged++;
+            bm.visible = dynshadow && caster && bm.transparent >= 1 ? shadowmaskmodel(bm.center, bm.radius) : 0;
+            if(bm.visible) masked++;
+        }
+    }
+    if(ssshadowlog)
+    {
+        static int lastlog[8] = {0};
+        int &ll = lastlog[shadowmapping&7];
+        if(lastmillis-ll >= 1000)
+        {
+            ll = lastmillis;
+            conoutf("ssshadowlog mask: mode %d dyn %d batches %d entries %d flagged %d masked %d",
+                shadowmapping, dynshadow ? 1 : 0, shadowbatchcount(), entries, flagged, masked);
+        }
+    }
+}
+
+int batcheddynamicmodels()
+{
+    int visible = 0;
+    loopi(shadowbatchcount())
+    {
+        modelbatch &b = *batches[i];
+        loopvj(b.batched) visible |= b.batched[j].visible;
+    }
+    return visible;
+}
+
+int batcheddynamicmodelbounds(int mask, vec &bbmin, vec &bbmax)
+{
+    int vis = 0;
+    loopi(shadowbatchcount())
+    {
+        modelbatch &b = *batches[i];
+        loopvj(b.batched)
+        {
+            batchedmodel &bm = b.batched[j];
+            if(bm.visible&mask)
+            {
+                bbmin.min(vec(bm.center).sub(bm.radius));
+                bbmax.max(vec(bm.center).add(bm.radius));
+                ++vis;
+            }
+        }
+    }
+    return vis;
+}
+
+void rendershadowmodelbatches(bool dynmodel)
+{
+    renderqueuedshadowmapmodels();
+    int drawn = 0, batchesdrawn = 0;
+    loopi(shadowbatchcount())
+    {
+        modelbatch &b = *batches[i];
+        if(b.batched.empty() || !b.m->shadow) continue;
+        (void)dynmodel; // SS model has no animated() split; render all queued casters
+        bool rendered = false;
+        loopvj(b.batched)
+        {
+            batchedmodel &bm = b.batched[j];
+            if(!(bm.visible&(1<<shadowside))) continue;
+            if(!(bm.flags&(MDL_SHADOW|MDL_DYNSHADOW))) continue; // flags honoured at draw too
+            if(!rendered) { b.m->startrender(); rendered = true; batchesdrawn++; }
+            renderbatchedmodel(b.m, bm);
+            drawn++;
+        }
+        if(rendered) b.m->endrender();
+    }
+    if(ssshadowlog)
+    {
+        static int lastlog[8] = {0};
+        int &ll = lastlog[shadowmapping&7];
+        if(lastmillis-ll >= 1000)
+        {
+            ll = lastmillis;
+            conoutf("ssshadowlog draw: mode %d side %d batches %d drawn %d",
+                shadowmapping, shadowside, batchesdrawn, drawn);
+        }
+    }
+}
+
+void rendermodelbatches()
+{
+    transmdlsx1 = transmdlsy1 = 1;
+    transmdlsx2 = transmdlsy2 = -1;
+    memset(transmdltiles, 0, sizeof(transmdltiles));
+    // Transparent bounds/tiles for the deferred transparent layer;
+    // opaque models already rendered by endmodelbatches in SS flow.
+    // If a batch is still open (numbatches>=0), render opaque here.
+    loopi(shadowbatchcount())
+    {
+        modelbatch &b = *batches[i];
+        bool rendered = false;
+        loopvj(b.batched)
+        {
+            batchedmodel &bm = b.batched[j];
+            if(bm.transparent < 1)
+            {
+                float sx1, sy1, sx2, sy2;
+                if(calcbbscissor(vec(bm.center).sub(bm.radius), vec(bm.center).add(bm.radius+1), sx1, sy1, sx2, sy2))
+                {
+                    transmdlsx1 = min(transmdlsx1, sx1);
+                    transmdlsy1 = min(transmdlsy1, sy1);
+                    transmdlsx2 = max(transmdlsx2, sx2);
+                    transmdlsy2 = max(transmdlsy2, sy2);
+                    masktiles(transmdltiles, sx1, sy1, sx2, sy2);
+                }
+                continue;
+            }
+            if(numbatches < 0) continue; // already rendered in G-buffer
+            if(!rendered) { b.m->startrender(); rendered = true; }
+            renderbatchedmodel(b.m, bm);
+        }
+        if(rendered) b.m->endrender();
+    }
+}
+
+void rendertransparentmodelbatches()
+{
+    // Transparent models already rendered by endmodelbatches in SS
+    // flow; render any still queued in an open batch.
+    if(numbatches < 0) return;
+    loopi(numbatches)
+    {
+        modelbatch &b = *batches[i];
+        bool rendered = false;
+        loopvj(b.batched)
+        {
+            batchedmodel &bm = b.batched[j];
+            if(bm.transparent >= 1) continue;
+            if(!rendered) { b.m->startrender(); rendered = true; }
+            renderbatchedmodel(b.m, bm);
+        }
+        if(rendered) b.m->endrender();
+    }
+}
+
+void clearbatchedmapmodels()
+{
+    clearqueuedshadowmapmodels();
+    // Dynamic batches must survive for subsequent shadow lights.
+}
