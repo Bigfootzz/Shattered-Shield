@@ -1,3 +1,7 @@
+Shattered Shield v0.1.231-test is out!
+Real-time lighting and shadows are in: the world is now lit live by the sun and by torches, lamps and spell light, with real shadows from buildings, trees, players and monsters, sharper water, and quality settings that scale to your PC. Riverbend, the town and the chapel all keep their designed layout under the new light.
+Download the big zip only. The small patch zip is for the launcher auto-update.
+
 Shattered Shield v0.1.230-test is out!
 The timber building on the hill above town is now a chapel: pews, altar with cross and candles, stained glass, kneeling knights, the Bell Keeper by the altar and a crazy old villager outside. Mining now swings the pickaxe properly in your right hand for every class, the inventory grid sits inside its panel again, and the first seconds after loading are smooth instead of hitching while models stream in.
 Download the big zip only. The small patch zip is for the launcher auto-update.
