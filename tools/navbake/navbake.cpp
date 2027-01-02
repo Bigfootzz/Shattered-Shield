@@ -247,6 +247,7 @@ static void faceVert(const Cube &c, const int f[3], float out[3]) {
 struct TriSoup {
     std::vector<float> verts; // Y-up (x, z, -y)
     std::vector<int> tris;
+    std::vector<unsigned char> triAreas; // 0 = unwalkable override, else 63 default later
     std::unordered_map<uint64_t, int> dedup;
     int addVert(float cx, float cy, float cz) { // cube coords in
         // Coordinates are multiples of 0.5 (size>=4 cubes, edge step size/8);
@@ -262,12 +263,13 @@ struct TriSoup {
         dedup[key] = idx;
         return idx;
     }
-    void addTri(float a[3], float b[3], float c[3]) {
+    void addTri(float a[3], float b[3], float c[3], unsigned char area = 63) {
         const int ia = addVert(a[0], a[1], a[2]);
         const int ib = addVert(b[0], b[1], b[2]);
         const int ic = addVert(c[0], c[1], c[2]);
         if (ia == ib || ib == ic || ia == ic) return;
         tris.push_back(ia); tris.push_back(ib); tris.push_back(ic);
+        triAreas.push_back(area);
     }
     void addBox(float cx, float cy, float z0, float z1, float half) {
         float p[8][3];
@@ -289,21 +291,205 @@ struct TriSoup {
     }
 };
 
-// mapmodel radius/height table from the map .cfg, in declaration order.
-static std::vector<std::pair<float, float>> readMapModels(const char *cfgPath) {
-    std::vector<std::pair<float, float>> out;
-    FILE *f = fopen(cfgPath, "r");
-    if (!f) return out;
-    char line[1024];
-    while (fgets(line, sizeof(line), f)) {
-        float radius, height;
-        if (sscanf(line, " mapmodel %f %f", &radius, &height) == 2 ||
-            sscanf(line, "mapmodel %f %f", &radius, &height) == 2)
-            out.push_back({radius, height});
-        else if (strstr(line, "mapmodelreset") == line) out.clear();
+// Map cfg reading, following exec chains like the game/editor:
+// Riverbend execs krpg.cfg for mapmodel slots 0-87 then appends its
+// own, and declares its ground as a cfg heightfield (the .ogz holds
+// almost no octree), so a navbake that only reads the top cfg and
+// the octree bakes an empty soup there.
+struct TerrainCfg {
+    bool active = false;
+    std::string image; // path as written in cfg (game-root relative)
+    float ox = 0, oy = 0, sx = 0, sy = 0, basez = 0, height = 0;
+    bool waterActive = false;
+    float waterLevel = 0;
+};
+struct MapCfg {
+    std::vector<std::pair<float, float>> models; // radius, height by slot
+    TerrainCfg terrain;
+};
+static std::string dirOf(const std::string &path) {
+    const size_t slash = path.find_last_of('/');
+    return slash == std::string::npos ? std::string(".") : path.substr(0, slash);
+}
+static bool fileExists(const std::string &path) {
+    FILE *f = fopen(path.c_str(), "rb");
+    if (f) (void)fclose(f);
+    return f != nullptr;
+}
+// Resolve a cfg-written path ("packages/base/x.png") against the
+// game root inferred from the map cfg location, then as written,
+// then beside the cfg.
+static std::string resolveCfgPath(const std::string &rel,
+                                  const std::string &cfgPath) {
+    if (fileExists(rel)) return rel;
+    const std::string dir = dirOf(cfgPath);
+    const std::string beside = dir + "/" + rel;
+    if (fileExists(beside)) return beside;
+    // cfg is <root>/packages/base/<map>.cfg: root is two dirs up.
+    const std::string root = dirOf(dirOf(dir));
+    const std::string fromRoot = root + "/" + rel;
+    if (fileExists(fromRoot)) return fromRoot;
+    const size_t slash = rel.find_last_of('/');
+    const std::string base = slash == std::string::npos ? rel : rel.substr(slash + 1);
+    const std::string local = dir + "/" + base;
+    if (fileExists(local)) return local;
+    return rel; // caller reports the missing file by this name
+}
+static void readCfgInto(const std::string &cfgPath, MapCfg &out, int depth) {
+    if (depth > 8) return;
+    FILE *f = fopen(cfgPath.c_str(), "r");
+    if (!f) {
+        fprintf(stderr, "navbake: cannot open cfg %s\n", cfgPath.c_str());
+        return;
     }
-    fclose(f);
-    return out;
+    char line[2048];
+    while (fgets(line, sizeof(line), f)) {
+        // strip // comments (paths never contain //)
+        if (char *c = strstr(line, "//")) *c = 0;
+        char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        float radius, height;
+        char word[512];
+        if (sscanf(p, "exec \"%511[^\"]\"", word) == 1) {
+            readCfgInto(resolveCfgPath(word, cfgPath), out, depth + 1);
+        } else if (strncmp(p, "mapmodelreset", 13) == 0) {
+            out.models.clear();
+        } else if (sscanf(p, "mapmodel %f %f", &radius, &height) == 2) {
+            out.models.push_back({radius, height});
+        } else if (strncmp(p, "terrainheightfield", 18) == 0) {
+            TerrainCfg t;
+            char img[512] = {};
+            if (sscanf(p, "terrainheightfield \"%511[^\"]\" %f %f %f %f %f %f",
+                       img, &t.ox, &t.oy, &t.sx, &t.sy, &t.basez,
+                       &t.height) == 7 && t.sx > 0 && t.sy > 0) {
+                t.active = true;
+                t.image = img;
+                const bool water = out.terrain.waterActive;
+                const float level = out.terrain.waterLevel;
+                out.terrain = t;
+                out.terrain.waterActive = water;
+                out.terrain.waterLevel = level;
+            }
+        } else if (strncmp(p, "terrainwater ", 13) == 0 ||
+                   strncmp(p, "terrainwater\t", 13) == 0) {
+            float level;
+            if (sscanf(p, "terrainwater %f", &level) == 1) {
+                out.terrain.waterActive = true;
+                out.terrain.waterLevel = level;
+            }
+        }
+    }
+    (void)fclose(f);
+}
+
+// Minimal PNG heightmap reader (zlib inflate + unfilter), same
+// luminance semantics as game terrain.cpp loadimage path: colour
+// images use channel mean, image top row is +Y (north).
+struct HeightImage {
+    int w = 0, h = 0;
+    std::vector<float> lum; // 0..1, row-major top row first
+};
+static bool readPngHeight(const std::string &path, HeightImage &img) {
+    FILE *f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    std::vector<uint8_t> d;
+    uint8_t buf[65536]; size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) d.insert(d.end(), buf, buf + n);
+    (void)fclose(f);
+    static const uint8_t magic[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+    if (d.size() < 8 || memcmp(d.data(), magic, 8) != 0) return false;
+    int w = 0, h = 0, depth = 0, color = 0, interlace = 0;
+    std::vector<uint8_t> idat, palette;
+    size_t pos = 8;
+    auto be32 = [&](size_t o) -> uint32_t {
+        return (uint32_t(d[o]) << 24) | (uint32_t(d[o + 1]) << 16) |
+               (uint32_t(d[o + 2]) << 8) | uint32_t(d[o + 3]);
+    };
+    while (pos + 12 <= d.size()) {
+        const uint32_t len = be32(pos);
+        if (pos + 12 + len > d.size()) return false;
+        const uint8_t *type = &d[pos + 4];
+        const uint8_t *data = &d[pos + 8];
+        if (!memcmp(type, "IHDR", 4) && len >= 13) {
+            w = (int)be32(pos + 8); h = (int)be32(pos + 12);
+            depth = data[8]; color = data[9]; interlace = data[12];
+        } else if (!memcmp(type, "PLTE", 4)) {
+            palette.assign(data, data + len);
+        } else if (!memcmp(type, "IDAT", 4)) {
+            idat.insert(idat.end(), data, data + len);
+        } else if (!memcmp(type, "IEND", 4)) {
+            break;
+        }
+        pos += 12 + len;
+    }
+    if (w < 2 || h < 2 || interlace != 0) return false;
+    int channels = 0;
+    switch (color) {
+        case 0: channels = 1; break; // gray
+        case 2: channels = 3; break; // rgb
+        case 3: channels = 1; break; // palette
+        case 4: channels = 2; break; // gray+alpha
+        case 6: channels = 4; break; // rgba
+        default: return false;
+    }
+    if (depth != 8 && depth != 16) return false;
+    const int bpp = channels * (depth / 8); // bytes per pixel
+    const size_t stride = (size_t)w * bpp;
+    std::vector<uint8_t> raw((stride + 1) * h);
+    uLongf rawLen = (uLongf)raw.size();
+    if (uncompress(raw.data(), &rawLen, idat.data(), (uLong)idat.size()) != Z_OK)
+        return false;
+    std::vector<uint8_t> px(stride * h);
+    for (int y = 0; y < h; ++y) {
+        const uint8_t filter = raw[y * (stride + 1)];
+        const uint8_t *src = &raw[y * (stride + 1) + 1];
+        uint8_t *dst = &px[y * stride];
+        const uint8_t *up = y ? &px[(y - 1) * stride] : nullptr;
+        for (size_t x = 0; x < stride; ++x) {
+            const int a = x >= (size_t)bpp ? dst[x - bpp] : 0;
+            const int b = up ? up[x] : 0;
+            const int c = (up && x >= (size_t)bpp) ? up[x - bpp] : 0;
+            int v = src[x];
+            switch (filter) {
+                case 0: break;
+                case 1: v += a; break;
+                case 2: v += b; break;
+                case 3: v += (a + b) / 2; break;
+                case 4: {
+                    const int pp = a + b - c;
+                    const int pa = abs(pp - a), pb = abs(pp - b), pc = abs(pp - c);
+                    v += (pa <= pb && pa <= pc) ? a : (pb <= pc ? b : c);
+                    break;
+                }
+                default: return false;
+            }
+            dst[x] = (uint8_t)(v & 0xff);
+        }
+    }
+    img.w = w; img.h = h;
+    img.lum.resize((size_t)w * h);
+    const float scale = depth == 16 ? 1.0f / 65535.0f : 1.0f / 255.0f;
+    for (int i = 0; i < w * h; ++i) {
+        const uint8_t *p = &px[(size_t)i * bpp];
+        auto chan = [&](int k) -> float {
+            return depth == 16 ? ((p[k * 2] << 8) | p[k * 2 + 1]) * scale
+                               : p[k] * scale;
+        };
+        float t;
+        if (color == 3) {
+            const int idx = depth == 16 ? ((p[0] << 8) | p[1]) : p[0];
+            if (idx * 3 + 2 < (int)palette.size())
+                t = (palette[idx * 3] + palette[idx * 3 + 1] +
+                     palette[idx * 3 + 2]) / (3.0f * 255.0f);
+            else t = 0;
+        } else if (channels >= 3) {
+            t = (chan(0) + chan(1) + chan(2)) / 3.0f;
+        } else {
+            t = chan(0);
+        }
+        img.lum[i] = t;
+    }
+    return true;
 }
 
 // ---------------------------------------------------------------- main --
@@ -355,8 +541,79 @@ int main(int argc, char **argv) {
     }
     const long octreeTris = (long)soup.tris.size() / 3;
 
+    // --- map cfg (exec chains, mapmodel slots, heightfield) ---
+    MapCfg mapCfg;
+    readCfgInto(cfgPath, mapCfg, 0);
+    const auto &models = mapCfg.models;
+
+    // --- heightfield terrain triangles (cfg ground, first-class:
+    // Riverbend's octree is nearly empty and the heightfield IS the
+    // map). Same mesh the game builds: ~8u cells capped 257/side,
+    // bilinear height, image top row = +Y. Deep water is marked
+    // unwalkable so bots use the bridges; shallow shore stays
+    // walkable. ---
+    long terrainTris = 0;
+    if (mapCfg.terrain.active) {
+        const TerrainCfg &t = mapCfg.terrain;
+        HeightImage img;
+        const std::string imgPath = resolveCfgPath(t.image, cfgPath);
+        if (!readPngHeight(imgPath, img)) {
+            fprintf(stderr, "navbake: terrainheightfield image unreadable: %s\n",
+                    imgPath.c_str());
+            return 1;
+        }
+        auto sample = [&](float u, float v) -> float {
+            // u/v 0..1 over image, v measured from image top
+            const float fx = fminf(fmaxf(u, 0.0f), 1.0f) * (img.w - 1);
+            const float fy = fminf(fmaxf(v, 0.0f), 1.0f) * (img.h - 1);
+            const int x0 = (int)fx, y0 = (int)fy;
+            const int x1 = x0 + 1 < img.w ? x0 + 1 : img.w - 1;
+            const int y1 = y0 + 1 < img.h ? y0 + 1 : img.h - 1;
+            const float tx = fx - x0, ty = fy - y0;
+            const float s0 = img.lum[y0 * img.w + x0], s1 = img.lum[y0 * img.w + x1];
+            const float s2 = img.lum[y1 * img.w + x0], s3 = img.lum[y1 * img.w + x1];
+            return t.basez + ((s0 * (1 - tx) + s1 * tx) * (1 - ty) +
+                              (s2 * (1 - tx) + s3 * tx) * ty) * t.height;
+        };
+        int gw = (int)(t.sx / 8) + 1; if (gw < 2) gw = 2; if (gw > 257) gw = 257;
+        int gh = (int)(t.sy / 8) + 1; if (gh < 2) gh = 2; if (gh > 257) gh = 257;
+        std::vector<float> grid((size_t)gw * gh * 3);
+        for (int y = 0; y < gh; ++y)
+            for (int x = 0; x < gw; ++x) {
+                const float u = (float)x / (gw - 1), v = (float)y / (gh - 1);
+                float *g = &grid[((size_t)y * gw + x) * 3];
+                g[0] = t.ox + u * t.sx;
+                g[1] = t.oy + v * t.sy;
+                g[2] = sample(u, 1.0f - v);
+            }
+        for (int y = 0; y + 1 < gh; ++y)
+            for (int x = 0; x + 1 < gw; ++x) {
+                float *a = &grid[((size_t)y * gw + x) * 3];
+                float *b = &grid[((size_t)y * gw + x + 1) * 3];
+                float *c = &grid[((size_t)(y + 1) * gw + x) * 3];
+                float *dd = &grid[((size_t)(y + 1) * gw + x + 1) * 3];
+                if (!inBounds((a[0] + dd[0]) * 0.5f, (a[1] + dd[1]) * 0.5f))
+                    continue;
+                // Deep channel (>=12u submerged is impractical on
+                // foot in game rules): centroid deeper than 8u
+                // under the water plane does not walk.
+                unsigned char area = 63;
+                if (t.waterActive) {
+                    const float cz = (a[2] + b[2] + c[2] + dd[2]) * 0.25f;
+                    if (t.waterLevel - cz > 8.0f) area = 0;
+                }
+                soup.addTri(a, b, c, area);
+                soup.addTri(b, dd, c, area);
+                terrainTris += 2;
+            }
+        printf("terrain: %s %dx%d at (%.0f,%.0f) size %.0fx%.0f basez %.0f "
+               "height %.0f grid %dx%d tris=%ld water=%s\n",
+               imgPath.c_str(), img.w, img.h, t.ox, t.oy, t.sx, t.sy,
+               t.basez, t.height, gw, gh, terrainTris,
+               t.waterActive ? "yes" : "no");
+    }
+
     // --- mapmodel collision boxes (ET_MAPMODEL=2, attr2 = model index) ---
-    const auto models = readMapModels(cfgPath);
     int mmEnts = 0, mmBoxes = 0;
     for (const Entity &e : map.entities) {
         if (e.type != 2) continue;
@@ -371,10 +628,17 @@ int main(int argc, char **argv) {
     }
     const int nverts = (int)soup.verts.size() / 3;
     const int ntris = (int)soup.tris.size() / 3;
-    printf("triangles: cubesUsed=%ld skippedBig=%ld octreeTris=%ld "
+    printf("triangles: cubesUsed=%ld skippedBig=%ld octreeTris=%ld terrainTris=%ld "
            "mapmodelEnts=%d boxes=%d (cfg models=%zu) totalVerts=%d totalTris=%d\n",
-           cubesUsed, cubesSkippedBig, octreeTris, mmEnts, mmBoxes,
+           cubesUsed, cubesSkippedBig, octreeTris, terrainTris, mmEnts, mmBoxes,
            models.size(), nverts, ntris);
+    if (nverts == 0 || ntris == 0) {
+        // Empty soup used to segfault in rcCalcBounds (Riverbend:
+        // heightfield ground navbake did not read). Fail by name.
+        fprintf(stderr, "navbake: no walkable geometry extracted from %s "
+                        "(octree empty and no terrainheightfield?)\n", ogzPath);
+        return 1;
+    }
 
     // --- Recast bake (mob params from the plan) ---
     rcContext ctx;
@@ -419,6 +683,9 @@ int main(int argc, char **argv) {
     std::vector<unsigned char> areas(ntris, 0);
     rcMarkWalkableTriangles(&ctx, cfg.walkableSlopeAngle, soup.verts.data(), nverts,
                             soup.tris.data(), ntris, areas.data());
+    // Explicit unwalkable overrides (deep water) win over slope marking.
+    for (int i = 0; i < ntris && i < (int)soup.triAreas.size(); ++i)
+        if (soup.triAreas[i] == 0) areas[i] = 0;
     long walkableTris = 0;
     for (auto a : areas) if (a == RC_WALKABLE_AREA) walkableTris++;
     if (!rcRasterizeTriangles(&ctx, soup.verts.data(), nverts, soup.tris.data(),
@@ -533,7 +800,10 @@ int main(int argc, char **argv) {
     // Real points: playerstart entity + data/rpg/spawns_rpg_01.cfg +
     // data/rpg/npcs_rpg_01.cfg (z converted to feet where the cfg notes
     // give ground; query extents absorb the rest).
-    const TestPoint points[] = {
+    // Town points only make sense on rpg_01; other maps test their
+    // own playerstart entities (ET_PLAYERSTART=3) instead of
+    // reporting a page of NO POLY for another map's coordinates.
+    static const TestPoint townPoints[] = {
         {"playerstart (village)", 2220, 1972, 2109},
         {"Elder Maren (village)", 2228, 1980, 2101},
         {"Lady Abbott",           1756, 2054, 2133},
@@ -554,7 +824,22 @@ int main(int argc, char **argv) {
         {"giant clearing 3",      1715, 3765, 2176},
         {"giant clearing 4",      1719, 3634, 2176},
     };
-    const int npoints = sizeof(points) / sizeof(points[0]);
+    std::vector<TestPoint> dynPoints;
+    std::vector<std::string> dynLabels;
+    dynLabels.reserve(32); dynPoints.reserve(32);
+    if (!rpg01) {
+        for (const Entity &e : map.entities) {
+            if (e.type != 3) continue;
+            dynLabels.push_back("playerstart team " + std::to_string(e.attr[1]));
+            dynPoints.push_back({nullptr, e.x, e.y, e.z});
+            if (dynPoints.size() >= 32) break;
+        }
+        for (size_t i = 0; i < dynPoints.size(); ++i)
+            dynPoints[i].label = dynLabels[i].c_str();
+    }
+    const TestPoint *points = rpg01 ? townPoints : dynPoints.data();
+    const int npoints = rpg01 ? (int)(sizeof(townPoints) / sizeof(townPoints[0]))
+                              : (int)dynPoints.size();
     auto toYUp = [](const TestPoint &p, float out[3]) {
         out[0] = p.x; out[1] = p.z; out[2] = -p.y;
     };
@@ -668,6 +953,7 @@ int main(int argc, char **argv) {
 
     printf("\npath queries:\n");
     for (const PathTest &t : tests) {
+        if (!rpg01) break; // town endpoint indices
         float sp[3], ep[3];
         toYUp(points[t.from], sp); toYUp(points[t.to], ep);
         if (!refs[t.from] || !refs[t.to]) {
@@ -704,6 +990,17 @@ int main(int argc, char **argv) {
                 fprintf(ov, " %.1f %.1f", straight[i * 3], -straight[i * 3 + 2]);
             fprintf(ov, "\n");
         }
+    }
+    if (!rpg01 && npoints >= 2 && refs[0] && refs[npoints - 1]) {
+        dtPolyRef path[4096];
+        int npath = 0;
+        dtStatus st = query->findPath(refs[0], refs[npoints - 1], nearest[0],
+                                      nearest[npoints - 1], &filter, path,
+                                      &npath, 4096);
+        const bool complete = dtStatusSucceed(st) && !(st & DT_PARTIAL_RESULT) &&
+                              npath > 0 && path[npath - 1] == refs[npoints - 1];
+        printf("  playerstart[0] -> playerstart[%d]: %s polys=%d\n",
+               npoints - 1, complete ? "OK" : "PARTIAL/FAIL", npath);
     }
     if (ov) fclose(ov);
 
